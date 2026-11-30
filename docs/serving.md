@@ -1530,7 +1530,7 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 | 400 | message | `Question key cannot be empty.`, `Noul question must have criteria or instructions: <id>`, `Choice question must have at least one choice: <id>`, `Too many choices. Must have at most 255 choices.`, `Too many score levels. Must have at most 10 levels.`, `Too many box questions. Must have at most 64 box questions.` |
 | 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field or question type, an empty `model`, an invalid `temperature`; assets or a Box question without the `TypeSafe-Danger-Zone-Images: true` header, a Box without an image, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
 | 400 | `{"error_type": "max_tokens_exceeded"}` | a branch longer than `--max-context`, or more than 8,192 questions |
-| 413 | `{"error_type": "api_usage_error", "message"}` | an image over 16 MiB (after base64 decoding); images over 32 MiB together, or over 32 MiB with every reference expanded (`state` counted once); more than 1,024 references to images; a reference over 1,024 UTF-8 bytes, references over 65,536 bytes together; or a body over `--max-request-bytes` |
+| 413 | `{"error_type": "api_usage_error", "message"}` | an image over 16 MiB (after base64 decoding); images over 32 MiB together, or over 32 MiB with every reference expanded (`state` counted once); more than 1,024 references to images; a reference over 1,024 UTF-8 bytes, references over 65,536 bytes together; or a body over `--max-request-size` |
 | 401, 403 | `{"error_type": "authentication_error", "message"}` | with `--api-key`: a wrong key (401) or none (403) |
 | 405 | `"Method Not Allowed"` | any method but POST; the response carries `Allow: POST` |
 | 400, 413, 415 | `{"error_type": "api_usage_error", "message"}` | a compressed body that does not decode (400), decodes past `--max-request-size` (413), or uses a coding other than one `gzip`, `deflate` or `zstd` (415); see [Request and response compression](#request-and-response-compression) |
@@ -1574,7 +1574,7 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 - Images are more lenient than on Jev. Any format the media route decodes is accepted, whatever
   `format` says, and an image outside Jev's 280 to 1,568 pixel sides or 78,400 to 2,458,624 pixels
   is resized to the model's vision geometry instead of rejected. The request body is bounded by
-  `--max-request-bytes` rather than Jev's 32 MiB, and the `request` part may sit anywhere in a
+  `--max-request-size` rather than Jev's 32 MiB, and the `request` part may sit anywhere in a
   multipart form. Jev's 32 MiB limits on all images and on the expanded request do apply, and
   this server also caps a request at 1,024 references to images.
 - A Box answers the box of one greedy generation, where TypeSafe defines each edge as the expected

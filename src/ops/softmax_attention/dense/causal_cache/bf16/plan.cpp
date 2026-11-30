@@ -14,7 +14,7 @@ Bf16KvCausalPlan select_bf16_kv_causal_plan(int heads, int width, int batch, Con
     if (multiprocessor_count <= 0 || (heads != 24 && heads != 16) || width < 1 || batch < 1 ||
         (batch > 1 && width > 16))
         throw std::invalid_argument("BF16 attention: invalid plan inputs");
-    ContextBucketRange{bucket}.validate(ContextBucket::K256, "causal_softmax_attention");
+    ContextBucketRange{bucket}.validate(kCausalAttentionMaxBucket, "causal_softmax_attention");
     const int kv_heads = heads == 24 ? 4 : 2, group = heads / kv_heads;
     const auto ceil_div = [](int a, int b) { return (a + b - 1) / b; };
     const int visible   = int(context_bucket_tokens(bucket));

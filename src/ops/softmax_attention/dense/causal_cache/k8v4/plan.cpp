@@ -1,6 +1,7 @@
 #include "ops/softmax_attention/dense/causal_cache/k8v4/plan.h"
 #include "ops/softmax_attention/kernels/causal/operands.h"
 #include "ops/softmax_attention/dense/causal_cache/k8v4/instances.h"
+#include "ops/softmax_attention/kernels/causal/partition.h"
 #include <algorithm>
 #include <stdexcept>
 
@@ -43,7 +44,7 @@ K8V4KvCausalPlan select_k8v4_kv_causal_plan(int heads, int width, int batch, Con
     if (multiprocessor_count <= 0 || (heads != 24 && heads != 16) || width < 1 || batch < 1 ||
         (batch > 1 && width > 16))
         throw std::invalid_argument("K8V4 attention: invalid plan inputs");
-    ContextBucketRange{bucket}.validate(ContextBucket::K256, "causal_softmax_attention");
+    ContextBucketRange{bucket}.validate(kCausalAttentionMaxBucket, "causal_softmax_attention");
     constexpr int grouped_limit = K8V4KvCausalPlan::kTokenTile;
     const auto family           = width <= grouped_limit             ? K8V4KvFamily::Grouped
                                   : width <= kGroupedPrefillMaxWidth ? K8V4KvFamily::ParallelGrouped

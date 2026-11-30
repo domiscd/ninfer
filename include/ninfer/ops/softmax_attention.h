@@ -102,7 +102,8 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
  * Caller-owned transient storage is bounded by the capacity query below; implementations that
  * need no partial state return zero capacity.
  *
- * Buckets K2 through K256 bound launch and workspace capacity. The caller guarantees
+ * Buckets K2 through M1 (kCausalAttentionMaximumVisibleKeys) bound launch and workspace
+ * capacity. The caller guarantees
  * 0 <= p < min(context_bucket_tokens(bucket), logical_pages * 64) for every live column and
  * materialized page-table entries covering [0,p]. The page table can be smaller than the bucket.
  * Dense W must fit in the bucket. With a validity tensor only the live prefixes need to fit.

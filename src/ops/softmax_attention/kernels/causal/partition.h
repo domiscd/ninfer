@@ -67,11 +67,16 @@ inline constexpr bool causal_query_tiles_underfill_sms(int independent_tiles, in
 
 inline constexpr int kMaxPooledBatch = 64;
 
-// Each active row takes a slot before redistribution. The maximum numerator is
-// (64 * 256 - 1) * 262144, which fits in uint32_t.
+// Causal attention covers buckets through M1: the fork's 4x YaRN extension of the native
+// 262,144-position Qwen3.5-family checkpoints (kCausalAttentionMaximumVisibleKeys).
+inline constexpr ContextBucket kCausalAttentionMaxBucket = ContextBucket::M1;
+
+// Each active row takes a slot before redistribution. The redistribution numerator reaches
+// (64 * 256 - 1) * 1048576, beyond uint32_t, so it is formed in 64 bits; the quotient fits in
+// int because it never exceeds the remaining slot count.
 static_assert(std::uint64_t(kMaxPooledBatch) * CausalKvPartition::kMaxSplits *
-                  context_bucket_tokens(ContextBucket::K256) <=
-              (std::uint64_t{1} << 32));
+                  context_bucket_tokens(kCausalAttentionMaxBucket) <
+              (std::uint64_t{1} << 63));
 
 #if defined(__CUDACC__)
 
@@ -156,8 +161,10 @@ __device__ __forceinline__ CausalSplitPool causal_split_pool_windows(const Parti
         const unsigned weight1 = room1 > 0 ? w1 : 0;
         const unsigned total   = __reduce_add_sync(kCausalPoolWarp, weight0 + weight1);
         if (total == 0) break;
-        const int add0 = min(room0, int(unsigned(remaining) * weight0 / total));
-        const int add1 = min(room1, int(unsigned(remaining) * weight1 / total));
+        const int add0 =
+            min(room0, int((unsigned long long)(remaining) * weight0 / total));
+        const int add1 =
+            min(room1, int((unsigned long long)(remaining) * weight1 / total));
         count0 += add0;
         count1 += add1;
         remaining -= __reduce_add_sync(kCausalPoolWarp, add0 + add1);

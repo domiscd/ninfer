@@ -16,6 +16,7 @@
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/launch.h"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/plan.h"
 #include "ops/softmax_attention/kernels/causal/operands.h"
+#include "ops/softmax_attention/kernels/causal/partition.h"
 
 #include <algorithm>
 #include <array>
@@ -66,7 +67,7 @@ quantized_slice_plan(const Plan& plan, int kv_heads, bool append, bool tiled_par
 
 void require_causal_extent(ContextBucket bucket, int batch, int width, bool masked,
                            const char* op) {
-    ContextBucketRange{bucket}.validate(ContextBucket::K256, op);
+    ContextBucketRange{bucket}.validate(detail::kCausalAttentionMaxBucket, op);
     if (width <= 0 || batch <= 0 || (batch > 1 && width > detail::kCausalMaximumVerify)) {
         throw std::invalid_argument(std::string(op) + ": unsupported B/W domain");
     }
@@ -297,7 +298,7 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
     std::int32_t batch_size, std::int32_t min_width, std::int32_t max_width,
     std::int32_t multiprocessor_count) {
     detail::require_causal_geometry(geometry, "causal_softmax_attention workspace");
-    buckets.validate(ContextBucket::K256, "causal_softmax_attention workspace");
+    buckets.validate(detail::kCausalAttentionMaxBucket, "causal_softmax_attention workspace");
     const std::int32_t q_heads = geometry.query_heads;
     (void)paged_kv_storage_layout(cache_storage, detail::kCausalHeadDim);
     if (multiprocessor_count <= 0 || batch_size <= 0 || min_width <= 0 || max_width < min_width ||

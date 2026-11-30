@@ -62,7 +62,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         prepared.residency = model;
     } catch (const ApiException& exception) {
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "openai_chat_completions", request.generation, metadata, exception.error()));
+            req_id, "openai_chat_completions", request.generation, metadata, exception.error(), client_label(req)));
         write_openai_error(res, exception.error());
         return;
     } catch (const std::exception& exception) {
@@ -71,7 +71,7 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         error.type    = "internal_error";
         error.message = exception.what();
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "openai_chat_completions", request.generation, metadata, error));
+            req_id, "openai_chat_completions", request.generation, metadata, error, client_label(req)));
         write_openai_error(res, error);
         return;
     }

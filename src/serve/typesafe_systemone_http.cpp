@@ -139,6 +139,7 @@ void write_typesafe_error(httplib::Response& response, const ApiError& error) {
 
 SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request,
                                                     const httplib::Request& req,
+                                                    const std::string& http_request_id,
                                                     std::string_view endpoint, bool read_only) {
     const auto model = acquire_model();
     std::vector<SystemOneBranch> branches;
@@ -287,8 +288,10 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     // One Engine request through the shared product path: prepared, logged, run to completion.
     const auto run_chat = [&](const OpenAIChatRequest& chat) {
         const std::uint64_t req_id = ++request_seq_;
-        const RequestLogMetadata metadata{
-            .model = chat.model, .stream = false, .output_tokens_explicit = true};
+        const RequestLogMetadata metadata{.http_request_id        = http_request_id,
+                                          .model                  = chat.model,
+                                          .stream                 = false,
+                                          .output_tokens_explicit = true};
         PreparedRequest prepared;
         try {
             prepared = service_->prepare(
@@ -297,7 +300,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                 [&req] { return client_disconnected(req); });
         } catch (const ApiException& exception) {
             record_request_rejected(make_request_rejection_log_context(
-                req_id, protocol, chat.generation, metadata, exception.error()));
+                req_id, protocol, chat.generation, metadata, exception.error(), client_label(req)));
             throw;
         }
 
@@ -543,7 +546,8 @@ void HttpServer::handle_systemone(const httplib::Request& req, httplib::Response
 
     SystemOneExecution execution;
     try {
-        execution = execute_systemone(request, req, "typesafe_systemone", false);
+        execution = execute_systemone(request, req, res.get_header_value("x-request-id"),
+                                      "typesafe_systemone", false);
     } catch (const SystemOneError& error) {
         write_typesafe_failure(res, error);
         return;

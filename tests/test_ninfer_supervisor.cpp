@@ -1699,10 +1699,73 @@ int test_artifact_headers() {
     const auto limits = artifact_position_limits(positioned);
     f += check(limits.text == 262144 && limits.draft == 131072,
                "position limits come from the artifact's component configs");
+    f += check(limits.architecture.empty(), "an artifact without architectures names none");
+    const std::string inkling = write(
+        "inkling.ninfer", kNinferV3Magic,
+        R"({"components":{"text":{"config":{"architectures":["Inkling2ForCausalLM"],)"
+        R"("max_position_embeddings":327680}}},"files":[]})");
+    const auto inkling_limits = artifact_position_limits(inkling);
+    f += check(inkling_limits.architecture == "Inkling2ForCausalLM" &&
+                   inkling_limits.text == 327680,
+               "the Text architecture is read from an unnamed artifact");
     const auto none = artifact_position_limits(v3_unnamed);
     f += check(none.text == 0 && none.draft == 0 && artifact_position_limits(v2).text == 0,
                "an artifact without declared positions has no limit");
     std::filesystem::remove_all(dir);
+    return f;
+}
+
+// Inkling-2-Mini drafts only with DSpark (1..7, full head), keeps its context on the GPU and has
+// no YaRN; the sliding-window KV format and DSpark belong to it alone.
+int test_inkling_rules() {
+    using namespace ninfer::supervisor;
+    int f = 0;
+    const ArtifactPositionLimits inkling{327680, 0, "Inkling2ForCausalLM"};
+    const ArtifactPositionLimits dense{262144, 0, "Qwen3_5ForCausalLM"};
+    const auto has = [](const std::vector<std::string>& errors, std::string_view text) {
+        for (const auto& e : errors)
+            if (e.find(text) != std::string::npos) return true;
+        return false;
+    };
+    f += check(validate_engine_param_combination(
+                   {{"max_context", "131072"}, {"spec", "dspark"}, {"draft_tokens", "7"},
+                    {"host_cache_capacity", "0"}, {"swa_kv_dtype", "fp8"}},
+                   {}, inkling)
+                   .empty(),
+               "the Inkling preset is accepted");
+    f += check(has(validate_engine_param_combination({{"spec", "dspark"}, {"draft_tokens", "8"}},
+                                                     {}, inkling),
+                   "between 1 and 7"),
+               "DSpark allows at most 7 drafts");
+    f += check(has(validate_engine_param_combination({{"spec", "mtp"}, {"draft_tokens", "3"}}, {},
+                                                     inkling),
+                   "drafts only with DSpark"),
+               "Inkling refuses MTP");
+    f += check(has(validate_engine_param_combination(
+                       {{"spec", "dspark"}, {"draft_tokens", "7"}, {"proposal_head", "optimized"}},
+                       {}, inkling),
+                   "full output head"),
+               "DSpark needs the full head");
+    f += check(has(validate_engine_param_combination({{"host_cache_capacity", "8GiB"}}, {},
+                                                     inkling),
+                   "Host context capacity must be 0"),
+               "Inkling refuses Host context capacity");
+    f += check(has(validate_engine_param_combination({{"yarn_factor", "2"}}, {}, inkling),
+                   "no YaRN"),
+               "Inkling refuses YaRN");
+    f += check(has(validate_engine_param_combination({{"spec", "dspark"}, {"draft_tokens", "7"}},
+                                                     "qwen3.8-27b", dense),
+                   "DSpark drafts only for Inkling"),
+               "DSpark is refused for other architectures");
+    f += check(has(validate_engine_param_combination({{"swa_kv_dtype", "fp8"}}, "qwen3.8-27b",
+                                                     dense),
+                   "Sliding-window KV format"),
+               "the sliding-window KV format is Inkling-only");
+    f += check(validate_engine_params({{"spec", "dspark"}, {"spec_length_policy", "adaptive"},
+                                       {"swa_kv_dtype", "bf16"}})
+                   .empty() &&
+                   !validate_engine_params({{"spec_length_policy", "eager"}}).empty(),
+               "the page offers DSpark, the length policies and the SWA formats");
     return f;
 }
 
@@ -2742,6 +2805,7 @@ int main() {
     failures += test_artifact_headers();
     failures += test_engine_param_validation();
     failures += test_context_limits();
+    failures += test_inkling_rules();
     failures += test_redact_engine_args();
     failures += test_engine_endpoint_sync();
     failures += test_with_request_log();

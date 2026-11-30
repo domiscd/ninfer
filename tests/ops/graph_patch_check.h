@@ -97,12 +97,18 @@ inline bool same_kernel_launches(const CapturedKernelSequence& first,
         if (a.func != b.func || !equal_dimensions(a.gridDim, b.gridDim) ||
             !equal_dimensions(a.blockDim, b.blockDim) || a.sharedMemBytes != b.sharedMemBytes)
             return false;
-        std::size_t count = 0;
-        CUDA_CHECK(cudaFuncGetParamCount(a.func, &count));
-        if (count && (!a.kernelParams || !b.kernelParams)) return false;
-        for (std::size_t arg = 0; arg < count; ++arg) {
+        // cudaFuncGetParamInfo (CUDA 12.4 drivers and later) reports cudaErrorInvalidValue one
+        // past the last parameter; cudaFuncGetParamCount needs a newer driver than some hosts
+        // carry (Linux 580.x), so the count is found this way instead.
+        for (std::size_t arg = 0;; ++arg) {
             std::size_t offset = 0, bytes = 0;
-            CUDA_CHECK(cudaFuncGetParamInfo(a.func, arg, &offset, &bytes));
+            const cudaError_t info = cudaFuncGetParamInfo(a.func, arg, &offset, &bytes);
+            if (info == cudaErrorInvalidValue) {
+                (void)cudaGetLastError();
+                break;
+            }
+            CUDA_CHECK(info);
+            if (!a.kernelParams || !b.kernelParams) return false;
             if (std::memcmp(a.kernelParams[arg], b.kernelParams[arg], bytes) != 0) return false;
         }
     }

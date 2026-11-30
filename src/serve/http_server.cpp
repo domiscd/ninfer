@@ -264,6 +264,10 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const product::Ser
         error.code    = "invalid_content_encoding";
         error.message = "request body could not be read or decoded as Content-Encoding \"" +
                         content_encoding_value(request) + "\"";
+    } else if (response.status == 400 && is_systemone_path(request.path)) {
+        // The transport rejected the body before the handler ran: a malformed multipart form.
+        error.status  = 400;
+        error.message = "The request body could not be read.";
     } else {
         return httplib::Server::HandlerResponse::Unhandled;
     }

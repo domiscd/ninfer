@@ -6,6 +6,7 @@
 #include "serve/openai_common.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -23,31 +24,27 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 
+// Four coordinates of up to four digit tokens, three ", " separators of two tokens, the bracket
+// and the end of turn.
+constexpr std::uint32_t kBoxGenerationTokens = 32;
+
 // One Engine request. Every question has a first branch that reads the first answer token. A
 // Choice with two-token labels adds one branch per label letter: the answer continues with that
 // letter and the branch reads the digit, so log P(A7) = log P(A) + log P(7 | A). Labels are then
-// normalised over the option set exactly like one-token labels.
+// normalised over the option set exactly like one-token labels. A branch keeps its prompt as
+// content and becomes a chat request only when it runs, so image data is copied for one branch
+// at a time.
 struct SystemOneBranch {
     enum class Member : std::uint8_t { Native, Letter, Framed };
     std::size_t question = 0;
     std::optional<std::size_t> letter;
     Member member = Member::Native;
     std::vector<std::size_t> options; // policy readouts: option index per candidate letter
-    OpenAIChatRequest request;
+    SystemOneMessages messages;
+    Json candidates = Json::array();
+    bool publish    = false;
     std::optional<GenerationOutcome> outcome;
 };
-
-Json with_prefix_boundary(Json messages) {
-    Json& last = messages.back();
-    if (last.contains("content") && last["content"].is_string()) {
-        last["content"] = Json::array({Json{{"type", "text"}, {"text", last["content"]}}});
-    }
-    if (last.contains("content") && last["content"].is_array() && !last["content"].empty() &&
-        last["content"].back().is_object()) {
-        last["content"].back()["prompt_cache_breakpoint"] = Json{{"mode", "explicit"}};
-    }
-    return messages;
-}
 
 std::size_t letter_group_size(const SystemOneQuestion& question, std::size_t letter) {
     return std::min<std::size_t>(10, question.choice_options.size() - letter * 10);
@@ -77,7 +74,57 @@ ApiError internal_error(const char* what) {
     return error;
 }
 
+// A Content-Type value's media type, without parameters, in lower case.
+std::string media_type_of(std::string_view value) {
+    value = value.substr(0, value.find(';'));
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) { value.remove_prefix(1); }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) { value.remove_suffix(1); }
+    std::string out(value);
+    std::transform(out.begin(), out.end(), out.begin(), [](char c) {
+        return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+    });
+    return out;
+}
+
 } // namespace
+
+SystemOneHttpInput read_systemone_input(const httplib::Request& request) {
+    SystemOneHttpInput input;
+    input.transport.images_enabled =
+        systemone_images_enabled(request.get_header_value(kSystemOneImagesHeader));
+    if (!request.is_multipart_form_data()) {
+        input.body = request.body;
+        return input;
+    }
+    // TypeSafe's multipart form: the JSON body in a part named `request`, then one part per
+    // uploaded image. A part without a filename arrives as a field, one with a filename as a file.
+    std::optional<std::string_view> body;
+    const auto part = [&](std::string_view name, std::string_view content_type,
+                          std::string_view content) {
+        if (name != "request") {
+            input.transport.uploads.push_back(SystemOneUpload{
+                .name = name, .content_type = content_type, .content = content});
+            return;
+        }
+        if (body) { systemone_usage_error("A multipart request must have one request part."); }
+        const std::string type = media_type_of(content_type);
+        if (!type.empty() && type != "application/json") {
+            systemone_usage_error("The multipart request part must be application/json.");
+        }
+        body = content;
+    };
+    for (const auto& [name, field] : request.form.fields) {
+        const auto type = field.headers.find("Content-Type");
+        part(name, type == field.headers.end() ? std::string_view() : std::string_view(type->second),
+             field.content);
+    }
+    for (const auto& [name, file] : request.form.files) { part(name, file.content_type, file.content); }
+    if (!body) {
+        systemone_usage_error("A multipart request needs a request part with the JSON body.");
+    }
+    input.body = *body;
+    return input;
+}
 
 void write_typesafe_failure(httplib::Response& response, const SystemOneError& error) {
     response.status = error.status();
@@ -130,39 +177,40 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     };
 
     // Several questions about one state: the first prefill publishes the state and the rest
-    // read it. A single question never reuses its own prefix, so it publishes nothing. A
-    // two-token Choice also publishes its question, which each letter branch then extends
-    // by only the answer opener and one letter. A read-only run publishes neither. The policy
-    // readouts render the state in their own prompts and publish nothing.
-    const Json base          = build_systemone_messages(request);
-    const bool publish_state = !read_only && request.questions.size() > 1;
+    // read it, images included, so a state's images are encoded once. A single question never
+    // reuses its own prefix, so it publishes nothing. A two-token Choice also publishes its
+    // question, which each letter branch then extends by only the answer opener and one letter.
+    // A read-only run publishes neither. The policy readouts render the state in their own
+    // prompts and publish nothing.
+    const SystemOneMessages base = build_systemone_messages(request);
+    // The first prompt to run publishes the state. Box questions run after the readout branches.
+    bool state_unpublished = !read_only && request.questions.size() > 1;
     const std::string protocol(endpoint);
     const ninfer::product::SystemOnePolicy& policy = request.policy;
     std::vector<bool> policy_question(request.questions.size(), false);
+    std::vector<std::size_t> box_questions;
     for (std::size_t q = 0; q < request.questions.size(); ++q) {
         const SystemOneQuestion& question           = request.questions[q];
-        const std::string prompt                    = build_question_prompt(question);
+        if (question.type == SystemOneQuestionType::Box) {
+            box_questions.push_back(q);
+            continue;
+        }
+        const SystemOneContent prompt               = build_question_prompt(question);
         const std::vector<std::string> first_tokens = first_token_candidates(question);
 
-        Json ids = Json::array();
-        for (const std::string& candidate : first_tokens) { ids.push_back(token_id(candidate)); }
-        const bool state_here       = publish_state && q == 0;
+        const bool state_here       = std::exchange(state_unpublished, false);
         const bool publish_question = !read_only && question.two_token_labels;
-        Json messages               = state_here ? with_prefix_boundary(base) : base;
-        if (publish_question) {
-            messages.push_back(Json{
-                {"role", "user"},
-                {"content", Json::array({Json{{"type", "text"},
-                                              {"text", prompt},
-                                              {"prompt_cache_breakpoint",
-                                               Json{{"mode", "explicit"}}}}})}});
-        } else {
-            messages.push_back(Json{{"role", "user"}, {"content", prompt}});
-        }
         SystemOneBranch first;
         first.question = q;
-        first.request  = branch_request(std::move(messages), std::move(ids),
-                                        state_here || publish_question);
+        first.messages = base;
+        first.messages.back().cache_breakpoint = state_here;
+        first.messages.push_back(SystemOneTurn{.role             = SystemOneTurn::Role::User,
+                                               .content          = prompt,
+                                               .cache_breakpoint = publish_question});
+        for (const std::string& candidate : first_tokens) {
+            first.candidates.push_back(token_id(candidate));
+        }
+        first.publish = state_here || publish_question;
         branches.push_back(std::move(first));
 
         const std::size_t count = policy_option_count(question);
@@ -174,18 +222,18 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                 letter.question = q;
                 letter.member   = SystemOneBranch::Member::Letter;
                 SystemOneLetterPrompt rotated = build_letter_prompt(request, question, 1, false);
-                letter.options = rotated.options;
-                letter.request = branch_request(std::move(rotated.messages), letter_ids(rotated),
-                                                false);
+                letter.options    = rotated.options;
+                letter.candidates = letter_ids(rotated);
+                letter.messages   = std::move(rotated.messages);
                 branches.push_back(std::move(letter));
             }
             SystemOneBranch framed;
             framed.question = q;
             framed.member   = SystemOneBranch::Member::Framed;
             SystemOneLetterPrompt rendered = build_letter_prompt(request, question, 0, true);
-            framed.options = rendered.options;
-            framed.request =
-                branch_request(std::move(rendered.messages), letter_ids(rendered), false);
+            framed.options    = rendered.options;
+            framed.candidates = letter_ids(rendered);
+            framed.messages   = std::move(rendered.messages);
             branches.push_back(std::move(framed));
         }
         if (!question.two_token_labels) { continue; }
@@ -201,19 +249,18 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             }
         }
         for (std::size_t letter = 0; letter < first_tokens.size(); ++letter) {
-            Json continued = base;
-            continued.push_back(Json{{"role", "user"}, {"content", prompt}});
-            continued.push_back(Json{{"role", "assistant"}, {"content", first_tokens[letter]}});
-            Json digits = Json::array();
-            for (std::size_t digit = 0; digit < letter_group_size(question, letter); ++digit) {
-                digits.push_back(token_id(std::string(1, static_cast<char>('0' + digit))));
-            }
             SystemOneBranch branch;
             branch.question = q;
             branch.letter   = letter;
-            branch.request  = branch_request(std::move(continued), std::move(digits), false);
-            branch.request.generation.continuation =
-                ninfer::PromptContinuationMode::ContinueFinalAssistant;
+            branch.messages = base;
+            branch.messages.push_back(
+                SystemOneTurn{.role = SystemOneTurn::Role::User, .content = prompt});
+            branch.messages.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::Assistant,
+                                                    .content = first_tokens[letter]});
+            for (std::size_t digit = 0; digit < letter_group_size(question, letter); ++digit) {
+                branch.candidates.push_back(
+                    token_id(std::string(1, static_cast<char>('0' + digit))));
+            }
             branches.push_back(std::move(branch));
         }
     }
@@ -254,14 +301,20 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             throw;
         }
 
-        if (!lifetime) {
-            lifetime = prepared.lifetime;
-            // Shared observation count, once per request rather than once per question.
-            usage.vision_tokens = prepared.preparation.vision_tokens;
-        }
+        if (!lifetime) { lifetime = prepared.lifetime; }
+        // The largest prompt's count, so a state's images shared by every branch count once.
+        usage.vision_tokens = std::max(usage.vision_tokens, prepared.preparation.vision_tokens);
         return outcome;
     };
-    for (SystemOneBranch& branch : branches) { branch.outcome = run_chat(branch.request); }
+    for (SystemOneBranch& branch : branches) {
+        OpenAIChatRequest chat = branch_request(
+            systemone_chat_messages(branch.messages, request.images), branch.candidates,
+            branch.publish);
+        if (branch.letter) {
+            chat.generation.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+        }
+        branch.outcome = run_chat(chat);
+    }
 
     std::vector<SystemOneAnswer> answers(request.questions.size());
     std::vector<std::vector<double>> first(request.questions.size());
@@ -291,6 +344,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     }
     for (std::size_t q = 0; q < request.questions.size(); ++q) {
         const SystemOneQuestion& question = request.questions[q];
+        if (question.type == SystemOneQuestionType::Box) { continue; }
         std::vector<double> label_logprobs;
         if (question.two_token_labels) {
             for (std::size_t i = 0; i < question.choice_options.size(); ++i) {
@@ -319,7 +373,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             SystemOneLetterPrompt rendered = build_letter_prompt(request, question, 0, false);
             OpenAIChatRequest thinking     = parse_chat_completion_request(
                 Json{{"model", served_model_names_.id},
-                         {"messages", std::move(rendered.messages)},
+                         {"messages", systemone_chat_messages(rendered.messages, request.images)},
                          {"max_tokens", policy.reasoning_budget + 256U},
                          {"temperature", 0},
                          {"prompt_cache_read_only", true},
@@ -345,6 +399,117 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         if (question.type == SystemOneQuestionType::Noul) { ordered = {ordered.at(1)}; }
         answers[q].probabilities = std::move(ordered);
     }
+
+    // Box: one greedy generation of the coordinates after the native JSON head, held to four
+    // integers by the regex constraint. Candidate logprobs give the digit distribution at every
+    // generated position, so the greedy path of every edge's digit tree is already read; only
+    // nodes off that path cost a one-token continuation read.
+    const std::string head(kBoxAnswerHead);
+    Json digit_ids = Json::array();
+    std::unordered_map<ninfer::TokenId, int> digit_of;
+    for (int digit = 0; digit < 10; ++digit) {
+        const ninfer::TokenId id = token_id(std::string(1, static_cast<char>('0' + digit)));
+        digit_ids.push_back(id);
+        digit_of.emplace(id, digit);
+    }
+    const auto digits_at = [](const TokenLogprobPosition& position) {
+        if (position.candidates.size() != 10) {
+            throw std::runtime_error("System One box read returned no digit distribution");
+        }
+        SystemOneDigits digits{};
+        for (std::size_t d = 0; d < digits.size(); ++d) {
+            const double raw = position.candidates[d].raw_logprob;
+            digits[d]        = std::isfinite(raw) ? std::exp(raw) : 0.0;
+        }
+        return digits;
+    };
+    bool billed_first      = !branches.empty();
+    std::size_t reads_left = kMaximumBoxReads;
+    for (const std::size_t q : box_questions) {
+        const SystemOneQuestion& question = request.questions[q];
+        SystemOneMessages messages        = base;
+        messages.back().cache_breakpoint  = std::exchange(state_unpublished, false);
+        messages.push_back(SystemOneTurn{.role             = SystemOneTurn::Role::User,
+                                         .content          = build_question_prompt(question),
+                                         .cache_breakpoint = !read_only});
+        SystemOneMessages generation = messages;
+        generation.push_back(SystemOneTurn{.role = SystemOneTurn::Role::Assistant, .content = head});
+        OpenAIChatRequest chat = parse_chat_completion_request(
+            Json{{"model", served_model_names_.id},
+                 {"messages", systemone_chat_messages(generation, request.images)},
+                 {"max_tokens", kBoxGenerationTokens},
+                 {"temperature", 0},
+                 {"logprobs", true},
+                 {"logprob_candidates", digit_ids},
+                 {"structured_outputs", Json{{"regex", box_output_regex()}}},
+                 {"prompt_cache_read_only", read_only},
+                 {"prompt_cache_options", Json{{"mode", read_only ? "implicit" : "explicit"}}},
+                 {"chat_template_kwargs", Json{{"enable_thinking", false}}}},
+            limits);
+        chat.generation.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+        const GenerationOutcome outcome = run_chat(chat);
+        usage.input_tokens += systemone_billed_input_tokens(
+            outcome.prompt_tokens, outcome.stats.reused_prompt_tokens,
+            !std::exchange(billed_first, true));
+        usage.output_tokens += std::max(0, outcome.completion_tokens);
+
+        std::vector<std::optional<int>> generated;
+        std::vector<SystemOneDigits> distributions;
+        for (const TokenLogprobPosition& position : outcome.token_logprobs) {
+            const auto digit = digit_of.find(position.sampled.token_id);
+            generated.push_back(digit == digit_of.end() ? std::nullopt
+                                                        : std::optional<int>(digit->second));
+            distributions.push_back(digits_at(position));
+        }
+        const std::optional<SystemOneBoxPath> path = read_box_path(generated, distributions);
+        if (!path) {
+            throw std::runtime_error("System One box generation did not produce four coordinates");
+        }
+        std::array<std::uint32_t, 4> xyxy{};
+        for (std::size_t e = 0; e < xyxy.size(); ++e) {
+            xyxy[e] = static_cast<std::uint32_t>(std::stoul(path->edges[e]));
+        }
+        answers[q].box = box_from_coordinates(xyxy);
+
+        // A tree the call's read budget cannot finish gives no confidence rather than a partial one.
+        double confidence = 1.0;
+        bool complete      = true;
+        std::string prefix = head;
+        for (std::size_t e = 0; e < path->edges.size() && complete; ++e) {
+            const std::string& greedy = path->edges[e];
+            SystemOneEdgeTree tree;
+            while (const std::optional<std::string> node = tree.next()) {
+                if (node->size() <= greedy.size() && greedy.starts_with(*node)) {
+                    tree.supply(*node, path->path[e][node->size()]);
+                    continue;
+                }
+                if (reads_left == 0) {
+                    complete = false;
+                    break;
+                }
+                --reads_left;
+                SystemOneMessages read = base;
+                read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::User,
+                                             .content = messages.back().content});
+                read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::Assistant,
+                                             .content = prefix + *node});
+                OpenAIChatRequest branch =
+                    branch_request(systemone_chat_messages(read, request.images), digit_ids, false);
+                branch.generation.continuation =
+                    ninfer::PromptContinuationMode::ContinueFinalAssistant;
+                const GenerationOutcome node_outcome = run_chat(branch);
+                usage.input_tokens += systemone_billed_input_tokens(
+                    node_outcome.prompt_tokens, node_outcome.stats.reused_prompt_tokens, false);
+                if (node_outcome.token_logprobs.empty()) {
+                    throw std::runtime_error("System One box read returned no distribution");
+                }
+                tree.supply(*node, digits_at(node_outcome.token_logprobs.front()));
+            }
+            confidence = std::min(confidence, tree.confidence());
+            prefix += greedy + ", ";
+        }
+        if (complete) { answers[q].confidence = confidence; }
+    }
     return SystemOneExecution{.answers = std::move(answers),
                               .usage    = usage,
                               .lifetime = std::move(lifetime)};
@@ -353,7 +518,9 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
 void HttpServer::handle_systemone(const httplib::Request& req, httplib::Response& res) {
     SystemOneRequest request;
     try {
-        request = parse_systemone_request(parse_systemone_body(req.body), options_.systemone_policy);
+        const SystemOneHttpInput input = read_systemone_input(req);
+        request = parse_systemone_request(parse_systemone_body(input.body),
+                                          options_.systemone_policy, input.transport);
     } catch (const SystemOneError& error) {
         write_typesafe_failure(res, error);
         return;

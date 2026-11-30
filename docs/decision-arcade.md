@@ -1,6 +1,6 @@
 # System One decision arcade
 
-[All demos](index.html) · [Play Arena Duel](arena-demo.html) · [Play Tetris](tetris-demo.html) · [Play Chess](chess-demo.html) · [Play Kitchen Rush](kitchen-demo.html) · [Play Beacon Runner](beacon-demo.html) · [Play Cube](rubiks-demo.html)
+[All demos](index.html) · [Play Arena Duel](arena-demo.html) · [Play Tetris](tetris-demo.html) · [Play Chess](chess-demo.html) · [Play Kitchen Rush](kitchen-demo.html) · [Play Beacon Runner](beacon-demo.html) · [Play Cube](rubiks-demo.html) · [Open Box Finder](box-demo.html)
 
 The arcade demonstrates the [TypeSafe-compatible System One API](serving.md#typesafe-system-one):
 the application supplies an observation and a finite set of legal actions, NInfer scores the
@@ -477,8 +477,9 @@ selectors and nudge controls provide the same edits. Human mode supports arrow k
 focused and nine touch buttons. Qwen mode requires the image-enabled NInfer build, `--vision` and
 `--cors`; the page defaults to the separate local candidate at `http://127.0.0.1:8014`.
 
-Every request contains constant instructions, the same nine unfiltered actions, and one PNG in
-the NInfer `images` extension. No game coordinates, object lists, collision flags, score, history,
+Every request contains constant instructions, the same nine unfiltered actions, and one PNG sent
+as a TypeSafe image asset that the state references, with the `TypeSafe-Danger-Zone-Images: true`
+header. No game coordinates, object lists, collision flags, score, history,
 seed or route hints enter the prompt. No local policy chooses or replaces an action. The exact
 camera image is visible beside the live arena; export retains the full images and raw responses.
 Geometry is rendered by the same pixel renderer in the page and evaluation harness.
@@ -523,10 +524,87 @@ The controller/rules checks and live HTTP harness do not establish browser layou
 quality. Current browser captures remain blocked by the session URL policy; visual finish review
 requires recapture. The local candidate is separate from the installed server.
 
+## Box Finder: locate something in a picture
+
+[Open Box Finder](box-demo.html). Load a picture (choose a file, drop it on the page or paste it),
+type what to find, and press **FIND** or Enter. **Use the sample scene** draws a synthetic scene
+with a deliberately small target. The page sends one `POST /v1/systemone` call with the picture as
+an image asset, a [Box question](serving.md#box) for where the thing is and a companion Noul for
+whether it is there at all, since a Box always draws something. It needs a server with Box
+support, `--vision` and `--cors`; the default endpoint is a local server at
+`http://127.0.0.1:8010`.
+
+The page re-encodes every picture through a canvas as an upright JPEG of at most 1,568 pixels per
+side. The browser applies EXIF orientation when it draws, and the server does not, so the box
+always refers to exactly the pixels on the screen. The answer is drawn over those pixels: a solid
+amber box when the presence Noul is at least 50%, a dashed red box with a question mark in its
+caption when the model probably does not see the target. The caption carries presence only. The
+readout keeps the two numbers apart: **Present** is the Noul, whether the target is in the picture
+at all; **Edge certainty** is the Box confidence, how precisely the model placed the edges of
+whatever it boxed. Asked for a dog in a photo of a fox, the model boxes the fox with edge certainty
+near 99% while presence stays low. The readout also lists the four edges as fractions, the box in
+pixels, request time and token usage. **INSPECT THE CALL** shows the exact request (the image's
+base64 abbreviated) and the full response.
+
+### Run it against a Colab G4
+
+Box needs a vision model such as Qwen3.8-27B with `--vision`. Without a local GPU, a Colab G4 can
+serve the demo through a private SSH tunnel (see `scripts/colab/README.md`):
+
+```bash
+bun scripts/colab/colab-ninfer.ts tunnel --session <session> --port 18010
+```
+
+With the tunnel open, open `docs/box-demo.html` in a browser and set the API base URL to
+`http://127.0.0.1:18010`. A server started by `scripts/colab/setup-g4.sh` needs
+`NINFER_EXTRA_ARGS="--vision --cors"`, and its branch must include Box support.
+
+### Box measurements
+
+On November 30, 2026, a Colab G4 (RTX PRO 6000 Blackwell Server Edition) served the Qwen3.8-27B
+NVFP4 artifact with FP8 KV and `--vision`, built from this branch. A script on the same VM sent one
+request at a time to `POST /v1/systemone`, each with the image as an asset, and timed the whole
+response. Confidence reads were counted from `ninfer_engine_requests_total`.
+
+100 RefCOCO validation boxes (public COCO photos, seed 0, the first referring expression of each):
+
+| Readout | Mean IoU | Median IoU | IoU ≥ 0.5 | Median time | P90 time |
+|---|---|---|---|---|---|
+| System One Box, one question | 0.834 | 0.921 | 94% | 0.91 s | 1.38 s |
+| The same model through Chat Completions, native prompt, no constraint | 0.834 | 0.933 | 92% | 0.71 s | 0.78 s |
+
+The System One box and the unconstrained Chat answer agree at mean IoU 0.92, so the evaluation
+prompt, the answer head and the regex constraint cost no grounding quality. The Chat row times one
+generation with no confidence. A Box spends the difference on its confidence reads: a median of 56
+per box, each prefilling about 30 tokens past the cached prefix in about 20 ms.
+
+Confidence ranks the boxes: the least confident fifth has mean IoU 0.67, the rest 0.88, and the
+AUROC for IoU ≥ 0.5 is 0.78. Only 6 of the 100 boxes miss, so the 95% bootstrap interval is wide
+(0.62 to 0.91). Reading the tree down to path mass 0.001 instead of 0.01 gave the same 100 boxes,
+confidences that rank them almost identically (Spearman 0.988 between the two) and an AUROC of
+0.80, at a median of 1.51 s and 2.73 s at P90. The interactive default stays at 0.01.
+
+Synthetic scenes drawn by the script, with exact boxes:
+
+| Target | IoU | Presence Noul | Box confidence | Time |
+|---|---|---|---|---|
+| Blue square, red circle, green triangle (about 140 to 190 px in 960 × 640) | 0.98, 0.98, 0.98 | ≥ 0.99 | ≥ 0.99 | 0.38 to 0.45 s |
+| Small yellow star (44 px in 960 × 640) | 0.89 | 0.99 | 0.99 | 0.47 s |
+| Orange dot of 14 px among gray squares (1536 × 1024) | 0.71 | 1.00 | 0.99 | 0.61 s |
+| Absent: a purple umbrella, a black cat, a red car | — | ≤ 0.001 | 0.00, 0.62, 0.95 | 1.09, 0.67, 0.50 s |
+
+Every absent target was recognised by the presence Noul, while the box confidence ranged from 0 to
+0.95: an absent target can still get a confident box around something else. The page
+therefore decides "found" from the Noul, never from the box confidence. RefCOCO photos are likely
+in the model's training data, so the absolute IoU is probably optimistic; the comparisons between
+readouts on the same items are less exposed to that.
+
 ## Native System One vision measurements
 
-System One accepts image observations via the NInfer `images` extension. The following probe uses
-that endpoint directly; `--route chat` selects the native Chat Completions baseline instead.
+System One accepts image observations as TypeSafe image assets (see
+[Images](serving.md#images)). The following probe uses that endpoint directly; `--route chat`
+selects the native Chat Completions baseline instead. The measurements below were taken with the
+earlier NInfer `images` field, which assets replaced; the probe now sends each frame as an asset.
 
 ```sh
 node tools/bench/vision-decision-probe.mjs --endpoint http://127.0.0.1:8014 --route systemone --widths 320,640,960 --samples 12 --output out/arcade/systemone-vision --log PATH_TO_SERVER_REQUESTS_JSONL
@@ -589,5 +667,5 @@ maximum, not a stable tail-latency estimate.
 In that pre-extension build, two attempted System One encodings—image content parts inside `state`, and an experimental top-level
 `images` field—both returned HTTP 200 but logged zero vision tokens and zero encoder time. Neither
 was an advertised image-input contract. The former serialized the image URI as text; the latter
-was ignored. That transport gap is now addressed by the explicit image field. The baseline controls
+was ignored. Image assets now close that transport gap. The baseline controls
 established basic visual grounding, not navigation ability or rich-scene accuracy.

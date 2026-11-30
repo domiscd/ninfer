@@ -73,7 +73,7 @@ constexpr FieldSpec kFields[] = {
     {Field::ProposalHead, "speculative.proposal_head", "--proposal-head", "", "full|optimized",
      "Proposal head representation."},
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
-     "default|adaptive|fixed", "Draft verification length policy; CLI fixed, serve adaptive.",
+     "default|adaptive|fixed", "Draft verification length policy; default resolves to fixed.",
      Scope::Generation},
     {Field::MediaCache, "media.cache_capacity", "--media-cache-capacity", "", "SIZE",
      "Retained media cache (1GiB); 0B disables reuse.", Scope::Generation,
@@ -381,7 +381,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::MaxPendingRequests:
     case Field::MaxTokens:
     case Field::ThinkingBudget:
-        return integer(value, command_line, 1, kMaximumConcurrency);
+        return integer(value, command_line, 1, kU32Max);
     case Field::DraftTokens:
         return integer(value, command_line, 0, kU32Max);
     case Field::MaxConcurrency:

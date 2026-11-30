@@ -55,6 +55,8 @@ int main() {
     options.launch.engine.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
     options.launch.engine.speculative.draft_tokens = 3;
     options.launch.engine.speculative.proposal_head = ninfer::ProposalHead::Optimized;
+    // The fork defaults to fixed; this report describes an adaptive, calibrated startup.
+    options.launch.engine.speculative.length_policy = ninfer::SpeculativeLengthPolicy::Adaptive;
     options.launch.engine.enable_vision             = false;
     options.launch.engine.context_cache.enabled     = true;
     options.launch.generation.preserve_thinking     = true;

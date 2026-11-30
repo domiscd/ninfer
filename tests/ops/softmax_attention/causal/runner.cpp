@@ -955,8 +955,7 @@ int verify_workspace_capacity_contract(CudaExecutionView execution, KvCacheStora
     for (const auto range :
          {ContextBucketRange{ContextBucket::K8, ContextBucket::K2},
           ContextBucketRange{invalid, ContextBucket::K8},
-          ContextBucketRange{ContextBucket::K2, invalid}, ContextBucketRange{ContextBucket::K512},
-          ContextBucketRange{ContextBucket::M1}}) {
+          ContextBucketRange{ContextBucket::K2, invalid}}) {
         reject("invalid workspace bucket range", [&] {
             (void)ops::causal_softmax_attention_workspace_capacity_bytes(geometry, storage, range,
                                                                          1, 1, 17, sms);
@@ -967,8 +966,18 @@ int verify_workspace_capacity_contract(CudaExecutionView execution, KvCacheStora
         return ops::causal_softmax_attention_graph_profile(geometry, storage, bucket, batch, width,
                                                            sms, append, masked);
     };
-    for (const auto bucket : {ContextBucket::K512, ContextBucket::M1, invalid})
-        reject("unsupported graph bucket", [&] { (void)profile(bucket, 1, 1, sms); });
+    reject("unsupported graph bucket", [&] { (void)profile(invalid, 1, 1, sms); });
+    // Fork: buckets run through M1, the YaRN x4 envelope (upstream stops at K256).
+    try {
+        (void)ops::causal_softmax_attention_workspace_capacity_bytes(
+            geometry, storage, ContextBucketRange{ContextBucket::K2, ContextBucket::M1}, 1, 1, 17,
+            sms);
+        (void)profile(ContextBucket::K512, 1, 1, sms);
+        (void)profile(ContextBucket::M1, 4, 4, sms);
+    } catch (const std::exception& error) {
+        std::cerr << "causal attention refused the 1M envelope: " << error.what() << '\n';
+        ++failures;
+    }
     for (const int count : {0, -1}) {
         reject("nonpositive workspace SM count", [&] {
             (void)ops::causal_softmax_attention_workspace_capacity_bytes(geometry, storage, buckets,
@@ -1017,7 +1026,7 @@ int verify_workspace_capacity_contract(CudaExecutionView execution, KvCacheStora
         geometry, storage, buckets, 1, width, width, sms);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(bytes, 256));
     MemoryArena workspace(scratch.span());
-    for (const auto bucket : {ContextBucket::K2, ContextBucket::K512, ContextBucket::M1, invalid}) {
+    for (const auto bucket : {ContextBucket::K2, invalid}) {
         reject("invalid append extent or bucket", [&] {
             ops::causal_softmax_attention(tq, tk, tv, tp, Tensor{}, row, geometry, kAttentionScale,
                                           cache.batch_view(), bucket, workspace, out, execution);

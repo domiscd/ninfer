@@ -1,11 +1,15 @@
 #include "serve/typesafe_systemone.h"
 
+#include "media/decode/decode.h"
+
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -33,6 +37,353 @@ const Json* member(const Json& object, const char* name) {
     const auto found = object.find(name);
     return found == object.end() || found->is_null() ? nullptr : &*found;
 }
+
+std::string base64_encode(std::span<const std::uint8_t> bytes) {
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    std::size_t i = 0;
+    for (; i + 3 <= bytes.size(); i += 3) {
+        const std::uint32_t word = static_cast<std::uint32_t>(bytes[i]) << 16U |
+                                   static_cast<std::uint32_t>(bytes[i + 1]) << 8U | bytes[i + 2];
+        out += alphabet[word >> 18U & 63U];
+        out += alphabet[word >> 12U & 63U];
+        out += alphabet[word >> 6U & 63U];
+        out += alphabet[word & 63U];
+    }
+    if (i < bytes.size()) {
+        const bool two         = i + 1 < bytes.size();
+        const std::uint32_t word = static_cast<std::uint32_t>(bytes[i]) << 16U |
+                                   (two ? static_cast<std::uint32_t>(bytes[i + 1]) << 8U : 0U);
+        out += alphabet[word >> 18U & 63U];
+        out += alphabet[word >> 12U & 63U];
+        out += two ? alphabet[word >> 6U & 63U] : '=';
+        out += '=';
+    }
+    return out;
+}
+
+// Standard base64 with `=` padding and nothing else, as TypeSafe's `data_base64` requires.
+std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view text) {
+    static constexpr std::array<std::int8_t, 256> table = [] {
+        std::array<std::int8_t, 256> out{};
+        out.fill(-1);
+        for (int i = 0; i < 26; ++i) {
+            out[static_cast<std::size_t>('A' + i)] = static_cast<std::int8_t>(i);
+            out[static_cast<std::size_t>('a' + i)] = static_cast<std::int8_t>(26 + i);
+        }
+        for (int i = 0; i < 10; ++i) {
+            out[static_cast<std::size_t>('0' + i)] = static_cast<std::int8_t>(52 + i);
+        }
+        out[static_cast<std::size_t>('+')] = 62;
+        out[static_cast<std::size_t>('/')] = 63;
+        return out;
+    }();
+    if (text.size() % 4 != 0) { return std::nullopt; }
+    std::vector<std::uint8_t> out;
+    out.reserve(text.size() / 4 * 3);
+    for (std::size_t i = 0; i < text.size(); i += 4) {
+        const bool last    = i + 4 == text.size();
+        std::uint32_t word = 0;
+        int padding        = 0;
+        for (std::size_t k = 0; k < 4; ++k) {
+            const auto c = static_cast<unsigned char>(text[i + k]);
+            word <<= 6U;
+            if (c == '=') {
+                if (!last || k < 2) { return std::nullopt; }
+                ++padding;
+                continue;
+            }
+            if (padding != 0 || table[c] < 0) { return std::nullopt; }
+            word |= static_cast<std::uint32_t>(table[c]);
+        }
+        out.push_back(static_cast<std::uint8_t>(word >> 16U));
+        if (padding < 2) { out.push_back(static_cast<std::uint8_t>(word >> 8U)); }
+        if (padding < 1) { out.push_back(static_cast<std::uint8_t>(word)); }
+    }
+    return out;
+}
+
+// A client-chosen string in an error message, cut to a readable length on a UTF-8 boundary.
+std::string shown(std::string_view text) {
+    constexpr std::size_t kShown = 64;
+    if (text.size() <= kShown) { return std::string(text); }
+    std::size_t end = kShown;
+    while (end > 0 && (static_cast<unsigned char>(text[end]) & 0xC0U) == 0x80U) { --end; }
+    return std::string(text.substr(0, end)) + "\xE2\x80\xA6"; // U+2026 HORIZONTAL ELLIPSIS
+}
+
+std::string lowercase_media_type(std::string_view value) {
+    value = value.substr(0, value.find(';'));
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) { value.remove_prefix(1); }
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) { value.remove_suffix(1); }
+    std::string out(value);
+    for (char& c : out) {
+        if (c >= 'A' && c <= 'Z') { c = static_cast<char>(c - 'A' + 'a'); }
+    }
+    return out;
+}
+
+bool is_blank(std::string_view text) {
+    return std::all_of(text.begin(), text.end(), [](char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+    });
+}
+
+// The data URI's media type comes from the bytes when they are PNG or JPEG, else from `format`.
+std::string image_media_type(std::span<const std::uint8_t> bytes, std::string_view format) {
+    static constexpr std::array<std::uint8_t, 8> png{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
+    if (bytes.size() >= png.size() && std::equal(png.begin(), png.end(), bytes.begin())) {
+        return "image/png";
+    }
+    if (bytes.size() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+        return "image/jpeg";
+    }
+    if (format == "png") { return "image/png"; }
+    if (format == "jpg" || format == "jpeg") { return "image/jpeg"; }
+    return "application/octet-stream";
+}
+
+// Each asset in request order. The rules follow docs.typesafe.ai/images; structural type errors
+// were reported as 422 before this runs.
+std::vector<SystemOneImage> parse_assets(const Json* assets, const SystemOneTransport& transport) {
+    for (std::size_t i = 0; i < transport.uploads.size(); ++i) {
+        const SystemOneUpload& upload = transport.uploads[i];
+        if (upload.name.empty()) { systemone_usage_error("Multipart file parts must have a name."); }
+        for (std::size_t j = 0; j < i; ++j) {
+            if (transport.uploads[j].name == upload.name) {
+                systemone_usage_error("Multipart part names must be unique: " + shown(upload.name));
+            }
+        }
+        const std::string type = lowercase_media_type(upload.content_type);
+        if (!type.empty() && type != "image/png" && type != "image/jpeg" && type != "image/jpg" &&
+            type != "application/octet-stream") {
+            systemone_usage_error("Multipart part " + shown(upload.name) +
+                                  " must be image/png, image/jpeg or application/octet-stream.");
+        }
+    }
+
+    std::vector<SystemOneImage> images;
+    std::vector<bool> claimed(transport.uploads.size(), false);
+    if (assets != nullptr) {
+        if (!transport.images_enabled) {
+            systemone_usage_error(std::string("Images are not turned on. Send the header ") +
+                                  kSystemOneImagesHeader + ": true with requests that have assets.");
+        }
+        std::size_t reference_bytes = 0;
+        for (auto entry = assets->begin(); entry != assets->end(); ++entry) {
+            const std::string& reference = entry.key();
+            if (is_blank(reference)) {
+                systemone_usage_error("Asset references cannot be empty or whitespace.");
+            }
+            if (reference.size() > kMaximumAssetReferenceBytes) {
+                systemone_too_large("Asset reference " + shown(reference) +
+                                    " is longer than 1024 bytes.");
+            }
+            reference_bytes += reference.size();
+            if (reference_bytes > kMaximumAssetReferencesBytes) {
+                systemone_too_large("Asset references are longer than 65536 bytes in total.");
+            }
+            const Json& asset = entry.value();
+            const std::string name = shown(reference);
+            if (const Json* type = member(asset, "type");
+                type != nullptr && type->get_ref<const std::string&>() != "image") {
+                systemone_usage_error("Asset " + name + " type must be \"image\".");
+            }
+            std::string format;
+            if (const Json* value = member(asset, "format")) {
+                format = value->get<std::string>();
+                if (format != "png" && format != "jpg" && format != "jpeg") {
+                    systemone_usage_error("Asset " + name + " format must be png, jpg or jpeg.");
+                }
+            }
+            std::vector<std::uint8_t> bytes;
+            if (const Json* part = member(asset, "part")) {
+                const std::string& part_name = part->get_ref<const std::string&>();
+                const auto upload = std::find_if(
+                    transport.uploads.begin(), transport.uploads.end(),
+                    [&](const SystemOneUpload& item) { return item.name == part_name; });
+                if (upload == transport.uploads.end()) {
+                    systemone_usage_error("Asset " + name + " names part " + shown(part_name) +
+                                          ", which is not in the request.");
+                }
+                const auto index = static_cast<std::size_t>(upload - transport.uploads.begin());
+                if (claimed[index]) {
+                    systemone_usage_error("Two assets name the same part: " + shown(part_name));
+                }
+                claimed[index] = true;
+                if (upload->content.size() > kMaximumAssetImageBytes) {
+                    systemone_too_large("Asset " + name + " image is larger than 16 MiB.");
+                }
+                const auto* content =
+                    reinterpret_cast<const std::uint8_t*>(upload->content.data());
+                bytes.assign(content, content + upload->content.size());
+            } else {
+                const Json* data = member(asset, "data_base64");
+                if (data == nullptr) {
+                    systemone_usage_error("Asset " + name + " needs data_base64 or part.");
+                }
+                if (format.empty()) {
+                    systemone_usage_error("Asset " + name + " needs a format with data_base64.");
+                }
+                const std::string& encoded = data->get_ref<const std::string&>();
+                if (encoded.starts_with("data:")) {
+                    systemone_usage_error("Asset " + name +
+                                          " data_base64 must be plain base64 without a data: prefix.");
+                }
+                if (encoded.size() > (kMaximumAssetImageBytes + 2) / 3 * 4) {
+                    systemone_too_large("Asset " + name + " image is larger than 16 MiB.");
+                }
+                std::optional<std::vector<std::uint8_t>> decoded = base64_decode(encoded);
+                if (!decoded) {
+                    systemone_usage_error("Asset " + name + " data_base64 is not valid base64.");
+                }
+                if (decoded->size() > kMaximumAssetImageBytes) {
+                    systemone_too_large("Asset " + name + " image is larger than 16 MiB.");
+                }
+                bytes = std::move(*decoded);
+            }
+            if (bytes.empty()) { systemone_usage_error("Asset " + name + " image is empty."); }
+            (void)ninfer::media::decode::clear_exif_orientation(bytes);
+            images.push_back(SystemOneImage{
+                .reference = reference,
+                .data_uri  = "data:" + image_media_type(bytes, format) + ";base64," +
+                            base64_encode(bytes),
+            });
+        }
+    }
+    for (std::size_t i = 0; i < transport.uploads.size(); ++i) {
+        if (!claimed[i]) {
+            systemone_usage_error("Multipart part " + shown(transport.uploads[i].name) +
+                                  " is not named by any asset.");
+        }
+    }
+    return images;
+}
+
+// Reads `state`, instructions and criteria into prompt content. Without assets a value's text is
+// exactly the text Jev-compatible prompts always used. With assets, every reference found as
+// plain text in a string is replaced by its image: leftmost first, the longest reference at a
+// position, never overlapping. Object keys stay text. Objects and arrays render as 2-space
+// indented JSON; a string that is exactly a reference becomes the bare image, and other strings
+// keep their quotes around the text and images they hold.
+class ContentReader {
+public:
+    explicit ContentReader(const std::vector<SystemOneImage>& images)
+        : images_(images), used_(images.size(), false) {}
+
+    SystemOneContent read(const Json& value) {
+        if (images_.empty()) { return SystemOneContent(content_text(value)); }
+        SystemOneContent out;
+        if (value.is_string()) {
+            read_string(value.get_ref<const std::string&>(), false, out);
+        } else if (!value.is_null()) {
+            read_json(value, 0, out);
+        }
+        return out;
+    }
+
+    // The first asset no string referenced, if any.
+    [[nodiscard]] std::optional<std::size_t> unused() const {
+        const auto found = std::find(used_.begin(), used_.end(), false);
+        if (found == used_.end()) { return std::nullopt; }
+        return static_cast<std::size_t>(found - used_.begin());
+    }
+
+private:
+    static void escaped(std::string_view text, SystemOneContent& out) {
+        const std::string quoted = Json(std::string(text)).dump();
+        out.append_text(std::string_view(quoted).substr(1, quoted.size() - 2));
+    }
+
+    void read_string(std::string_view text, bool quoted, SystemOneContent& out) {
+        std::vector<std::size_t> next(images_.size());
+        for (std::size_t i = 0; i < images_.size(); ++i) { next[i] = text.find(images_[i].reference); }
+        SystemOneContent pieces;
+        std::size_t cursor = 0;
+        bool matched       = false;
+        while (true) {
+            std::size_t best = std::string_view::npos;
+            std::size_t best_image = 0;
+            for (std::size_t i = 0; i < images_.size(); ++i) {
+                if (next[i] != std::string_view::npos && next[i] < cursor) {
+                    next[i] = text.find(images_[i].reference, cursor);
+                }
+                if (next[i] == std::string_view::npos) { continue; }
+                if (best == std::string_view::npos || next[i] < best ||
+                    (next[i] == best &&
+                     images_[i].reference.size() > images_[best_image].reference.size())) {
+                    best       = next[i];
+                    best_image = i;
+                }
+            }
+            if (best == std::string_view::npos) { break; }
+            const std::string_view before = text.substr(cursor, best - cursor);
+            if (quoted) {
+                escaped(before, pieces);
+            } else {
+                pieces.append_text(before);
+            }
+            pieces.append_image(best_image);
+            used_[best_image] = true;
+            matched           = true;
+            cursor            = best + images_[best_image].reference.size();
+        }
+        const std::string_view rest = text.substr(cursor);
+        if (!quoted) {
+            pieces.append_text(rest);
+            out += pieces;
+            return;
+        }
+        if (pieces.parts().size() == 1 && rest.empty() && matched) {
+            out += pieces; // the whole string is one reference
+            return;
+        }
+        if (!matched) {
+            out.append_text(Json(std::string(text)).dump());
+            return;
+        }
+        escaped(rest, pieces);
+        out.append_text("\"");
+        out += pieces;
+        out.append_text("\"");
+    }
+
+    // nlohmann's dump(2) layout, with strings read for references.
+    void read_json(const Json& value, std::size_t indent, SystemOneContent& out) {
+        if (value.is_string()) {
+            read_string(value.get_ref<const std::string&>(), true, out);
+            return;
+        }
+        if (!value.is_object() && !value.is_array()) {
+            out.append_text(value.dump());
+            return;
+        }
+        const bool object = value.is_object();
+        if (value.empty()) {
+            out.append_text(object ? "{}" : "[]");
+            return;
+        }
+        const std::string inner(indent + 2, ' ');
+        out.append_text(object ? "{\n" : "[\n");
+        std::size_t index = 0;
+        for (auto item = value.begin(); item != value.end(); ++item, ++index) {
+            out.append_text(inner);
+            if (object) {
+                out.append_text(Json(item.key()).dump());
+                out.append_text(": ");
+            }
+            read_json(*item, indent + 2, out);
+            out.append_text(index + 1 < value.size() ? ",\n" : "\n");
+        }
+        out.append_text(std::string(indent, ' '));
+        out.append_text(object ? "}" : "]");
+    }
+
+    const std::vector<SystemOneImage>& images_;
+    std::vector<bool> used_;
+};
 
 // Validation errors in pydantic's shape, collected over the whole body like FastAPI reports them.
 class SchemaErrors {
@@ -167,22 +518,22 @@ bool single_printable_character(const std::string& key) {
            static_cast<unsigned char>(key[0]) < 127;
 }
 
-SystemOneQuestion build_question(const std::string& id, const Json& value) {
+SystemOneQuestion build_question(const std::string& id, const Json& value, ContentReader& reader) {
     SystemOneQuestion question;
     question.id           = id;
     const std::string tag = value.at("type").get<std::string>();
     if (const Json* instructions = member(value, "instructions")) {
-        question.instructions = content_text(*instructions);
+        question.instructions = reader.read(*instructions);
     }
 
     if (tag == "noul") {
         question.type = SystemOneQuestionType::Noul;
         if (const Json* criteria = member(value, "criteria")) {
             if (const Json* yes = member(*criteria, "true")) {
-                question.true_criteria = content_text(*yes);
+                question.true_criteria = reader.read(*yes);
             }
             if (const Json* no = member(*criteria, "false")) {
-                question.false_criteria = content_text(*no);
+                question.false_criteria = reader.read(*no);
             }
         }
         if (question.instructions.empty() && question.true_criteria.empty() &&
@@ -210,7 +561,7 @@ SystemOneQuestion build_question(const std::string& id, const Json& value) {
         for (auto option = criteria.begin(); option != criteria.end(); ++option, ++index) {
             question.choice_options.push_back(SystemOneChoiceOption{
                 .key         = option.key(),
-                .description = content_text(*option),
+                .description = reader.read(*option),
                 .label = verbatim ? option.key()
                                   : choice_label_for_index(index, question.two_token_labels),
             });
@@ -223,10 +574,38 @@ SystemOneQuestion build_question(const std::string& id, const Json& value) {
         systemone_rule_error("Too many score levels. Must have at most 10 levels.");
     }
     for (const Json& level : criteria) {
-        question.score_levels.push_back(content_text(level));
+        question.score_levels.push_back(reader.read(level));
         question.score_legend.push_back(level);
     }
     return question;
+}
+
+// Schema checks for `assets`: an object of 1 or more objects whose fields are strings.
+void validate_assets_schema(SchemaErrors& errors, const Json& assets, const Json& loc) {
+    if (!assets.is_object()) {
+        errors.add("dict_type", loc, "Input should be a valid dictionary", assets);
+        return;
+    }
+    if (assets.empty()) {
+        errors.too_short(loc, "Dictionary", 0, assets);
+        return;
+    }
+    for (auto entry = assets.begin(); entry != assets.end(); ++entry) {
+        const Json entry_loc = with(loc, entry.key());
+        if (!entry->is_object()) {
+            errors.add("model_attributes_type", entry_loc,
+                       "Input should be a valid dictionary or object to extract fields from",
+                       *entry);
+            continue;
+        }
+        for (const char* field : {"type", "format", "data_base64", "part"}) {
+            const Json* value = member(*entry, field);
+            if (value != nullptr && !value->is_string()) {
+                errors.add("string_type", with(entry_loc, field), "Input should be a valid string",
+                           *value);
+            }
+        }
+    }
 }
 
 std::string iso_date(std::int64_t unix_seconds) {
@@ -248,6 +627,67 @@ void systemone_rule_error(std::string message) { throw SystemOneError(400, std::
 
 void systemone_usage_error(std::string message) {
     throw SystemOneError(400, Json{{"error_type", "api_usage_error"}, {"message", std::move(message)}});
+}
+
+void systemone_too_large(std::string message) {
+    throw SystemOneError(413, Json{{"error_type", "api_usage_error"}, {"message", std::move(message)}});
+}
+
+bool systemone_images_enabled(std::string_view header_value) {
+    while (!header_value.empty() && (header_value.front() == ' ' || header_value.front() == '\t')) {
+        header_value.remove_prefix(1);
+    }
+    while (!header_value.empty() && (header_value.back() == ' ' || header_value.back() == '\t')) {
+        header_value.remove_suffix(1);
+    }
+    return header_value == "true";
+}
+
+SystemOneContent::SystemOneContent(std::string text) {
+    if (!text.empty()) { parts_.push_back(Part{.text = std::move(text)}); }
+}
+
+void SystemOneContent::append_text(std::string_view text) {
+    if (text.empty()) { return; }
+    if (!parts_.empty() && !parts_.back().image) {
+        parts_.back().text += text;
+        return;
+    }
+    parts_.push_back(Part{.text = std::string(text)});
+}
+
+void SystemOneContent::append_image(std::size_t image) { parts_.push_back(Part{.image = image}); }
+
+SystemOneContent& SystemOneContent::operator+=(const SystemOneContent& other) {
+    if (&other == this) {
+        const SystemOneContent copy = other;
+        return *this += copy;
+    }
+    for (const Part& part : other.parts_) {
+        if (part.image) {
+            append_image(*part.image);
+        } else {
+            append_text(part.text);
+        }
+    }
+    return *this;
+}
+
+bool SystemOneContent::has_images() const noexcept {
+    return std::any_of(parts_.begin(), parts_.end(), [](const Part& part) { return part.image.has_value(); });
+}
+
+std::string SystemOneContent::text() const {
+    std::string out;
+    for (const Part& part : parts_) {
+        if (!part.image) { out += part.text; }
+    }
+    return out;
+}
+
+bool SystemOneContent::is_text(std::string_view text) const {
+    if (parts_.empty()) { return text.empty(); }
+    return parts_.size() == 1 && !parts_.front().image && parts_.front().text == text;
 }
 
 SystemOneError systemone_error_from(const ApiError& error) {
@@ -295,7 +735,8 @@ SystemOneJson parse_systemone_body(std::string_view text) {
 }
 
 SystemOneRequest parse_systemone_request(const SystemOneJson& body,
-                                         const ninfer::product::SystemOnePolicy& defaults) {
+                                         const ninfer::product::SystemOnePolicy& defaults,
+                                         const SystemOneTransport& transport) {
     SchemaErrors errors;
     const Json root = Json::array({"body"});
     if (!body.is_object()) {
@@ -330,14 +771,16 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
             known_types = validate_question_schema(errors, entry.key(), *entry) && known_types;
         }
     }
+    const Json* assets = member(body, "assets");
+    if (assets != nullptr) { validate_assets_schema(errors, *assets, with(root, "assets")); }
 
     // Jev answers fields outside its schema, and question types it does not know, with a generic
-    // usage error. `temperature` and `images` are this server's extensions.
+    // usage error. `temperature` and `policy` are this server's extensions.
     bool known_fields = true;
     for (auto field = body.begin(); field != body.end(); ++field) {
         const std::string& key = field.key();
         known_fields = known_fields && (key == "state" || key == "model" || key == "questions" ||
-                                        key == "temperature" || key == "images" || key == "policy");
+                                        key == "assets" || key == "temperature" || key == "policy");
     }
     if (!known_fields || !known_types) { systemone_usage_error("Invalid request."); }
     errors.raise_if_any();
@@ -346,7 +789,9 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
     if (model_name.empty()) { systemone_usage_error("Unknown model: "); }
 
     SystemOneRequest request;
-    request.state_text = content_text(*state);
+    request.images = parse_assets(assets, transport);
+    ContentReader reader(request.images);
+    request.state = reader.read(*state);
 
     if (const Json* temperature = member(body, "temperature")) {
         if (!temperature->is_number()) {
@@ -358,18 +803,6 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
     }
     if (!std::isfinite(request.temperature) || request.temperature <= 0.0) {
         systemone_usage_error("temperature must be a finite positive number");
-    }
-
-    if (const auto images = body.find("images"); images != body.end()) {
-        if (!images->is_array()) {
-            systemone_usage_error("images must be an array of image URLs or data URIs");
-        }
-        for (const Json& image : *images) {
-            if (!image.is_string() || image.get_ref<const std::string&>().empty()) {
-                systemone_usage_error("each image must be a nonempty URL or data URI");
-            }
-            request.images.push_back(image.get<std::string>());
-        }
     }
 
     request.policy = defaults;
@@ -415,7 +848,11 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
     }
     for (auto entry = questions->begin(); entry != questions->end(); ++entry) {
         if (entry.key().empty()) { systemone_rule_error("Question key cannot be empty."); }
-        request.questions.push_back(build_question(entry.key(), *entry));
+        request.questions.push_back(build_question(entry.key(), *entry, reader));
+    }
+    if (const std::optional<std::size_t> unused = reader.unused()) {
+        systemone_usage_error("Asset " + shown(request.images[*unused].reference) +
+                              " is not referenced in state, instructions or criteria.");
     }
     return request;
 }
@@ -424,20 +861,23 @@ namespace {
 
 struct PolicyOption {
     std::string label;
-    std::string description;
+    SystemOneContent description;
 };
+
+SystemOneContent described_or(const SystemOneContent& description, const std::string& fallback) {
+    return description.empty() ? SystemOneContent(fallback) : description;
+}
 
 std::vector<PolicyOption> policy_options(const SystemOneQuestion& question) {
     std::vector<PolicyOption> options;
     switch (question.type) {
     case SystemOneQuestionType::Noul:
-        options.push_back({"no", question.false_criteria.empty() ? "no" : question.false_criteria});
-        options.push_back({"yes", question.true_criteria.empty() ? "yes" : question.true_criteria});
+        options.push_back({"no", described_or(question.false_criteria, "no")});
+        options.push_back({"yes", described_or(question.true_criteria, "yes")});
         break;
     case SystemOneQuestionType::Choice:
         for (const SystemOneChoiceOption& option : question.choice_options) {
-            options.push_back(
-                {option.key, option.description.empty() ? option.key : option.description});
+            options.push_back({option.key, described_or(option.description, option.key)});
         }
         break;
     case SystemOneQuestionType::Score:
@@ -449,7 +889,8 @@ std::vector<PolicyOption> policy_options(const SystemOneQuestion& question) {
     return options;
 }
 
-std::string policy_instructions(const SystemOneQuestion& question) {
+// The question's instructions, or the default question its type asks without them.
+SystemOneContent question_or_default(const SystemOneQuestion& question) {
     if (!question.instructions.empty()) { return question.instructions; }
     switch (question.type) {
     case SystemOneQuestionType::Noul:
@@ -462,7 +903,46 @@ std::string policy_instructions(const SystemOneQuestion& question) {
     return {};
 }
 
+const char* role_name(SystemOneTurn::Role role) {
+    switch (role) {
+    case SystemOneTurn::Role::System:
+        return "system";
+    case SystemOneTurn::Role::User:
+        return "user";
+    case SystemOneTurn::Role::Assistant:
+        return "assistant";
+    }
+    return "user";
+}
+
+Json chat_content(const SystemOneContent& content, const std::vector<SystemOneImage>& images,
+                  bool breakpoint) {
+    if (!content.has_images() && !breakpoint) { return content.text(); }
+    Json parts = Json::array();
+    for (const SystemOneContent::Part& part : content.parts()) {
+        if (part.image) {
+            parts.push_back(Json{{"type", "image_url"},
+                                 {"image_url", Json{{"url", images.at(*part.image).data_uri}}}});
+        } else {
+            parts.push_back(Json{{"type", "text"}, {"text", part.text}});
+        }
+    }
+    if (parts.empty()) { parts.push_back(Json{{"type", "text"}, {"text", ""}}); }
+    if (breakpoint) { parts.back()["prompt_cache_breakpoint"] = Json{{"mode", "explicit"}}; }
+    return parts;
+}
+
 } // namespace
+
+Json systemone_chat_messages(const SystemOneMessages& messages,
+                             const std::vector<SystemOneImage>& images) {
+    Json out = Json::array();
+    for (const SystemOneTurn& turn : messages) {
+        out.push_back(Json{{"role", role_name(turn.role)},
+                           {"content", chat_content(turn.content, images, turn.cache_breakpoint)}});
+    }
+    return out;
+}
 
 std::size_t policy_option_count(const SystemOneQuestion& question) {
     switch (question.type) {
@@ -484,7 +964,7 @@ SystemOneLetterPrompt build_letter_prompt(const SystemOneRequest& request,
     const std::size_t count                 = options.size();
     if (count == 0 || count > kMaximumPolicyOptions) { return prompt; }
     const bool score = question.type == SystemOneQuestionType::Score;
-    std::string lines;
+    SystemOneContent lines;
     for (std::size_t j = 0; j < count; ++j) {
         const std::size_t index   = (j + rotation) % count;
         const PolicyOption& option = options[index];
@@ -493,26 +973,29 @@ SystemOneLetterPrompt build_letter_prompt(const SystemOneRequest& request,
         prompt.options.push_back(index);
         if (!lines.empty()) { lines += "\n"; }
         lines += letter + ". " + option.label;
-        if (framed || option.description != option.label) { lines += ": " + option.description; }
+        if (framed || !option.description.is_text(option.label)) {
+            lines += ": ";
+            lines += option.description;
+        }
     }
     std::string system;
-    std::string user;
+    SystemOneContent user;
     if (framed) {
         system = "Evaluate the evidence against the criterion. Reply with only the selected "
                  "option token.";
-        user = "Evidence:\n" + request.state_text + "\n\nCriterion:\n" +
-               policy_instructions(question) + "\n\nOptions" +
+        user = "Evidence:\n" + request.state + "\n\nCriterion:\n" + question_or_default(question) +
+               "\n\nOptions" +
                (score ? std::string(" (levels ordered lowest to highest)") : std::string()) +
                ":\n" + lines + "\n\nSelected option token:";
     } else {
         system = "You are a decision engine. You read a state and answer one bounded question by "
                  "choosing exactly one of the given options. Reply with the option letter only.";
-        user = "State:\n" + request.state_text + "\n\n" + policy_instructions(question) +
+        user = "State:\n" + request.state + "\n\n" + question_or_default(question) +
                (score ? "\n\nLevels, lowest to highest:" : "\n\nOptions:") + "\n" + lines +
                "\n\nAnswer with the letter of the best option.";
     }
-    prompt.messages = Json::array({Json{{"role", "system"}, {"content", system}},
-                                   Json{{"role", "user"}, {"content", user}}});
+    prompt.messages = {SystemOneTurn{.role = SystemOneTurn::Role::System, .content = system},
+                       SystemOneTurn{.role = SystemOneTurn::Role::User, .content = std::move(user)}};
     return prompt;
 }
 
@@ -606,30 +1089,23 @@ std::vector<std::string> first_token_candidates(const SystemOneQuestion& questio
     return candidates;
 }
 
-nlohmann::ordered_json build_systemone_messages(const SystemOneRequest& request) {
-    Json messages = Json::array(
-        {Json{{"role", "system"},
-              {"content", "You are an evaluation assistant. State to evaluate:\n" +
-                              request.state_text}}});
-    if (!request.images.empty()) {
-        Json content = Json::array();
-        for (const auto& image : request.images) {
-            content.push_back(Json{{"type", "image_url"}, {"image_url", Json{{"url", image}}}});
-        }
-        messages.push_back(Json{{"role", "user"}, {"content", std::move(content)}});
+SystemOneMessages build_systemone_messages(const SystemOneRequest& request) {
+    if (!request.state.has_images()) {
+        return {SystemOneTurn{
+            .role    = SystemOneTurn::Role::System,
+            .content = "You are an evaluation assistant. State to evaluate:\n" + request.state}};
     }
-    return messages;
+    return {SystemOneTurn{.role    = SystemOneTurn::Role::System,
+                          .content = "You are an evaluation assistant."},
+            SystemOneTurn{.role    = SystemOneTurn::Role::User,
+                          .content = "State to evaluate:\n" + request.state}};
 }
 
-std::string build_question_prompt(const SystemOneQuestion& question) {
-    std::string prompt;
+SystemOneContent build_question_prompt(const SystemOneQuestion& question) {
+    SystemOneContent prompt;
     switch (question.type) {
     case SystemOneQuestionType::Noul: {
-        prompt += "Question: " +
-                  (question.instructions.empty()
-                       ? std::string("Based on the criteria below, is the answer Yes or No?")
-                       : question.instructions) +
-                  "\n";
+        prompt += "Question: " + question_or_default(question) + "\n";
         if (!question.true_criteria.empty() || !question.false_criteria.empty()) {
             prompt += "\nCriteria:\n";
             if (!question.true_criteria.empty()) {
@@ -643,10 +1119,7 @@ std::string build_question_prompt(const SystemOneQuestion& question) {
         break;
     }
     case SystemOneQuestionType::Choice: {
-        prompt += "Question: " +
-                  (question.instructions.empty() ? std::string("Which option best fits the state?")
-                                                 : question.instructions) +
-                  "\n\nOptions:\n";
+        prompt += "Question: " + question_or_default(question) + "\n\nOptions:\n";
         for (const SystemOneChoiceOption& option : question.choice_options) {
             prompt += "- " + option.label;
             if (option.key != option.label) {
@@ -667,11 +1140,7 @@ std::string build_question_prompt(const SystemOneQuestion& question) {
         break;
     }
     case SystemOneQuestionType::Score: {
-        prompt += "Question: " +
-                  (question.instructions.empty()
-                       ? std::string("Which rating level best fits the state?")
-                       : question.instructions) +
-                  "\n\nRating levels:\n";
+        prompt += "Question: " + question_or_default(question) + "\n\nRating levels:\n";
         for (std::size_t level = 0; level < question.score_levels.size(); ++level) {
             prompt += "- " + std::to_string(level) + ": " + question.score_levels[level] + "\n";
         }

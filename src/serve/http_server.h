@@ -32,6 +32,14 @@ void write_anthropic_error(httplib::Response& response, const ApiError& error,
                            const std::string& request_id);
 void write_typesafe_error(httplib::Response& response, const ApiError& error);
 void write_typesafe_failure(httplib::Response& response, const SystemOneError& error);
+// A System One request's JSON body and transport: the images header and, for
+// multipart/form-data, the `request` part as the body and every other part as an upload. Views
+// borrow `request`. A multipart form without exactly one JSON `request` part is a 400.
+struct SystemOneHttpInput {
+    std::string_view body;
+    SystemOneTransport transport;
+};
+[[nodiscard]] SystemOneHttpInput read_systemone_input(const httplib::Request& request);
 // Authentication failure for a route that requires --api-key. System One keeps TypeSafe's
 // detail envelope (403 when no credential header was sent, 401 when one was). Every other
 // route, including POST /v1/rerank, uses the OpenAI or Anthropic error object and HTTP 401

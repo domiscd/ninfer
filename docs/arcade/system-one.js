@@ -27,6 +27,8 @@ const SystemOne = (() => {
       async function decide(endpoint,request,options,{signal,apiKey='',fetchImpl=fetch,now=()=>performance.now()}={}) {
         const headers={'Content-Type':'application/json'};
         if (apiKey) headers.Authorization='Bearer '+apiKey;
+        // TypeSafe requires this header on every request that carries image assets.
+        if (request.assets&&Object.keys(request.assets).length) headers['TypeSafe-Danger-Zone-Images']='true';
         const start=now();
         let response,text;
         const fail=(message,kind,body)=>Object.assign(new Error(message),{kind,status:response?.status??null,receipt:{request,response:body??null,ms:now()-start}});

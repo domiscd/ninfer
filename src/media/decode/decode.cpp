@@ -21,6 +21,7 @@ extern "C" {
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -52,10 +53,16 @@ bool is_jpeg(std::span<const std::uint8_t> bytes) {
     return bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8;
 }
 
-int exif_orientation(std::span<const std::uint8_t> bytes) {
+// The JPEG EXIF IFD0 Orientation entry: the offset of its SHORT value and the TIFF byte order.
+struct OrientationEntry {
+    std::size_t value = 0;
+    bool little       = false;
+};
+
+std::optional<OrientationEntry> find_exif_orientation(std::span<const std::uint8_t> bytes) {
     constexpr std::size_t limit = 1ULL << 20;
     bytes                       = bytes.first(std::min(limit, bytes.size()));
-    if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return 1; }
+    if (bytes.size() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8) { return std::nullopt; }
     auto be16 = [&](std::size_t offset) {
         return static_cast<std::uint16_t>((bytes[offset] << 8U) | bytes[offset + 1]);
     };
@@ -73,7 +80,7 @@ int exif_orientation(std::span<const std::uint8_t> bytes) {
             const std::size_t tiff = payload + 6;
             const bool little      = bytes[tiff] == 'I' && bytes[tiff + 1] == 'I';
             const bool big         = bytes[tiff] == 'M' && bytes[tiff + 1] == 'M';
-            if (!little && !big) { return 1; }
+            if (!little && !big) { return std::nullopt; }
             auto u16 = [&](std::size_t offset) -> std::uint16_t {
                 if (offset + 2 > bytes.size()) { return 0; }
                 return little ? static_cast<std::uint16_t>(bytes[offset] | bytes[offset + 1] << 8U)
@@ -92,23 +99,34 @@ int exif_orientation(std::span<const std::uint8_t> bytes) {
                        static_cast<std::uint32_t>(bytes[offset + 2]) << 8U |
                        static_cast<std::uint32_t>(bytes[offset + 3]);
             };
-            if (u16(tiff + 2) != 42) { return 1; }
+            if (u16(tiff + 2) != 42) { return std::nullopt; }
             const std::size_t ifd = tiff + u32(tiff + 4);
-            if (ifd + 2 > bytes.size()) { return 1; }
+            if (ifd + 2 > bytes.size()) { return std::nullopt; }
             const std::uint16_t count = u16(ifd);
             for (std::uint16_t i = 0; i < count; ++i) {
                 const std::size_t entry = ifd + 2 + static_cast<std::size_t>(i) * 12;
-                if (entry + 12 > bytes.size()) { return 1; }
+                if (entry + 12 > bytes.size()) { return std::nullopt; }
                 if (u16(entry) == 0x0112 && u16(entry + 2) == 3 && u32(entry + 4) == 1) {
-                    const int orientation = u16(entry + 8);
-                    return orientation >= 1 && orientation <= 8 ? orientation : 1;
+                    return OrientationEntry{.value = entry + 8, .little = little};
                 }
             }
-            return 1;
+            return std::nullopt;
         }
         marker += 2 + length;
     }
-    return 1;
+    return std::nullopt;
+}
+
+int read_orientation(std::span<const std::uint8_t> bytes, const OrientationEntry& entry) {
+    return entry.little ? bytes[entry.value] | bytes[entry.value + 1] << 8U
+                        : bytes[entry.value] << 8U | bytes[entry.value + 1];
+}
+
+int exif_orientation(std::span<const std::uint8_t> bytes) {
+    const std::optional<OrientationEntry> entry = find_exif_orientation(bytes);
+    if (!entry) { return 1; }
+    const int orientation = read_orientation(bytes, *entry);
+    return orientation >= 1 && orientation <= 8 ? orientation : 1;
 }
 
 Image apply_orientation(Image image, int orientation) {
@@ -549,6 +567,14 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy,
 }
 
 } // namespace
+
+bool clear_exif_orientation(std::span<std::uint8_t> bytes) {
+    const std::optional<OrientationEntry> entry = find_exif_orientation(bytes);
+    if (!entry || read_orientation(bytes, *entry) == 1) { return false; }
+    bytes[entry->value]     = entry->little ? 1 : 0;
+    bytes[entry->value + 1] = entry->little ? 0 : 1;
+    return true;
+}
 
 ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     validate_input(bytes, policy);

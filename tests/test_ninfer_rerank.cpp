@@ -210,23 +210,23 @@ int main() {
         request.return_documents = true;
         request.top_n            = 2;
         const SystemOneRequest choice = build_rerank_choice_request(request);
-        failures += check(choice.state_text == request.query && choice.temperature == 1.0 &&
+        failures += check(choice.state.is_text(request.query) && choice.temperature == 1.0 &&
                               choice.questions.size() == 2 && choice.questions[0].id == "0" &&
                               choice.questions[1].id == "1" &&
                               choice.questions[0].type == SystemOneQuestionType::Choice,
                           "the internal batch is one Choice per document on the query");
         const SystemOneQuestion& first = choice.questions[0];
-        failures += check(first.instructions ==
-                                  "How relevant is this document to the query?\n\nDocument:\nalpha passage" &&
+        failures += check(first.instructions.is_text(
+                                  "How relevant is this document to the query?\n\nDocument:\nalpha passage") &&
                               first.choice_options.size() == 4 && first.choice_options[0].key == "exact" &&
                               first.choice_options[1].key == "substitute" &&
                               first.choice_options[2].key == "complement" &&
                               first.choice_options[3].key == "irrelevant" &&
                               first.choice_options[0].label == "A" &&
                               first.choice_options[3].label == "D" &&
-                              first.choice_options[0].description.find("exact match") != std::string::npos,
+                              first.choice_options[0].description.text().find("exact match") != std::string::npos,
                           "Choice criteria were not positional exact, substitute, complement, irrelevant");
-        const std::string prompt = build_question_prompt(first);
+        const std::string prompt = build_question_prompt(first).text();
         const auto exact_at      = prompt.find("exact match");
         const auto substitute_at = prompt.find("substitute answer");
         const auto complement_at = prompt.find("complementary");
@@ -236,7 +236,8 @@ int main() {
                               prompt.find("alpha passage") != std::string::npos &&
                               prompt.find("beta passage") == std::string::npos,
                           "the question prompt lost criteria order or leaked another document");
-        const Json messages = build_systemone_messages(choice);
+        const Json messages =
+            systemone_chat_messages(build_systemone_messages(choice), choice.images);
         failures += check(messages.is_array() && !messages.empty() &&
                               messages[0].at("content").get<std::string>().find(request.query) !=
                                   std::string::npos,

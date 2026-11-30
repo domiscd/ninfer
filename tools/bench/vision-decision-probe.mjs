@@ -45,11 +45,14 @@ async function probe(route,kind,image,index,warmup=false){
   const imagePart={type:'image_url',image_url:{url:data}};
   let body;
   if(route==='systemone'){
-    body={model,state:kind==='state-parts'?[imagePart,{type:'text',text:instruction}]:instruction,questions:{move:{type:'choice',instructions:instruction,criteria}}};
-    if(kind!=='state-parts'&&kind!=='no-image')body.images=[data];
+    // The image is a TypeSafe asset that the state names by reference. 'state-parts' puts chat
+    // content parts inside state, which System One reads as JSON text, not as an image.
+    const withImage=kind!=='state-parts'&&kind!=='no-image',reference='probe-frame';
+    body={model,state:kind==='state-parts'?[imagePart,{type:'text',text:instruction}]:withImage?instruction+'\n'+reference:instruction,questions:{move:{type:'choice',instructions:instruction,criteria}}};
+    if(withImage)body.assets={[reference]:{type:'image',format:'png',data_base64:image.bytes.toString('base64')}};
   }else body={model,messages:[{role:'user',content:[...(kind==='no-image'?[]:[imagePart]),{type:'text',text:fixedText}]}],max_tokens:1,temperature:0,logprobs:true,logprob_candidates:Object.keys(criteria),prompt_cache_read_only:true,chat_template_kwargs:{enable_thinking:false}};
   const started=performance.now(),response=await fetch(endpoint+'/v1/'+(route==='systemone'?'systemone':'chat/completions'),{
-    method:'POST',headers:{'Content-Type':'application/json','User-Agent':tag,...(process.env.NINFER_API_KEY?{Authorization:'Bearer '+process.env.NINFER_API_KEY}:{})},body:JSON.stringify(body),signal:AbortSignal.timeout(120000)});
+    method:'POST',headers:{'Content-Type':'application/json','User-Agent':tag,...(body.assets?{'TypeSafe-Danger-Zone-Images':'true'}:{}),...(process.env.NINFER_API_KEY?{Authorization:'Bearer '+process.env.NINFER_API_KEY}:{})},body:JSON.stringify(body),signal:AbortSignal.timeout(120000)});
   const wire=await response.json(),ms=performance.now()-started;
   if(!response.ok)throw new Error(JSON.stringify({route,kind,status:response.status,error:wire.detail??wire.error}));
   const answer=wire.answers?.move,position=wire.choices?.[0]?.logprobs?.content?.[0];
@@ -87,5 +90,5 @@ const summary=Object.entries(groups).map(([group,rows])=>{
   const sorted=rows.map(row=>row.ms).sort((a,b)=>a-b),p=q=>sorted[Math.ceil(q*sorted.length)-1];
   return {group,n:rows.length,correct:rows.filter(row=>row.correct).length,p50:p(.5),p95:p(.95),visionTokens:[...new Set(rows.map(row=>row.usage?.vision_tokens??row.server?.preparation?.vision_tokens))],visionMs:rows.map(row=>row.server?.timings?.vision!=null?row.server.timings.vision*1000:null)};
 });
-await writeFile(join(out,'report.json'),JSON.stringify({run,endpoint,model,instruction,criteria,method:'One-token closed-set decisions, full-response wall timing. Independent changing PNG frames. No game state in text. System One uses the NInfer images extension.',summary,results},null,2)+'\n');
+await writeFile(join(out,'report.json'),JSON.stringify({run,endpoint,model,instruction,criteria,method:'One-token closed-set decisions, full-response wall timing. Independent changing PNG frames. No game state in text. System One sends each image as a TypeSafe asset referenced from state.',summary,results},null,2)+'\n');
 console.log(JSON.stringify({output:out,summary},null,2));

@@ -2,7 +2,14 @@
 const BeaconSession = (() => {
   const state='Pilot the cyan triangular drone to the yellow circular beacon. Gray rectangles and the border are solid walls. Red disks are moving hazards. Screen directions: up is toward the top of the image. The camera image is your only observation.';
   const instructions='First locate the CYAN TRIANGLE (your drone), then the YELLOW RING (your target). Compare their positions relative to EACH OTHER, never to the image center. Which screen direction goes FROM THE TRIANGLE TO THE RING? Up means decreasing screen y, down increasing screen y. If the ring is below the triangle, choose down or a down diagonal, never up. If it is above, choose up or an up diagonal, never down. Steer around solid gray walls and away from red hazards. The triangle is not a direction arrow. If either object is absent, brake. Return the option token.';
-  function request(model,image){return {model,state,images:[image],questions:{move:{type:'choice',instructions,
+  // The camera frame travels as a TypeSafe image asset; the state names it by its reference.
+  const frameReference='beacon-camera-frame';
+  function asset(dataURL){
+    const [,type,data]=/^data:image\/(png|jpeg);base64,(.+)$/.exec(dataURL)||[];
+    if(!data)throw new Error('The camera frame is not a PNG or JPEG data URL.');
+    return {type:'image',format:type==='jpeg'?'jpg':'png',data_base64:data};
+  }
+  function request(model,image){return {model,state:state+'\n\nCamera image: '+frameReference,assets:{[frameReference]:asset(image)},questions:{move:{type:'choice',instructions,
     criteria:Object.fromEntries(BeaconGame.actions.map(a=>[a.code,a.label==='Brake'?'Brake / wait':`Move ${a.label.toLowerCase()} for 220 milliseconds`]))}}};}
   class Camera {
     constructor(){this.reset();}
@@ -49,5 +56,5 @@ const BeaconSession = (() => {
     const p=q=>values.length?values[Math.ceil(q*values.length)-1]:null;
     return {n:rows.length,p50:p(.5),p95:p(.95),dropped:rows.filter(r=>r.dropped).length};
   }
-  return {request,Camera,Client,summary};
+  return {request,frameReference,Camera,Client,summary};
 })();

@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cmath>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <string>
@@ -22,6 +23,30 @@ int check(bool condition, const std::string& label) {
 }
 
 bool close_to(double a, double b, double eps = 1e-5) { return std::fabs(a - b) < eps; }
+
+// An independent base64 encoder (RFC 4648 with padding) for expected data URIs.
+std::string encode64(const std::string& bytes) {
+    static const char* alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    unsigned value = 0;
+    int bits       = 0;
+    for (const unsigned char c : bytes) {
+        value = (value << 8U) | c;
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out += alphabet[(value >> static_cast<unsigned>(bits)) & 63U];
+        }
+    }
+    if (bits > 0) { out += alphabet[(value << static_cast<unsigned>(6 - bits)) & 63U]; }
+    while (out.size() % 4 != 0) { out += '='; }
+    return out;
+}
+
+// The prompt text of content that must hold no image.
+std::string text_of(const SystemOneContent& content) {
+    return content.has_images() ? std::string("<has images>") : content.text();
+}
 
 } // namespace
 
@@ -183,25 +208,46 @@ int main() {
             {"frustration", {{"type", "score"},
                              {"instructions", "How frustrated?"},
                              {"criteria", Json::array({"Calm", "Angry"})}}}}));
-        failures += check(build_question_prompt(request.questions[0]) ==
+        failures += check(text_of(build_question_prompt(request.questions[0])) ==
                               "Question: Is this the initial petition?\n\nCriteria:\n"
                               "- Yes: Petition\n- No: Other document\n\n"
                               "Answer with only Yes or No:\n",
                           "noul prompt text unchanged");
-        failures += check(build_question_prompt(request.questions[1]) ==
+        failures += check(text_of(build_question_prompt(request.questions[1])) ==
                               "Question: Which team?\n\nOptions:\n- A: [billing] Payments\n"
                               "- B: [technical]\n\n"
                               "Select the best option. Answer with only the option letter:\n",
                           "lettered choice prompt text unchanged");
-        failures += check(build_question_prompt(request.questions[2]) ==
+        failures += check(text_of(build_question_prompt(request.questions[2])) ==
                               "Question: Pick\n\nOptions:\n- A: left\n- B: right\n- C\n\n"
                               "Select the best option. Answer with only the option letter:\n",
                           "verbatim single-character keys unchanged");
-        failures += check(build_question_prompt(request.questions[3]) ==
+        failures += check(text_of(build_question_prompt(request.questions[3])) ==
                               "Question: How frustrated?\n\nRating levels:\n- 0: Calm\n"
                               "- 1: Angry\n\nSelect the rating level that best applies. "
                               "Answer with only the level number:\n",
                           "score prompt text unchanged");
+        // The Chat messages a text-only request runs as: string contents, and an explicit
+        // prefix boundary as a single text part.
+        SystemOneMessages messages = build_systemone_messages(request);
+        failures += check(systemone_chat_messages(messages, request.images) ==
+                              Json::array({Json{{"role", "system"},
+                                                {"content",
+                                                 "You are an evaluation assistant. State to "
+                                                 "evaluate:\nHelp! My payouts have been failing."}}}),
+                          "text-only shared prefix is the system string");
+        messages.back().cache_breakpoint = true;
+        messages.push_back(SystemOneTurn{.content = build_question_prompt(request.questions[0])});
+        const Json chat = systemone_chat_messages(messages, request.images);
+        failures += check(
+            chat[0]["content"] ==
+                    Json::array({Json{{"type", "text"},
+                                      {"text", "You are an evaluation assistant. State to "
+                                               "evaluate:\nHelp! My payouts have been failing."},
+                                      {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}}}) &&
+                chat[1] == Json{{"role", "user"},
+                                {"content", text_of(build_question_prompt(request.questions[0]))}},
+            "text-only prefix boundary and question turn");
         failures += check(first_token_candidates(request.questions[0]) ==
                                   std::vector<std::string>{"Yes", "No"} &&
                               first_token_candidates(request.questions[1]) ==
@@ -225,14 +271,14 @@ int main() {
               {"instructions", "Rate"},
               {"criteria", Json::array({"Calm", Json{{"level", "Upset"}}, Json::array({"a", "b"})})}}},
             {"extra_field", {{"type", "noul"}, {"instructions", "Q?"}, {"foo", 1}}}}));
-        const std::string nulls = build_question_prompt(request.questions[0]);
+        const std::string nulls = text_of(build_question_prompt(request.questions[0]));
         failures += check(nulls.find("null") == std::string::npos &&
                               nulls.find("Criteria") == std::string::npos,
                           "null noul criteria are undescribed");
-        failures += check(build_question_prompt(request.questions[1])
+        failures += check(text_of(build_question_prompt(request.questions[1]))
                               .starts_with("Question: Based on the criteria below"),
                           "criteria-only noul gets a default question");
-        failures += check(build_question_prompt(request.questions[2])
+        failures += check(text_of(build_question_prompt(request.questions[2]))
                               .starts_with("Question: Which option best fits the state?"),
                           "choice without instructions");
         failures += check(request.questions[3].score_levels.size() == 1,
@@ -264,7 +310,7 @@ int main() {
         failures += check(first_token_candidates(q63) ==
                               std::vector<std::string>{"A", "B", "C", "D", "E", "F", "G"},
                           "two-token first position reads the label letters");
-        const std::string prompt = build_question_prompt(q63);
+        const std::string prompt = text_of(build_question_prompt(q63));
         failures += check(prompt.find("- A0: [o0]\n") != std::string::npos &&
                               prompt.find("only the option code") != std::string::npos,
                           "two-token prompt");
@@ -467,34 +513,354 @@ int main() {
                           "TypeSafe model entries");
     }
 
-    // 10. Image observations traverse the same multimodal adapter as native chat.
+    // 10. Image assets (Jev 1.14): references in state, instructions and criteria become images
+    // on the chat media route.
     {
-        Json body{{"model", "qwen3.8-27b"}, {"state", Json{{"task", "observe"}}},
-                  {"images", Json::array({"https://example.test/a.png", "data:image/png;base64,AA=="})},
-                  {"questions", {{"move", {{"type", "choice"}, {"instructions", "Choose a direction"},
-                    {"criteria", {{"A", "left"}, {"B", "right"}}}}}}}};
-        const auto request = parse_systemone_request(body);
-        auto messages = build_systemone_messages(request);
-        messages.push_back(Json{{"role", "user"}, {"content", build_question_prompt(request.questions[0])}});
-        const auto chat = parse_chat_completion_request(Json{{"model", "qwen3.8-27b"}, {"messages", messages}}, RequestLimits{});
-        failures += check(chat.generation.media_item_count() == 2 &&
-            chat.generation.messages[1].content[0].kind == ContentKind::Image &&
-            chat.generation.messages[1].content[1].kind == ContentKind::Image,
-            "System One images become Engine image inputs");
-        failures += check(request.state_text == body["state"].dump(2), "JSON state remains text");
-        for (const auto& invalid : std::vector<Json>{nullptr, "image.png", Json::array({42}), Json::array({""})}) {
-            body["images"] = invalid;
-            try {
-                (void)parse_systemone_request(body);
-                failures += check(false, "invalid images rejected");
-            } catch (const SystemOneError& error) {
-                failures += check(error.status() == 400, "invalid images are a usage error");
-            }
+        using Part = SystemOneContent::Part;
+        using Parts = std::vector<Part>;
+        const std::string png   = std::string("\x89PNG\r\n\x1a\n", 8) + "pixels";
+        const std::string png64 = encode64(png);
+        const SystemOneTransport images_on{.images_enabled = true};
+        const auto asset = [](const std::string& data) {
+            return Json{{"type", "image"}, {"format", "png"}, {"data_base64", data}};
+        };
+        const auto image_request = [](Json state, Json questions, Json assets) {
+            return Json{{"model", "jev-latest"},
+                        {"state", std::move(state)},
+                        {"questions", std::move(questions)},
+                        {"assets", std::move(assets)}};
+        };
+        const Json move{{"move", {{"type", "choice"},
+                                  {"instructions", "Which way?"},
+                                  {"criteria", {{"A", "left"}, {"B", "right"}}}}}};
+        const Json urgent{{"q", {{"type", "noul"}, {"instructions", "Urgent?"}}}};
+
+        // A reference inside a string is replaced in place.
+        SystemOneRequest request = parse_systemone_request(
+            image_request("Camera: img-1 at dusk", move, Json{{"img-1", asset(png64)}}), {},
+            images_on);
+        failures += check(request.images.size() == 1 && request.images[0].reference == "img-1" &&
+                              request.images[0].data_uri == "data:image/png;base64," + png64,
+                          "a base64 asset becomes a data URI");
+        failures += check(request.state.parts() ==
+                              Parts{{.text = "Camera: "}, {.image = 0}, {.text = " at dusk"}},
+                          "a reference inside a string is replaced in place");
+
+        // A state with images sits in a user turn after the system prompt, so it stays the shared
+        // prefix; the boundary after it marks its last part.
+        const SystemOneMessages shared = build_systemone_messages(request);
+        failures += check(shared.size() == 2 && shared[0].role == SystemOneTurn::Role::System &&
+                              shared[0].content.is_text("You are an evaluation assistant.") &&
+                              shared[1].role == SystemOneTurn::Role::User &&
+                              shared[1].content.parts() == Parts{{.text = "State to evaluate:\nCamera: "},
+                                                                 {.image = 0},
+                                                                 {.text = " at dusk"}},
+                          "a state with images moves into a user turn");
+        SystemOneMessages messages       = shared;
+        messages.back().cache_breakpoint = true;
+        messages.push_back(SystemOneTurn{.content = build_question_prompt(request.questions[0])});
+        const Json wire = systemone_chat_messages(messages, request.images);
+        failures += check(
+            wire[1]["content"] ==
+                Json::array({Json{{"type", "text"}, {"text", "State to evaluate:\nCamera: "}},
+                             Json{{"type", "image_url"},
+                                  {"image_url", Json{{"url", request.images[0].data_uri}}}},
+                             Json{{"type", "text"},
+                                  {"text", " at dusk"},
+                                  {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}}}) &&
+                wire[2]["content"].is_string(),
+            "image parts with the prefix boundary after the state");
+        const auto chat = parse_chat_completion_request(
+            Json{{"model", "qwen3.8-27b"}, {"messages", wire}}, RequestLimits{});
+        failures += check(chat.generation.media_item_count() == 1 &&
+                              chat.generation.messages[1].content[1].kind == ContentKind::Image &&
+                              chat.generation.messages[1].content[1].source.kind ==
+                                  ninfer::product::media_acquire::SourceKind::Data &&
+                              chat.generation.messages[1].content[2].cache_boundary_after,
+                          "System One images reach the Engine through the chat media route");
+
+        // A string that is exactly a reference becomes the bare image; structured state keeps its
+        // JSON layout and the quotes of other strings; object keys stay text.
+        request = parse_systemone_request(
+            image_request(Json{{"frames", Json::array({"f1", "f2"})},
+                               {"note", "see f1 \"here\""},
+                               {"f1", 3}},
+                          move, Json{{"f1", asset(png64)}, {"f2", asset(png64)}}),
+            {}, images_on);
+        failures += check(request.state.parts() ==
+                              Parts{{.text = "{\n  \"frames\": [\n    "},
+                                    {.image = 0},
+                                    {.text = ",\n    "},
+                                    {.image = 1},
+                                    {.text = "\n  ],\n  \"note\": \"see "},
+                                    {.image = 0},
+                                    {.text = " \\\"here\\\"\",\n  \"f1\": 3\n}"}},
+                          "references in structured state");
+
+        // Without a reference, structured content renders exactly as dump(2) even when the request
+        // has assets, and instructions are read for references.
+        const Json plain_state = Json::parse(
+            R"({"a":[1,2.5,-0.0,1e100,true,false,null,{},[]],)"
+            R"("b":{"c":"quote \" back \\ nl \n tab \t ü 日本","d":{"e":[]}},"":""})");
+        request = parse_systemone_request(
+            image_request(plain_state,
+                          Json{{"q", {{"type", "noul"}, {"instructions", "Is f1 open?"}}}},
+                          Json{{"f1", asset(png64)}}),
+            {}, images_on);
+        failures += check(request.state.is_text(plain_state.dump(2)),
+                          "reference-free JSON renders exactly as dump(2)");
+        failures += check(request.questions[0].instructions.parts() ==
+                              Parts{{.text = "Is "}, {.image = 0}, {.text = " open?"}},
+                          "references in instructions");
+
+        // Criteria: Choice descriptions, Score levels and Noul criteria. Answers keep the
+        // references as sent.
+        request = parse_systemone_request(
+            image_request(
+                "Pick the matching face.",
+                Json{{"face", {{"type", "choice"},
+                               {"criteria", {{"happy", "smile"}, {"sad", "Frowning: frown"}}}}},
+                     {"level", {{"type", "score"},
+                                {"criteria", Json::array({"calm", Json{{"example", "angry"}}})}}},
+                     {"open", {{"type", "noul"},
+                               {"criteria", {{"true", "like door"}, {"false", "closed"}}}}}},
+                Json{{"smile", asset(png64)}, {"frown", asset(png64)}, {"angry", asset(png64)},
+                     {"door", asset(png64)}}),
+            {}, images_on);
+        const SystemOneQuestion& face = request.questions[0];
+        failures += check(face.choice_options[0].description.parts() == Parts{{.image = 0}} &&
+                              face.choice_options[1].description.parts() ==
+                                  Parts{{.text = "Frowning: "}, {.image = 1}},
+                          "references in Choice descriptions");
+        failures += check(build_question_prompt(face).parts() ==
+                              Parts{{.text = "Question: Which option best fits the state?\n\n"
+                                             "Options:\n- A: [happy] "},
+                                    {.image = 0},
+                                    {.text = "\n- B: [sad] Frowning: "},
+                                    {.image = 1},
+                                    {.text = "\n\nSelect the best option. Answer with only the "
+                                             "option letter:\n"}},
+                          "a Choice prompt interleaves its images");
+        failures += check(request.questions[1].score_levels[1].parts() ==
+                              Parts{{.text = "{\n  \"example\": "}, {.image = 2}, {.text = "\n}"}} &&
+                              request.questions[2].true_criteria.parts() ==
+                                  Parts{{.text = "like "}, {.image = 3}},
+                          "references in Score levels and Noul criteria");
+        std::vector<SystemOneAnswer> answers(3);
+        answers[0].probabilities = {0.5, 0.5};
+        answers[1].probabilities = {0.5, 0.5};
+        answers[2].probabilities = {0.5};
+        failures += check(make_systemone_response_json(request, "m", answers, {})["answers"]["level"]
+                                  ["legend"]["1"] == Json{{"example", "angry"}},
+                          "the legend repeats references, not images");
+        const SystemOneLetterPrompt lettered = build_letter_prompt(request, face, 0, false);
+        failures += check(lettered.messages[1].content.has_images() &&
+                              systemone_chat_messages(lettered.messages, request.images)[1]["content"]
+                                  .is_array(),
+                          "policy readouts carry the images too");
+
+        // Leftmost first, the longest reference at a position, never overlapping.
+        request = parse_systemone_request(
+            image_request("a category; abc",
+                          Json{{"q", {{"type", "noul"}, {"instructions", "cat or bc?"}}}},
+                          Json{{"cat", asset(png64)}, {"category", asset(png64)},
+                               {"ab", asset(png64)}, {"bc", asset(png64)}}),
+            {}, images_on);
+        failures += check(request.state.parts() == Parts{{.text = "a "},
+                                                         {.image = 1},
+                                                         {.text = "; "},
+                                                         {.image = 2},
+                                                         {.text = "c"}} &&
+                              request.questions[0].instructions.parts() ==
+                                  Parts{{.image = 0}, {.text = " or "}, {.image = 3}, {.text = "?"}},
+                          "leftmost-longest, non-overlapping matches");
+
+        // EXIF orientation is cleared, so the model sees the stored pixel grid; `part` wins over
+        // `data_base64`, and the format comes from the bytes.
+        std::string jpeg("\xFF\xD8", 2);
+        // EXIF IFD0 with one little-endian SHORT Orientation entry, value 6 (rotate 90 degrees).
+        for (const int byte : std::initializer_list<int>{
+                 0xFF, 0xE1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0,
+                 1,    0,    0x12, 0x01, 3,   0,   1,   0,   0, 0, 6,   0,   0,  0, 0, 0, 0, 0}) {
+            jpeg.push_back(static_cast<char>(byte));
         }
-        body["images"] = Json::array();
-        failures += check(build_systemone_messages(parse_systemone_request(body)).size() == 1, "empty images preserves text route");
-        body.erase("images");
-        failures += check(build_systemone_messages(parse_systemone_request(body)).size() == 1, "omitted images preserves text route");
+        jpeg += std::string("\xFF\xD9", 2);
+        std::string upright = jpeg;
+        upright[2 + 28]     = 1;
+        const SystemOneTransport door{
+            .images_enabled = true,
+            .uploads = {SystemOneUpload{.name = "door", .content_type = "image/jpeg", .content = jpeg}}};
+        request = parse_systemone_request(
+            image_request("door-ref", move,
+                          Json{{"door-ref", {{"type", "image"}, {"part", "door"}, {"data_base64", "!!"}}}}),
+            {}, door);
+        failures += check(request.images[0].data_uri == "data:image/jpeg;base64," + encode64(upright) &&
+                              request.state.parts() == Parts{{.image = 0}},
+                          "a multipart image, its EXIF orientation cleared");
+        request = parse_systemone_request(
+            image_request("r", urgent, Json{{"r", {{"format", "jpg"}, {"data_base64", encode64(jpeg)}}}}),
+            {}, images_on);
+        failures += check(request.images[0].data_uri == "data:image/jpeg;base64," + encode64(upright),
+                          "a base64 image, its EXIF orientation cleared");
+        failures += check(parse_systemone_request(plus(request_with(urgent), "assets", nullptr))
+                                  .images.empty() &&
+                              parse_systemone_request(request_with(urgent), {}, images_on).images.empty(),
+                          "null assets and an unused header are accepted");
+
+        // Rejections: the header, references, assets, multipart parts and sizes.
+        const auto refused = [&](const Json& body, const SystemOneTransport& transport, int status,
+                                 const std::string& label) {
+            try {
+                (void)parse_systemone_request(body, {}, transport);
+            } catch (const SystemOneError& error) {
+                if (error.status() == status) { return error.detail(); }
+                std::cerr << "FAIL (status " << error.status() << " " << error.detail().dump()
+                          << "): " << label << '\n';
+                ++failures;
+                return Json();
+            }
+            std::cerr << "FAIL (accepted): " << label << '\n';
+            ++failures;
+            return Json();
+        };
+        const auto message_has = [](const Json& detail, const std::string& text) {
+            return detail.is_object() && detail.value("error_type", "") == "api_usage_error" &&
+                   detail.value("message", "").find(text) != std::string::npos;
+        };
+        const Json one{{"r", asset(png64)}};
+        failures += check(message_has(refused(image_request("r", urgent, one), {}, 400, "no header"),
+                                      "TypeSafe-Danger-Zone-Images: true"),
+                          "assets need the images header");
+        failures += check(message_has(refused(image_request("r", urgent,
+                                                            Json{{"r", asset(png64)}, {"s", asset(png64)}}),
+                                              images_on, 400, "unreferenced asset"),
+                                      "not referenced"),
+                          "every asset must be referenced");
+        refused(image_request("x", urgent, Json{{"", asset(png64)}}), images_on, 400, "empty reference");
+        refused(image_request("x", urgent, Json{{" \t", asset(png64)}}), images_on, 400,
+                "whitespace reference");
+        const std::string long_reference(kMaximumAssetReferenceBytes + 1, 'r');
+        refused(image_request(long_reference, urgent, Json{{long_reference, asset(png64)}}), images_on,
+                413, "reference over 1024 bytes");
+        Json many = Json::object();
+        std::string many_state;
+        for (int i = 0; i < 65; ++i) {
+            const std::string reference = std::string(1020, 'r') + std::to_string(1000 + i);
+            many[reference]             = asset(png64);
+            many_state += reference + " ";
+        }
+        refused(image_request(many_state, urgent, many), images_on, 413, "references over 65536 bytes");
+        refused(image_request("r", urgent, Json{{"r", {{"type", "video"}, {"format", "png"}, {"data_base64", png64}}}}),
+                images_on, 400, "asset type other than image");
+        refused(image_request("r", urgent, Json{{"r", {{"format", "gif"}, {"data_base64", png64}}}}), images_on,
+                400, "unsupported format");
+        refused(image_request("r", urgent, Json{{"r", {{"data_base64", png64}}}}), images_on, 400,
+                "base64 without a format");
+        refused(image_request("r", urgent, Json{{"r", {{"format", "png"}}}}), images_on, 400,
+                "neither data nor part");
+        refused(image_request("r", urgent, Json{{"r", asset("data:image/png;base64," + png64)}}), images_on,
+                400, "data URI prefix");
+        for (const char* invalid : {"abc", "ab=c", "a*==", "YQ==YQ==", "YQ= ="}) {
+            refused(image_request("r", urgent, Json{{"r", asset(invalid)}}), images_on, 400,
+                    std::string("invalid base64 ") + invalid);
+        }
+        refused(image_request("r", urgent, Json{{"r", asset("")}}), images_on, 400, "empty image");
+        refused(image_request("r", urgent,
+                              Json{{"r", asset(std::string((kMaximumAssetImageBytes + 2) / 3 * 4 + 4, 'A'))}}),
+                images_on, 413, "base64 longer than 16 MiB encodes");
+        refused(image_request("r", urgent,
+                              Json{{"r", asset(std::string((kMaximumAssetImageBytes + 2) / 3 * 4, 'A'))}}),
+                images_on, 413, "decoded image over 16 MiB");
+
+        Json detail = refused(image_request("r", urgent, "x"), images_on, 422, "assets not an object");
+        failures += check(detail[0]["type"] == "dict_type" &&
+                              detail[0]["loc"] == Json::array({"body", "assets"}),
+                          "assets must be an object");
+        detail = refused(image_request("r", urgent, Json::object()), images_on, 422, "empty assets");
+        failures += check(detail[0]["type"] == "too_short", "assets need one entry");
+        detail = refused(image_request("r", urgent, Json{{"r", 5}}), images_on, 422, "asset not an object");
+        failures += check(detail[0]["type"] == "model_attributes_type", "an asset must be an object");
+        detail = refused(image_request("r", urgent, Json{{"r", {{"format", "png"}, {"data_base64", 5}}}}),
+                         images_on, 422, "numeric data_base64");
+        failures += check(detail[0]["loc"] == Json::array({"body", "assets", "r", "data_base64"}),
+                          "asset fields must be strings");
+
+        const auto uploads = [](std::vector<SystemOneUpload> parts) {
+            return SystemOneTransport{.images_enabled = true, .uploads = std::move(parts)};
+        };
+        const Json door_asset{{"r", {{"part", "door"}}}};
+        refused(image_request("r", urgent, door_asset), images_on, 400, "asset part not in the request");
+        refused(image_request("r", urgent, Json{{"r", asset(png64)}}),
+                uploads({{.name = "door", .content = jpeg}}), 400, "part no asset names");
+        refused(image_request("r s", urgent, Json{{"r", {{"part", "door"}}}, {"s", {{"part", "door"}}}}),
+                uploads({{.name = "door", .content = jpeg}}), 400, "two assets name one part");
+        refused(image_request("r", urgent, door_asset),
+                uploads({{.name = "door", .content = jpeg}, {.name = "door", .content = jpeg}}), 400,
+                "duplicate part names");
+        refused(image_request("r", urgent, door_asset),
+                uploads({{.name = "door", .content_type = "text/plain", .content = jpeg}}), 400,
+                "text part");
+        for (const char* type : {"", "image/png", "IMAGE/JPEG", "image/jpg", "application/octet-stream",
+                                 "image/jpeg; name=door.jpg"}) {
+            failures += check(parse_systemone_request(image_request("r", urgent, door_asset), {},
+                                                      uploads({{.name = "door", .content_type = type,
+                                                                .content = jpeg}}))
+                                      .images.size() == 1,
+                              std::string("accepted part type ") + type);
+        }
+        const std::string oversized(kMaximumAssetImageBytes + 1, 'x');
+        refused(image_request("r", urgent, door_asset), uploads({{.name = "door", .content = oversized}}),
+                413, "part over 16 MiB");
+
+        failures += check(systemone_images_enabled("true") && systemone_images_enabled(" true ") &&
+                              !systemone_images_enabled("True") && !systemone_images_enabled("") &&
+                              !systemone_images_enabled("1"),
+                          "the images header value is exactly true");
+
+        // multipart/form-data: the `request` part is the body; the other parts are uploads.
+        const std::string json_text =
+            image_request("door-ref", move, Json{{"door-ref", {{"type", "image"}, {"part", "door"}}}}).dump();
+        httplib::Request http;
+        http.set_header("Content-Type", "multipart/form-data; boundary=x");
+        http.set_header(kSystemOneImagesHeader, "true");
+        http.form.fields.emplace(
+            "request", httplib::FormField{"request", json_text, httplib::Headers{{"Content-Type", "application/json"}}});
+        http.form.files.emplace("door", httplib::FormData{"door", jpeg, "door.jpg", "image/jpeg", {}});
+        const SystemOneHttpInput input = read_systemone_input(http);
+        failures += check(input.body == json_text && input.transport.images_enabled &&
+                              input.transport.uploads.size() == 1 &&
+                              input.transport.uploads[0].name == "door" &&
+                              input.transport.uploads[0].content_type == "image/jpeg" &&
+                              parse_systemone_request(parse_systemone_body(input.body), {}, input.transport)
+                                      .images[0]
+                                      .data_uri == "data:image/jpeg;base64," + encode64(upright),
+                          "a multipart request reads its request part and file parts");
+        const auto multipart_refused = [&](httplib::Request bad, const std::string& label) {
+            try {
+                (void)read_systemone_input(bad);
+                failures += check(false, label);
+            } catch (const SystemOneError& error) {
+                failures += check(error.status() == 400 && error.detail()["error_type"] == "api_usage_error",
+                                  label);
+            }
+        };
+        httplib::Request missing;
+        missing.set_header("Content-Type", "multipart/form-data; boundary=x");
+        missing.form.files.emplace("door", httplib::FormData{"door", jpeg, "door.jpg", "image/jpeg", {}});
+        multipart_refused(missing, "a multipart form needs a request part");
+        httplib::Request text_request = missing;
+        text_request.form.fields.emplace(
+            "request", httplib::FormField{"request", json_text, httplib::Headers{{"Content-Type", "text/plain"}}});
+        multipart_refused(text_request, "the request part must be JSON");
+        httplib::Request twice = http;
+        twice.form.files.emplace("request", httplib::FormData{"request", json_text, "r.json", "application/json", {}});
+        multipart_refused(twice, "one request part");
+        httplib::Request plain_http;
+        plain_http.body = json_text;
+        const SystemOneHttpInput plain_input = read_systemone_input(plain_http);
+        failures += check(plain_input.body == json_text && !plain_input.transport.images_enabled &&
+                              plain_input.transport.uploads.empty(),
+                          "a JSON request's body is the request");
     }
 
     // Decision policy: parsing, defaults, prompts, mathematics.
@@ -562,31 +928,31 @@ int main() {
                               rotated.options == std::vector<std::size_t>{1, 2, 0},
                           "rotated letters name the next option");
         failures += check(rotated.messages.size() == 2 &&
-                              rotated.messages[0]["content"] ==
+                              rotated.messages[0].role == SystemOneTurn::Role::System &&
+                              rotated.messages[0].content.is_text(
                                   "You are a decision engine. You read a state and answer one "
                                   "bounded question by choosing exactly one of the given options. "
-                                  "Reply with the option letter only." &&
-                              rotated.messages[1]["content"] ==
+                                  "Reply with the option letter only.") &&
+                              rotated.messages[1].role == SystemOneTurn::Role::User &&
+                              rotated.messages[1].content.is_text(
                                   "State:\nCustomer: I was charged twice.\n\nWhich department?"
                                   "\n\nOptions:\nA. shipping: Delivery\nB. general\n"
                                   "C. billing: Charges and refunds\n\n"
-                                  "Answer with the letter of the best option.",
+                                  "Answer with the letter of the best option."),
                           "lettered prompt renders the rotated option order");
         const SystemOneLetterPrompt framed = build_letter_prompt(request, urgent, 0, true);
         failures += check(framed.options == std::vector<std::size_t>{0, 1} &&
-                              framed.messages[1]["content"] ==
+                              framed.messages[1].content.is_text(
                                   "Evidence:\nCustomer: I was charged twice.\n\nCriterion:\n"
                                   "Is it urgent?\n\nOptions:\nA. no: no\n"
-                                  "B. yes: Demands money back\n\nSelected option token:",
+                                  "B. yes: Demands money back\n\nSelected option token:"),
                           "framed prompt lists no then yes with criteria");
         const SystemOneLetterPrompt levels = build_letter_prompt(request, mood, 0, true);
-        failures += check(levels.messages[1]["content"].get<std::string>().find(
-                              "Options (levels ordered lowest to highest):\nA. 0: Calm\n") !=
+        failures += check(text_of(levels.messages[1].content)
+                                  .find("Options (levels ordered lowest to highest):\nA. 0: Calm\n") !=
                               std::string::npos,
                           "framed score prompt orders levels");
-        failures += check(build_letter_prompt(request, mood, 0, false)
-                                  .messages[1]["content"]
-                                  .get<std::string>()
+        failures += check(text_of(build_letter_prompt(request, mood, 0, false).messages[1].content)
                                   .find("How upset?\n\nLevels, lowest to highest:\nA. 0: Calm") !=
                               std::string::npos,
                           "lettered score prompt names the level scale");

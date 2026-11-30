@@ -102,7 +102,7 @@ RerankRequest parse_rerank_request(const Json& body, const RerankSettings& setti
 
 SystemOneRequest build_rerank_choice_request(const RerankRequest& request) {
     SystemOneRequest choice;
-    choice.state_text  = request.query;
+    choice.state       = request.query;
     choice.temperature = 1.0;
     choice.questions.reserve(request.documents.size());
     for (std::size_t index = 0; index < request.documents.size(); ++index) {

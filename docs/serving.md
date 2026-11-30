@@ -1234,8 +1234,9 @@ curl http://127.0.0.1:8080/v1/messages/count_tokens \
 ## TypeSafe System One
 
 `POST /v1/systemone` (alias `POST /systemone`) serves TypeSafe's System One API from the loaded
-model. Requests, answers and errors follow TypeSafe's published contract (OpenAPI 0.2.0) and the
-observed behaviour of its hosted `jev-1.13` service, so a client written for Jev, including the
+model. Requests, answers and errors follow TypeSafe's published contract (OpenAPI 0.2.0, with the
+image assets of Jev 1.14) and the observed behaviour of its hosted `jev-1.13` service, so a client
+written for Jev, including the
 official `typesafe-sdk` (Python) and `@typesafe-ai/sdk` (JavaScript), runs unchanged against this
 server once its base URL points here. Every answer is read from next-token probabilities in one
 forward step per question; nothing is generated. Independent questions over one `state` share its
@@ -1280,8 +1281,8 @@ prefill and never see each other.
 | `model` | Required nonempty string. `jev-latest`, `jev-preview`, a versioned `jev-*`, the served id and any other name are accepted and none changes execution; an empty name is `400 Unknown model: `. A trailing `-t<T>` (for example `qwen3.8-27b-t1.5`) sets the temperature when `temperature` is absent. |
 | `state` | Required: a string (it may be empty), an object or an array. Objects and arrays reach the model as 2-space indented JSON. |
 | `questions` | Required map of 1 to 8,192 questions. Keys come back in `answers`, are never shown to the model and cannot be empty. |
+| `assets` | Optional map of at least one image, keyed by an opaque reference string. See [Images](#images). |
 | `temperature` | NInfer extension. A finite positive number, default 1; candidate logits are divided by it before normalisation. |
-| `images` | NInfer extension. Image URLs or base64 data URIs shared by all questions, taking the same acquisition, preprocessing and Engine vision route as Chat Completions; the server needs `--vision`. This is not a TypeSafe feature, and a client should require nonzero `usage.vision_tokens` before treating an answer as image-grounded. |
 | `policy` | NInfer extension. `{"readout": "single" or "averaged", "reasoning_budget": N, "escalate_entropy": F, "answer_weight": F}`, every field optional; omitted fields take the server's `--systemone-*` defaults, and an omitted object takes them all. See [Decision policy](#decision-policy). |
 
 Any other top-level field, including `stream`, is
@@ -1317,6 +1318,58 @@ Options are listed for the model with a label, and the answer is read at that la
 Labels are positional, so listing the same options in another order relabels them and can move
 their probabilities.
 
+#### Images
+
+Images follow TypeSafe's Jev 1.14 contract ([docs.typesafe.ai/images](https://docs.typesafe.ai/images)).
+`assets` maps a reference string of the caller's choosing (a UUID per image avoids accidental
+matches) to an image:
+
+```json
+{
+  "model": "jev-latest",
+  "state": {"task": "Is the door open?", "camera": "3f6c1e2a-door"},
+  "questions": {"door_open": {"type": "noul", "instructions": "Is the door open?"}},
+  "assets": {"3f6c1e2a-door": {"type": "image", "format": "jpg", "data_base64": "/9j/4AAQ..."}}
+}
+```
+
+| Asset field | Contract |
+|---|---|
+| `type` | optional; `"image"` when sent |
+| `format` | `png`, `jpg` or `jpeg`; required with `data_base64`, optional with `part` |
+| `data_base64` | standard base64 with `=` padding, no whitespace and no `data:` prefix |
+| `part` | the name of a multipart file part holding the image; when present, `data_base64` is ignored |
+
+- A request with `assets` must send the header `TypeSafe-Danger-Zone-Images: true`, and the server
+  needs `--vision`.
+- A reference is matched as plain text in every string of `state`, of each question's
+  `instructions` and of its `criteria` (Choice option descriptions, Score levels, Noul `true` and
+  `false`), at any depth of an object or array. Matches are taken left to right, the longest
+  reference at a position first, and never overlap; object keys, option keys and question ids
+  stay text. Each occurrence places one copy of the image there.
+- A string that is exactly a reference becomes the image. Inside an object or array, other strings
+  keep their JSON quotes around the text and images they hold. Every asset must be referenced.
+- Answers repeat references as sent; a Score `legend` holds the reference, not the image.
+- An image in `state` belongs to the shared prefix: with two or more questions it is prefilled and
+  encoded once, and every question reads it from the prefix cache. An image in a question's
+  instructions or criteria is part of that question only.
+- The model sees the stored pixel grid. As TypeSafe drops image metadata, the server clears a
+  JPEG's EXIF orientation instead of rotating the image, so rotate pixels upright before sending.
+
+`multipart/form-data` carries the images as files instead of base64: the JSON body in a part named
+`request` (`application/json` or no content type), and one part per image, named by exactly one
+asset's `part`. An image part may be `image/png`, `image/jpeg`, `image/jpg`,
+`application/octet-stream` or have no content type.
+
+```bash
+curl http://127.0.0.1:8080/v1/systemone \
+  -H 'TypeSafe-Danger-Zone-Images: true' \
+  -F 'request={"model": "jev-latest", "state": "3f6c1e2a-door",
+       "questions": {"door_open": {"type": "noul", "instructions": "Is the door open?"}},
+       "assets": {"3f6c1e2a-door": {"type": "image", "part": "door-photo"}}};type=application/json' \
+  -F 'door-photo=@door-camera.jpg;type=image/jpeg'
+```
+
 ### Response
 
 ```json
@@ -1351,9 +1404,10 @@ their probabilities.
   `choice` is their first maximum.
 - `legend` returns every level exactly as sent, including objects and arrays.
 - `usage.input_tokens` counts the shared state once plus each branch's tokens past a prefix-cache
-  hit. `usage.output_tokens` is 0: the answer is a readout, not generated text. `vision_tokens`
-  (NInfer extension, image observations only) is the expanded vision-token count of the shared
-  observation, already included in `input_tokens`.
+  hit; image tokens are input tokens like any other. `usage.output_tokens` is 0: the answer is a
+  readout, not generated text. `vision_tokens` (NInfer extension, requests with images only) is
+  the largest vision-token count of one branch prompt, so a state's images count once; a client
+  can require it to be nonzero before treating an answer as image-grounded.
 - Every System One response, successful or not, carries `x-typesafe-request-id`, the same value as
   `x-request-id`.
 
@@ -1413,10 +1467,11 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 
 | Status | `detail` | When |
 |---|---|---|
-| 422 | list of `{"type", "loc", "msg", "input"}` (and `"ctx"`) | the body is not valid JSON or is empty, or violates the schema: a missing or mistyped field, empty `questions`, a Score without levels, a null level. Every violation is listed. |
+| 422 | list of `{"type", "loc", "msg", "input"}` (and `"ctx"`) | the body is not valid JSON or is empty, or violates the schema: a missing or mistyped field, empty `questions`, a Score without levels, a null level, `assets` that is not a nonempty map of objects with string fields. Every violation is listed. |
 | 400 | message | `Question key cannot be empty.`, `Noul question must have criteria or instructions: <id>`, `Choice question must have at least one choice: <id>`, `Too many choices. Must have at most 255 choices.`, `Too many score levels. Must have at most 10 levels.` |
-| 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field or question type, an empty `model`, an invalid `temperature` or `images`, a media failure |
+| 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field or question type, an empty `model`, an invalid `temperature`; assets without the `TypeSafe-Danger-Zone-Images: true` header, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
 | 400 | `{"error_type": "max_tokens_exceeded"}` | a branch longer than `--max-context`, or more than 8,192 questions |
+| 413 | `{"error_type": "api_usage_error", "message"}` | an image over 16 MiB (after base64 decoding), a reference over 1,024 UTF-8 bytes, references over 65,536 bytes together, or a body over `--max-request-bytes` |
 | 401, 403 | `{"error_type": "authentication_error", "message"}` | with `--api-key`: a wrong key (401) or none (403) |
 | 405 | `"Method Not Allowed"` | any method but POST; the response carries `Allow: POST` |
 | 400, 413, 415 | `{"error_type": "api_usage_error", "message"}` | a compressed body that does not decode (400), decodes past `--max-request-size` (413), or uses a coding other than one `gzip`, `deflate` or `zstd` (415); see [Request and response compression](#request-and-response-compression) |
@@ -1426,7 +1481,10 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 ### Execution and prefix reuse
 
 1. `state` becomes the system prompt `"You are an evaluation assistant. State to evaluate:\n" +
-   state`; each question is one user turn after it, answered with thinking off.
+   state`; each question is one user turn after it, answered with thinking off. Chat templates and
+   the media route take images only in user turns, so a state with images becomes the system
+   prompt `"You are an evaluation assistant."` followed by the user turn
+   `"State to evaluate:\n" + state`. Requests without images keep their prompt bytes.
 2. A single question runs read-only in the context cache and publishes nothing: its prefix is
    never reused.
 3. With two or more questions, the first branch places an explicit prefix boundary after the state,
@@ -1446,11 +1504,19 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 - Option order matters, because labels are positional.
 - Latency grows with the number of questions (see above).
 - Model names are not validated.
-- Beyond Jev's limits: `temperature`, `images`, state up to `--max-context` tokens per branch (Jev
+- Beyond Jev's limits: `temperature`, state up to `--max-context` tokens per branch (Jev
   allows 32k tokens of state and longest question, 64k in total) and up to 8,192 questions.
 - Request compression: Jev accepts `gzip`, `x-gzip` and `zstd` within 32 MiB; this server accepts
   `gzip`, `deflate` and `zstd` within `--max-request-size` and answers `x-gzip` with 415. The
   SDKs send `zstd`.
+- Images are more lenient than on Jev. Any format the media route decodes is accepted, whatever
+  `format` says, and an image outside Jev's 280 to 1,568 pixel sides or 78,400 to 2,458,624 pixels
+  is resized to the model's vision geometry instead of rejected. The request body is bounded by
+  `--max-request-bytes`, not Jev's 32 MiB for the body, all images and the expanded request, and
+  the `request` part may sit anywhere in a multipart form. Images count toward the
+  Chat route's per-prompt media budget, once per occurrence.
+- The `box` question type is not served; it is an unknown type (`400 Invalid request.`).
+- Error messages are this server's own; their statuses and shapes follow Jev.
 
 ### Client usage examples
 

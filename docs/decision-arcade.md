@@ -477,8 +477,9 @@ selectors and nudge controls provide the same edits. Human mode supports arrow k
 focused and nine touch buttons. Qwen mode requires the image-enabled NInfer build, `--vision` and
 `--cors`; the page defaults to the separate local candidate at `http://127.0.0.1:8014`.
 
-Every request contains constant instructions, the same nine unfiltered actions, and one PNG in
-the NInfer `images` extension. No game coordinates, object lists, collision flags, score, history,
+Every request contains constant instructions, the same nine unfiltered actions, and one PNG sent
+as a TypeSafe image asset that the state references, with the `TypeSafe-Danger-Zone-Images: true`
+header. No game coordinates, object lists, collision flags, score, history,
 seed or route hints enter the prompt. No local policy chooses or replaces an action. The exact
 camera image is visible beside the live arena; export retains the full images and raw responses.
 Geometry is rendered by the same pixel renderer in the page and evaluation harness.
@@ -525,8 +526,10 @@ requires recapture. The local candidate is separate from the installed server.
 
 ## Native System One vision measurements
 
-System One accepts image observations via the NInfer `images` extension. The following probe uses
-that endpoint directly; `--route chat` selects the native Chat Completions baseline instead.
+System One accepts image observations as TypeSafe image assets (see
+[Images](serving.md#images)). The following probe uses that endpoint directly; `--route chat`
+selects the native Chat Completions baseline instead. The measurements below were taken with the
+earlier NInfer `images` field, which assets replaced; the probe now sends each frame as an asset.
 
 ```sh
 node tools/bench/vision-decision-probe.mjs --endpoint http://127.0.0.1:8014 --route systemone --widths 320,640,960 --samples 12 --output out/arcade/systemone-vision --log PATH_TO_SERVER_REQUESTS_JSONL
@@ -589,5 +592,5 @@ maximum, not a stable tail-latency estimate.
 In that pre-extension build, two attempted System One encodings—image content parts inside `state`, and an experimental top-level
 `images` field—both returned HTTP 200 but logged zero vision tokens and zero encoder time. Neither
 was an advertised image-input contract. The former serialized the image URI as text; the latter
-was ignored. That transport gap is now addressed by the explicit image field. The baseline controls
+was ignored. Image assets now close that transport gap. The baseline controls
 established basic visual grounding, not navigation ability or rich-scene accuracy.

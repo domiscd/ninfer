@@ -21,7 +21,7 @@
     const totals=BeaconSession.summary(client.records);
     $('percentiles').textContent=totals.n?`${totals.p50.toFixed(1)} / ${totals.p95.toFixed(1)} ms`:'—';$('samples').textContent=`${totals.n} / ${totals.dropped}`;
     $('receipt-note').textContent=`${row.status} · ${row.mode} · ${row.width} × ${row.height}`;
-    $('request-wire').textContent=JSON.stringify({...row.request,images:row.request.images.map(s=>s.slice(0,32)+'… [exact image in export]')},null,2);
+    $('request-wire').textContent=JSON.stringify({...row.request,assets:Object.fromEntries(Object.entries(row.request.assets).map(([k,a])=>[k,{...a,data_base64:a.data_base64.slice(0,32)+'… [exact image in export]'}]))},null,2);
     $('response-wire').textContent=JSON.stringify(row.response,null,2);
     $('probabilities').replaceChildren(...BeaconGame.actions.map(a=>{const div=document.createElement('div'),p=row.response?.answers?.move?.probabilities?.[a.code],label=document.createElement('span'),bar=document.createElement('progress');label.textContent=`${a.label} · ${p==null?'—':(p*100).toFixed(1)+'%'}`;bar.max=1;bar.value=p||0;bar.setAttribute('aria-label',a.label+' probability');div.append(label,bar);return div;}));
   }

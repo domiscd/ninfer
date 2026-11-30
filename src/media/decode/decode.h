@@ -82,6 +82,11 @@ struct VideoSelection {
     int minimum_frames = 1;
 };
 
+// Images decode upright: a JPEG's EXIF Orientation is applied. This rewrites that tag to 1 in
+// place, so the image decodes as its stored pixel grid, and returns whether the tag held any
+// other value. Bytes without the tag are left unchanged.
+bool clear_exif_orientation(std::span<std::uint8_t> bytes);
+
 ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& policy);
 VideoSource probe_video(std::span<const std::uint8_t> bytes, const Policy& policy);
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,

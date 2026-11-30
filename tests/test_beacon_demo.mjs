@@ -19,7 +19,9 @@ test('moving scene objects is bounded and cannot cover the drone or beacon',()=>
 test('requests carry pixels with identical text and fixed unfiltered actions across opposite worlds',()=>{
   const a=G.create(),b=G.create();b.beacon={x:50,y:300};
   const ra=S.request('qwen',observation(G,a).dataURL),rb=S.request('qwen',observation(G,b).dataURL);
-  assert.notEqual(ra.images[0],rb.images[0]);delete ra.images;delete rb.images;assert.deepEqual(plain(ra),plain(rb));
+  const frame=S.frameReference;assert.ok(ra.state.endsWith(frame));assert.deepEqual(Object.keys(ra.assets),[frame]);
+  assert.equal(ra.assets[frame].format,'png');assert.notEqual(ra.assets[frame].data_base64,rb.assets[frame].data_base64);
+  delete ra.assets;delete rb.assets;assert.deepEqual(plain(ra),plain(rb));
   assert.equal(Object.keys(ra.questions.move.criteria).length,9);assert.deepEqual(Object.keys(ra).sort(),['model','questions','state']);
   assert.equal(png(G.render(a)).subarray(0,8).toString('hex'),'89504e470d0a1a0a');
 });

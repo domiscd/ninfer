@@ -4,5 +4,5 @@
 namespace ninfer::test::hc {
 int verify(const Fixture& fixture, const std::string& label, bool exact_residual);
 int run_suite(Form form);
-int validate(Form form, CudaExecutionView execution);
+int validate(Form form, CudaExecutionView execution, int width = kWidth);
 } // namespace ninfer::test::hc

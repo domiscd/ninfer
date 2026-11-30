@@ -31,7 +31,7 @@ from tools.bench import serve_measurement as observation  # noqa: E402
 SUITES = ("context-profile", "decode-saturation", "corpus-makespan")
 STATS_INTERVAL_MS = 1000
 PENDING_TIMEOUT_MS = 24 * 60 * 60 * 1000
-SATURATION_FIXTURE = "long_decode_aime26_15"
+SATURATION_FIXTURE = "scenario_structured_jsonl"
 SATURATION_SEEDS = (
     7632647173703958409,
     7968175640111700217,
@@ -147,6 +147,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default=8192,
         help="per-request output budget for decode-saturation (default: 8192)",
     )
+    parser.add_argument(
+        "--saturation-messages",
+        type=Path,
+        default=None,
+        help="override messages JSON file used by decode-saturation",
+    )
     corpus.add_launch_arguments(parser)
     parser.add_argument(
         "--output", type=Path, required=True, help="benchmark output directory"
@@ -174,8 +180,8 @@ def validate_args(args: argparse.Namespace) -> None:
     if len(args.concurrency) != len(set(args.concurrency)):
         raise corpus.CampaignError("duplicate --concurrency value")
     for concurrency in args.concurrency:
-        if concurrency < 1 or concurrency > 8:
-            raise corpus.CampaignError("--concurrency must be in [1, 8]")
+        if concurrency < 1:
+            raise corpus.CampaignError("--concurrency must be positive")
     if len(args.suite) != len(set(args.suite)):
         raise corpus.CampaignError("duplicate --suite value")
 
@@ -204,7 +210,9 @@ def build_points(
                             speculative_backend=backend,
                             draft_tokens=draft_tokens,
                             proposal_head=(
-                                args.proposal_head if draft_tokens else "full"
+                                "full"
+                                if (not draft_tokens or backend == "dspark")
+                                else args.proposal_head
                             ),
                             sampling_mode=args.sampling,
                             kv_dtype=args.kv_dtype,
@@ -213,6 +221,18 @@ def build_points(
                         )
                     )
     return points
+
+
+def saturation_seeds(count: int) -> list[int]:
+    seeds = list(SATURATION_SEEDS[:count])
+    seen = set(seeds)
+    generator = random.Random(SATURATION_SEEDS[0])
+    while len(seeds) < count:
+        seed = generator.getrandbits(63)
+        if seed not in seen:
+            seeds.append(seed)
+            seen.add(seed)
+    return seeds
 
 
 def build_jobs(
@@ -234,10 +254,10 @@ def build_jobs(
                 index=index,
                 case_index=index,
                 fixture=fixture,
-                seed=SATURATION_SEEDS[index],
+                seed=seed,
                 max_tokens=decode_tokens,
             )
-            for index in range(point.concurrency)
+            for index, seed in enumerate(saturation_seeds(point.concurrency))
         ]
 
     names = corpus.block_fixture_names(point.speculative_backend)
@@ -349,6 +369,8 @@ def validate_server_start(
         "speculative_draft_window": point.draft_tokens,
         "proposal_head": point.proposal_head,
     }
+    if args.swa_kv_dtype is not None:
+        expected["swa_kv_cache"] = args.swa_kv_dtype
     actual = {name: engine.get(name) for name in expected}
     if actual != expected:
         raise corpus.CampaignError(
@@ -1296,6 +1318,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     validate_args(args)
     artifacts = corpus.parse_artifacts(args.artifact)
     fixtures = corpus.load_fixtures(args.thinking)
+    if args.saturation_messages is not None:
+        msg_path = args.saturation_messages.expanduser().resolve()
+        try:
+            custom_messages = json.loads(msg_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise corpus.CampaignError(
+                f"failed to load --saturation-messages {msg_path}: {exc}"
+            ) from exc
+        if not isinstance(custom_messages, list) or not custom_messages:
+            raise corpus.CampaignError(
+                f"--saturation-messages must be a non-empty JSON list: {msg_path}"
+            )
+        fixtures[SATURATION_FIXTURE] = dataclasses.replace(
+            fixtures[SATURATION_FIXTURE],
+            name=msg_path.stem,
+            messages=custom_messages,
+        )
     points = build_points(artifacts, args)
     output_dir = args.output.expanduser().resolve()
 

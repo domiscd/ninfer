@@ -23,6 +23,13 @@ workload. These changes establish a new input/timing baseline: older constant or
 fixtures and repeated in-place chains are not directly comparable. Compare implementations using
 the same fixture, seed, cache policy, and timing mode.
 
+Op benchmarks for multi-request packed prefill (causal convolution, KDA input projection, PLE,
+GDN/KDA recurrence, causal softmax attention, QSA, short convolution and relative attention;
+Kpool MLA on its gated target) share [ragged_workload.h](ops/ragged_workload.h). `--ragged`
+takes segment lengths as `len1,len2` or `countxlen`, with `;` separating sweep groups, and
+`--state-form distinct|alias|mixed|permuted|shared-source` selects the state mapping, so native
+varlen execution is measured directly.
+
 ## Build
 
 `CMakeLists.txt` includes explicit registrations from `ops/`, `inference/`, `context_cost/`
@@ -125,6 +132,9 @@ ninfer_bench <artifact.ninfer>
 Provide at least one `--prompt` or `--messages`. Concurrency defaults to the input count. A single
 input is copied to all lanes; with multiple inputs, their count must equal concurrency. Engine
 maximum concurrency defaults to that value unless explicitly configured.
+`--concurrency` sets the submitted request group; `--max-concurrency` sets the Engine's resident
+capacity. With a smaller explicit capacity, the remaining requests advance through the normal
+queue and scheduler.
 
 `--max-tokens` is a positive per-request output limit, and EOS is honored; it is not a fixed decode
 step count. Use one output token for prefill-only measurement. Warmup defaults to one complete

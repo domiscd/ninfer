@@ -169,6 +169,7 @@ std::uint64_t VisionConfig::merge_width() const {
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     if (options.dflash()) throw ArtifactError("GLM5Next has no DFlash component");
     if (options.yarn_factor) throw ArtifactError("GLM5Next has no YaRN RoPE scaling");
+    if (options.dspark()) throw ArtifactError("GLM5Next has no DSpark component");
     try {
         Config out{text_config(directory.component("text").config), {}, options.mtp()};
         if (options.vision)

@@ -176,6 +176,11 @@ std::vector<double> oracle(const Cache& cache, int width, int batch, const std::
 
 enum class Prefix { Full, Mixed, Zero };
 
+// The launch bucket must cover every live row's L+V; L never exceeds the case envelope.
+ops::ContextBucket bucket_for(int envelope_max, int width) {
+    return ops::select_context_bucket(static_cast<std::uint32_t>(envelope_max + width));
+}
+
 int run_case(Cache& cache, int width, int batch, int base_context, int envelope_max, Prefix prefix,
              bool replay, std::size_t* observed = nullptr) {
     const std::size_t q_count  = static_cast<std::size_t>(D) * Hq * width * batch;
@@ -211,10 +216,9 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
                                               : 0;
         lanes[b]   = LaneOrder[b];
     }
-    const ops::SlidingWindowAttentionExecutionEnvelope envelope{
-        0, static_cast<std::uint32_t>(envelope_max)};
+    const ops::ContextBucket bucket = bucket_for(envelope_max, width);
     const auto capacity = ops::sliding_window_attention_workspace_capacity_bytes(
-        Geometry, cache.window, envelope, width, width, batch);
+        Geometry, cache.window, ops::ContextBucketRange{bucket}, batch, width, width);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 1));
     MemoryArena workspace(scratch.span().subspan(0, std::max<std::size_t>(capacity, 1)));
     GuardedDeviceBuffer dq(q_count * 2), dk(kv_count * 2), dv(kv_count * 2),
@@ -229,7 +233,7 @@ int run_case(Cache& cache, int width, int batch, int base_context, int envelope_
     DeviceContext device;
     const auto launch = [&] {
         ops::sliding_window_attention(tq, tk, tv, tp, tvalid, Geometry, cache.window, Scale,
-                                      context, envelope, workspace, to, device.execution_view());
+                                      context, bucket, workspace, to, device.execution_view());
     };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
@@ -339,7 +343,9 @@ int qualify() {
             const auto peak = *std::max_element(peaks.begin() + lo, peaks.begin() + hi + 1);
             if (peak !=
                 ops::sliding_window_attention_workspace_capacity_bytes(
-                    Geometry, 2048, {0, static_cast<std::uint32_t>(maximum)}, lo, hi, batch)) {
+                    Geometry, 2048,
+                    ops::ContextBucketRange{bucket_for(maximum, lo), bucket_for(maximum, hi)},
+                    batch, lo, hi)) {
                 std::cerr << "SWA interval capacity differs from observed peak\n";
                 ++failures;
             }

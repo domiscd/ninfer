@@ -148,7 +148,7 @@ printf '%s\n' '{"type":"object","properties":{"answer":{"type":"integer"}},"requ
 ```
 
 GBNF supports recursive rules, Unicode character classes and repetition. All constraint modes work with
-ordinary decoding, MTP, DFlash and DFlash2. Thinking may precede the constrained answer; an output
+ordinary decoding, MTP, DFlash, DFlash2 and DSpark. Thinking may precede the constrained answer; an output
 limit or cancellation can leave it incomplete. JSON modes can accompany tools supplied in messages:
 the answer is either JSON or a tool-call sequence. GBNF, choice and regex require no active tools.
 Constraints reject custom stops and `--raw-output`. JSON uses compact separators and declared property order. Describe
@@ -195,7 +195,8 @@ output capacity for the inserted suffix and the answer:
 GPU residency is frozen when the Engine starts:
 
 - no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head;
-- `--spec mtp`, `--spec dflash` (35B-A3B), and `--spec dflash2` (Qwen3.8-27B) load only
+- `--spec mtp`, `--spec dflash` (35B-A3B), `--spec dflash2` (Qwen3.8-27B) and `--spec dspark`
+  (Inkling-2-Mini, 1..7 drafts, full proposal head) load only
   the selected speculative backend;
 - a speculative backend with the full proposal head omits the optimized proposal head;
 - Vision is disabled by default, omitting its weights and Vision-specific unified-workspace extent;
@@ -313,6 +314,11 @@ Only one speculative backend can be enabled per Engine. The published [performan
 use MTP with three draft tokens and DFlash with seven draft tokens (block length eight), both with
 the optimized proposal head. DFlash accepts one to fifteen draft tokens; seven forms the measured
 block length eight, while fifteen uses the maximum supported block length sixteen.
+
+The speculative summary includes the length policy, bypass steps (a draft grant was available),
+and fallback steps (no draft grant). It prints `proposed tokens` when narrowing leaves fewer
+`drafted tokens` for verification. `tokens / step` is one plus accepted drafts per decode step,
+including bypass and fallback. `acceptance length` is one plus accepted drafts per verification round.
 
 ## Common options
 

@@ -24,6 +24,9 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
+// Fork: the Engine admits at most eight resident requests. Upstream lifted this limit
+// (54466d120); the fork keeps it until its token readouts, expert trace and top-k keys
+// path are qualified above eight lanes.
 inline constexpr std::uint32_t kMaximumConcurrency               = 8;
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
@@ -60,11 +63,20 @@ enum class ProposalHead : std::uint8_t {
     Optimized,
 };
 
+enum class SpeculativeLengthPolicy : std::uint8_t {
+    Adaptive,
+    Fixed,
+};
+
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
-    // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15 (query width K+1).
+    // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
+    // Fork divergence: every entry point defaults to Fixed. Upstream defaults serve, bench and
+    // direct Engine use to Adaptive (startup calibration plus per-row verification depth); the
+    // fork enables it only by explicit choice until a per-task A/B qualifies it.
+    SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Fixed;
 };
 
 enum class StartupPhase : std::uint8_t {
@@ -84,6 +96,7 @@ enum class StartupPhase : std::uint8_t {
     CommunicationWarmup,
     RuntimeMemoryCheck,
     RuntimeRelease,
+    SpeculativeCalibration,
     EngineFinalize,
 };
 
@@ -231,10 +244,12 @@ struct EngineOptions {
     std::size_t desktop_reserve_bytes = kDefaultDesktopReserveBytes;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
-    // Zero uses 4096 for Qwen4Exp or CPU expert offload, otherwise 1024.
+    // Zero uses 4096 for Qwen4Exp, GLM5Next, or CPU expert offload, otherwise 1024.
     std::uint32_t prefill_chunk = 0;
     MoeOptions moe;
-    KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
+    KvCacheStorage kv_cache             = KvCacheStorage::BFloat16;
+    KvCacheStorage swa_kv_cache         = KvCacheStorage::BFloat16;
+    LinearStateDType linear_state_dtype = LinearStateDType::Float32;
     SpeculativeOptions speculative;
     std::size_t media_cache_bytes = kDefaultMediaCacheBytes;
     std::size_t media_live_bytes  = kDefaultMediaLiveBytes;
@@ -776,6 +791,7 @@ private:
 
 struct PromptSummary {
     bool starts_in_reasoning    = false;
+    bool thinking_enabled       = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
     // Token frontier right after the new assistant turn's header, before its content; absent for

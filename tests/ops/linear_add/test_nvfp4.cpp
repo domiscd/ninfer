@@ -85,11 +85,29 @@ int run_profile(const Profile& profile) {
                      });
 }
 
+// A16 prefill extents through the declared 4097-column interval, including a Graph replay.
+int run_prefill() {
+    const std::array prefill{Invocation{.tokens = 2048, .policy = ops::LinearPolicy::A16Only},
+                             Invocation{.tokens = 4096, .policy = ops::LinearPolicy::A16Only},
+                             Invocation{.tokens = 4097,
+                                        .policy = ops::LinearPolicy::A16Only,
+                                        .graph  = GraphReplay::OriginalNegative}};
+    return run_cases("NVFP4 linear_add", WeightFormat::NVFP4,
+                     InvocationCase{.n           = 5120,
+                                    .k           = 17408,
+                                    .seed        = 823U,
+                                    .invocations = prefill,
+                                    .fixture     = FixturePattern::Hashed,
+                                    .rows        = Samples::Uniform32,
+                                    .columns     = Samples::BoundarySeven});
+}
+
 } // namespace
 
 int main() {
     return ninfer::test::linear_common::run_test_main("NVFP4 linear_add", [] {
         return run_profile(Profile{.n = 5120, .k = 6144, .first_a4 = 17, .seed = 811U}) +
-               run_profile(Profile{.n = 5120, .k = 17408, .first_a4 = 9, .seed = 821U});
+               run_profile(Profile{.n = 5120, .k = 17408, .first_a4 = 9, .seed = 821U}) +
+               run_prefill();
     });
 }

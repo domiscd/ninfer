@@ -15,7 +15,9 @@
 #include <cstdint>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -326,9 +328,8 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         }
     }
 
-    DeviceBuffer device_activation    = to_device(activation_bits);
-    DeviceBuffer device_conv_weight   = to_device(conv_weight_bits);
-    DeviceBuffer device_snapshot_base = to_device(snapshot_bases);
+    DeviceBuffer device_activation  = to_device(activation_bits);
+    DeviceBuffer device_conv_weight = to_device(conv_weight_bits);
     DeviceBuffer device_valid;
     if (!valid_columns.empty()) { device_valid = to_device(valid_columns); }
     GuardedBf16Tensor state(channels * 3, slots);
@@ -347,14 +348,21 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
     if (source_aliases_snapshots)
         for (int row = 0; row < batch; ++row)
             initial_offsets[row] = std::int64_t(initial_slots[row]) * conv_state.nb[2];
-    DeviceBuffer device_initial = to_device(initial_offsets);
+    auto destinations = history.record_offsets(snapshot_bases);
+    for (int row = 0; row < batch; ++row)
+        if (!valid_columns.empty() && !valid_columns[row]) {
+            initial_offsets[row] = destinations[row] = -1;
+            snapshot_bases[row]                      = -1;
+        }
+    DeviceBuffer device_snapshot_base = to_device(snapshot_bases);
+    DeviceBuffer device_initial       = to_device(initial_offsets);
     Tensor valid;
     if (!valid_columns.empty()) { valid = Tensor(device_valid.span(), DType::I32, {batch}); }
     Tensor initial(device_initial.span(), DType::I64, {batch});
     const auto source = source_aliases_snapshots ? dense_record_field(conv_state, 2, initial)
                                                  : history.view(initial);
     Tensor snapshot_base(device_snapshot_base.span(), DType::I32, {batch});
-    auto destination_storage = to_device(history.record_offsets(snapshot_bases));
+    auto destination_storage = to_device(destinations);
     Tensor destination_offsets(destination_storage.span(), DType::I64, {batch});
     Tensor q(query.span(), DType::BF16, {kQueryRows, width, batch});
     Tensor k(key.span(), DType::BF16, {kKeyRows, width, batch});
@@ -384,7 +392,7 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         state.copy_from_bits(state_before);
         history.upload();
         if (!valid_columns.empty()) {
-            valid_columns[0] = width > 1 ? width - 1 : 1;
+            if (valid_columns[0]) valid_columns[0] = width > 1 ? width - 1 : 1;
             CUDA_CHECK(cudaMemcpyAsync(device_valid.data(), valid_columns.data(),
                                        device_valid.size(), cudaMemcpyHostToDevice, stream));
         }
@@ -459,10 +467,12 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
                gather_batch_rows(z_values, z_rows, z_rows, width, batch_row, width, sample_count));
         append(z_expected, std::move(row_z_expected));
     }
-    failures += compare(std::string(label) + " query", query_actual, query_expected, criterion);
-    failures += compare(std::string(label) + " key", key_actual, key_expected, criterion);
-    failures += compare(std::string(label) + " value", value_actual, value_expected, criterion);
-    failures += compare(std::string(label) + " state", state_actual, state_expected, criterion);
+    if (!query_expected.empty()) {
+        failures += compare(std::string(label) + " query", query_actual, query_expected, criterion);
+        failures += compare(std::string(label) + " key", key_actual, key_expected, criterion);
+        failures += compare(std::string(label) + " value", value_actual, value_expected, criterion);
+        failures += compare(std::string(label) + " state", state_actual, state_expected, criterion);
+    }
     failures += compare(std::string(label) + " z", z_actual, z_expected, criterion);
     std::cout << label << ": sampled FP64 reference over " << width << " columns x " << batch
               << " batch rows (" << aggregate_columns << " aggregate columns), compared "
@@ -502,6 +512,62 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         std::cerr << label << ": workspace query/execution high-water mismatch\n";
         ++failures;
     }
+    return failures;
+}
+
+// One batched snapshot/update call through a generic projection oracle. Width one uses the
+// persistent update entry, as single-token decode does; wider calls use the snapshot entry.
+template <class Project>
+int run_projection_batch(const std::string& label, std::int32_t hidden, std::int32_t value_rows,
+                         std::int32_t width, std::int32_t batch, std::vector<std::int32_t> valid,
+                         const ops::ProjectionWeights& weights, const ReductionCriterion& criterion,
+                         std::uint32_t conv_seed, Project&& project) {
+    const std::int32_t channels = kQueryRows + kKeyRows + value_rows;
+    const auto capacity =
+        ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(weights, batch, width, width);
+    return run_batched_case(
+        label + " B=" + std::to_string(batch) + " T=" + std::to_string(width), hidden, value_rows,
+        value_rows, width, batch, std::move(valid), make_conv_weight(channels, conv_seed),
+        capacity, criterion,
+        [&](std::int32_t row, std::int32_t column, const std::vector<float>& activation) {
+            return project(row, activation.data() + static_cast<std::size_t>(column) * hidden);
+        },
+        [&](std::int32_t row, std::int32_t column, const std::vector<float>& activation) {
+            return project(channels + row,
+                           activation.data() + static_cast<std::size_t>(column) * hidden);
+        },
+        [&](const Tensor& x, const Tensor& conv, StateFieldView source, StateFieldView destination,
+            Tensor& state, const Tensor& valid_columns, const Tensor& bases, Tensor& q, Tensor& k,
+            Tensor& v, Tensor& z, MemoryArena& workspace, CudaExecutionView execution) {
+            if (x.ne[1] == 1) {
+                ops::gdn_input_proj_conv_update(x, weights, conv, source, destination,
+                                                valid_columns, {q, k, v, z}, workspace, execution);
+            } else {
+                ops::gdn_input_proj_conv_snapshot(x, weights, conv, {source, state, bases},
+                                                  valid_columns, {q, k, v, z}, workspace,
+                                                  execution);
+            }
+        });
+}
+
+// Concurrency coverage: physical batches above eight mix live rows with zero-extent rows,
+// whose selectors are -1 and which read and publish no history; a lone zero-extent request
+// publishes nothing. `criterion_for(width, batch)` selects the batch criterion for the route.
+template <class Project, class Criterion>
+int run_inactive_batch_cases(const std::string& name, std::int32_t hidden,
+                             std::int32_t value_rows, const ops::ProjectionWeights& batch_weights,
+                             Criterion&& criterion_for, const ops::ProjectionWeights& a16_weights,
+                             const ReductionCriterion& a16_criterion, Project&& project) {
+    int failures = 0;
+    for (const auto& [width, batch] : {std::pair{1, 9}, std::pair{4, 17}}) {
+        std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
+        for (int row = 0; row < batch; ++row) valid[row] = row % 3 == 1 ? 0 : width - row % width;
+        failures += run_projection_batch(name + " inactive", hidden, value_rows, width, batch,
+                                         std::move(valid), batch_weights,
+                                         criterion_for(width, batch), 987U, project);
+    }
+    failures += run_projection_batch(name + " inactive", hidden, value_rows, 3, 1, {0},
+                                     a16_weights, a16_criterion, 991U, project);
     return failures;
 }
 
@@ -792,6 +858,21 @@ int run_q4_q5() {
                 {source, state, snapshot_base}, valid, {q, k, v, z}, workspace,
                 execution);
         });
+    const ops::ProjectionWeights q4_q5_weights =
+        ops::PairedProjectionWeights{{query_key.view()}, {value_z_weight.view()}};
+    failures += run_inactive_batch_cases(
+        "Q4/Q5 A16", kHidden, kValueRows, q4_q5_weights,
+        [](std::int32_t, std::int32_t) -> const ReductionCriterion& {
+            return kGdnInputProjConvSnapshotA16Tolerance;
+        },
+        q4_q5_weights, kGdnInputProjConvSnapshotA16Tolerance,
+        [&](std::int32_t row, const float* column) {
+            if (row < kQueryRows + kKeyRows) {
+                return quantized_weight::dot_fp64(query_key.host, row, column, kHidden);
+            }
+            return quantized_weight::dot_fp64(value_z_weight.host, row - kQueryRows - kKeyRows,
+                                              column, kHidden);
+        });
     failures += query_key.verify_preserved("batched Q4/Q5 query/key weight");
     failures += value_z_weight.verify_preserved("batched Q4/Q5 value/z weight");
     failures += query_key.verify_preserved("batched Q4/Q5 query/key weight");
@@ -987,6 +1068,22 @@ int run_q8(std::int32_t hidden = 2048) {
                 });
         }
     }
+    const ops::ProjectionWeights q8_weights =
+        ops::SingleProjectionWeight{parent.view(), ops::LinearPolicy::A16Only};
+    const auto q8_project = [&](std::int32_t row, const float* column) {
+        return quantized_weight::dot_fp64(parent.host, row, column, hidden);
+    };
+    failures += run_inactive_batch_cases(
+        "Q8 K=" + std::to_string(hidden), hidden, value_rows, q8_weights,
+        [](std::int32_t, std::int32_t) -> const ReductionCriterion& {
+            return kQ8GdnInputProjConvSnapshotA16Tolerance;
+        },
+        q8_weights, kQ8GdnInputProjConvSnapshotA16Tolerance, q8_project);
+    if (hidden == 2560) {
+        failures += run_projection_batch("Q8 K=2560 dense", hidden, value_rows, 1, 64, {},
+                                         q8_weights, kQ8GdnInputProjConvSnapshotA16Tolerance, 997U,
+                                         q8_project);
+    }
     failures += parent.verify_preserved("Q8 snapshot parent");
     return failures;
 }
@@ -1143,6 +1240,34 @@ int run_nvfp4() {
                 {source, state, snapshot_base}, valid, {q, k, v, z}, workspace,
                 execution);
         });
+    const auto nvfp4_project = [&](std::int32_t row, const float* column) {
+        return quantized_weight::dot_fp64(parent.host, row, column, kHidden);
+    };
+    const ops::ProjectionWeights nvfp4_a16 =
+        ops::SingleProjectionWeight{parent.view(), ops::LinearPolicy::A16Only};
+    const ops::ProjectionWeights nvfp4_a4 =
+        ops::SingleProjectionWeight{parent.view(), ops::LinearPolicy::AllowA4};
+    // A16 single-token batches and ragged multi-token batches below the A4 route.
+    for (int batch = 2; batch <= 8; ++batch) {
+        failures += run_projection_batch("NVFP4 A16", kHidden, kValueRows, 1, batch, {},
+                                         nvfp4_a16, kGdnInputProjConvSnapshotA16Tolerance,
+                                         831U + static_cast<std::uint32_t>(batch), nvfp4_project);
+    }
+    for (const auto& [batch, width] : {std::pair{1, 4}, std::pair{8, 4}, std::pair{4, 8},
+                                       std::pair{8, 16}, std::pair{2, 4}}) {
+        std::vector<std::int32_t> valid(static_cast<std::size_t>(batch));
+        for (int row = 0; row < batch; ++row) valid[row] = width - row % width;
+        failures += run_projection_batch(
+            "NVFP4 A16 ragged", kHidden, kValueRows, width, batch, std::move(valid), nvfp4_a16,
+            kGdnInputProjConvSnapshotA16Tolerance,
+            853U + static_cast<std::uint32_t>(batch + width), nvfp4_project);
+    }
+    failures += run_inactive_batch_cases(
+        "NVFP4 A4", kHidden, kValueRows, nvfp4_a4,
+        [](std::int32_t, std::int32_t) -> const ReductionCriterion& {
+            return kGdnInputProjConvSnapshotA4Tolerance;
+        },
+        nvfp4_a16, kGdnInputProjConvSnapshotA16Tolerance, nvfp4_project);
     failures += parent.verify_preserved("batched NVFP4 parent weight");
     return failures;
 }
@@ -1315,6 +1440,21 @@ int run_fp8(QType format, std::int32_t kHidden) {
     };
     failures += run_batched(4, 2, {4, 2}, 937U);
     failures += run_batched(16, 8, {16, 13, 11, 7, 5, 3, 2, 1}, 941U);
+    const ops::ProjectionWeights fp8_a8 =
+        ops::SingleProjectionWeight{parent.view(), ops::LinearPolicy::AllowA8};
+    const ops::ProjectionWeights fp8_a16 =
+        ops::SingleProjectionWeight{parent.view(), ops::LinearPolicy::A16Only};
+    failures += run_inactive_batch_cases(
+        "FP8 AllowA8", kHidden, kValueRows, fp8_a8,
+        [&](std::int32_t width, std::int32_t batch) -> const ReductionCriterion& {
+            const bool uses_a8 = width * batch >= 17 && !(kHidden == 2560 && width <= 6);
+            return uses_a8 ? kFp8GdnInputProjConvSnapshotA8Tolerance
+                           : kFp8GdnInputProjConvSnapshotA16Tolerance;
+        },
+        fp8_a16, kFp8GdnInputProjConvSnapshotA16Tolerance,
+        [&](std::int32_t row, const float* column) {
+            return quantized_weight::dot_fp64(parent.host, row, column, kHidden);
+        });
     failures += parent.verify_preserved("batched FP8 parent weight");
     return failures;
 }
@@ -1371,6 +1511,35 @@ int main() {
             }
         }
     }
+    const ops::SingleProjectionWeight nvfp4_a16_capacity{capacity_weight(QType::NVFP4, 16384, 5120),
+                                                         ops::LinearPolicy::A16Only};
+    for (int batch = 1; batch <= 8; ++batch) {
+        for (int first = 1; first <= 16; ++first) {
+            std::size_t snapshot_peak = 0;
+            std::size_t record_peak   = 0;
+            for (int last = first; last <= 16; ++last) {
+                const auto snapshot = [&](int begin, int end) {
+                    return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+                        nvfp4_a16_capacity, batch, begin, end);
+                };
+                snapshot_peak = std::max(snapshot_peak, snapshot(last, last));
+                if (snapshot(first, last) < snapshot_peak) {
+                    std::cerr << "NVFP4 A16 snapshot interval misses an execution capacity\n";
+                    ++failures;
+                }
+                if (first < 2) { continue; }
+                const auto record = [&](int begin, int end) {
+                    return ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
+                        nvfp4_a16_capacity, batch, begin, end);
+                };
+                record_peak = std::max(record_peak, record(last, last));
+                if (record(first, last) < record_peak) {
+                    std::cerr << "NVFP4 A16 record interval misses an execution capacity\n";
+                    ++failures;
+                }
+            }
+        }
+    }
     const std::size_t nvfp4_a4_4 = ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
         ops::SingleProjectionWeight{capacity_weight(QType::NVFP4, 16384, 5120),
                                     ops::LinearPolicy::AllowA4},
@@ -1399,7 +1568,7 @@ int main() {
             batch, min_width, max_width);
     };
     for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
-        for (int batch : {1, 2, 8}) {
+        for (int batch : {1, 2, 8, 9, 17, 64}) {
             std::size_t peak = 0;
             for (int width = 1; width <= 16; ++width) {
                 peak = std::max(peak, fp8_snapshot_capacity(policy, batch, width, width));
@@ -1410,6 +1579,12 @@ int main() {
             }
         }
     }
+    try {
+        (void)ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(q8_capacity_weights,
+                                                                         INT32_MAX, 2, 2);
+        std::cerr << "snapshot capacity accepted a batch whose T*B overflows I32\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
     failures += run_q4_q5();
     failures += run_q8();
     failures += run_q8(2560);

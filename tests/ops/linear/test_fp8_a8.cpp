@@ -1,6 +1,8 @@
 #include "core/weight.h"
+#include "core/platform.h"
 #include "ops/linear/linear_test_common.h"
 
+#include <vector>
 #include <array>
 #include <exception>
 #include <iostream>
@@ -216,6 +218,52 @@ int run_fp8_a8() {
 
 } // namespace
 
+#if NINFER_TARGET_RTX5090
+int run_fp8_a8_rtx5090() {
+    const std::vector<Invocation> a8{{16, CallForm::Policy, ops::LinearPolicy::AllowA8},
+                                     {17, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+                                     {32, CallForm::Policy, ops::LinearPolicy::AllowA8},
+                                     {64, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                     {128, CallForm::Policy, ops::LinearPolicy::AllowA8},
+                                     {129, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+                                     {1536, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+                                     {512, CallForm::Policy, ops::LinearPolicy::AllowA8},
+                                     {1024, CallForm::Policy, ops::LinearPolicy::AllowA8},
+                                     {2048, CallForm::Policy, ops::LinearPolicy::AllowA8}};
+    int failures = run_shape("FP8_A8", ActivationCompute::A8, make_fp8_weight,
+                             {14976, 5120, 863U, Comparison::Sampled, true, a8});
+    const std::vector<Invocation> tail{{257, CallForm::Policy, ops::LinearPolicy::AllowA8, true}};
+    failures += run_shape("FP8_A8 K tail", ActivationCompute::A8, make_fp8_weight,
+                          {14976, 5120, 865U, Comparison::Sampled, true, tail,
+                           ActivationPattern::KTail});
+    const std::vector<Invocation> stem_a8{
+        {16, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {17, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+        {32, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {64, CallForm::Policy, ops::LinearPolicy::AllowA4},
+        {128, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {129, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+        {512, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {513, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+        {2048, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {4096, CallForm::Policy, ops::LinearPolicy::AllowA8, true}};
+    failures += run_shape("FP8_A8", ActivationCompute::A8, make_fp8_weight,
+                          {5120, 5120, 877U, Comparison::Sampled, true, stem_a8});
+    const std::vector<Invocation> stem_tail{
+        {2052, CallForm::Policy, ops::LinearPolicy::AllowA8, true}};
+    failures += run_shape("FP8_A8 K tail", ActivationCompute::A8, make_fp8_weight,
+                          {5120, 5120, 879U, Comparison::Sampled, true, stem_tail,
+                           ActivationPattern::KTail});
+    return failures;
+}
+#endif
+
 int main() {
-    return ninfer::test::linear_common::run_test_main("FP8 A8 Linear", [] { return run_fp8_a8(); });
+    return ninfer::test::linear_common::run_test_main("FP8 A8 Linear", [] {
+        int failures = run_fp8_a8();
+#if NINFER_TARGET_RTX5090
+        failures += run_fp8_a8_rtx5090();
+#endif
+        return failures;
+    });
 }

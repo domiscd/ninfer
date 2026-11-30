@@ -19,7 +19,7 @@ inline constexpr int kContextQueryHeadDim  = 128;
 inline constexpr int kContextQueryQHeads   = 32;
 inline constexpr int kContextQueryKVHeads  = 8;
 inline constexpr int kContextQueryGroup    = 4;
-inline constexpr int kContextQueryMaxSplit = 85;
+inline constexpr int kContextQueryMaxSplit = 64;
 
 template <int QHeads = kContextQueryQHeads>
 __device__ __forceinline__ std::int64_t context_query_q_index(int q_head, int d, int token) {
@@ -120,7 +120,7 @@ template <typename ContextPolicy, int Tokens, int WarpsPerCta, int KeyBlock, boo
           typename Partial, int KVHeads = kContextQueryKVHeads>
 __device__ __forceinline__ void context_query_split_partial_body(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ query_k,
-    const __nv_bfloat16* __restrict__ query_v, const std::int32_t* __restrict__ valid_columns,
+    const __nv_bfloat16* __restrict__ query_v, int valid,
     const __nv_bfloat16* __restrict__ context_k, const __half* __restrict__ context_v,
     ContextPolicy policy, int length, int max_context, int split_capacity, float scale,
     Partial* __restrict__ partial_acc, float* __restrict__ partial_m, float* __restrict__ partial_l,
@@ -166,11 +166,7 @@ __device__ __forceinline__ void context_query_split_partial_body(
         partial_m += StatElements * split_capacity * batch;
         partial_l += StatElements * split_capacity * batch;
     }
-    const int valid = valid_columns[batch];
-    if (kv_head >= KVHeads || split >= split_capacity || length < 0 || length > max_context ||
-        valid < 0 || valid > Tokens) {
-        return;
-    }
+    if (length < 0 || length > max_context || valid < 0 || valid > Tokens) { return; }
     if (valid == 0) {
         if constexpr (DirectOutput) {
             constexpr int VecsPerKVHead = D * kContextQueryGroup / 8;
@@ -194,15 +190,25 @@ __device__ __forceinline__ void context_query_split_partial_body(
     const int active_splits = context_tiles > 0 ? min(context_tiles, split_capacity) : 1;
     if (split >= active_splits) { return; }
 
-    const int tile_begin =
-        static_cast<int>((static_cast<std::int64_t>(context_tiles) * split) / active_splits);
-    const int tile_end =
-        static_cast<int>((static_cast<std::int64_t>(context_tiles) * (split + 1)) / active_splits);
-    const bool owns_query        = split == active_splits - 1;
-    const int context_tile_count = tile_end - tile_begin;
-    const int iterations         = context_tile_count + (owns_query ? 1 : 0);
+    if constexpr (!ContextPolicy::PageMapped) {
+        if (context_count > 0) policy.bind_record(context_k, context_v);
+    }
 
-    policy.template prime<Tokens, KeyBlock>(context_tile_count, context_start, tile_begin, lane);
+    // With at least one split per tile, each active split owns one tile. The empty history
+    // uses only the query tile. Larger histories partition at most 8192 tiles across 64 splits.
+    int tile_begin         = split;
+    int context_tile_count = context_tiles > 0 ? 1 : 0;
+    if (context_tiles > active_splits) {
+        tile_begin         = context_tiles * split / active_splits;
+        const int tile_end = context_tiles * (split + 1) / active_splits;
+        context_tile_count = tile_end - tile_begin;
+    }
+    const bool owns_query = split == active_splits - 1;
+    const int iterations  = context_tile_count + (owns_query ? 1 : 0);
+    if constexpr (ContextPolicy::PageMapped) {
+        policy.template prime<Tokens, KeyBlock>(context_tile_count, context_start, tile_begin,
+                                                lane);
+    }
 
     extern __shared__ __align__(16) __nv_bfloat16 shared[];
     __nv_bfloat16* k_s = shared;
@@ -515,74 +521,65 @@ __device__ __forceinline__ void context_query_split_partial_body(
     }
 }
 
-template <int Tokens, int KeyBlock>
+template <int Tokens, int KeyBlock, int WarpsPerBlock, int KVHeads, int MaxSplits, class Partial>
 __device__ __forceinline__ void
-context_query_reduce_body(const __nv_bfloat16* __restrict__ partial_acc,
+context_query_reduce_body(const Partial* __restrict__ partial_acc,
                           const float* __restrict__ partial_m, const float* __restrict__ partial_l,
                           int length, int context_count,
                           const std::int32_t* __restrict__ valid_columns, int max_context,
                           int split_capacity, __nv_bfloat16* __restrict__ out) {
-    const int q_head = static_cast<int>(blockIdx.x);
-    const int token  = static_cast<int>(blockIdx.y);
-    const int batch  = static_cast<int>(blockIdx.z);
-    const int tid    = static_cast<int>(threadIdx.x);
-    constexpr std::int64_t QueryElements =
-        static_cast<std::int64_t>(kContextQueryHeadDim) * kContextQueryQHeads * Tokens;
-    constexpr std::int64_t StatElements = static_cast<std::int64_t>(kContextQueryQHeads) * Tokens;
+    constexpr int QHeads    = KVHeads * kContextQueryGroup;
+    constexpr unsigned Mask = 0xffffffffu;
+    __shared__ float weights[WarpsPerBlock][MaxSplits];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int batch = blockIdx.z;
+    const int row   = blockIdx.x * WarpsPerBlock + warp;
+    const int token = row / QHeads, head = row % QHeads;
+    if (token >= Tokens) return;
+    constexpr std::int64_t QueryElements = std::int64_t(kContextQueryHeadDim) * QHeads * Tokens;
+    constexpr std::int64_t StatElements  = std::int64_t(QHeads) * Tokens;
     partial_acc += QueryElements * split_capacity * batch;
     partial_m += StatElements * split_capacity * batch;
     partial_l += StatElements * split_capacity * batch;
     out += QueryElements * batch;
-    if (q_head >= kContextQueryQHeads || token >= Tokens) { return; }
-    if (length < 0 || length > max_context || token >= valid_columns[batch]) {
-        if (tid < kContextQueryHeadDim) {
-            out[context_query_q_index(q_head, tid, token)] = __float2bfloat16(0.0f);
-        }
+    if (token >= valid_columns[batch] || length < 0 || length > max_context) {
+#pragma unroll
+        for (int item = 0; item < 4; ++item)
+            out[context_query_q_index<QHeads>(head, lane + item * 32, token)] =
+                __float2bfloat16(0.F);
         return;
     }
-
     const int context_tiles = (context_count + KeyBlock - 1) / KeyBlock;
-    const int active_splits = context_tiles > 0 ? min(context_tiles, split_capacity) : 1;
-    __shared__ float reduce[128];
-
-    float local_m = -CUDART_INF_F;
-    for (int split = tid; split < active_splits; split += blockDim.x) {
-        local_m = fmaxf(local_m, partial_m[context_query_stat_index<Tokens>(q_head, token, split)]);
+    const int active        = context_tiles > 0 ? min(context_tiles, split_capacity) : 1;
+    float local_m           = -CUDART_INF_F;
+    for (int split = lane; split < active; split += 32)
+        local_m =
+            fmaxf(local_m, partial_m[context_query_stat_index<Tokens, QHeads>(head, token, split)]);
+    const float maximum = common::warp_max<32>(local_m, Mask);
+    float local_l       = 0.F;
+    for (int split = lane; split < active; split += 32) {
+        const auto index     = context_query_stat_index<Tokens, QHeads>(head, token, split);
+        const float weight   = expf(partial_m[index] - maximum);
+        weights[warp][split] = weight;
+        local_l += partial_l[index] * weight;
     }
-    reduce[tid] = local_m;
-    __syncthreads();
-    for (int stride = 64; stride > 0; stride >>= 1) {
-        if (tid < stride) { reduce[tid] = fmaxf(reduce[tid], reduce[tid + stride]); }
-        __syncthreads();
-    }
-    const float global_m = reduce[0];
-    __syncthreads();
-
-    float local_l = 0.0f;
-    for (int split = tid; split < active_splits; split += blockDim.x) {
-        const auto idx = context_query_stat_index<Tokens>(q_head, token, split);
-        local_l += partial_l[idx] * expf(partial_m[idx] - global_m);
-    }
-    reduce[tid] = local_l;
-    __syncthreads();
-    for (int stride = 64; stride > 0; stride >>= 1) {
-        if (tid < stride) { reduce[tid] += reduce[tid + stride]; }
-        __syncthreads();
-    }
-    const float global_l = reduce[0];
-
-    if (tid < kContextQueryHeadDim) {
-        float numerator = 0.0f;
-        for (int split = 0; split < active_splits; ++split) {
-            const auto stat    = context_query_stat_index<Tokens>(q_head, token, split);
-            const float weight = expf(partial_m[stat] - global_m);
-            numerator +=
-                __bfloat162float(
-                    partial_acc[context_query_partial_index<Tokens>(q_head, tid, token, split)]) *
-                weight;
+    const float denominator = common::warp_sum<32>(local_l, Mask);
+    __syncwarp(Mask);
+#pragma unroll
+    for (int item = 0; item < 4; ++item) {
+        const int d     = lane + item * 32;
+        float numerator = 0.F;
+        for (int split = 0; split < active; ++split) {
+            const auto index = context_query_partial_index<Tokens, QHeads>(head, d, token, split);
+            float value;
+            if constexpr (std::is_same_v<Partial, float>)
+                value = partial_acc[index];
+            else
+                value = __bfloat162float(partial_acc[index]);
+            numerator += value * weights[warp][split];
         }
-        const float value = global_l > 0.0f ? numerator / global_l : 0.0f;
-        out[context_query_q_index(q_head, tid, token)] = __float2bfloat16(value);
+        out[context_query_q_index<QHeads>(head, d, token)] =
+            __float2bfloat16(denominator > 0.F ? numerator / denominator : 0.F);
     }
 }
 

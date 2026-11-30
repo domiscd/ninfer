@@ -10,16 +10,14 @@ bool RequestPlan::can_checkpoint(std::uint32_t frontier) const {
     return true;
 }
 
-PrefixShortlistKey key(const Identity& identity, std::uint32_t frontier) {
-    return {identity.digests.at(frontier), frontier, identity.tag};
-}
-
-std::shared_ptr<const Identity> capture_identity(const Sequence& s) {
-    auto out       = std::make_shared<Identity>(s.identity);
-    const auto end = s.continuation.metadata.main_frontier;
-    out->tokens.resize(end);
-    out->positions.truncate(end);
-    out->digests.truncate(end);
+context::InputIdentityView RequestPlan::identity_view(context::TokenView tokens) const {
+    context::InputIdentityView out{.tokens = tokens, .media = media};
+    out.types           = prompt.token_types;
+    out.generated_delta = prompt.rope_delta;
+    const auto count    = prompt.token_ids.size();
+    for (std::size_t axis = 0; axis < 3; ++axis)
+        out.positions[axis] =
+            std::span<const std::int32_t>(prompt.positions).subspan(axis * count, count);
     return out;
 }
 
@@ -43,10 +41,12 @@ const models::frontend::PreparedContextCache& RequestBasePlan::context_cache() c
     return plan_->prompt.context_cache;
 }
 
-std::optional<PrefixShortlistKey> RequestBasePlan::prefix_shortlist_key(std::uint32_t f) const {
-    if (!plan_->reuse || !plan_->can_checkpoint(f) || f > plan_->summary.prompt_tokens ||
-        f > plan_->maximum_reuse) return {};
-    return detail::key(*plan_->identity, f);
+std::optional<PrefixKey> RequestBasePlan::prefix_key(std::uint32_t f) const {
+    // Prefix-index branches can fall inside media even though checkpoints cannot.
+    // Fork: a prefix beyond the first requested prompt readout is never reused.
+    if (!plan_->reuse || !f || f > plan_->summary.prompt_tokens || f > plan_->maximum_reuse)
+        return {};
+    return plan_->query.key(f);
 }
 
 RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
@@ -104,12 +104,10 @@ RequestBasePlan Session::plan_request(qwen::PreparedPrompt&& prompt,
     if (plan->reasoning_feature_position)
         plan->maximum_reuse = std::min(plan->maximum_reuse, *plan->reasoning_feature_position);
     plan->summary.publish_continuation &= options.allow_prefix_publication;
-    auto identity  = std::make_shared<detail::Identity>();
-    identity->tokens = input.token_ids;
-    identity->positions.assign(input);
-    identity->digests.assign(input);
-    identity->tag  = static_cast<std::uint32_t>(p.shape.kv_storage) << 16;
-    plan->identity = std::move(identity);
+    plan->domain   = (static_cast<std::uint32_t>(p.shape.kv_storage) << 16U) |
+                     (static_cast<std::uint32_t>(p.shape.linear_state_dtype) << 24U);
+    for (const auto& item : input.vision_items) plan->media.push_back({&item});
+    plan->query = context::PrefixQuery(p.prefixes, plan->domain, plan->identity_view());
     if (plan->reuse) {
         const auto add = [&](std::uint32_t f, runtime::CheckpointRole role,
                              SharedCandidateEvidence evidence = SharedCandidateEvidence::None) {

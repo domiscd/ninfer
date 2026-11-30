@@ -4,11 +4,13 @@
 #include "ops/rope/rmsnorm/launch.h"
 #include "ops/rope/rmsnorm/d128.cuh"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 
@@ -60,14 +62,59 @@ void dispatch(const Tensor& positions, const Tensor* q_norm_weight, const Tensor
         route.template operator()<true>();
 }
 
+template <int Heads, int Lanes, bool WideAngles, bool BypassL1 = false>
+void launch_pair24(const Tensor& positions, const Tensor& q_weight, const Tensor& k_weight,
+                   Tensor& q, Tensor& k, int tokens, float epsilon,
+                   const detail::RopeD128Frequencies& frequencies, cudaStream_t stream) {
+    constexpr int groups = 32 / Heads;
+    auto* p              = static_cast<const std::int32_t*>(positions.data);
+    auto* qp             = static_cast<__nv_bfloat162*>(q.data);
+    auto* kp             = static_cast<__nv_bfloat162*>(k.data);
+    // The public extent may exceed the capacity of a flattened grid of head groups.
+    while (tokens > 0) {
+        const int count = std::min(tokens, std::numeric_limits<int>::max() / groups);
+        detail::rmsnorm_rope_d128_pair24_kernel<Heads, Lanes, WideAngles, BypassL1>
+            <<<count * groups, Heads * Lanes, 0, stream>>>(
+                p, static_cast<const __nv_bfloat162*>(q_weight.data),
+                static_cast<const __nv_bfloat162*>(k_weight.data), qp, kp, epsilon, frequencies);
+        tokens -= count;
+        p += count;
+        qp += std::int64_t(count) * 24 * 64;
+        kp += std::int64_t(count) * 8 * 64;
+    }
+}
+
+void dispatch_pair24(const Tensor& positions, const Tensor& q_weight, const Tensor& k_weight,
+                     Tensor& q, Tensor& k, int tokens, float epsilon, float theta,
+                     cudaStream_t stream) {
+    static const auto inkling = detail::make_rope_d128_frequencies(1.e6F);
+    const auto frequencies    = theta == 1.e6F ? inkling : detail::rope_d128_frequencies(theta);
+    if (theta < 1.F) {
+        launch_pair24<8, 32, true>(positions, q_weight, k_weight, q, k, tokens, epsilon,
+                                   frequencies, stream);
+        return;
+    }
+
+    const bool aligned =
+        common::operand::aligned(q.data, 16) && common::operand::aligned(k.data, 16) &&
+        common::operand::aligned(q_weight.data, 16) && common::operand::aligned(k_weight.data, 16);
+    if (!aligned)
+        launch_pair24<8, 32, false>(positions, q_weight, k_weight, q, k, tokens, epsilon,
+                                    frequencies, stream);
+    else if (tokens <= 32)
+        launch_pair24<2, 16, false, true>(positions, q_weight, k_weight, q, k, tokens, epsilon,
+                                          frequencies, stream);
+    else
+        launch_pair24<8, 8, false>(positions, q_weight, k_weight, q, k, tokens, epsilon,
+                                   frequencies, stream);
+}
+
 void require_parameters(float epsilon, float theta) {
     if (!(epsilon > 0) || !std::isfinite(epsilon) || !(theta > 0) || !std::isfinite(theta))
         throw std::invalid_argument("rmsnorm_rope: epsilon and theta must be positive and finite");
 }
 
-constexpr std::int32_t kHeadDim       = 128;
-constexpr std::int32_t kMaximumBatch  = 8;
-constexpr std::int32_t kMaximumSingle = 2048;
+constexpr std::int32_t kHeadDim = 128;
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
@@ -125,12 +172,14 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     const std::int32_t batch = q.ne[3];
     const std::int32_t width = q.ne[2];
     if (width < 2 || width > 16) throw std::invalid_argument("rmsnorm_rope: pair W must be 2..16");
-    if (batch < 1 || batch > kMaximumBatch) {
-        throw std::invalid_argument("rmsnorm_rope: pair B must be 1..8");
+    if (batch < 1 || std::int64_t(width) * batch > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument("rmsnorm_rope: pair batch or flattened extent is invalid");
     }
     const int query_heads = q.ne[1], key_heads = k.ne[1];
-    if (!((query_heads == 32 && key_heads == 8) || (query_heads == 16 && key_heads == 4)))
-        throw std::invalid_argument("rmsnorm_rope: pair (Hq,Hkv) must be (32,8) or (16,4)");
+    if (!((query_heads == 32 && key_heads == 8) || (query_heads == 24 && key_heads == 8) ||
+          (query_heads == 16 && key_heads == 4)))
+        throw std::invalid_argument(
+            "rmsnorm_rope: pair (Hq,Hkv) must be (32,8), (24,8), or (16,4)");
     require_tensor(q, DType::BF16, {kHeadDim, query_heads, width, batch}, "q", execution.device());
     require_tensor(k, DType::BF16, {kHeadDim, key_heads, width, batch}, "k", execution.device());
     require_tensor(q_norm_weight, DType::BF16, {kHeadDim, 1, 1, 1}, "q norm weight",
@@ -141,6 +190,9 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
     require_pair_nonoverlap(positions, q_norm_weight, k_norm_weight, q, k);
     if (query_heads == 16)
         dispatch<16, 4>(positions, &q_norm_weight, k_norm_weight, &q, k, width * batch, epsilon,
+                        theta, stream);
+    else if (query_heads == 24)
+        dispatch_pair24(positions, q_norm_weight, k_norm_weight, q, k, width * batch, epsilon,
                         theta, stream);
     else
         dispatch<32, 8>(positions, &q_norm_weight, k_norm_weight, &q, k, width * batch, epsilon,
@@ -153,9 +205,7 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& norm_weight, float epsi
     require_parameters(epsilon, theta);
     const auto stream         = execution.stream();
     const std::int32_t tokens = x.ne[2];
-    if (tokens < 1 || tokens > kMaximumSingle) {
-        throw std::invalid_argument("rmsnorm_rope: single T must be 1..2048");
-    }
+    if (tokens < 1) { throw std::invalid_argument("rmsnorm_rope: single T must be positive"); }
     const int heads = x.ne[1];
     if (heads != 4 && heads != 8)
         throw std::invalid_argument("rmsnorm_rope: single Hkv must be 4 or 8");

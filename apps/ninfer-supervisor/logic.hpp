@@ -666,6 +666,9 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
         {"--kv-dtype", "kv_dtype", ParamKind::Enum, "memory", "KV format",
          "Smaller formats hold more tokens but can change what the model writes.", 0, 0,
          {"bf16", "int8", "fp8", "nvfp4", "k8v4"}},
+        {"--swa-kv-dtype", "swa_kv_dtype", ParamKind::Enum, "memory", "Sliding-window KV format",
+         "Inkling-2-Mini only: the format of its sliding-window layers' KV. fp8 halves that memory for more concurrent requests.",
+         0, 0, {"bf16", "fp8"}},
         {"--checkpoint-interval", "checkpoint_interval", ParamKind::Int, "memory",
          "Checkpoint interval", "Target spacing in tokens for reusable intermediate checkpoints.", 1, 262144, {}},
         {"--host-cache-capacity", "host_cache_capacity", ParamKind::Capacity, "memory", "Host context capacity",
@@ -675,9 +678,13 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
          "Loads the vision encoder. Costs about 1.1 GiB.", 0, 0, {}},
         {"--spec", "spec", ParamKind::Enum, "model", "Speculative backend",
          "Drafts several tokens ahead and checks them in one step, which speeds up replies. MTP drafts with the model's own extra head and suits many requests at once; DFlash2 drafts with a separate small model (a companion artifact) and is fastest for one conversation with the 27B.", 0, 0,
-         {"none", "mtp", "dflash", "dflash2"}},
+         {"none", "mtp", "dflash", "dflash2", "dspark"}},
         {"--draft-tokens", "draft_tokens", ParamKind::Int, "model", "Draft tokens",
-         "Tokens drafted ahead per step. Start with 5 for 27B MTP or 7 for DFlash2; 0 with speculation off.", 0, 15, {}},
+         "Tokens drafted ahead per step. Start with 5 for 27B MTP, 7 for DFlash2, or 7 for Inkling-2-Mini's DSpark (its maximum); 0 with speculation off.", 0, 15, {}},
+        {"--spec-length-policy", "spec_length_policy", ParamKind::Enum, "model",
+         "Draft length policy",
+         "fixed (the default) always checks the drafted tokens. adaptive briefly measures this GPU at startup and then checks fewer drafts when they are unlikely to pay off.",
+         0, 0, {"default", "fixed", "adaptive"}},
         {"--proposal-head", "proposal_head", ParamKind::Enum, "model", "Proposal head",
          "Which output layer scores the drafts: optimized is a smaller, faster one, full is the model's own. Optimized is recommended for the 27B presets.", 0, 0, {"full", "optimized"}},
         {"--no-prefix-reuse", "no_prefix_reuse", ParamKind::Flag, "requests", "Disable prefix reuse",
@@ -912,6 +919,9 @@ inline std::vector<std::string> validate_engine_params(const std::vector<EngineP
 struct ArtifactPositionLimits {
     std::uint32_t text  = 0; // the model's native Text positions
     std::uint32_t draft = 0; // a DFlash/DFlash2 draft component's positions, when present
+    // The Text config's architecture (`Inkling2ForCausalLM`, ...); empty when unknown. Artifacts
+    // without a public metadata name are still recognised by it.
+    std::string architecture;
 };
 
 // The longest --max-context the model admits under the configured YaRN factor (the Engine's
@@ -937,6 +947,23 @@ inline std::vector<std::string> validate_engine_param_combination(
     const std::string* yarn = find_param_value(params, "yarn_factor");
     if (yarn != nullptr && model_identity == "qwen3.8-flash-next") {
         errors.emplace_back("Flash-Next has no YaRN scaling");
+    }
+    const bool inkling = limits.architecture == "Inkling2ForCausalLM";
+    if (inkling) {
+        if (yarn != nullptr) errors.emplace_back("Inkling-2-Mini has no YaRN scaling");
+        const std::string* host = find_param_value(params, "host_cache_capacity");
+        bool host_nonzero       = false;
+        if (host != nullptr) {
+            try {
+                host_nonzero = product::parse_capacity_quantity(*host) != 0;
+            } catch (const std::invalid_argument&) {}
+        }
+        if (host_nonzero)
+            errors.emplace_back(
+                "Inkling-2-Mini keeps its context on the GPU; Host context capacity must be 0");
+    } else if (const std::string* swa = find_param_value(params, "swa_kv_dtype");
+               swa != nullptr && !limits.architecture.empty()) {
+        errors.emplace_back("Sliding-window KV format applies only to Inkling-2-Mini");
     }
     long long context = 8192;
     if (const std::string* value = find_param_value(params, "max_context")) {
@@ -964,7 +991,7 @@ inline std::vector<std::string> validate_engine_param_combination(
         if ((draft_tokens && *draft_tokens != "0") || (head && *head == "optimized"))
             errors.emplace_back("Disabled speculation requires zero drafts and the full head");
     } else if (spec_backend != nullptr) {
-        const int limit = *spec_backend == "mtp" ? 5 : 15;
+        const int limit = *spec_backend == "mtp" ? 5 : *spec_backend == "dspark" ? 7 : 15;
         long long count = 0;
         if (draft_tokens && parse_long_long(*draft_tokens, count) && (count < 1 || count > limit)) {
             errors.emplace_back("Draft tokens must be between 1 and " + std::to_string(limit) +
@@ -976,6 +1003,11 @@ inline std::vector<std::string> validate_engine_param_combination(
              (*spec_backend == "dflash" && model_identity != "qwen3.6-35b-a3b"))) {
             errors.emplace_back("Selected speculative backend is not supported by this model");
         }
+        if (!limits.architecture.empty() && (*spec_backend == "dspark") != inkling)
+            errors.emplace_back(inkling ? "Inkling-2-Mini drafts only with DSpark"
+                                        : "DSpark drafts only for Inkling-2-Mini");
+        if (*spec_backend == "dspark" && head != nullptr && *head == "optimized")
+            errors.emplace_back("DSpark requires the full output head");
         // The draft keeps its own RoPE, which YaRN does not stretch.
         if ((*spec_backend == "dflash" || *spec_backend == "dflash2") && limits.draft != 0 &&
             static_cast<std::uint64_t>(context) > limits.draft) {

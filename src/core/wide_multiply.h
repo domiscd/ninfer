@@ -52,6 +52,17 @@ struct WideProduct {
     return quotient;
 }
 
+// Exact 128-bit accumulation of 64-bit terms (MSVC has no unsigned __int128).
+[[nodiscard]] constexpr WideProduct add_wide(WideProduct value, std::uint64_t term) noexcept {
+    const std::uint64_t low = value.low + term;
+    return {value.high + (low < value.low ? 1U : 0U), low};
+}
+
+// Exact 128-bit subtraction of a 64-bit term; the caller guarantees value >= term.
+[[nodiscard]] constexpr WideProduct subtract_wide(WideProduct value, std::uint64_t term) noexcept {
+    return {value.high - (value.low < term ? 1U : 0U), value.low - term};
+}
+
 [[nodiscard]] constexpr std::uint64_t saturating_add(std::uint64_t a, std::uint64_t b) noexcept {
     return b > std::numeric_limits<std::uint64_t>::max() - a
                ? std::numeric_limits<std::uint64_t>::max()

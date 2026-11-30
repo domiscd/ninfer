@@ -16,6 +16,9 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     if (architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text") {
         return Architecture::Qwen4Exp;
     }
+    if (architecture == "Inkling2ForCausalLM" && model_type == "inkling2_text") {
+        return Architecture::Inkling2;
+    }
     throw std::invalid_argument("unsupported architecture/config pair " +
                                 std::string(architecture) + "/" + std::string(model_type));
 }
@@ -42,6 +45,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen3_5MoeForCausalLM";
     case Architecture::Qwen4Exp:
         return "Qwen4ExpForCausalLM";
+    case Architecture::Inkling2:
+        return "Inkling2ForCausalLM";
     }
     return {};
 }

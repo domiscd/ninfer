@@ -48,8 +48,8 @@ std::vector<float> decode(const std::vector<std::uint16_t>& words) {
 
 std::size_t capacity_for(const Weights& w, int first, int last) {
     if (w.kind == Kind::Block)
-        return ops::hc_mix_workspace_capacity_bytes(ops::HcMixWeights{w.down, w.injection, w.up}, first, last);
-    return ops::hc_mix_workspace_capacity_bytes(ops::HcFinalMixWeights{w.down, w.up}, first, last);
+        return ops::hc_mix_workspace_capacity_bytes(ops::HcBf16MixWeights{w.down, w.injection, w.up}, first, last);
+    return ops::hc_mix_workspace_capacity_bytes(ops::HcBf16FinalMixWeights{w.down, w.up}, first, last);
 }
 } // namespace
 
@@ -103,10 +103,12 @@ Fixture::Fixture(Weights& w, int m)
 void Fixture::upload(std::span<const float> catalog, cudaStream_t stream) {
     cuda_synchronize(stream);
     const int count = int(catalog.size() / kTotal);
-    for (int m = 0; m < columns; ++m)
-        for (int d = 0; d < kTotal; ++d)
-            input_words[std::size_t(m) * kTotal + d] =
-                f32_to_bf16(catalog[(m % count) * kTotal + d]);
+    parallel_rows(columns, input_words.size(), [&](int first, int last) {
+        for (int m = first; m < last; ++m)
+            for (int d = 0; d < kTotal; ++d)
+                input_words[std::size_t(m) * kTotal + d] =
+                    f32_to_bf16(catalog[(m % count) * kTotal + d]);
+    });
     input.copy_from_host(input_words.data(), input.bytes());
     cuda_check(cudaStreamSynchronize(nullptr), "Mix upload completion");
     cuda_check(cudaMemsetAsync(output.data(), 0xff, output.bytes(), stream), "poison Mix output");
@@ -117,9 +119,9 @@ void Fixture::upload(std::span<const float> catalog, cudaStream_t stream) {
 
 void Fixture::invoke(CudaExecutionView e) {
     if (weights.kind == Kind::Block)
-        ops::hc_mix(z, ops::HcMixWeights{weights.down, weights.injection, weights.up}, workspace, x, j, e);
+        ops::hc_mix(z, ops::HcBf16MixWeights{weights.down, weights.injection, weights.up}, workspace, x, j, e);
     else
-        ops::hc_mix(z, ops::HcFinalMixWeights{weights.down, weights.up}, workspace, x, e);
+        ops::hc_mix(z, ops::HcBf16FinalMixWeights{weights.down, weights.up}, workspace, x, e);
 }
 
 int Fixture::check(const std::string& label) const {

@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/linear/linear_test_common.h"
 
 #include <array>
@@ -27,6 +28,29 @@ int q4_a16_conformance() {
         graph(1), graph(4), graph(8)};
     failures += run_shape("Q4_A16", ActivationCompute::A16, make_q4_g64_fp16_weight,
                           {248320, 2560, 149U, Comparison::Sampled, true, flash_mtp});
+#if NINFER_TARGET_RTX5090
+    // Full-vocabulary H=5120 output head: decode/draft extents, a K-tail and a 128-column
+    // padded parent bound as a logical prefix, against the same stored-weight FP64 oracle.
+    constexpr std::array head5120_calls{
+        convenience(1), graph(4), a16(8),  a16(16), a16(32),  graph(33),  a16(64),  graph(65),
+        a16(80),        a16(81),  a16(96), a16(97), a16(112), graph(128), a16(129), a16(512)};
+    failures += run_shape("Q4_A16", ActivationCompute::A16, make_q4_g64_fp16_weight,
+                          {248320, 5120, 217U, Comparison::Sampled, true, head5120_calls});
+    constexpr std::array head5120_tail{a16(1), graph(17)};
+    failures += run_shape("Q4_A16 K tail", ActivationCompute::A16, make_q4_g64_fp16_weight,
+                          {248320, 5120, 219U, Comparison::Sampled, true, head5120_tail,
+                           ActivationPattern::KTail});
+    const auto padded_head = +[](std::int32_t n, std::int32_t k, std::uint32_t seed) {
+        auto packed     = make_q4_g64_fp16_weight(n, k + 128, seed);
+        packed.geometry = {};
+        packed.weight.k = packed.weight.shape[1] = k;
+        return packed;
+    };
+    constexpr std::array padded_head_calls{a16(1), graph(4), a16(8)};
+    failures += run_shape("Q4_A16 padded head", ActivationCompute::A16, padded_head,
+                          {248320, 5120, 223U, Comparison::Sampled, true, padded_head_calls});
+    failures += verify_workspace_envelopes(QType::Q4_G64_FP16, 248320, 5120);
+#endif
 
     constexpr std::array kN1024K5120{
         convenience(1), graph(2), a16(3),  graph(4),  a16(5),    a16(7),    graph(8), a16(9),

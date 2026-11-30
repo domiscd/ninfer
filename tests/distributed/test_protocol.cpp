@@ -28,6 +28,22 @@ void require(bool value, const char* message) {
     if (!value) throw std::runtime_error(message);
 }
 
+void batch_plans() {
+    for (const bool graph : {false, true}) {
+        const auto source = models::make_batch_execution_spec(128, 3, graph);
+        wire::Encoder out;
+        models::encode_batch_execution_spec(out, source);
+        const auto payload = std::move(out).take();
+        wire::Decoder in(payload);
+        const auto decoded = models::decode_batch_execution_spec(in);
+        in.finish();
+        require(decoded == source, "rank preparation changed the batch execution specification");
+        const models::BatchExecutionPlan plan(decoded);
+        require(plan.decode(17, 6) == models::PhysicalBatchShape{graph ? 20U : 17U, 6},
+                "worker interpreted different physical batch geometry");
+    }
+}
+
 void communication_preparation() {
     dist::ExecutionTopology topology;
     topology.ranks.resize(2);
@@ -122,6 +138,10 @@ public:
         return true;
     }
 
+    bool supports_graph_gating() const noexcept override {
+        return kind_ == CommunicationBackend::Native;
+    }
+
     std::size_t warmup_bytes() const noexcept override { return 0; }
 
     void warmup(MemorySpan, CudaExecutionView) override {}
@@ -157,6 +177,13 @@ void communication_selection() {
     require(dist::detail::select_collectives(preferences, candidates) == expected,
             "measured preference bands were confused with capability limits or candidate order");
     const std::array<dist::detail::Backend*, 1> nccl_only{&nccl}, native_only{&native};
+    const auto gate = [&](std::vector<dist::CollectiveRoute> routes, std::optional<Backend> peers) {
+        return dist::detail::supports_graph_gating({std::move(routes), peers}, candidates);
+    };
+    require(gate({range(10, 20, Backend::Native)}, Backend::Native) &&
+                !gate({range(10, 20, Backend::Nccl)}, {}) && !gate(expected, {}) &&
+                !gate({range(10, 20, Backend::Native)}, Backend::Nccl),
+            "graph gating must include every selected collective and peer backend");
     auto fallback = std::vector(preferences.begin(), preferences.end());
     for (auto& route : fallback) route.backend = Backend::Nccl;
     require(dist::detail::select_collectives(preferences, nccl_only) == fallback,
@@ -190,25 +217,39 @@ void cache_profiles_roundtrip() {
                          KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
                          KvCacheStorage::Fp8KeyNvfp4Value}) {
         q::RankLoadRequest request{};
-        request.options.kv_cache = storage;
+        request.options.kv_cache                  = storage;
+        request.options.linear_state_dtype        = LinearStateDType::BFloat16;
+        request.options.speculative.length_policy = SpeculativeLengthPolicy::Fixed;
+        request.batches = models::make_batch_execution_spec(request.options.max_concurrency, 1,
+                                                            request.options.use_cuda_graph);
         wire::Encoder load_out;
         q::encode_rank_load(load_out, request);
         const auto load_bytes = std::move(load_out).take();
         wire::Decoder load_in(load_bytes);
         const auto loaded = q::decode_rank_load(load_in);
         load_in.finish();
-        require(loaded.options.kv_cache == storage, "rank load changed the KV profile");
+        require(loaded.options.kv_cache == storage &&
+                    loaded.options.linear_state_dtype == LinearStateDType::BFloat16 &&
+                    loaded.options.speculative.length_policy == SpeculativeLengthPolicy::Fixed,
+                "rank load changed the KV profile, linear state dtype, or length policy");
 
         q::RankExecutionDescription execution{};
-        execution.session.shape.kv_storage = storage;
+        execution.session.shape.kv_storage         = storage;
+        execution.session.shape.linear_state_dtype = LinearStateDType::BFloat16;
+        execution.session.shape.max_concurrency    = request.options.max_concurrency;
+        execution.session.shape.cuda_graph      = request.options.use_cuda_graph;
+        execution.session.shape.length_policy   = request.options.speculative.length_policy;
+        execution.session.batches =
+            std::make_shared<const models::BatchExecutionPlan>(request.batches);
         wire::Encoder execution_out;
         q::encode(execution_out, execution);
         const auto execution_bytes = std::move(execution_out).take();
         wire::Decoder execution_in(execution_bytes);
         const auto decoded = q::decode_rank_execution(execution_in);
         execution_in.finish();
-        require(decoded.session.shape.kv_storage == storage,
-                "rank execution changed the KV profile");
+        require(decoded.session.shape == execution.session.shape &&
+                    decoded.session.batches->spec() == request.batches,
+                "rank execution changed the shape or batch plan");
     }
 }
 
@@ -283,14 +324,17 @@ void model_preparation() {
     o.max_concurrency                   = 8;
     o.max_context                       = 1048576;
     o.prefill_chunk                     = 4096;
+    o.linear_state_dtype                = LinearStateDType::BFloat16;
     o.use_cuda_graph                    = false;
     o.enable_vision                     = true;
     o.vision_memory_budget_bytes        = 256ULL << 20;
-    o.speculative                       = {SpeculativeBackend::Mtp, 3, ProposalHead::Optimized};
+    o.speculative                       = {SpeculativeBackend::Mtp, 3, ProposalHead::Optimized,
+                                           SpeculativeLengthPolicy::Fixed};
     o.context_cache.host_capacity_bytes = 0;
     request.host_reservation_bytes      = 2ULL << 30;
     request.control_owner               = false;
     request.index_format                = KvCacheVectorFormat::BFloat16;
+    request.batches = models::make_batch_execution_spec(o.max_concurrency, 2, o.use_cuda_graph);
     wire::Encoder out;
     glm::encode_rank_load(out, request);
     const auto bytes = std::move(out).take();
@@ -312,8 +356,11 @@ void model_preparation() {
     wire::Encoder roundtrip;
     glm::encode_rank_load(roundtrip, decoded);
     require(std::move(roundtrip).take() == bytes && decoded.rank.kda_heads.begin == 32 &&
+                decoded.options.linear_state_dtype == LinearStateDType::BFloat16 &&
                 decoded.options.speculative.proposal_head == ProposalHead::Optimized &&
+                decoded.options.speculative.length_policy == SpeculativeLengthPolicy::Fixed &&
                 decoded.index_format == request.index_format &&
+                decoded.batches == request.batches &&
                 decoded.host_reservation_bytes == request.host_reservation_bytes,
             "GLM preparation lost partition, assembly, execution policy or Host reservation");
 
@@ -338,6 +385,7 @@ void model_preparation() {
     qwen.rank.rank       = 1;
     qwen.rank.size       = 2;
     qwen.rank.experts    = {{{0, 1, 2}, {320, 320}}};
+    qwen.batches = models::make_batch_execution_spec(o.max_concurrency, 1, o.use_cuda_graph);
     wire::Encoder qw;
     q::encode_rank_load(qw, qwen);
     const auto qb = std::move(qw).take();
@@ -359,7 +407,10 @@ void model_preparation() {
                                        EnginePurpose::Generation,
                                        true,
                                        false};
+    r.shape.length_policy           = SpeculativeLengthPolicy::Fixed;
+    r.shape.linear_state_dtype      = LinearStateDType::BFloat16;
     r.state                         = {{1024, 256}, {1536, 256}, {1024, 512, 256}};
+    r.batches                       = request.batches;
     r.context.ranks                 = {{1, 2ULL << 30, 0}};
     r.context.state                 = {100, {{0, {{1, 1024, 256}}}, {1, {{1, 1536, 256}}}}};
     r.context.pools                 = {{0, 4096, 100, 16384, 8, {{1, {8192, 256}}}},
@@ -375,7 +426,8 @@ void model_preparation() {
     wire::Decoder ri(rb);
     const auto rd = glm::decode_rank_resources(ri);
     ri.finish();
-    require(rd.shape == r.shape && rd.state == r.state && rd.context == r.context &&
+    require(rd.shape == r.shape && rd.batches == r.batches && rd.state == r.state &&
+                rd.context == r.context &&
                 rd.budget.context_capacity_bytes == r.budget.context_capacity_bytes &&
                 rd.observation.memory.allocations.device_weights_bytes == 91ULL << 30 &&
                 rd.vision_max_features == r.vision_max_features,
@@ -405,8 +457,19 @@ void native_work() {
     q::VisionInputBindings bindings;
     q::WorkContract contract{
         {128, 2, 32, 3, KvCacheStorage::BFloat16, EnginePurpose::Generation}, 256, 250, true, true};
+    contract.batches = std::make_shared<const models::BatchExecutionPlan>(
+        models::make_batch_execution_spec(2, 1, false));
     const auto original = row();
-    q::Work work{{}, q::MtpWork{{original}, {3}}};
+    auto geometry       = std::make_shared<SpeculativeExecutionGeometry>(
+        SpeculativeExecutionGeometry{.physical_rows       = 1,
+                                           .owner_rows          = 1,
+                                           .verify_width        = 3,
+                                           .mtp_steps           = 2,
+                                           .valid_target_tokens = 3,
+                                           .path                = ExecutionPath::Eager,
+                                           .owner_target_tokens = {3}});
+    q::Work work{{}, q::MtpWork{{original}, {2}, {}, geometry}};
+    q::plan_work_batch(work, *contract.batches);
     work.actions[0].operations = {ctx::RecordClear{{ctx::ContextMemory::Device, 16384, 1024}},
                                   ctx::RecordCopy{{ctx::ContextMemory::Device, 2176, 256},
                                                   {ctx::ContextMemory::Device, 4224, 256},
@@ -429,18 +492,18 @@ void native_work() {
     contract.validate(decoded, runtime::FrameKind::Compute);
     const auto& mtp = std::get<q::MtpWork>(decoded.operation);
     const auto& r   = mtp.rows.at(0);
-    require(mtp.draft_extents == std::vector<std::uint32_t>{3} &&
-                r.member.sequence == original.member.sequence &&
-                r.member.residency == original.member.residency && r.states.size() == 1 &&
-                r.states.at(0).destination == 4096 && r.main_table.generation == 4 &&
-                r.mtp_table.pool_id == 1 && r.mtp_frontier == 20 && r.main_frontier == 21 &&
-                r.ple_raw_tail == original.ple_raw_tail && r.ids == original.ids &&
-                r.rope_delta == -3 && r.rope_positions == original.rope_positions &&
-                r.previous_rope == original.previous_rope &&
-                r.control_last_token == original.control_last_token &&
-                r.sampling.temperature == 0.7F && r.sampling.seed == UINT64_MAX &&
-                r.sampling_position == 4 && r.constrained,
-            "native work values changed in transit");
+    require(
+        mtp.draft_extents == std::vector<std::uint32_t>{2} && mtp.speculative->verify_width == 3 &&
+            mtp.speculative->mtp_steps == 2 && r.member.sequence == original.member.sequence &&
+            r.member.residency == original.member.residency && r.states.size() == 1 &&
+            r.states.at(0).destination == 4096 && r.main_table.generation == 4 &&
+            r.mtp_table.pool_id == 1 && r.mtp_frontier == 20 && r.main_frontier == 21 &&
+            r.ple_raw_tail == original.ple_raw_tail && r.ids == original.ids &&
+            r.rope_delta == -3 && r.rope_positions == original.rope_positions &&
+            r.previous_rope == original.previous_rope &&
+            r.control_last_token == original.control_last_token && r.sampling.temperature == 0.7F &&
+            r.sampling.seed == UINT64_MAX && r.sampling_position == 4 && r.constrained,
+        "native work values changed in transit");
     const auto& actions = decoded.actions.at(0).operations;
     require(actions.size() == 4 &&
                 std::get<ctx::RecordClear>(actions[0]).destination.offset == 16384 &&
@@ -473,6 +536,7 @@ void native_work() {
     producer.rows   = {original};
     producer.visual = models::qwen::VisionWork{use, input_owner};
     q::Work producing{{}, producer};
+    q::plan_work_batch(producing, *contract.batches);
     wire::Encoder encoded_producer;
     q::encode_work(encoded_producer, producing, bindings, 0);
     const auto producer_bytes = std::move(encoded_producer).take();
@@ -490,11 +554,13 @@ void native_work() {
     auto prefill_row           = original;
     prefill_row.ids            = {23, 24};
     prefill_row.rope_positions = {7, 8, 9, 10, 11, 12};
+    prefill_row.sample         = true;
     q::Work forward{{},
                     q::ForwardWork{q::ForwardKind::Prefill,
                                    q::SampleKind::FirstToken,
                                    {prefill_row},
                                    q::PlePrefetch{original.member, 23, {23, 24}, {31, 32}}}};
+    q::plan_work_batch(forward, *contract.batches);
     wire::Encoder forward_out;
     q::encode_work(forward_out, forward, bindings, 0);
     const auto forward_bytes = std::move(forward_out).take();
@@ -509,6 +575,7 @@ void native_work() {
     scoring_contract.shape.purpose = EnginePurpose::CausalScoring;
     prefill_row.constrained        = false;
     q::Work score{{}, q::ScoreWork{prefill_row, {24}, 1}};
+    q::plan_work_batch(score, *contract.batches);
     wire::Encoder score_out;
     q::encode_work(score_out, score, bindings, 0);
     const auto score_bytes = std::move(score_out).take();
@@ -519,15 +586,41 @@ void native_work() {
                 std::get<q::ScoreWork>(score_copy.operation).targets == std::vector<TokenId>{24},
             "scoring columns changed in transit");
 
-    runtime::DecisionRequest request{0, 250, {{0, {5, 6, 7}}}};
-    runtime::DecisionInput masks{0, {{0, 4, 0, std::vector<std::uint32_t>(32, UINT32_MAX)}}};
+    // Constrained rows retain their logical member indices, including a zero-draft anchor.
+    wire::Encoder ragged;
+    runtime::protocol::encode(ragged, runtime::DecisionRequest{1, 64, {{2, {}}, {0, {9, 10}}}});
+    runtime::protocol::encode(
+        ragged, runtime::DecisionInput{1, {{2, 1, 0, {3, 7}}, {0, 3, 0, {1, 2, 3, 4, 5, 6}}}});
+    const auto ragged_bytes = std::move(ragged).take();
+    wire::Decoder ragged_in(ragged_bytes);
+    const auto lookahead = runtime::protocol::decision_request(ragged_in);
+    const auto supplied  = runtime::protocol::decision_input(ragged_in);
+    ragged_in.finish();
+    require(lookahead.rows.size() == 2 && supplied.rows.size() == 2 &&
+                lookahead.rows[0].member == 2 && lookahead.rows[0].drafts.empty() &&
+                lookahead.rows[1].drafts == std::vector<TokenId>{9, 10} &&
+                supplied.rows[0].member == 2 && supplied.rows[0].positions == 1 &&
+                supplied.rows[1].member == 0 && supplied.rows[1].positions == 3 &&
+                supplied.rows[1].words == std::vector<std::uint32_t>{1, 2, 3, 4, 5, 6},
+            "ragged speculative decisions lost member identity or valid columns");
+    runtime::DecisionRequest request{0, 250, {{0, {5, 6}}}};
+    runtime::DecisionInput masks{0, {{0, 3, 0, std::vector<std::uint32_t>(24, UINT32_MAX)}}};
     contract.validate(work, request, masks);
+    auto extra = request;
+    extra.rows[0].drafts.push_back(7);
+    rejects([&] { contract.validate(work, extra, masks); });
     masks.rows[0].words.pop_back();
     rejects([&] { contract.validate(work, request, masks); });
-    q::ComputeResult result{{{1, 3, 1, {5, 6}, 0}}};
+    q::ComputeResult result{{{.drafts            = 2,
+                              .accepted_drafts   = 1,
+                              .tokens            = {5, 6},
+                              .draft_confidences = {0.875f, 0.125f}}}};
     q::Commit commit{
         {{original.member, {{0, {2048, 6144}}, {1, {8192, 24576}}}, 2, false, false, false}}, {}};
     contract.validate(work, q::Result{result}, commit);
+    auto invalid_result = result;
+    invalid_result.rows[0].draft_confidences.pop_back();
+    rejects([&] { contract.validate(work, q::Result{invalid_result}, commit); });
     commit.rows[0].accepted = 1;
     rejects([&] { contract.validate(work, q::Result{result}, commit); });
     commit.rows[0].terminal = true;
@@ -557,8 +650,11 @@ void native_work() {
     const auto result_bytes = std::move(encoded_result).take();
     wire::Decoder result_input(result_bytes);
     const auto received_result = std::get<q::ComputeResult>(q::decode_result(result_input));
+    result_input.finish();
     require(received_result.rows[0].tokens == result.rows[0].tokens &&
-                received_result.rows[0].accepted_drafts == result.rows[0].accepted_drafts,
+                received_result.rows[0].accepted_drafts == result.rows[0].accepted_drafts &&
+                received_result.rows[0].draft_confidences == result.rows[0].draft_confidences &&
+                !received_result.rows[0].target_top1_probability,
             "result changed in transit");
 }
 
@@ -658,11 +754,14 @@ void compact_payloads() {
         true,
         true,
         64};
+    contract.batches = std::make_shared<const models::BatchExecutionPlan>(
+        models::make_batch_execution_spec(8, 1, false));
     auto control               = row();
     control.ids                = {23, 5};
     control.control_last_token = 8;
     control.rope_positions.clear();
     q::Work work{{}, q::ForwardWork{q::ForwardKind::Control, q::SampleKind::None, {control}}};
+    q::plan_work_batch(work, *contract.batches);
     contract.validate(work, runtime::FrameKind::Compute);
     q::VisionInputBindings bindings;
     wire::Encoder encoded;
@@ -676,9 +775,11 @@ void compact_payloads() {
     std::array<TokenId, 2> forced{};
     models::ControlTokens{r.ids, *r.control_last_token}.copy(forced);
     require(forced == std::array<TokenId, 2>{5, 8}, "Control lost its committed token sequence");
-    const auto p = contract.payload_capacity(2);
-    runtime::protocol::validate_control_capacity(
-        {p.compute_work, p.context_work, p.decision, p.commit, 4096, 4096}, {1, 1}, {}, 2);
+    const auto p      = contract.payload_capacity(2);
+    const auto limits = runtime::protocol::control_transport_limits(
+        {p.compute_work, p.context_work, p.decision, p.commit, 4096, 4096}, {1, 1}, 2, true);
+    require(limits.message_bytes >= p.decision && limits.continuation_bytes >= 2 * p.decision,
+            "prepared control capacity cannot carry a full decision");
     contract.vocabulary += 8;
     auto& control_row  = std::get<q::ForwardWork>(work.operation).rows[0];
     control_row.ids[1] = contract.public_tokens;
@@ -686,6 +787,39 @@ void compact_payloads() {
     control_row.ids[1] = 5;
     std::get<q::ForwardWork>(work.operation).rows[0].ids.resize(65, 5);
     rejects([&] { contract.validate(work, runtime::FrameKind::Compute); });
+}
+
+void prepared_control_capacity() {
+    const runtime::protocol::ControlBudget budget{1024, 1024, 72ULL << 20, 2048, 4096, 4096};
+    int sockets[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, sockets) == 0,
+            "control capacity socketpair failed");
+    dist::Transport source, target;
+    source.add(1, dist::Socket(sockets[0]));
+    target.add(0, dist::Socket(sockets[1]));
+    source.start();
+    target.start();
+    source.reserve_capacity(runtime::protocol::control_transport_limits(budget, {1, 1}, 2, true));
+    target.reserve_capacity(runtime::protocol::control_transport_limits(budget, {1, 1}, 2, false));
+    const auto message = std::make_shared<wire::Message>(
+        wire::Message{wire::Kind::Supply, 1, wire::Bytes(budget.decision, std::byte{37})});
+    const std::array messages{dist::OutgoingMessage{1, message}};
+    require(source.try_send(messages, dist::Traffic::Continuation),
+            "prepared continuation did not fit its queue");
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (;;) {
+        if (auto received = poll_message(target)) {
+            const auto& payload = received->message.payload;
+            require(payload.size() == budget.decision && payload.data()[0] == std::byte{37} &&
+                        payload.back() == std::byte{37},
+                    "large continuation was truncated");
+            break;
+        }
+        require(std::chrono::steady_clock::now() < until, "large continuation stalled");
+        std::this_thread::yield();
+    }
+    source.close();
+    target.close();
 }
 
 void retained_payload() {
@@ -825,9 +959,9 @@ void startup_diagnostics() {
         phase.fail();
     }
     const auto failure = dist::decode_failure(
-        dist::encode_failure({"allocation rejected", reporter.failure_context()}));
-    require(failure.reason == "allocation rejected" && failure.startup &&
-                failure.startup->attempt == 1 &&
+        dist::encode_failure({"allocation rejected", reporter.failure_context(), true}));
+    require(failure.reason == "allocation rejected" && failure.device_allocation &&
+                failure.startup && failure.startup->attempt == 1 &&
                 failure.startup->phase == StartupPhase::ProgramInitialize,
             "failure lost its startup attempt or phase");
     reporter.close();
@@ -912,6 +1046,7 @@ void diagnostic_backpressure() {
 
 int main() {
     try {
+        batch_plans();
         topology_identity();
         communication_preparation();
         communication_selection();
@@ -924,6 +1059,7 @@ int main() {
         terminal_messages();
         diagnostic_backpressure();
         retained_payload();
+        prepared_control_capacity();
         compact_payloads();
         inputs();
         RankSnapshot memory;

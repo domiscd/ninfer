@@ -2,6 +2,9 @@
 #include "oracle.h"
 #include "criteria.h"
 #include "core/decode_graph.h"
+#include "core/platform.h"
+
+#include <atomic>
 
 namespace ninfer::test::hc {
 int verify(const Fixture& f, const std::string& label, bool exact_residual) {
@@ -22,21 +25,29 @@ int verify(const Fixture& f, const std::string& label, bool exact_residual) {
         const auto actual         = from_device_bf16(f.tz.data, f.h.size());
         const bool combined       = f.form == Form::CombineNorm || f.form == Form::AddNorm;
         const auto seam_reference = combined ? grouped_norm(from_device_bf16(f.tr.data, f.h.size()),
-                                                            f.weight, f.columns, f.epsilon)
+                                                            f.weight, f.columns, f.epsilon, f.width)
                                              : std::vector<double>{};
-        for (int m = 0; m < f.columns; ++m)
-            for (int s = 0; s < kStreams; ++s) {
-                const auto base = (std::size_t(m) * kStreams + s) * kWidth;
-                const auto part = [&](const std::vector<double>& values) {
-                    return std::span<const double>(values.data() + base, kWidth);
-                };
-                const auto tag =
-                    label + " column=" + std::to_string(m) + " stream=" + std::to_string(s);
-                failed += verify_reduction(tag, part(actual), part(ref.normalized), kNormalized);
-                if (combined)
-                    failed += verify_reduction(tag + " actual seam", part(actual),
-                                               part(seam_reference), kNormalized);
-            }
+        std::atomic<int> column_failures = 0;
+        parallel_rows(
+            f.columns, std::uint64_t(f.columns) * kStreams * f.width, [&](int first, int last) {
+                int errors = 0;
+                for (int m = first; m < last; ++m)
+                    for (int s = 0; s < kStreams; ++s) {
+                        const auto base = (std::size_t(m) * kStreams + s) * f.width;
+                        const auto part = [&](const std::vector<double>& values) {
+                            return std::span<const double>(values.data() + base, f.width);
+                        };
+                        const auto tag =
+                            label + " column=" + std::to_string(m) + " stream=" + std::to_string(s);
+                        errors +=
+                            verify_reduction(tag, part(actual), part(ref.normalized), kNormalized);
+                        if (combined)
+                            errors += verify_reduction(tag + " actual seam", part(actual),
+                                                       part(seam_reference), kNormalized);
+                    }
+                column_failures.fetch_add(errors, std::memory_order_relaxed);
+            });
+        failed += column_failures.load(std::memory_order_relaxed);
     }
     return failed;
 }
@@ -61,8 +72,9 @@ int prefill_prefix(Form form, bool alias, CudaExecutionView e) {
     return failed;
 }
 
-int run(Form form, int m, Pattern pattern, bool alias, bool captured, CudaExecutionView e) {
-    Fixture f(form, m, alias);
+int run(Form form, int m, Pattern pattern, bool alias, bool captured, CudaExecutionView e,
+        int width = kWidth) {
+    Fixture f(form, m, alias, width);
     f.set(pattern);
     f.upload(e.stream());
     DecodeGraphDefinition definition;
@@ -82,16 +94,45 @@ int run(Form form, int m, Pattern pattern, bool alias, bool captured, CudaExecut
         else
             f.invoke(e);
         cuda_synchronize(e.stream());
-        const auto label = std::string(name(form)) + " M=" + std::to_string(m) +
-                           " pattern=" + std::to_string(int(pattern)) +
+        const auto label = std::string(name(form)) + " H=" + std::to_string(width) +
+                           " M=" + std::to_string(m) + " pattern=" + std::to_string(int(pattern)) +
                            " alias=" + std::to_string(alias) +
                            " graph=" + std::to_string(captured) + " phase=" + std::to_string(phase);
         const bool exact_residual =
-            pattern == Pattern::Midpoint && (form == Form::Combine || form == Form::CombineNorm);
+            pattern == Pattern::Midpoint &&
+            (form == Form::Combine || form == Form::CombineNorm || form == Form::AddNorm);
         failed += verify(f, label, exact_residual) + f.check(label);
     }
     return failed;
 }
+
+#if NINFER_TARGET_RTX5090
+// RTX 5090 H=5120 catalog: covers its block-size and materialization dispatch boundaries.
+int run_h5120(Form form, CudaExecutionView e) {
+    constexpr int width = 5120;
+    int failed          = 0;
+    for (int m : {1, 128, 512, 2048})
+        failed += run(form, m, Pattern::Random, false, false, e, width);
+    for (auto pattern : {Pattern::Affine, Pattern::Zero, Pattern::Constant, Pattern::Cancellation,
+                         Pattern::Midpoint, Pattern::Small})
+        failed += run(form, 3, pattern, false, false, e, width);
+    failed += run(form, 6 * 8, Pattern::Random, false, true, e, width);
+    if (form != Form::Combine) failed += run(form, 1, Pattern::Gain, false, false, e, width);
+    if (form == Form::Combine || form == Form::CombineNorm || form == Form::AddNorm) {
+        failed += run(form, 129, Pattern::Random, true, false, e, width);
+        failed += run(form, 3 * 2, Pattern::Midpoint, true, true, e, width);
+    }
+    if (form == Form::CombineNorm || form == Form::AddNorm) {
+        for (const auto& [boundary, alias] :
+             {std::pair{256, true}, std::pair{640, false}, std::pair{832, true}})
+            for (int m : {boundary - 1, boundary, boundary + 1})
+                failed += run(form, m, Pattern::Random, alias, false, e, width);
+        failed += run(form, 1024, Pattern::Midpoint, true, true, e, width);
+    }
+    failed += validate(form, e, width);
+    return failed;
+}
+#endif
 } // namespace
 
 int run_suite(Form form) {
@@ -135,6 +176,9 @@ int run_suite(Form form) {
         failed += run(form, 4096, Pattern::Random, true, false, e);
     }
     failed += validate(form, e);
+#if NINFER_TARGET_RTX5090
+    failed += run_h5120(form, e);
+#endif
     std::cout << (failed ? "FAIL " : "OK ") << name(form) << '\n';
     return failed ? 1 : 0;
 }

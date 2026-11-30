@@ -35,6 +35,9 @@ Hugging Face; no local upgrade is needed for those files.
 | Qwen3.6-27B | `groupwise-int`, `nvfp4` | [Groupwise](https://huggingface.co/neroued/Qwen3.6-27B-NInfer), [NVFP4](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) | Vision; MTP |
 | Qwen3.6-35B-A3B | `groupwise-int` | [Download](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | Vision; MTP; DFlash with companion weights |
 | Qwen3.8-27B OrcaRouter Uncensored | NVFP4, BF16 embedding and full head | [Download v3](https://huggingface.co/igorls/Qwen3.8-27B-Uncensored-NVFP4-NInfer) | Vision; MTP; DFlash2 |
+| Inkling-2-Mini | Native NVFP4_MUL / MXFP8 routed experts, BF16 elsewhere | [Upstream download](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) or the `inkling2` [conversion recipe](docs/weight-conversion.md) | Image Vision; DSpark (1-7 drafts, full head) |
+
+Inkling-2-Mini is adopted from upstream as a third native architecture. Its Context is Device-resident (Host context capacity 0), and its fork qualification status is recorded in [upstream ports](docs/maintainer/upstream-ports.md). The published artifact computes its NVFP4 experts with A4 activations and decodes faster from two streams on; the in-tree `inkling2` recipe keeps BF16 activations and agrees more closely with the reference implementation ([measurements](docs/performance.md#upstream-sync-22c225b60-and-inkling-2-mini-on-colab-g4-2026-11-30)).
 
 Flash-Next supports BF16 or FP8 KV and MTP draft counts 1–5. It uses the full stored output head:
 **omit `--proposal-head optimized`**. Its PLE table stays host-resident, and the artifact is about 102 GiB

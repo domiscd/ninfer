@@ -510,9 +510,11 @@ Weight native_weight(const WeightView& view, float input_scale) {
         out.csf.row_begin          = row_begin % rows;
         return out;
     }
-    const auto planes = weight_row_planes(region);
-    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::RowScaleFp32) && !is_complete_weight(view)) {
-        throw std::invalid_argument("row-scaled FP8 native input requires a complete parent");
+    const auto planes        = weight_row_planes(region);
+    // Upstream permits shared row views of RowScale FP8 parents. The fork's FP32-row-scale
+    // kernels are qualified only on complete parents, so they keep the original guard.
+    if (g.layout == QuantLayout::RowScaleFp32 && !is_complete_weight(view)) {
+        throw std::invalid_argument("FP32 row-scaled FP8 native input requires a complete parent");
     }
     const auto row_alignment = planes.swizzled_scales ? 128 : g.scale_block_rows;
     if (planes.row_begin % row_alignment || planes.row_count % row_alignment) {

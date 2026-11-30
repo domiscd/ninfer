@@ -1,6 +1,6 @@
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/execution/linear.h"
-#include "ninfer/ops/argmax.h"
+#include "models/common/vocabulary.h"
 #include "ninfer/ops/target_logprobs.h"
 
 #include <algorithm>
@@ -49,7 +49,14 @@ void RankProgramImpl::launch_score(ComputeOperation& operation) {
         auto ids = frame.score_argmax.slice(0, 0, count);
         auto best = frame.score_best.slice(0, 0, count);
         const auto domain = execution::dimension(parameters.profile->public_tokens);
-        ops::argmax(logits, ids, domain, device.execution_view());
+        {
+            // Greedy top-1 per scored column (the deleted ops::argmax): ties prefer the lower id.
+            auto scope       = resources.work.scope();
+            Tensor top1      = resources.work.alloc(DType::FP32, {count});
+            const Vocabulary vocabulary{0, static_cast<std::uint32_t>(domain), resources.work,
+                                        device.execution_view()};
+            vocabulary.propose_greedy(logits.view({logits.ne[0], 1, count}), {}, ids, top1);
+        }
         ops::target_logprobs(logits, ids, domain, best, device.execution_view());
         CUDA_CHECK(cudaMemcpyAsync(frame.host_score_argmax.data, ids.data, ids.bytes(),
             cudaMemcpyDeviceToHost, device.stream()));

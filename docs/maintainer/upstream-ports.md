@@ -1,6 +1,6 @@
 # Upstream ports
 
-Updated: November 11, 2026.
+Updated: November 30, 2026.
 
 This is the living record of how this workstation fork ([igorls/ninfer](https://github.com/igorls/ninfer))
 tracks [Neroued/ninfer](https://github.com/Neroued/ninfer): the reviewed upstream point, the fork
@@ -19,6 +19,172 @@ do not advance the merge-base without reviewing the incoming work. Native Window
 both Blackwell targets, resident execution and the fork's product contracts govern
 those decisions. A source merge, hardware qualification and release acceptance are
 separate states.
+
+### Sync through `22c225b60` (November 30, 2026)
+
+This sync starts at fork merge `7be9f613a` and reviews all 149 upstream commits in
+`13ebb92f6..22c225b60` on `sync/upstream-22c225b60`; `workstation` is then merged again through
+`ddbff32e5` (System One image assets and Box). Dispositions: 100 take, 47 adapt, 2 defer, none
+dropped. No commit is reverted: later upstream work builds on every part the fork rejects, so each
+rejection is applied inside the merge and recorded here. Source integration and hardware
+qualification stay separate below. Inkling-2-Mini is adopted as a supported model in the same
+change, a product change rather than dormant source.
+
+| Incoming work | Fork disposition |
+|---|---|
+| RTX 5090 Op tuning (23 commits, `2ebf2937d..bea6de86e`) | Carry additive shapes. Production-route changes for the 27B (`dc2a56fb6` 5120x6144 T9-16 to A4, `bc72f8533` PDL-chained NVFP4 quantization, `3fb2bd621`/`0d32c2a61`/`47bfd71a6` GDN tiles and record staging, `83fad4604`/`31a338ebe`/`ca2c80da9` vocabulary routes) are carried for per-GPU A/B. `f918cbdf2` allows shared row views for `RowScale` only; the fork's `RowScaleFp32` keeps its complete-parent guard. `3b7229dad` renames the HC types to `HcBf16*` and keeps the fork's separate `down`/`injection` weights; H=2560 keeps the single-tree norm. MSVC needs 64-byte TMA descriptor alignment (`2ebf2937d`, softcapped MoE `Maps`). |
+| Context fixes (`1fdb37160`, `3b76b98c1`, `ebdc67e58`) | Carry. `unsigned __int128` in the retention cost becomes `WideProduct` with new add/subtract helpers. The fork's discovered-prefix gate and readout reuse caps are re-ported onto `prefix_key`/`PrefixQuery`. |
+| xgrammar backport (`8e4648129`) | Carry. The fork's 128-byte JSON whitespace bound is unchanged. |
+| Concurrency expansion (`54466d120`) | Adapt. The fork keeps its 1..8 lane contract (`kMaximumConcurrency`) and its concurrency clamp on top of upstream's replan. Upstream's row-window top-k planner is not carried; the fork's top-k layout stays canonical and takes the memset-free merge of `22c225b60`. The Op now admits batches above 8, so the fork's fused FP8 k2560 GDN route is bounded to the 8 rows its kernels implement and wider batches materialize. |
+| Spark performance (`a107b983a`, `0b346813a`, `72d72df38`) | `a107b983a` deferred: its edits to the shared block-scaled MoE compute kernel do not apply to the fork's kernel generation. The Spark-only dispatch and sharding are inert on `rtx5090`. |
+| Docs and benchmarks (`d9ad9dea4`, `0386059d0`, `454b922f6`, `69b54747a`, `5aaa64869`) | Fork references stay the authority; JSONL decode-saturation workloads carried. `5aaa64869` (AGENTS numerical policy on cross-path differences and speculative on/off tokens) is deferred to a maintainer decision because it would relax the fork's invariance contracts. |
+| Dynamic speculative verification (14 commits) | Carry the foundation. Fork divergence: the length policy defaults to `fixed` on every entry point; `adaptive` is opt-in (see divergences). |
+| ContextBucket attention and flat `DecodeGraphSuite` (14 commits) | Carry. Causal attention keeps the fork's 1,048,576-key envelope: buckets run through M1 and the pooled split redistribution forms its numerator in 64 bits (it overflows 32 bits above K256). Flash-Next adopts `DecodeGraphSuite` (the fork's graph files are removed) and re-attaches the expert route trace. The graph-patch test helper counts kernel parameters without `cudaFuncGetParamCount`, which Linux driver 580 lacks. |
+| `grouped_mse` (`2519b6fdc`) | Adapt. `grouped_mse` is the default of the official recipes; `grouped_absmax` stays registered and the fork's `nvfp4full` and OrcaRouter recipes pin it, so re-conversion reproduces their published artifacts and `verify_nvfp4full.py` stays bit-exact. Existing artifacts load unchanged. |
+| Packed ragged prefill (26 commits) | Adapt. On Qwen3.5 and Flash-Next, requests that carry readouts (token logprobs, prompt-position logprobs, hidden rows, reasoning features) are exclusive and take the sequential route, which keeps the fork's readouts. Inkling has only the packed route: it reads generated-token logprobs per sampled slot, and a window holding prompt positions prefills alone. |
+| Parallel Op tests (`362a0c562`) | Adapt for the files the fork keeps; the consolidated layout stays deferred. |
+| State (`65148de2a`, `a3f439d36`, `ed0dcce75`, `4ad5fe14a`, `35c28b500`) | Carry ReplaySSM (MTP/DFlash2 commit numerics change; upstream's FP64-oracle tests replace the fork's record tests), `linear_state_dtype` (FP32 default) and unified D128 KV. |
+| Vocabulary sampling (`afeab9fc9`) | Adapt. Upstream's `vocabulary_candidates` replaces the deleted argmax/sample/accept Ops; the fork's `repetition_penalty` and `prompt_presence` are ported into it with a new exact oracle. The fork's history overlay is superseded by upstream's draft overlay. |
+| QSA planner (`676e119c2`, `d01e04bac`, `51e30a8c3`) | Adapt. Upstream's four-head kernels and cost model are taken, but windows of up to 48 queries (8 lanes x 6 columns) keep the one-query plan, restoring the fork's width-independent short-window policy. The fork's single-query split-values kernel is dropped. |
+| Inkling-2-Mini (51 commits) | Take as a product change: registry, startup, recipe, DSpark, `swa_kv_dtype`, frontend, Ops. See below. |
+
+#### Inkling-2-Mini on the fork
+
+Inkling is the fork's third native architecture (`Inkling2ForCausalLM`). The fork ports its own
+serving features onto it:
+
+- Token logprobs, `logprob_candidates`, prompt-position logprobs and `/v1/score` (token form and,
+  with the frontend's exact content boundary, text form), System One and `/v1/rerank`, which
+  read the same softcapped logits the sampler draws from.
+- Repetition penalty with prompt membership, the discovered-prefix admission gate and readout
+  reuse caps.
+- Routed-expert statistics and traces: 48 logical layer visits (24 physical layers, loop passes
+  separate), DSpark verification recorded as `MtpVerify`.
+- Supervisor: an `inkling2-mini` preset, DSpark with 1..7 drafts and the full head, Host context
+  capacity 0, and the sliding-window KV format.
+
+Inkling rejects hidden-row and reasoning-feature readouts and `--yarn-factor`, and answers
+System One Box questions HTTP 400: Box reads coordinates one digit token at a time, and o200k
+merges digits.
+
+#### Tests
+
+The fork's flat test layout stays; the consolidated upstream layout remains deferred. Upstream
+suites for new or changed production Ops are adopted with small fork drivers where their
+directory was consolidated upstream (Inkling Ops, sampling and Markov head, ReplaySSM records,
+ragged prefix and verify preparation, PLE lookup, FP8 HC mix). Fork suites for deleted Ops
+(`argmax`, `sample`, the speculative accept Ops, the old candidate selector) are removed; their
+repetition coverage moves to a new exact `vocabulary_candidates` oracle that covers prompt
+membership across ranks, grammar masks, draft overlays and poisoned inactive rows. The fork's
+stricter criteria are kept: the GDN snapshot cap, the strict top-k identity check and the
+all-queries sparse-GQA oracle. Upstream's `prefix_real` sizing replaces the fork's and passes on
+the G4.
+
+#### Verification on Windows
+
+Windows 11, MSVC 19.51, CUDA 13.3 (`sm_120a`), Release, Ninja, below-normal priority beside a
+serving engine. No GPU test or inference runs on this machine for this sync; GPU work runs on
+the G4 below.
+
+- The complete applications/tests build passes; benchmarks are not part of the Windows build
+  and are compiled on the G4.
+- All 108 CPU CTests pass, plus the serve-layer, Inkling frontend and Supervisor tests added
+  or touched after the `workstation` merge.
+- Python 3.11 converter tests: 116 pass, 18 CUDA-only skips, 8 subtests.
+- MSVC needed: 64-byte alignment for by-value TMA descriptor structs, `WideProduct` for the
+  retention cost, `_putenv_s`, a renamed local that collided with the Windows `small` macro, and
+  explicit includes in adopted tests. The two dynamic-speculation graph-launch counting checks
+  rely on dynamic-linker interposition and run on Linux only, like the existing prefix-real
+  instance-failure case.
+
+#### G4 qualification (November 30, 2026)
+
+Linux Colab G4: RTX PRO 6000 Blackwell Server Edition (97,887 MiB), driver 580.82.07, CUDA
+13.3.73. Full native build of applications, tests and benchmarks at `66da72835`; the test-only
+`6b112ae67` and the serve-only `41a571218` were rebuilt and checked on top. Detailed numbers
+are in the [performance record](../performance.md#upstream-sync-22c225b60-and-inkling-2-mini-on-colab-g4-2026-11-30).
+
+- All 138 Op suites pass against their independent oracles (the causal attention suite at
+  `6b112ae67`), including the restored QSA column invariance in all five KV formats, the GDN
+  record and snapshot B=9/B=17 cases, and the 1,048,576-key attention cases with
+  `NINFER_LONG_CONTEXT_TESTS=1` (1,218 cases; the four 1,048,576-key BF16 and FP8 decode and
+  129-column prefill-tail cases ran and pass). All 116 non-Op suites pass.
+- Qwen3.8-27B NVFP4 (published revision `a107ba1b5b06`) real suites: 13 of 15 ordinary and 11 of
+  12 with MTP K=3 pass, covering shutdown, idle unload, dynamic speculation, MTP history, prefix
+  reuse, terminal publication, agent continuation, preemption, quiescence, fairness, tools,
+  scoring and reasoning features. The grammar suite fails in both runs, identically on the fork
+  baseline `7be9f613a` (see open questions). The loading suite skips under CTest without an
+  explicit artifact argument; run with one, it passes (659 parent objects, 20.4 GB to the
+  device, materialized in 1.8 s).
+- Inkling-2-Mini frontend, loading (host and GPU) and execution suites pass on both artifacts.
+- Inkling-2-Mini fork features, served with vision, DSpark K=7, FP8 KV, expert statistics and a
+  request log: 27 of 27 battery checks pass on the fork conversion and 26 of 27 on the published
+  artifact, whose Box failure led to the HTTP 400 refusal. Rebuilt at `936955374`, the fork
+  conversion answers Box HTTP 400 before any work (the published artifact shares its
+  tokenizer), and the 27B still answers Box with the exact half-image box. Idle unload and
+  reload pass.
+- Qwen3.8-27B with `--yarn-factor 4` starts with a 1,048,576-token context (19.7 GiB weights,
+  MTP K=3, vision, FP8 KV) and answers needles at 131,106 and 400,036 prompt tokens, past the
+  native 262,144 positions. The same battery passes 24 of 25 there: the 27B's template refuses
+  the `minimal` and `high` reasoning efforts with the documented HTTP 400
+  `reasoning_effort_not_supported`. Its Box answer matches the half-image target exactly
+  (IoU 1.0), the control for the Inkling refusal.
+
+Inkling-2-Mini fork features (both artifacts unless noted):
+
+| Fork feature | Result on the RTX PRO 6000 (G4, Linux) |
+|---|---|
+| Chat: thinking off and on, all reasoning efforts, streaming | Pass |
+| Token logprobs, top logprobs, `logprob_candidates` | Pass; candidate mass sums to 1; one entry per generated token across DSpark multi-token rounds (70 of 70) |
+| Prompt-position logprobs | Pass |
+| `/v1/score` token form | Pass |
+| `/v1/score` text form | Failed first: the frontend reported no content boundary. Fixed (`42463e0f8`); passes on both artifacts |
+| Structured output (`json_schema`, strict) | Pass |
+| Tool calls, `tool_choice: required` | Pass. With parallel calls allowed the model returned 1, 3 or 6 identical calls across four runs, twice running to the 200-token output limit; with `parallel_tool_calls: false` it returns exactly one call and stops with `tool_calls` |
+| Repetition penalty | Pass (greedy output changes) |
+| Prefix reuse | Pass: a 4.4K-token shared system prompt is reused by later requests |
+| Request body compression (gzip, deflate, zstd; others 415) | Pass |
+| System One: single, averaged, escalation | Pass |
+| System One image assets | Pass |
+| System One Box | Failed first: Box reads coordinates one digit token at a time, but Inkling's o200k tokenizer merges digits, so it returned a degenerate box (fork artifact) or an internal error (upstream artifact). Box is now refused with HTTP 400 on such tokenizers (`41a571218`) |
+| Vision chat | Pass |
+| `/v1/rerank` | Pass |
+| Expert statistics (`/admin/experts`) | Pass: 48 logical layer visits, DSpark verification counted as MTP verify |
+| 32 requests through 8 lanes, client cancellations | Pass; cancelled streams end with HTTP 499 and the next request is served |
+| Long-context retrieval | Pass: a single-sentence needle at 32K, 131K and 262K prompt tokens is answered on both artifacts. A first wording ("secret code") was refused by the model at 131K and 262K (and at 32K on the upstream artifact); that is model behaviour, not retrieval |
+| Idle unload and reload | Pass: unloads after 20 s, admin routes answer 503 while unloaded, the next request reloads (2 loads); run at `bba2e1655` |
+| Numerical agreement | See below |
+| DSpark acceptance and speed, prefill and decode, sustained load | See performance |
+| VRAM | 18.9 GiB of weights (text, vision, DSpark), 1.0 GB workspace, 0.34 GB persistent buffers; `--context-capacity auto` then takes 73.1 GiB of context (about 3.5M KV tokens) and leaves 1.1 GiB free on the 96 GiB card |
+| Supervisor preset and rules | Unit tests pass on Windows (DSpark only with 1..7 drafts and the full head, Host context 0, no YaRN, SWA KV format Inkling-only). The preset's VRAM plan beside a desktop is not run: no Windows GPU run in this qualification |
+
+The first G4 run (at `bba2e1655`) is retained with each failure's disposition:
+
+- The benchmark build failed on `linear_topk_keys_bench.cu`, which upstream's concurrency commit
+  had moved to the row-window top-k planner the fork does not carry (`bba2e1655` returns it to
+  the fork's planner).
+- 129 of 138 Op suites passed. The five sparse-GQA suites failed the fork's exact
+  decode-column check (a column alone versus inside a 6x8 verification window) at 512 and
+  2,053 tokens in every KV format: upstream's planner had dropped the fork's width-independent
+  short-window policy (`f8bbe974c`). The FP8 GDN record and snapshot suites threw on upstream's
+  new B=9 and B=17 cases on the fork's fused k2560 route (`b01583fcc`). The causal and draft
+  sliding-window attention suites aborted because the graph-patch helper called
+  `cudaFuncGetParamCount`, which driver 580 lacks (`b836732b8`). After those fixes the causal
+  suite failed only its capacity groups, which asserted upstream's K256 cap (`6b112ae67`).
+- Qwen3.8-27B with `--yarn-factor 4` and a 1,048,576-token context did not start: causal
+  attention refused buckets above K256 (`efd85c78f`).
+- `/v1/score` text-form candidates were refused on Inkling-2-Mini: its frontend reported no
+  content boundary (`42463e0f8`). Box returned a degenerate box or an internal error, because
+  Box reads coordinates one digit token at a time and o200k merges digits (`41a571218`).
+- The first serving benchmarks never started because Colab's own service holds port 8080; the
+  rerun then stalled because the harness waited for `/health` to equal exactly
+  `{"status": "ok"}`, which idle unload had extended (`936955374`, predating the sync). The first
+  reference build failed on Transformers 5.22.1, which does not know the model; it was rebuilt
+  with Transformers from source.
+
+No numerical criterion was relaxed. The one test whose assertion changed is the causal capacity
+contract, from "K512 and M1 are rejected" to "M1 is accepted", which is the fork's documented
+envelope.
 
 ### Sync through `13ebb92f6` (November 11, 2026)
 
@@ -1796,6 +1962,12 @@ were produced with recipe overrides and are not committed recipes.
 | Idle unload (`--idle-unload`) | the model is resident for the life of the process; the fork's Supervisor used to stop the whole process after an idle period, so the port refused connections until a manual start | the server keeps listening; after the idle limit the Engine is destroyed, `/health` answers 200 with `model: unloaded`, and the first model request reloads it with the startup options while concurrent requests wait for that one load (503 `model_unavailable` if it fails). `GET`/`POST /admin/residency` read and change the limit live; the Supervisor's idle choice now sets it | A stopped engine looked down to clients and health-checked routers until someone started it again. Fork feature; nothing upstream to port. Residency state machine covered by `ninfer_model_residency_test`; real-model HTTP contract by the opt-in `ninfer_serve_idle_unload_real_test` |
 | `POST /v1/rerank` | no rerank route | Jina-shaped rerank scored by an in-process System One Choice; `GET /v1/models` advertises `ninfer-choice-rerank-v1`; missing or wrong API key is HTTP 401 with the OpenAI error object | Added 2026-10-02. `return_documents` defaults to true. Choice labels stay off the public response |
 | HTTP content codings | cpp-httplib built without zlib or zstd: any compressed request body is an empty HTTP 415, and responses are never compressed | `ninfer::httplib` is built with zlib and zstd (vendored static zlib 1.3.1 and zstd 1.5.7 on Windows, the system libraries on Linux): request bodies with one `gzip`, `deflate` or `zstd` coding are decoded (the payload limit applies to the decoded size too), other codings are 415 and undecodable bodies 400 in the route's protocol; JSON and text responses are encoded for clients that accept gzip or zstd, never SSE. The Supervisor proxy drops `Content-Encoding` and `Vary` between hops | TypeSafe's SDKs (Python 0.7.5, JavaScript 0.7.0) zstd-compress every body from 1 KiB, so System One was unusable from them. Added 2026-11-30; covered by `ninfer_http_request_encoding_test` on the wire, `ninfer_http_error_handler_test` and `ninfer_supervisor_test`. Fork feature; nothing upstream to port |
+| Resident lane capacity (`54466d120`) | `max_concurrency` without the 8-lane ceiling; Op contracts reach B=64 | `kMaximumConcurrency = 8` stays the startup limit on every entry point; Ops keep their wider contracts, and fork-only fused routes that stop at eight rows (FP8 k2560 GDN) materialize above it | The product contract is one to eight requests (AGENTS); the Supervisor plans and the desktop reserve are sized for it. Added 2026-11-30 |
+| Speculative length policy (`d1e00f8b2`, `df59d316c`) | `adaptive` by default: startup calibration, then shorter verification when drafts are unlikely to pay off | `fixed` by default on every entry point; `--spec-length-policy adaptive` (and `spec_length_policy` in the Supervisor) opts in | The fork's best draft length is per task, and the policy changes which drafts each row verifies; it stays opt-in until measured on the fork's own workloads (the 27B with MTP). Calibration runs at every Engine construction, including each idle reload (357 ms for Inkling-2-Mini on the G4). On Inkling-2-Mini (G4) adaptive verification was within 2.3% of fixed on copy-edit decode at C=1–8 and 17–34% slower on 8K–256K retrieval answers ([performance](../performance.md#upstream-sync-22c225b60-and-inkling-2-mini-on-colab-g4-2026-11-30)). Added 2026-11-30 |
+| Readout-bearing prefill (`74d0c8276` and the packed-prefill series) | every text prefill can join a packed ragged batch | a request with token logprobs, prompt-position logprobs, hidden rows or reasoning features prefills exclusively on the sequential route | The packed route publishes no per-position readouts, so System One, TypeSafe, text-form `/v1/score` and hidden rows would fail or read stale state. Added 2026-11-30 |
+| Short sparse-GQA windows (`676e119c2`, `d01e04bac`, `51e30a8c3`) | partitions, tile rows and softmax schedule follow a cost model over the total query count | windows of up to 48 queries take the one-query plan | FP16 probabilities depend on each partition's maximum, so the cost model made a decode column differ bitwise alone and inside a verification batch; the exact column-invariance check fails at 512 and 2,053 tokens without this. Restored 2026-11-30 (first restored in the October sync) |
+| Grouped integer conversion (`2519b6fdc`) | `grouped_mse` only | `grouped_mse` by default; `grouped_absmax` registered and pinned by the `nvfp4full` and OrcaRouter recipes | Re-conversion reproduces the published fork artifacts, and `verify_nvfp4full.py` stays bit-exact. Moving those recipes needs a KL gate of absmax against mse. Added 2026-11-30 |
+| Block-scaled MoE compute kernel (`a107b983a`) | shared compute kernel edited for the Spark dispatch | the fork's kernel generation (with expert subsets and token validity) is kept | The shared edits target a different kernel generation; Spark is not a fork target. Added 2026-11-30 |
 
 ## Dropped
 
@@ -1927,12 +2099,26 @@ row-256 KV are the supported cache representations.
 
 ## Deferred
 
+- **Upstream AGENTS numerical policy (`5aaa64869`, sync `22c225b60`).** It accepts cross-path
+  differences and speculative on/off token differences that the fork's exact invariance checks
+  reject (QSA decode columns, graph/eager parity). Adopting it is a maintainer decision, not a
+  sync step.
+- **Shared block-scaled MoE compute edits (`a107b983a`, sync `22c225b60`).** They target
+  upstream's kernel generation; reconsider only if the fork moves to it.
 - **Matched Flash-Next versus Qwen3.8-27B prefill study.** Resume with M3: same workstation,
   matched application texts and supported contexts, verified cold and 90%-cached ratios, TTFT,
   uncached prefill and complete request latency reported separately.
 
 ## Open qualification questions
 
+- Sync `22c225b60` is not qualified on the RTX 5090 (a native Windows kit for that machine exists
+  outside the repository and has not been run), for Inkling-2-Mini on native Windows, for the
+  RTX 5090-tuned 27B route changes on the 5090 itself (`dc2a56fb6`, `bc72f8533`, the GDN tiles),
+  for Flash-Next decode after the restored short-window QSA plan, for DFlash2 and DFlash
+  acceptance after ReplaySSM and unified D128 KV (`65148de2a`, `35c28b500`), or for the 35B MoE.
+- `ninfer_qwen3_5_grammar_real_test` fails ("JSON generation was truncated") on the published
+  Qwen3.8-27B NVFP4 artifact on the G4, identically on the fork baseline `7be9f613a` and on the
+  sync, so it predates the sync. Not yet diagnosed.
 
 - Before the October 8 runtime sync, `prefix_real`'s Host-restore check failed on the
   Qwen3.8-27B NVFP4 artifact identically on the

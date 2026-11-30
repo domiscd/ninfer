@@ -16,10 +16,8 @@ set(ninfer_op_tests
   causal_conv1d_silu
   layer_norm
   embedding
-  argmax
   rope
   embedding_interpolate_add
-  sampling
   scalar
   cast
   prepare_ragged_prefix
@@ -27,7 +25,11 @@ set(ninfer_op_tests
   scatter_bf16_batch
   target_logprobs
   candidate_logprobs
-  position)
+  position
+  scatter_columns
+  scatter_state_fields
+  prepare_causal_pairs
+  prepare_verify)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
@@ -36,11 +38,8 @@ endforeach()
 
 include("${CMAKE_CURRENT_LIST_DIR}/linear_topk/tests.cmake")
 
-ninfer_add_op_test(ninfer_candidate_selector_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
-  LIBRARIES ninfer_ops)
-
 ninfer_add_op_test(ninfer_softmax_attention_test
+  PROCESSORS 2 COST 80
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/main.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal_cache.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/causal/cache.cpp"
@@ -85,6 +84,27 @@ set_tests_properties(
 ninfer_add_op_test(ninfer_prepare_masked_block_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepare_masked_block.cpp"
   LIBRARIES ninfer_ops)
+
+ninfer_add_test(ninfer_context_bucket_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/context_bucket.cpp")
+target_include_directories(ninfer_context_bucket_test PRIVATE ${PROJECT_SOURCE_DIR}/bench/ops)
+set_tests_properties(ninfer_context_bucket_test PROPERTIES LABELS "ops")
+
+ninfer_add_test(ninfer_graph_patch_check_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/graph_patch_check.cu"
+  LIBRARIES ninfer_core)
+set_tests_properties(ninfer_graph_patch_check_test PROPERTIES LABELS "ops" SKIP_RETURN_CODE 77)
+
+# Upstream family suites whose case files have no flat fork equivalent. The elementwise,
+# normalization and rope drivers register only those case files; sampling is upstream's
+# vocabulary/candidate-selector suite plus the fork repetition cases.
+include("${CMAKE_CURRENT_LIST_DIR}/elementwise/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/normalization/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/rope/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/sampling/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/loop_message/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/block_attn_res/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/short_conv/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/softmax_attention/relative/tests.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/moe/tests.cmake")
 

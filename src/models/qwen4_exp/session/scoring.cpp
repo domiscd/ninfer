@@ -88,19 +88,21 @@ bool SessionImpl::submit_score() {
         work.row                 = work_row(s, end - begin);
         const auto first         = std::min(end, std::max(begin, scoring->first_target - 1));
         work.first_target_column = first - begin;
-        work.targets.assign(s.identity.tokens.begin() + first + 1,
-                            s.identity.tokens.begin() + end + 1);
-        work.readout.reference_count = scoring->readout.reference_count;
+        s.ledger.copy(first + 1, end + 1, work.targets);
+        work.shape = plan.batches->exact(1, 1);
+        work.readout.reference_count     = scoring->readout.reference_count;
         work.readout.capture_hidden_rows = scoring->readout.capture_hidden_rows;
-        const auto offset = work.targets.empty() ? 0 :
-            std::size_t(first + 1 - scoring->first_target) * work.readout.reference_count;
+        const auto offset = work.targets.empty() ? 0
+                                                 : std::size_t(first + 1 - scoring->first_target) *
+                                                       work.readout.reference_count;
         const auto references = scoring->readout.reference_tokens.begin() + offset;
-        work.readout.reference_tokens.assign(references,
-            references + work.targets.size() * work.readout.reference_count);
+        work.readout.reference_tokens.assign(
+            references, references + work.targets.size() * work.readout.reference_count);
         tx.rows.push_back(work.row);
         tx.context.prepare_actions();
         tx.ticket =
             executor->submit(std::move(*reservation), {actions(tx.context), std::move(work)});
+        for (auto h : tx.members) sequence(h).computing = true;
         tx.context.mark_submitted();
         return true;
     } catch (const std::exception& error) {

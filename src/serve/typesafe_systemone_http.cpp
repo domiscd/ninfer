@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -154,6 +155,20 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         }
         return found->second;
     };
+    // Box reads every coordinate one digit token at a time, as Qwen's tokenizer writes numbers.
+    // A tokenizer that merges digits (o200k, for example) leaves nothing to read, so such a
+    // model refuses Box questions before any work runs.
+    if (std::any_of(request.questions.begin(), request.questions.end(),
+                    [](const SystemOneQuestion& q) { return q.type == SystemOneQuestionType::Box; })) {
+        constexpr std::string_view kProbe = "1000";
+        const auto tokens                 = service_->tokenize_text(std::string(kProbe));
+        bool per_digit                    = tokens.size() == kProbe.size();
+        for (std::size_t i = 0; per_digit && i < kProbe.size(); ++i)
+            per_digit = tokens[i] == token_id(std::string(1, kProbe[i]));
+        if (!per_digit)
+            systemone_usage_error("Box questions need a model that writes numbers one digit per "
+                                  "token; this model does not");
+    }
 
     RequestLimits limits;
     limits.default_max_tokens = options_.launch.generation.max_tokens;
@@ -529,6 +544,9 @@ void HttpServer::handle_systemone(const httplib::Request& req, httplib::Response
     SystemOneExecution execution;
     try {
         execution = execute_systemone(request, req, "typesafe_systemone", false);
+    } catch (const SystemOneError& error) {
+        write_typesafe_failure(res, error);
+        return;
     } catch (const ApiException& exception) {
         write_typesafe_error(res, exception.error());
         return;

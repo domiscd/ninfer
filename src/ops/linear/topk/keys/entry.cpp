@@ -1,4 +1,5 @@
 #include "ops/linear/topk/keys/dispatch.h"
+#include "ops/linear/topk/linear_topk_launch.h"
 #include "ops/linear/common/operands.h"
 #include "ops/common/host/operands.h"
 #include <algorithm>
@@ -73,7 +74,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
     const auto live = live_ranges(hidden, head, keys);
     common::operand::disjoint(live, op);
     if (begin >= domain) {
-        CUDA_CHECK(cudaMemsetAsync(keys.data, 0, keys.bytes(), execution.stream()));
+        detail::linear_topk_zero_keys_launch(keys, execution.stream());
         return;
     }
     auto flat_keys = keys.view({16, hidden.ne[1]});
@@ -89,7 +90,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
             for (auto operand : live) common::operand::disjoint(range, operand, op);
         };
         for (const Tensor* t : {&work.candidates.partial_keys, &work.candidates.group_keys,
-                                &work.candidates.secondary_keys, &work.candidates.group_done})
+                                &work.candidates.secondary_keys})
             check(t->data, t->bytes());
         if (plan.a8) {
             check(work.activation.codes, std::size_t(columns) * head.k);

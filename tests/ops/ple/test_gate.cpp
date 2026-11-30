@@ -190,7 +190,7 @@ int chain(DeviceContext& device) {
         upload_i32(accepted, {a});
         cuda_synchronize();
         ops::ple_state_extract(before, {f.records.tensor, f.batch_view().valid_columns}, count,
-                               destination, device.execution_view());
+                               destination, {}, device.execution_view());
         device.synchronize();
         auto expected = after.host;
         for (int j = 0; j < 9; ++j)
@@ -217,6 +217,7 @@ int main() {
             failures +=
                 run(device, b % 2 ? 1 : 5, b, GateLayout::Packed, GateSignal::Random, b == 8);
         failures += run(device, 1, 1, GateLayout::Packed, GateSignal::Random, true);
+        failures += run(device, 3, 17, GateLayout::Packed, GateSignal::Random, true);
         for (auto layout : {GateLayout::Separate, GateLayout::OddStride, GateLayout::Interleaved,
                             GateLayout::PairAligned, GateLayout::PaddedColumns})
             failures += run(device, 9, 3, layout, GateSignal::Random, true);

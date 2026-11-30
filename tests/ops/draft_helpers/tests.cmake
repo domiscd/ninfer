@@ -20,12 +20,6 @@ ninfer_add_op_test(ninfer_draft_rope_test
           "${CMAKE_CURRENT_LIST_DIR}/../rope/rmsnorm_rope.cpp"
   LIBRARIES ninfer_ops ninfer_op_suite)
 
-ninfer_add_op_test(ninfer_gathered_sampling_test
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../draft_helpers/gathered_sampling.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/../sampling/gathered_selector.cpp"
-          "${CMAKE_CURRENT_LIST_DIR}/../sampling/vocabulary_sparse.cpp"
-  LIBRARIES ninfer_ops ninfer_op_suite)
-
 ninfer_add_op_test(ninfer_draft_context_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../kv_cache/context_kv_materialize.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../kv_cache/context_kv_materialize_bf16.cpp"

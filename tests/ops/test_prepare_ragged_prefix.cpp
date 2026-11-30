@@ -49,16 +49,17 @@ int run_case(int rows, int width, int batch, bool padded, int mode, bool replay)
             for (auto& bits : source) bits ^= 0xa35c;
         std::fill(expected.begin(), expected.end(), 0);
         for (int b = 0; b < batch; ++b) {
-            lanes[b]           = LaneOrder[(b + 3 * phase) % 8];
-            starts[b]          = 1023 + 317 * b + 259001 * phase;
-            const int pattern  = (b + width + phase) % 4;
-            const int count    = mode == 0      ? 0
-                                 : mode == 2    ? width
-                                 : mode == 3    ? 1
-                                 : pattern == 0 ? width
-                                 : pattern == 1 ? std::max(width - 1, 0)
-                                 : pattern == 2 ? 1
-                                                : 0;
+            lanes[b]          = LaneOrder[(b + 3 * phase) % 8];
+            starts[b]         = 1023 + 317 * b + 259001 * phase;
+            const int pattern = (b + width + phase) % 4;
+            const int count   = mode == 0      ? 0
+                                : mode == 2    ? width
+                                : mode == 3    ? 1
+                                : pattern == 0 ? width
+                                : pattern == 1 ? std::max(width - 1, 0)
+                                : pattern == 2 ? 1
+                                               : 0;
+            if (!count) lanes[b] = -1;
             ends[b]            = starts[b] + count;
             expected_counts[b] = count;
             for (int column = 0; column < width; ++column) {
@@ -131,6 +132,8 @@ int main() {
         for (int rows : {8, 24, 16384})
             for (int width : {1, 3, 16}) failures += run_case(rows, width, 8, true, 1, true);
         failures += run_case(25600, 17, 1, true, 1, true);
+        failures += run_case(256, 7, 17, true, 1, true);
+        failures += run_case(256, 1, 64, false, 1, true);
         std::cout << (failures == 0 ? "PASS" : "FAIL") << " prepare_ragged_prefix\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

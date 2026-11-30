@@ -81,7 +81,7 @@ struct SessionFixture {
                    std::shared_ptr<const q35::execution::ModelProfile> profile,
                    const EngineOptions& options, native::ContextBudget budget = {})
         : rank(std::move(definition), std::move(model), std::move(profile), options, budget),
-          session(rank.definition, std::move(rank.session_plan)) {
+          session(std::move(rank.session_plan)) {
         session.executor_ = &rank.executor();
     }
 };
@@ -90,7 +90,7 @@ class Fixture {
 public:
     Fixture(native::NativeRankFixture& rank, q35::detail::SessionImpl& program,
             ninfer::models::qwen::Frontend& frontend)
-        : program_(program), frontend_(frontend), empty_(program.physical_usage()),
+        : program_(program), frontend_(frontend), empty_(program.physical_usage()), rank_(rank),
           driver_(program, rank) {}
 
     q35::RequestBasePlan request(std::uint32_t tokens, bool history = false,
@@ -108,7 +108,7 @@ public:
             options);
     }
 
-    void synchronize() { driver_.synchronize(); }
+    void synchronize() { rank_.synchronize(); }
 
     q35::ContextProgress settle(bool cancelled = false) {
         auto progress = driver_.settle(cancelled);
@@ -184,10 +184,12 @@ public:
         while (processed < tokens) {
             reserve(sequence, q35::ExecutionUnitKind::Prefill);
             auto step = driver_.prefill(sequence);
-            require(!step.complete && !step.pending, "partial prefill sampled before its target");
-            require(step.processed_prompt_tokens != 0, "partial prefill made no progress");
-            processed += step.processed_prompt_tokens;
-            if (step.capture_ready) { program_.skip_capture(sequence); }
+            require(!step.rows.at(0).complete && !step.pending,
+                    "partial prefill sampled before its target");
+            require(step.rows.at(0).processed_prompt_tokens != 0,
+                    "partial prefill made no progress");
+            processed += step.rows.at(0).processed_prompt_tokens;
+            if (step.rows.at(0).capture_ready) { program_.skip_capture(sequence); }
         }
         require(processed == tokens, "partial prefill crossed its requested frontier");
     }
@@ -199,10 +201,11 @@ public:
             const bool recovering = program_.recovery_pending(sequence);
             reserve(sequence, q35::ExecutionUnitKind::Prefill);
             auto step = driver_.prefill(sequence);
-            processed += step.processed_prompt_tokens;
-            if (step.capture_ready) { program_.skip_capture(sequence); }
-            if (!step.complete) {
-                require(step.processed_prompt_tokens != 0 || step.capture_ready,
+            processed += step.rows.at(0).processed_prompt_tokens;
+            if (step.rows.at(0).capture_ready) { program_.skip_capture(sequence); }
+            if (!step.rows.at(0).complete) {
+                require(step.rows.at(0).processed_prompt_tokens != 0 ||
+                            step.rows.at(0).capture_ready,
                         "prefill made no observable progress");
                 continue;
             }
@@ -214,12 +217,13 @@ public:
             const std::array<runtime::CommitDecision, 1> decision{
                 {{.accepted_tokens = 1, .terminal = terminal}}};
             auto result = driver_.commit(std::move(*step.pending), decision);
-            require(result.row_count == 1 && result.rows[0].disposition ==
-                                                 (terminal ? runtime::CommitDisposition::Finishable
+            require(result.rows.size() == 1 &&
+                        result.rows[0].disposition == (terminal
+                                                           ? runtime::CommitDisposition::Finishable
                                                            : runtime::CommitDisposition::Active),
                     "prefill commit returned the wrong request phase");
-            if (result.capture_ready[0]) { program_.skip_capture(sequence); }
-            return step.summary;
+            if (result.rows[0].capture_ready) { program_.skip_capture(sequence); }
+            return step.rows.at(0).summary;
         }
         throw std::runtime_error("prefill exceeded its bounded chunk count");
     }
@@ -243,7 +247,7 @@ public:
         auto base           = request(64);
         const auto sequence = bind(base);
         finish_prefill(sequence, 64, false);
-        reserve(sequence, q35::ExecutionUnitKind::Decode, 8);
+        reserve(sequence, q35::ExecutionUnitKind::Decode, 1);
         const std::array<q35::SequenceHandle, 1> members{sequence};
         const std::array<runtime::RoundBudget, 1> budget{{{.generated_tokens_remaining = 8}}};
         auto pending = driver_.decode(members, budget);
@@ -277,8 +281,8 @@ public:
         require(!program_.prepare_capture(sequence),
                 "history-disabled chat fixture requested a physical capture");
         auto step = driver_.prefill(sequence);
-        require(step.complete && step.pending && !step.capture_ready &&
-                    step.processed_prompt_tokens == tokens,
+        require(step.rows.at(0).complete && step.pending && !step.rows.at(0).capture_ready &&
+                    step.rows.at(0).processed_prompt_tokens == tokens,
                 "chat markers interrupted the prefill unit");
         const std::array<runtime::CommitDecision, 1> decision{
             {{.accepted_tokens = 1, .terminal = true}}};
@@ -446,16 +450,17 @@ public:
         for (const auto frontier : marked.frontiers) {
             reserve(sequence, q35::ExecutionUnitKind::Prefill);
             const auto step = driver_.prefill(sequence);
-            require(step.processed_prompt_tokens == frontier - cursor && step.capture_ready &&
-                        !step.complete && !step.pending,
+            require(step.rows.at(0).processed_prompt_tokens == frontier - cursor &&
+                        step.rows.at(0).capture_ready && !step.rows.at(0).complete && !step.pending,
                     "Native skipped an explicitly marked prefix boundary");
             cursor = frontier;
             shared.push_back(capture(sequence, frontier, runtime::CheckpointRole::SharedPrefix));
         }
         reserve(sequence, q35::ExecutionUnitKind::Prefill);
         const auto ordinary = driver_.prefill(sequence);
-        require(ordinary.processed_prompt_tokens == kChunk && !ordinary.capture_ready &&
-                    !ordinary.complete && !ordinary.pending,
+        require(ordinary.rows.at(0).processed_prompt_tokens == kChunk &&
+                    !ordinary.rows.at(0).capture_ready && !ordinary.rows.at(0).complete &&
+                    !ordinary.pending,
                 "ordinary prefill chunk created an unrequested recovery point");
         require(driver_.abort(sequence).status == runtime::ConsumeStatus::Consumed,
                 "marker fixture did not release its active reader");
@@ -470,8 +475,9 @@ public:
             for (unsigned chunk = 0; chunk < 2; ++chunk) {
                 reserve(active, q35::ExecutionUnitKind::Prefill);
                 const auto step = driver_.prefill(active);
-                require(step.processed_prompt_tokens == kChunk && !step.capture_ready &&
-                            !step.complete && !step.pending,
+                require(step.rows.at(0).processed_prompt_tokens == kChunk &&
+                            !step.rows.at(0).capture_ready && !step.rows.at(0).complete &&
+                            !step.pending,
                         "raw prefill chunk offered an unrequested recovery point");
             }
             require(driver_.abort(active).status == runtime::ConsumeStatus::Consumed,
@@ -480,20 +486,40 @@ public:
         }
     }
 
+    std::pair<q35::CheckpointHandle, TokenId> capture_input_and_sample(q35::SequenceHandle sequence,
+                                                                       std::uint32_t frontier,
+                                                                       std::uint32_t remaining) {
+        reserve(sequence, q35::ExecutionUnitKind::Prefill);
+        const auto step = driver_.prefill(sequence);
+        const auto& row = step.rows.at(0);
+        require(row.processed_prompt_tokens == remaining && row.capture_ready && !row.complete &&
+                    !step.pending,
+                "full input did not offer its replay point before sampling");
+        const auto point = capture(sequence, frontier, runtime::CheckpointRole::InputReplay);
+        require(program_.prefill_candidate(sequence).zero_token_sample,
+                "captured input did not expose anchor-only prefill");
+        reserve(sequence, q35::ExecutionUnitKind::Prefill);
+        auto begin = driver_.prefill(sequence);
+        require(begin.rows.at(0).complete && begin.rows.at(0).processed_prompt_tokens == 0 &&
+                    begin.pending && begin.pending->row_sampled(0) &&
+                    begin.pending->row_counts()[0] == 1,
+                "input replay point did not sample its first token at the captured frontier");
+        const auto token = begin.pending->tokens().front();
+        const std::array accepted{runtime::CommitDecision{.accepted_tokens = 1}};
+        const auto committed = driver_.commit(std::move(*begin.pending), accepted);
+        require(committed.rows[0].disposition == runtime::CommitDisposition::Active &&
+                    !committed.rows[0].capture_ready,
+                "first-token commit did not activate the captured input");
+        return {point, token};
+    }
+
     void input_replay_lifecycle() {
         // The non-page-aligned P shares its directory and tail with the active continuation.
         constexpr std::uint32_t prompt_tokens = 2 * kChunk + 1;
         auto base                             = request(prompt_tokens, true);
         const auto active                     = bind(base);
         prefill_prefix(active, 2 * kChunk);
-        reserve(active, q35::ExecutionUnitKind::Prefill);
-        auto begin = driver_.prefill(active);
-        require(begin.complete && begin.pending && begin.processed_prompt_tokens == 1,
-                "input replay fixture did not reach its full input boundary");
-        const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-        const auto committed = driver_.commit(std::move(*begin.pending), accepted);
-        require(committed.capture_ready[0], "full raw input did not offer its replay point");
-        const auto input = capture(active, prompt_tokens, runtime::CheckpointRole::InputReplay);
+        const auto input = capture_input_and_sample(active, prompt_tokens, 1).first;
 
         reserve(active, q35::ExecutionUnitKind::Decode, 1);
         const std::array<q35::SequenceHandle, 1> members{active};
@@ -537,15 +563,8 @@ public:
         for (const std::uint32_t prompt_tokens : {64U, 65U}) {
             auto base           = request(prompt_tokens, true);
             const auto original = bind(base);
-            reserve(original, q35::ExecutionUnitKind::Prefill);
-            auto begin = driver_.prefill(original);
-            require(begin.complete && begin.pending,
-                    "active input fixture did not reach its full input boundary");
-            const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-            const auto committed = driver_.commit(std::move(*begin.pending), accepted);
-            require(committed.capture_ready[0], "active input fixture did not offer P");
             const auto input =
-                capture(original, prompt_tokens, runtime::CheckpointRole::InputReplay);
+                capture_input_and_sample(original, prompt_tokens, prompt_tokens).first;
 
             // Exact-input reuse needs no Main page beyond the exported prefix. The original
             // request still owns the source writer while the second lane obtains its own view.
@@ -599,13 +618,7 @@ public:
         // A's retained P must continue to carry A's own state and KV together.
         const auto source_b = checkpoint(base);
         const auto active_a = bind(base);
-        reserve(active_a, q35::ExecutionUnitKind::Prefill);
-        auto begin = driver_.prefill(active_a);
-        require(begin.complete && begin.pending, "independent-history fixture did not begin A");
-        const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-        const auto committed = driver_.commit(std::move(*begin.pending), accepted);
-        require(committed.capture_ready[0], "independent-history fixture did not offer P_A");
-        const auto input_a = capture(active_a, prompt_tokens, runtime::CheckpointRole::InputReplay);
+        const auto input_a = capture_input_and_sample(active_a, prompt_tokens, prompt_tokens).first;
         const std::array<q35::CheckpointHandle, 1> points_a{input_a};
         const auto identity = [&](q35::CheckpointHandle point) {
             const auto& snapshot = program_.checkpoints[point.index].value->snapshot;
@@ -628,6 +641,7 @@ public:
         const std::array<q35::SequenceHandle, 1> members{active_a};
         const std::array<runtime::RoundBudget, 1> budgets{{{.generated_tokens_remaining = 1}}};
         auto pending = driver_.decode(members, budgets);
+        const std::array accepted{runtime::CommitDecision{.accepted_tokens = 1}};
         (void)driver_.commit(std::move(pending), accepted);
         require(program_.start_pause(active_a, {runtime::PauseKind::ReleaseAndReplay, {0}}),
                 "independent-history fixture could not pause A for replay");
@@ -697,17 +711,10 @@ public:
         constexpr std::uint32_t prompt_tokens = 65;
         auto base                             = request(prompt_tokens, true);
         const auto active                     = bind(base);
-        reserve(active, q35::ExecutionUnitKind::Prefill);
-        auto begin = driver_.prefill(active);
-        require(begin.complete && begin.pending && begin.pending->tokens().size() == 1,
-                "Host suffix fixture did not produce one Begin token");
+        const auto [input, first] = capture_input_and_sample(active, prompt_tokens, prompt_tokens);
         std::vector<TokenId> endpoint_input(prompt_tokens, 198);
         endpoint_input.front() = 1000;
-        endpoint_input.push_back(begin.pending->tokens().front());
-        const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-        const auto committed = driver_.commit(std::move(*begin.pending), accepted);
-        require(committed.capture_ready[0], "Host suffix fixture did not offer P");
-        const auto input = capture(active, prompt_tokens, runtime::CheckpointRole::InputReplay);
+        endpoint_input.push_back(first);
 
         // Extend the same history across complete KV pages, retaining the earlier input point.
         const std::array<q35::SequenceHandle, 1> members{active};
@@ -806,10 +813,10 @@ public:
         require(program_.prepare_capture(active)->reserved, "input retry reservation missing");
         program_.skip_capture(active);
         auto step = driver_.prefill(active);
-        require(step.complete && step.pending && !step.capture_ready,
+        require(step.rows.at(0).complete && step.pending && !step.rows.at(0).capture_ready,
                 "skipped input changed the normal prefill unit");
         const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-        require(!driver_.commit(std::move(*step.pending), accepted).capture_ready[0],
+        require(!driver_.commit(std::move(*step.pending), accepted).rows[0].capture_ready,
                 "skipped input unexpectedly remained reserved");
         require(program_.retry_capture(active) && program_.prepare_capture(active)->reserved,
                 "committed input could not retry without a compute permit");
@@ -855,8 +862,8 @@ public:
         require(prepared && prepared->reserved && prepared->frontier == marked.frontiers.front(),
                 "capture did not retry its original boundary after capacity was reclaimed");
         const auto step = driver_.prefill(active);
-        require(step.capture_ready && !step.complete &&
-                    step.processed_prompt_tokens == marked.frontiers.front(),
+        require(step.rows.at(0).capture_ready && !step.rows.at(0).complete &&
+                    step.rows.at(0).processed_prompt_tokens == marked.frontiers.front(),
                 "retried capture advanced beyond its reserved boundary");
         const auto saved =
             capture(active, marked.frontiers.front(), runtime::CheckpointRole::SharedPrefix);
@@ -878,7 +885,8 @@ public:
                     "unavailable checkpoint metadata was reported as State capacity pressure");
         }
         const auto step = driver_.prefill(active);
-        require(step.processed_prompt_tokens == kChunk && !step.complete && !step.capture_ready,
+        require(step.rows.at(0).processed_prompt_tokens == kChunk && !step.rows.at(0).complete &&
+                    !step.rows.at(0).capture_ready,
                 "optional metadata exhaustion blocked the reserved prefill unit");
         require(driver_.abort(active).status == runtime::ConsumeStatus::Consumed,
                 "metadata pressure retained its active writer");
@@ -892,7 +900,8 @@ public:
         auto device_pressure = fill_capacity(models::context::ContextMemory::Device);
         auto host_pressure   = fill_capacity(models::context::ContextMemory::Host);
         const auto step      = driver_.prefill(active);
-        require(step.processed_prompt_tokens == kChunk && !step.complete && !step.capture_ready,
+        require(step.rows.at(0).processed_prompt_tokens == kChunk && !step.rows.at(0).complete &&
+                    !step.rows.at(0).capture_ready,
                 "unavailable optional capture changed the native prefill unit");
         require(driver_.abort(active).status == runtime::ConsumeStatus::Consumed,
                 "capture pressure retained its active writer");
@@ -986,6 +995,8 @@ public:
         expect_usage(baseline, "cancelled H2D restore retained unpublished destinations");
         require(program_.release_checkpoint(source),
                 "cancelled H2D restore retained source leases");
+        require(program_.prefixes.usage().stored_tokens == 0,
+                "cancelled binding retained its source input after checkpoint release");
         expect_empty("cancelled H2D restore leaked Context resources");
         next_request();
     }
@@ -1125,13 +1136,7 @@ public:
     void retired_host_image_preserves_input() {
         auto base         = request(65, true);
         const auto active = bind(base);
-        reserve(active, q35::ExecutionUnitKind::Prefill);
-        auto begin = driver_.prefill(active);
-        require(begin.pending.has_value(), "Host retirement fixture did not begin");
-        const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-        require(driver_.commit(std::move(*begin.pending), accepted).capture_ready[0],
-                "Host retirement fixture did not offer its input point");
-        const auto input = capture(active, 65, runtime::CheckpointRole::InputReplay);
+        const auto input  = capture_input_and_sample(active, 65, 65).first;
         reserve(active, q35::ExecutionUnitKind::Decode, 1);
         const std::array<q35::SequenceHandle, 1> members{active};
         const std::array<runtime::RoundBudget, 1> budgets{{{1}}};
@@ -1173,13 +1178,7 @@ public:
             constexpr std::uint32_t prefix = 65;
             auto original                  = request(prefix, true);
             const auto active              = bind(original);
-            reserve(active, q35::ExecutionUnitKind::Prefill);
-            auto begin = driver_.prefill(active);
-            require(begin.pending.has_value(), "rewind fixture did not complete input");
-            const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-            require(driver_.commit(std::move(*begin.pending), accepted).capture_ready[0],
-                    "rewind fixture did not offer input recovery");
-            const auto input = capture(active, prefix, runtime::CheckpointRole::InputReplay);
+            const auto input               = capture_input_and_sample(active, prefix, prefix).first;
             const std::array<q35::SequenceHandle, 1> members{active};
             if (releases_suffix) {
                 std::array<TokenId, kChunk> forced;
@@ -1610,7 +1609,8 @@ public:
                     program_.host_bytes_released(family) == shared_host_bytes &&
                     program_.host_bytes_released(repeated) == shared_host_bytes,
                 "Host accounting double-counted a shared or repeated checkpoint holder");
-        program_.recovery_index.synchronize(models::qwen::RecoveryStoreView{program_.checkpoints});
+        program_.recovery_index.synchronize(
+            models::context::RecoveryStoreView{program_.checkpoints, program_.prefixes});
         auto recovery = program_.recovery_index.evaluate(ancestor_set);
         require(recovery.loss(descendant_set) == 64 && recovery.loss(family) == 128 &&
                     recovery.loss(descendant_set) == 64,
@@ -1680,6 +1680,8 @@ public:
         require(before_revoke ==
                     live_bytes(program_.physical_usage(), ContextMemoryDomain::Host) + paused_bytes,
                 "paused snapshot release footprint disagrees with revocation");
+        require(program_.prefixes.usage().stored_tokens == 0,
+                "snapshot revocation retained input storage through the paused request");
         paused.paused.reset();
         expect_empty("snapshot revocation leaked resources");
     }
@@ -1697,7 +1699,7 @@ public:
              {second, q35::ExecutionUnitKind::Decode, 1}}};
         require(static_cast<bool>(program_.reserve_units(units)), "grammar mixed unit reservation");
         const std::array<runtime::RoundBudget, 2> budgets{{{1}, {1}}};
-        const std::array constrained{true, false};
+        const std::array<std::uint8_t, 2> constrained{1, 0};
         auto pending = driver_.decode(
             members, budgets, constrained, [](const runtime::DecisionRequest& request) {
                 runtime::DecisionInput input{.stage = request.stage};
@@ -1731,6 +1733,7 @@ private:
     q35::detail::SessionImpl& program_;
     ninfer::models::qwen::Frontend& frontend_;
     q35::PhysicalUsageSnapshot empty_;
+    native::NativeRankFixture& rank_;
     native::EventDriver<q35::detail::SessionImpl> driver_;
     std::optional<runtime::ResidencyId> last_binding_;
 };
@@ -1744,7 +1747,7 @@ void shared_capture_alignment(std::shared_ptr<const q35::ModelDefinition> defini
     options.context_cache.enabled             = true;
     options.context_cache.host_capacity_bytes = 0;
     native::NativeRankFixture rank(definition, model, profile, options, {.retained_states = 2});
-    q35::detail::SessionImpl program(definition, std::move(rank.session_plan));
+    q35::detail::SessionImpl program(std::move(rank.session_plan));
     program.executor_ = &rank.executor();
     native::EventDriver driver(program, rank);
     const auto empty   = program.physical_usage();
@@ -1757,8 +1760,8 @@ void shared_capture_alignment(std::shared_ptr<const q35::ModelDefinition> defini
         auto step = driver.prefill(sequence);
         if (step.pending) {
             const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
-            const auto committed = driver.commit(std::move(*step.pending), accepted);
-            step.capture_ready   = committed.capture_ready[0];
+            const auto committed          = driver.commit(std::move(*step.pending), accepted);
+            step.rows.at(0).capture_ready = committed.rows[0].capture_ready;
         }
         return step;
     };
@@ -1786,8 +1789,9 @@ void shared_capture_alignment(std::shared_ptr<const q35::ModelDefinition> defini
                 require(bound.sequence.has_value(), "aligned capture source did not publish");
                 const auto original = *bound.sequence;
                 const auto step     = advance(original);
-                require(step.processed_prompt_tokens == frontier && step.capture_ready &&
-                            step.complete == shared_input,
+                require(step.rows.at(0).processed_prompt_tokens == frontier &&
+                            step.rows.at(0).capture_ready && !step.rows.at(0).complete &&
+                            !step.pending,
                         "aligned Shared capture was skipped or crossed its frontier");
                 require(program.start_capture(original) == runtime::ContextStart::Started,
                         "aligned Shared capture could not reserve its destination");
@@ -1838,11 +1842,16 @@ void shared_capture_alignment(std::shared_ptr<const q35::ModelDefinition> defini
                         "captured aligned Shared prefix could not bind another request");
                     const auto reused = settle();
                     require(reused.sequence.has_value(), "Shared prefix binding did not publish");
-                    const auto suffix = advance(*reused.sequence);
-                    require(suffix.complete &&
-                                suffix.processed_prompt_tokens == prompt_tokens - frontier,
+                    auto suffix          = advance(*reused.sequence);
+                    const auto processed = suffix.rows.at(0).processed_prompt_tokens;
+                    if (suffix.rows.at(0).capture_ready) {
+                        program.skip_capture(*reused.sequence);
+                        suffix = advance(*reused.sequence);
+                        require(suffix.rows.at(0).processed_prompt_tokens == 0,
+                                "captured suffix repeated input before sampling");
+                    }
+                    require(suffix.rows.at(0).complete && processed == prompt_tokens - frontier,
                             "Shared prefix binding repeated or skipped the saved input");
-                    if (suffix.capture_ready) { program.skip_capture(*reused.sequence); }
                     require(driver.abort(*reused.sequence).status ==
                                 runtime::ConsumeStatus::Consumed,
                             "Shared prefix reader retained execution resources");
@@ -1869,7 +1878,7 @@ void replay_sampling_counts(std::shared_ptr<const q35::ModelDefinition> definiti
     options.context_cache.enabled             = false;
     options.context_cache.host_capacity_bytes = 0;
     native::NativeRankFixture rank(definition, model, profile, options);
-    q35::detail::SessionImpl program(definition, std::move(rank.session_plan));
+    q35::detail::SessionImpl program(std::move(rank.session_plan));
     program.executor_ = &rank.executor();
     native::EventDriver driver(program, rank);
 
@@ -1913,7 +1922,7 @@ void replay_sampling_counts(std::shared_ptr<const q35::ModelDefinition> definiti
     const auto initial = bind(0, nullptr);
     reserve(initial, q35::ExecutionUnitKind::Prefill);
     auto begin = driver.prefill(initial);
-    require(begin.complete && begin.pending && begin.pending->tokens().size() == 1,
+    require(begin.rows.at(0).complete && begin.pending && begin.pending->tokens().size() == 1,
             "sampling-count fixture did not produce exactly one Begin token");
     const TokenId first = begin.pending->tokens().front();
     const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1}}};
@@ -1945,10 +1954,11 @@ void replay_sampling_counts(std::shared_ptr<const q35::ModelDefinition> definiti
         require(counts == expected_counts,
                                      std::string(phase) + ": sampling counts differ from committed output occurrences");
         const auto& sequence = program.sequences[lane];
-        require(sequence.ledger == expected_ledger &&
+        require(sequence.ledger.size() == expected_ledger.size() &&
+                                         sequence.ledger.view().equal(0, expected_ledger) &&
                                          sequence.continuation.metadata.execution_frontier == state_frontier &&
                                          sequence.continuation.metadata.text_kv_valid == state_frontier &&
-                                         sequence.prefix_identity.size() == expected_ledger.size(),
+                                         sequence.prefix.frontier() == state_frontier,
                                      std::string(phase) + ": replay changed committed ledger or State/KV frontiers");
     };
     check(0, expected_frontier, "after forced control");

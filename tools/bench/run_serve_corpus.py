@@ -30,10 +30,12 @@ SPECULATIVE_MODES = {
     "mtp5": ("mtp", 5),
     "dflash7": ("dflash", 7),
     "dflash2_7": ("dflash2", 7),
+    "dspark7": ("dspark", 7),
 }
 DEFAULT_MODES = ("mtp0", "mtp3")
 SAMPLING_MODES = ("stochastic", "greedy")
 KV_CACHE_NAMES = ("bf16", "int8", "fp8", "nvfp4", "k8v4")
+SWA_KV_CACHE_NAMES = ("bf16", "fp8")
 
 SEEDS = (
     7632647173703958409,
@@ -83,8 +85,19 @@ WARMUP_FIXTURE = "text_smoke_zh"
 RUN_ARTIFACT_TYPE = "ninfer_serve_corpus_result"
 RUN_SCHEMA_VERSION = 9
 SERVER_LOG_ARTIFACT_TYPE = "ninfer_serve_request_log"
-SERVER_LOG_SCHEMA_VERSION = 32
+SERVER_LOG_SCHEMA_VERSION = 33
 STARTUP_TIMEOUT_SECONDS = 1800.0
+
+
+def serve_health_ready(health: object) -> bool:
+    """A healthy /health body whose model is resident (the fork adds residency fields)."""
+    return (
+        isinstance(health, dict)
+        and health.get("status") == "ok"
+        and health.get("model", "loaded") == "loaded"
+    )
+
+
 REQUEST_TIMEOUT_SECONDS = 24.0 * 60.0 * 60.0
 LOG_EVENT_TIMEOUT_SECONDS = 10.0
 
@@ -247,7 +260,8 @@ class RunningServer:
                         health = json.loads(body)
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         health = None
-                    if health == {"status": "ok"}:
+                    # The fork's /health also reports model residency; ready means loaded.
+                    if serve_health_ready(health):
                         break
             except OSError:
                 pass
@@ -294,6 +308,7 @@ def add_launch_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--context-capacity", metavar="SIZE|auto")
     parser.add_argument("--prefill-chunk", type=int)
     parser.add_argument("--kv-dtype", choices=KV_CACHE_NAMES)
+    parser.add_argument("--swa-kv-dtype", choices=SWA_KV_CACHE_NAMES)
     parser.add_argument("--device", type=int)
     parser.add_argument(
         "--engine-concurrency",
@@ -319,6 +334,7 @@ def resolve_launch_arguments(args: argparse.Namespace) -> argparse.Namespace:
         ("context_capacity", "context_capacity", "auto"),
         ("prefill_chunk", "prefill_chunk", 1024),
         ("kv_dtype", "kv_dtype", "int8"),
+        ("swa_kv_dtype", "swa_kv_dtype", None),
         ("device", "device", 0),
         ("engine_concurrency", "max_concurrency", None),
     ):
@@ -350,6 +366,11 @@ def launch_arguments(
             ),
             "--prefill-chunk",
             str(args.prefill_chunk),
+            *(
+                ["--swa-kv-dtype", str(args.swa_kv_dtype)]
+                if args.swa_kv_dtype is not None
+                else []
+            ),
             "--device",
             str(args.device),
             "--stats-interval",
@@ -498,7 +519,7 @@ def block_fixture_names(speculative_backend: str) -> tuple[str, ...]:
     scenarios = tuple(name for names in SCENARIO_FIXTURES.values() for name in names)
     if speculative_backend == "none":
         return NIAH_FIXTURES
-    if speculative_backend in {"mtp", "dflash", "dflash2"}:
+    if speculative_backend in {"mtp", "dflash", "dflash2", "dspark"}:
         return (*LONG_DECODE_FIXTURES, *scenarios)
     raise CampaignError(f"unsupported speculative backend: {speculative_backend}")
 
@@ -527,7 +548,11 @@ def build_specs(
                             draft_tokens=draft_tokens,
                             sampling_mode=sampling_mode,
                             kv_dtype=kv_dtype,
-                            proposal_head=proposal_head if draft_tokens else "full",
+                            proposal_head=(
+                                "full"
+                                if not draft_tokens or backend == "dspark"
+                                else proposal_head
+                            ),
                             fixture=fixtures[fixture_name],
                             seed=seed,
                         )
@@ -635,6 +660,9 @@ def validate_server_start(
         "speculative_draft_window": spec.draft_tokens,
         "proposal_head": spec.proposal_head,
     }
+    if args.swa_kv_dtype is not None:
+        actual["swa_kv_cache"] = engine.get("swa_kv_cache")
+        expected["swa_kv_cache"] = args.swa_kv_dtype
     if actual != expected:
         raise CampaignError(f"server_start Engine configuration mismatch: {actual!r}")
     context_cache = engine.get("context_cache", {})
@@ -967,6 +995,7 @@ def server_command(
         spec.speculative_backend,
     ]
     if spec.draft_tokens:
+
         command.extend(
             ["--draft-tokens", str(spec.draft_tokens), "--proposal-head", spec.proposal_head]
         )
@@ -1301,6 +1330,8 @@ def mode_display_name(mode_name: str) -> str:
         return "DFlash block=8 (k=7)"
     if mode_name == "dflash2_7":
         return "DFlash2 block=8 (k=7)"
+    if mode_name == "dspark7":
+        return "DSpark block=8 (k=7)"
     raise CampaignError(f"unsupported summary mode: {mode_name}")
 
 

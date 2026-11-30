@@ -14,14 +14,18 @@ Tensor prefix(const Tensor& tensor, std::initializer_list<std::int32_t> shape) {
 void RankProgramImpl::enqueue_round_readout(ComputeOperation& operation) {
     if (!resources.readout) return;
     auto& frame = resources.frame;
-    const auto width = operation.speculative ? static_cast<int>(draft_window + 1) : 1;
-    const auto batch = static_cast<int>(operation.batch);
-    auto logits = prefix(frame.logits, {frame.spec.output_rows, width, batch});
-    auto tokens = prefix(frame.output_tokens, {width, batch});
+    // Decode rounds lay logits out as the decision does: [rows, route width, physical rows].
+    const bool decode = std::holds_alternative<DecodeWork>(operation.request.work.operation);
+    const auto width  = decode ? static_cast<int>(operation.decode_route().width) : 1;
+    const auto rows   = decode ? static_cast<int>(operation.decode_route().shape.rows)
+                               : static_cast<int>(operation.batch);
+    const auto batch  = static_cast<int>(operation.batch);
+    auto logits = prefix(frame.logits, {frame.spec.output_rows, width, rows});
+    auto tokens = prefix(frame.output_tokens, {width, rows});
     for (int row = 0; row < batch; ++row) {
         const auto& sampling = operation.sampling.at(row);
         if (!sampling.logprobs.enabled) continue;
-        const int count = frame.host_ingress->extents[row] + 1;
+        const int count = width > 1 ? frame.host_ingress.extents[row] + 1 : 1;
         if (count < 1 || count > width)
             throw std::logic_error("readout extent exceeds the frozen decode row");
         auto columns = logits.slice(2, row, 1).slice(1, 0, count)

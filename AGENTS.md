@@ -99,6 +99,8 @@ applies with these additions, which take precedence where they differ:
 - The fork carries the supervisor app, serving extensions (structured output, token logprobs and
   `/v1/score`, System One, admin/telemetry endpoints) and the OrcaRouter checkpoint on v3;
   Qwen3.8-Flash-Next has a second native architecture package for text, MTP and Vision;
+  Inkling-2-Mini (`Inkling2ForCausalLM`, adopted from upstream) is a third, for text, image
+  Vision and DSpark speculation;
   qualification is recorded separately from source integration.
   [Upstream ports](docs/maintainer/upstream-ports.md) records what was carried, dropped and
   deferred, the fork's deliberate divergences and qualification.

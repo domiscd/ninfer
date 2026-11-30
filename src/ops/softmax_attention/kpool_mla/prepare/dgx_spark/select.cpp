@@ -27,7 +27,7 @@ PrepareGeometry prepare_geometry(const KpoolMlaPrepareProfile& p, KpoolMlaStorag
          index_format != KvCacheVectorFormat::Fp8E4m3fnGroup128Ue8m0) ||
         p.rows.latent.rows != 512 || p.rows.index_key.rows != 128 || p.rows.pool_gate.rows != 128 ||
         p.rows.query.rows != q || p.rows.coefficients.rows != heads ||
-        p.pool_size != kKpoolPoolSize || batch < 1 || batch > 8 || lo <= 0 || hi < lo || sms <= 0)
+        p.pool_size != kKpoolPoolSize || batch < 1 || lo <= 0 || hi < lo || sms <= 0)
         throw std::invalid_argument("Kpool Prepare: unsupported geometry, format or extent");
     const auto valid_weight = [](const LinearProfile& w) {
         return w.k == 4096 && w.n > 0 && valid_linear_policy(w.policy) &&
@@ -65,7 +65,7 @@ PrepareGeometry prepare_geometry(const KpoolMlaPrepareProfile& p, KpoolMlaStorag
     return {768 + q + heads, q, heads, p.weights};
 }
 
-int prepare_window_columns() { return 1024; }
+int prepare_window_columns() { return kPrepareWindowColumns; }
 
 struct SelectedProjection {
     ProjectionRoute route;
@@ -83,7 +83,6 @@ static SelectedProjection select_bf16_projection(int columns, int rows) {
         if (columns <= 512) return {ProjectionRoute::TmaSmall, 512};
         return {ProjectionRoute::TmaHistory, std::numeric_limits<int>::max()};
     }
-    if (columns <= 4) return {ProjectionRoute::Simt4, 4};
     if (columns <= 8) return {ProjectionRoute::Sliced8, 8};
     if (columns <= 16) return {ProjectionRoute::Sliced16, 16};
     if (columns <= 64) return {ProjectionRoute::Mma32, 64};
@@ -91,7 +90,8 @@ static SelectedProjection select_bf16_projection(int columns, int rows) {
     return {ProjectionRoute::Tma128, std::numeric_limits<int>::max()};
 }
 
-PrepareProjectionPlan prepare_projection_plan(const PrepareGeometry& geometry, int columns) {
+static PrepareProjectionPlan projection_plan(const PrepareGeometry& geometry, int columns,
+                                             bool packed) {
     const bool single_bf16 =
         !geometry.weights.second && geometry.weights.first.qtype == QType::BF16;
     const auto select = [&](const LinearProfile& weight) -> SelectedProjection {
@@ -133,6 +133,9 @@ PrepareProjectionPlan prepare_projection_plan(const PrepareGeometry& geometry, i
                  : columns <= 8 ? PairedProjectionRoute::Sliced8
                                 : PairedProjectionRoute::Sliced16;
     }
+    // A one-column carry suffix can follow a bulk projection. Keep the sliced
+    // pair's parallelism instead of restarting the serial two-parent GEMV.
+    if (packed && paired == PairedProjectionRoute::Simt1) paired = PairedProjectionRoute::Sliced8;
     const bool activation_quantization =
         paired == PairedProjectionRoute::None &&
         (projection_uses_a8(first.route) ||
@@ -151,6 +154,14 @@ PrepareProjectionPlan prepare_projection_plan(const PrepareGeometry& geometry, i
                  !(encoded_format == QType::MXFP8 && (geometry.query_rank == 0 || columns > 32 ||
                                                       (geometry.heads == 0 && columns > 16)))),
             std::min({first.last_column, second.last_column, last})};
+}
+
+PrepareProjectionPlan prepare_projection_plan(const PrepareGeometry& geometry, int columns) {
+    return projection_plan(geometry, columns, false);
+}
+
+PrepareProjectionPlan packed_prepare_projection_plan(const PrepareGeometry& geometry, int columns) {
+    return projection_plan(geometry, columns, true);
 }
 
 } // namespace ninfer::ops::detail::kpool

@@ -176,7 +176,11 @@ class RunningServe:
                         value = json.loads(body)
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         value = None
-                    if value == {"status": "ok"}:
+                    if (
+                        isinstance(value, dict)
+                        and value.get("status") == "ok"
+                        and value.get("model", "loaded") == "loaded"
+                    ):
                         print(
                             f"  serve ready in {time.monotonic() - started:.2f}s",
                             flush=True,

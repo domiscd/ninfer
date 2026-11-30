@@ -87,6 +87,17 @@ RUN_SCHEMA_VERSION = 9
 SERVER_LOG_ARTIFACT_TYPE = "ninfer_serve_request_log"
 SERVER_LOG_SCHEMA_VERSION = 33
 STARTUP_TIMEOUT_SECONDS = 1800.0
+
+
+def serve_health_ready(health: object) -> bool:
+    """A healthy /health body whose model is resident (the fork adds residency fields)."""
+    return (
+        isinstance(health, dict)
+        and health.get("status") == "ok"
+        and health.get("model", "loaded") == "loaded"
+    )
+
+
 REQUEST_TIMEOUT_SECONDS = 24.0 * 60.0 * 60.0
 LOG_EVENT_TIMEOUT_SECONDS = 10.0
 
@@ -249,7 +260,8 @@ class RunningServer:
                         health = json.loads(body)
                     except (UnicodeDecodeError, json.JSONDecodeError):
                         health = None
-                    if health == {"status": "ok"}:
+                    # The fork's /health also reports model residency; ready means loaded.
+                    if serve_health_ready(health):
                         break
             except OSError:
                 pass

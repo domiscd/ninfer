@@ -10,6 +10,7 @@ thread_local cudaGraphExec_t last_graph_launch = nullptr;
 thread_local std::size_t graph_launch_count    = 0;
 } // namespace
 
+#ifndef _WIN32
 extern "C" cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t executable, cudaStream_t stream) {
     static const auto launch =
         ninfer::test::next_symbol<cudaError_t (*)(cudaGraphExec_t, cudaStream_t)>(
@@ -18,6 +19,15 @@ extern "C" cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t executable, cud
     ++graph_launch_count;
     return launch(executable, stream);
 }
+namespace {
+constexpr bool kGraphLaunchObserved = true;
+}
+#else
+namespace {
+// Windows has no dynamic-linker interposition, so graph-launch accounting is unobservable.
+constexpr bool kGraphLaunchObserved = false;
+}
+#endif
 
 namespace ninfer::test::qwen3_5::dynamic {
 namespace {
@@ -187,10 +197,11 @@ void exercise_rounds(NativeRankFixture& fixture, models::qwen::Frontend& fronten
         auto pending             = driver.decode_extents(
             active, extents, constraints, [&](const runtime::DecisionRequest& r) {
                 // The target has launched and the constrained decision has not been supplied yet.
-                if (path == ExecutionPath::Graph)
+                if (kGraphLaunchObserved && path == ExecutionPath::Graph)
                     check(graph_launch_count == before_launch + 1,
                                       "resident round submitted more than one proposal/target graph");
-                if (backend == SpeculativeBackend::Mtp && path == ExecutionPath::Graph &&
+                if (kGraphLaunchObserved && backend == SpeculativeBackend::Mtp &&
+                    path == ExecutionPath::Graph &&
                     std::ranges::max(extents)) {
                     check(last_graph_launch != nullptr, "missing target graph launch");
                     const auto it = shared_verify.try_emplace(batch, last_graph_launch).first;

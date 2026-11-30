@@ -166,11 +166,9 @@ int main() {
     failures += run_batch_case(7, 3, false);
 
     if (failures != 0) {
-        std::cerr << "prepare_masked_block failures=" << failures << '
-';
+        std::cerr << "prepare_masked_block failures=" << failures << '\n';
         return 1;
     }
-    std::cout << "prepare_masked_block: PASS
-";
+    std::cout << "prepare_masked_block: PASS\n";
     return 0;
 }

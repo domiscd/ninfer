@@ -1,8 +1,19 @@
 #pragma once
+#include "core/arena.h"
+#include "core/device.h"
+#include "core/tensor.h"
+#include "ninfer/ops/gated_residual.h"
+#include "ninfer/ops/linear.h"
 #include "ops/gated_residual/criteria.h"
+#include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 #include "ops/direct_bf16_weight.h"
 #include "ops/suite.h"
+
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
 
 namespace ninfer::test::hc {
 void add_fp8_mix_cases(OpSuite& suite);

@@ -4,6 +4,9 @@
 #include <bit>
 #include <cmath>
 #include <numeric>
+#include <type_traits>
+#include <variant>
+#include <vector>
 
 namespace ninfer::test::flash_next {
 namespace {
@@ -28,8 +31,20 @@ double history_relative_tolerance(const q::execution::MtpParameters& mtp) {
     // Four BF16-rounded stages (stem projections, HC combine/norm, HC mix, QSA history) run at
     // different M extents between batched step-0/repair execution and single-row prefix replay.
     double tolerance = 0.02;
-    for (const auto policy :
-         {mtp.fc_embedding.policy, mtp.fc_hidden.policy, mtp.history.attention.input.policy}) {
+    std::vector<ops::LinearPolicy> policies{mtp.fc_embedding.policy, mtp.fc_hidden.policy};
+    // The fork packs the QSA history projection when the artifact stores it fused.
+    std::visit(
+        [&](const auto& input) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(input)>,
+                                         q::execution::PackedQsaProjection>) {
+                policies.push_back(input.qgkv.policy);
+                policies.push_back(input.index.policy);
+            } else {
+                policies.push_back(input.policy);
+            }
+        },
+        mtp.history.attention.input);
+    for (const auto policy : policies) {
         if (policy == ops::LinearPolicy::AllowA4) return 0.16;
         if (policy == ops::LinearPolicy::AllowA8) tolerance = 0.04;
     }

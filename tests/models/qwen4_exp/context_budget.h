@@ -2,12 +2,14 @@
 
 #include "artifact/reader.h"
 #include "core/device.h"
+#include "models/common/batch.h"
 #include "models/qwen4_exp/definition.h"
 #include "models/qwen4_exp/load.h"
 #include "models/qwen4_exp/execution/profile.h"
 #include "models/qwen4_exp/program/planning.h"
 
 #include <algorithm>
+#include <memory>
 
 namespace ninfer::test::qwen4_exp {
 
@@ -17,8 +19,13 @@ inline runtime::ContextCapacityPlan context_capacity_plan(const EngineOptions& o
     const auto profile = models::qwen4_exp::execution::describe_model(*definition);
     DeviceContext device(options.device);
     const auto load = models::qwen4_exp::resolve_load(reader, definition, device.device());
+    // Same row geometry as Startup: one attention owner, decode graphs when Generation captures.
+    const auto batches = std::make_shared<const models::BatchExecutionPlan>(
+        models::make_batch_execution_spec(options.max_concurrency, 1,
+                                          options.use_cuda_graph &&
+                                              options.purpose == EnginePurpose::Generation));
     return models::qwen4_exp::describe_execution_capacity(
-        profile, load.ple_table_owner()->geometry(), options, device);
+        profile, load.ple_table_owner()->geometry(), options, batches, device);
 }
 
 // Retention competes with complete public execution working sets in the same physical pool.

@@ -1524,8 +1524,7 @@ int main() {
                 };
                 snapshot_peak = std::max(snapshot_peak, snapshot(last, last));
                 if (snapshot(first, last) < snapshot_peak) {
-                    std::cerr << "NVFP4 A16 snapshot interval misses an execution capacity
-";
+                    std::cerr << "NVFP4 A16 snapshot interval misses an execution capacity\n";
                     ++failures;
                 }
                 if (first < 2) { continue; }
@@ -1535,8 +1534,7 @@ int main() {
                 };
                 record_peak = std::max(record_peak, record(last, last));
                 if (record(first, last) < record_peak) {
-                    std::cerr << "NVFP4 A16 record interval misses an execution capacity
-";
+                    std::cerr << "NVFP4 A16 record interval misses an execution capacity\n";
                     ++failures;
                 }
             }
@@ -1584,8 +1582,7 @@ int main() {
     try {
         (void)ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(q8_capacity_weights,
                                                                          INT32_MAX, 2, 2);
-        std::cerr << "snapshot capacity accepted a batch whose T*B overflows I32
-";
+        std::cerr << "snapshot capacity accepted a batch whose T*B overflows I32\n";
         ++failures;
     } catch (const std::invalid_argument&) {}
     failures += run_q4_q5();

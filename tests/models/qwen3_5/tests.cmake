@@ -40,7 +40,9 @@ ninfer_add_test(ninfer_qwen3_5_dynamic_speculation_real_test
           "${CMAKE_CURRENT_LIST_DIR}/dynamic_speculation/rounds.cpp"
   LIBRARIES ninfer_engine ninfer_model_execution ninfer_model_loading)
 
-ninfer_test_interpose(ninfer_qwen3_5_dynamic_speculation_real_test cudaGraphLaunch)
+if(NOT WIN32)
+  ninfer_test_interpose(ninfer_qwen3_5_dynamic_speculation_real_test cudaGraphLaunch)
+endif()
 
 ninfer_add_test(ninfer_qwen3_5_mtp_history_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mtp_history_real.cpp"

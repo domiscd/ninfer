@@ -519,7 +519,7 @@ public:
     bool try_before_layer(ExpertBankId) override { throw std::logic_error("test schedule"); }
 
     bool start(ExpertBankId, const Tensor&, Tensor&, ops::MoeTokenValidity, MemoryArena&,
-               const ops::MoeExecutionHints&) override {
+               const ops::MoeExecutionHints&, Tensor*) override {
         throw std::logic_error("test schedule");
     }
 

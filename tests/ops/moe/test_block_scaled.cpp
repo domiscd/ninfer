@@ -546,7 +546,7 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
             Tensor one_shared(one_beta.span(), DType::FP32, {1});
             for (int column = 0; column < std::min(m, 3); ++column) {
                 ops::topk_softmax_route(x.slice(1, column, 1), {H, E, TopK}, f.weights.control,
-                                        one_routes, one_shared, arena, execution);
+                                        one_routes, one_shared, {}, arena, execution);
                 cuda_synchronize(execution.stream());
                 const auto reference_ids = from_device<int>(one_routes.ids.data, TopK);
                 const auto reference_alpha = from_device<float>(one_routes.coefficients.data, TopK);

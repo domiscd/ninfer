@@ -1,6 +1,6 @@
 # System One decision arcade
 
-[All demos](index.html) · [Play Arena Duel](arena-demo.html) · [Play Tetris](tetris-demo.html) · [Play Chess](chess-demo.html) · [Play Kitchen Rush](kitchen-demo.html) · [Play Beacon Runner](beacon-demo.html) · [Play Cube](rubiks-demo.html)
+[All demos](index.html) · [Play Arena Duel](arena-demo.html) · [Play Tetris](tetris-demo.html) · [Play Chess](chess-demo.html) · [Play Kitchen Rush](kitchen-demo.html) · [Play Beacon Runner](beacon-demo.html) · [Play Cube](rubiks-demo.html) · [Open Box Finder](box-demo.html)
 
 The arcade demonstrates the [TypeSafe-compatible System One API](serving.md#typesafe-system-one):
 the application supplies an observation and a finite set of legal actions, NInfer scores the
@@ -523,6 +523,77 @@ simulation time can exceed the requested duration.
 The controller/rules checks and live HTTP harness do not establish browser layout or interaction
 quality. Current browser captures remain blocked by the session URL policy; visual finish review
 requires recapture. The local candidate is separate from the installed server.
+
+## Box Finder: locate something in a picture
+
+[Open Box Finder](box-demo.html). Load a picture (choose a file, drop it on the page or paste it),
+type what to find, and press **FIND** or Enter. **Use the sample scene** draws a synthetic scene
+with a deliberately small target. The page sends one `POST /v1/systemone` call with the picture as
+an image asset, a [Box question](serving.md#box) for where the thing is and a companion Noul for
+whether it is there at all, since a Box always draws something. It needs a server with Box
+support, `--vision` and `--cors`; the default endpoint is `http://127.0.0.1:18010`, the local end
+of the Colab tunnel below.
+
+The page re-encodes every picture through a canvas as an upright JPEG of at most 1,568 pixels per
+side. The browser applies EXIF orientation when it draws, and the server does not, so the box
+always refers to exactly the pixels on the screen. The answer is drawn over those pixels: a solid
+amber box when the presence Noul is at least 50%, a dashed red box when the model probably does
+not see the target. The readout lists the four edges as fractions, the box in pixels, the box
+confidence, request time and token usage. **INSPECT THE CALL** shows the exact request (the image's
+base64 abbreviated) and the full response.
+
+### Run it against a Colab G4
+
+Box needs a vision model such as Qwen3.8-27B with `--vision`. Without a local GPU, a Colab G4 can
+serve the demo through a private SSH tunnel (see `scripts/colab/README.md`):
+
+```bash
+bun scripts/colab/colab-ninfer.ts tunnel --session <session> --port 18010
+```
+
+With the tunnel open, open `docs/box-demo.html` in a browser; the page talks to
+`http://127.0.0.1:18010`. A server started by `scripts/colab/setup-g4.sh` needs
+`NINFER_EXTRA_ARGS="--vision --cors"`, and its branch must include Box support.
+
+### Box measurements
+
+On November 30, 2026, a Colab G4 (RTX PRO 6000 Blackwell Server Edition) served the Qwen3.8-27B
+NVFP4 artifact with FP8 KV and `--vision`, built from this branch. A script on the same VM sent one
+request at a time to `POST /v1/systemone`, each with the image as an asset, and timed the whole
+response. Confidence reads were counted from `ninfer_engine_requests_total`.
+
+100 RefCOCO validation boxes (public COCO photos, seed 0, the first referring expression of each):
+
+| Readout | Mean IoU | Median IoU | IoU ≥ 0.5 | Median time | P90 time |
+|---|---|---|---|---|---|
+| System One Box, one question | 0.834 | 0.921 | 94% | 0.91 s | 1.38 s |
+| The same model through Chat Completions, native prompt, no constraint | 0.834 | 0.933 | 92% | 0.71 s | 0.78 s |
+
+The System One box and the unconstrained Chat answer agree at mean IoU 0.92, so the evaluation
+prompt, the answer head and the regex constraint cost no grounding quality. The Chat row times one
+generation with no confidence. A Box spends the difference on its confidence reads: a median of 56
+per box, each prefilling about 30 tokens past the cached prefix in about 20 ms.
+
+Confidence ranks the boxes: the least confident fifth has mean IoU 0.67, the rest 0.88, and the
+AUROC for IoU ≥ 0.5 is 0.78. Only 6 of the 100 boxes miss, so the 95% bootstrap interval is wide
+(0.62 to 0.91). Reading the tree down to path mass 0.001 instead of 0.01 gave the same 100 boxes,
+confidences that rank them almost identically (Spearman 0.988 between the two) and an AUROC of
+0.80, at a median of 1.51 s and 2.73 s at P90. The interactive default stays at 0.01.
+
+Synthetic scenes drawn by the script, with exact boxes:
+
+| Target | IoU | Presence Noul | Box confidence | Time |
+|---|---|---|---|---|
+| Blue square, red circle, green triangle (about 140 to 190 px in 960 × 640) | 0.98, 0.98, 0.98 | ≥ 0.99 | ≥ 0.99 | 0.38 to 0.45 s |
+| Small yellow star (44 px in 960 × 640) | 0.89 | 0.99 | 0.99 | 0.47 s |
+| Orange dot of 14 px among gray squares (1536 × 1024) | 0.71 | 1.00 | 0.99 | 0.61 s |
+| Absent: a purple umbrella, a black cat, a red car | — | ≤ 0.001 | 0.00, 0.62, 0.95 | 1.09, 0.67, 0.50 s |
+
+Every absent target was recognised by the presence Noul, while the box confidence ranged from 0 to
+0.95: an absent target can still get a confident box around something else. The page
+therefore decides "found" from the Noul, never from the box confidence. RefCOCO photos are likely
+in the model's training data, so the absolute IoU is probably optimistic; the comparisons between
+readouts on the same items are less exposed to that.
 
 ## Native System One vision measurements
 

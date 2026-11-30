@@ -683,7 +683,7 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
          "Tokens drafted ahead per step. Start with 5 for 27B MTP, 7 for DFlash2, or 7 for Inkling-2-Mini's DSpark (its maximum); 0 with speculation off.", 0, 15, {}},
         {"--spec-length-policy", "spec_length_policy", ParamKind::Enum, "model",
          "Draft length policy",
-         "fixed (the default) always checks the drafted tokens. adaptive measures this GPU at startup (several seconds) and then checks fewer drafts when they are unlikely to pay off.",
+         "fixed (the default) always checks the drafted tokens. adaptive briefly measures this GPU at startup and then checks fewer drafts when they are unlikely to pay off.",
          0, 0, {"default", "fixed", "adaptive"}},
         {"--proposal-head", "proposal_head", ParamKind::Enum, "model", "Proposal head",
          "Which output layer scores the drafts: optimized is a smaller, faster one, full is the model's own. Optimized is recommended for the 27B presets.", 0, 0, {"full", "optimized"}},

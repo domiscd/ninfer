@@ -1428,7 +1428,10 @@ How the answer is produced:
 Box questions run after the other questions of a call and are not read through a `policy`. On 100
 RefCOCO validation boxes the Qwen3.8-27B NVFP4 artifact answered with mean IoU 0.834, the same as
 its unconstrained Chat answer, in a median of 0.91 s per one-question call; see
-[Box measurements](decision-arcade.md#box-measurements).
+[Box measurements](decision-arcade.md#box-measurements). Box reads every coordinate one digit
+token at a time, as Qwen's tokenizer writes numbers. A model whose tokenizer merges digits, such
+as Inkling-2-Mini, answers a request with Box questions HTTP 400 `api_usage_error` ("Box
+questions need a model that writes numbers one digit per token") before running anything.
 
 ### Response
 

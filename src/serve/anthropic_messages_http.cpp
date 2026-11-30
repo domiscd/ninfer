@@ -79,7 +79,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     } catch (const ApiException& exception) {
         const ApiError error = normalize_anthropic_error(exception.error());
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "anthropic_messages", request.generation, metadata, error));
+            req_id, "anthropic_messages", request.generation, metadata, error, client_label(req)));
         write_anthropic_error(res, error, request_id);
         return;
     } catch (const std::exception& exception) {
@@ -88,7 +88,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         error.type    = "internal_error";
         error.message = exception.what();
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "anthropic_messages", request.generation, metadata, error));
+            req_id, "anthropic_messages", request.generation, metadata, error, client_label(req)));
         write_anthropic_error(res, error, request_id);
         return;
     }

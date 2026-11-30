@@ -285,13 +285,13 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     } catch (const ApiException& exception) {
         const ApiError error = responses_error(exception.error());
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "openai_responses", resolved.generation, metadata, error));
+            req_id, "openai_responses", resolved.generation, metadata, error, client_label(req)));
         write_openai_error(res, error);
         return;
     } catch (const std::exception& exception) {
         const ApiError error = internal_error(exception);
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "openai_responses", resolved.generation, metadata, error));
+            req_id, "openai_responses", resolved.generation, metadata, error, client_label(req)));
         write_openai_error(res, error);
         return;
     }

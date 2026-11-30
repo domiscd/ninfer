@@ -2514,6 +2514,14 @@ int test_client_activity_causes() {
     rows = log.summary().at("clients");
     f += check(by_name("Copilot").at("interrupted") == 1 && by_name("Copilot").at("active") == 0,
                "unfinished requests from an ended engine are not reported as in flight");
+    // A queue-full refusal has no start record; the engine names the client on the rejection
+    // itself, so Calling apps counts it against that app, never as an unidentified caller.
+    log.fold(R"({"event":"request_rejected","server_instance_id":"c","timestamp_unix_ms":10,"phase":"prepare","request":{"request_id":1,"client":"Copilot","tool_count":65},"error":{"code":"server_overloaded","status":429,"message":"inference request queue is full"}})");
+    rows = log.summary().at("clients");
+    bool unidentified = false;
+    for (const auto& r : rows) unidentified = unidentified || r.at("name").get<std::string>().empty();
+    f += check(by_name("Copilot").at("failed") == 1 && !unidentified,
+               "a rejected request counts against the app that sent it");
     return f;
 }
 

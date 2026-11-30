@@ -146,7 +146,7 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
         }
     } catch (const ApiException& exception) {
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "ninfer_hidden_states", request.generation, metadata, exception.error()));
+            req_id, "ninfer_hidden_states", request.generation, metadata, exception.error(), client_label(req)));
         write_openai_error(res, exception.error());
         return;
     } catch (const std::exception& exception) {
@@ -155,7 +155,7 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
         error.type    = "internal_error";
         error.message = exception.what();
         record_request_rejected(make_request_rejection_log_context(
-            req_id, "ninfer_hidden_states", request.generation, metadata, error));
+            req_id, "ninfer_hidden_states", request.generation, metadata, error, client_label(req)));
         write_openai_error(res, error);
         return;
     }

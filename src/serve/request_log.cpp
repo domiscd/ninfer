@@ -256,6 +256,7 @@ Json rejected_request_json(const RequestRejectionLogContext& context) {
                 {"http_request_id", context.http_request_id},
                 {"response_id", context.response_id},
                 {"protocol", context.protocol},
+                {"client", context.client},
                 {"model", context.model},
                 {"stream", context.stream},
                 {"message_count", context.message_count},

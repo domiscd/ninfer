@@ -298,8 +298,10 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
     const auto run_branch = [&](ScoreBranch& branch) {
         const OpenAIChatRequest& request = branch.request;
         const std::uint64_t req_id       = ++request_seq_;
-        const RequestLogMetadata metadata{
-            .model = request.model, .stream = false, .output_tokens_explicit = true};
+        const RequestLogMetadata metadata{.http_request_id        = res.get_header_value("x-request-id"),
+                                          .model                  = request.model,
+                                          .stream                 = false,
+                                          .output_tokens_explicit = true};
         PreparedRequest prepared;
         try {
             prepared = service_->prepare(
@@ -308,7 +310,7 @@ void HttpServer::handle_score(const httplib::Request& req, httplib::Response& re
                 [&req] { return client_disconnected(req); });
         } catch (const ApiException& exception) {
             record_request_rejected(make_request_rejection_log_context(
-                req_id, "ninfer_score", request.generation, metadata, exception.error()));
+                req_id, "ninfer_score", request.generation, metadata, exception.error(), client_label(req)));
             branch.error = exception.error();
             return;
         } catch (const std::exception& exception) {

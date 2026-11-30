@@ -384,8 +384,8 @@ int main() {
         .output_tokens_explicit            = true,
         .preserve_thinking_semantic_change = true,
     };
-    const RequestLogContext context =
-        make_request_log_context(7, "openai_chat_completions", request, metadata, prepared);
+    const RequestLogContext context = make_request_log_context(7, "openai_chat_completions", request,
+                                                               metadata, prepared, "Bun/1.4.5");
     const OperationalRecord pretty_start = render_request_start(context);
     failures += check(
         pretty_start.message ==
@@ -438,13 +438,18 @@ int main() {
     RequestLogMetadata rejected_metadata = metadata;
     rejected_metadata.http_request_id    = "req_rejected_812";
     rejected_metadata.response_id.clear();
-    const RequestRejectionLogContext rejected_context = make_request_rejection_log_context(
-        8, "anthropic_messages", rejected_request, rejected_metadata, preparation_error);
+    const RequestRejectionLogContext rejected_context =
+        make_request_rejection_log_context(8, "anthropic_messages", rejected_request,
+                                           rejected_metadata, preparation_error, "Bun/1.4.5");
     const Json rejected =
         Json::parse(format_request_rejected_json("serve-test", 2500, rejected_context));
     failures +=
         check(rejected.at("event") == "request_rejected" && rejected.at("phase") == "prepare",
               "preparation rejection event or phase mismatch");
+    // A refused request is attributed to the app that sent it, exactly as its start would be.
+    failures += check(started.at("request").at("client") == "Bun/1.4.5" &&
+                          rejected.at("request").at("client") == started.at("request").at("client"),
+                      "a rejected request lost the client its start record would carry");
     failures += check(rejected.at("request").at("request_id") == 8 &&
                           rejected.at("request").at("http_request_id") == "req_rejected_812" &&
                           rejected.at("request").at("response_id") == "" &&

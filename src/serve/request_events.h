@@ -67,6 +67,9 @@ struct RequestRejectionLogContext {
     std::string http_request_id;
     std::string response_id;
     std::string protocol;
+    // The sending app, exactly as RequestLogContext::client records it. A refused request is
+    // still that app's request: without it, queue-full rejections read as an unknown caller.
+    std::string client;
     std::string model;
     bool stream                             = false;
     std::size_t message_count               = 0;
@@ -136,13 +139,12 @@ struct ThroughputReport {
 RequestLogContext make_request_log_context(std::uint64_t id, std::string protocol,
                                            const GenerationRequest& request,
                                            const RequestLogMetadata& metadata,
-                                           const PreparedRequest& prepared,
-                                           std::string client = {});
+                                           const PreparedRequest& prepared, std::string client);
 RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,
                                                               std::string protocol,
                                                               const GenerationRequest& request,
                                                               const RequestLogMetadata& metadata,
-                                                              ApiError error);
+                                                              ApiError error, std::string client);
 
 [[nodiscard]] RequestFailure make_request_failure(RequestFailurePhase phase, const ApiError& error);
 [[nodiscard]] RequestFailure make_generation_request_failure(const ApiError& error);

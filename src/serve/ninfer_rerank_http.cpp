@@ -35,7 +35,8 @@ void HttpServer::handle_rerank(const httplib::Request& req, httplib::Response& r
     // Read-only: the prefix the documents share is only the short query, so publishing it would
     // save almost no prefill and cost every call a prompt-cache slot other conversations need.
     const SystemOneExecution execution =
-        execute_systemone(build_rerank_choice_request(request), req, "ninfer_rerank", true);
+        execute_systemone(build_rerank_choice_request(request), req,
+                          res.get_header_value("x-request-id"), "ninfer_rerank", true);
     if (execution.answers.size() != request.documents.size()) {
         throw std::runtime_error("rerank produced a different number of scores than documents");
     }

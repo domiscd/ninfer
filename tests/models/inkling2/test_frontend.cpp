@@ -653,6 +653,20 @@ void test_chat_template(const inkling::Frontend& frontend, const text::Tokenizer
                 "continuation must start in InitialBlock::Text");
         require(data.output.continuation_content == "1, 2,",
                 "continuation_content mismatch");
+        // The supplied content starts right after the open text block: text-form scoring reads
+        // exactly these tokens.
+        const auto frontier = prepared.summary().continuation_frontier;
+        require(frontier && *frontier > 0 && *frontier < data.token_ids.size(),
+                "continuation frontier missing");
+        require(data.token_ids[*frontier - 1] == framing.content_text,
+                "continuation frontier does not follow the text block marker");
+        const std::span<const int> content(data.token_ids.data() + *frontier,
+                                           data.token_ids.size() - *frontier);
+        require(tokenizer.decode(content) == "1, 2,", "continuation frontier splits the content");
+        PromptInput fresh;
+        fresh.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Count"}}});
+        require(!frontend.prepare(fresh).summary().continuation_frontier,
+                "a generation prompt reported a continuation frontier");
     }
 }
 

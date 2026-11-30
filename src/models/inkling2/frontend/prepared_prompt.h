@@ -21,6 +21,9 @@ struct PreparedPromptData : models::frontend::PromptData {
     PreparedOutput output;
     SamplingPreset sampling;
     std::vector<std::shared_ptr<const models::frontend::PreparedMediaPayload>> media_payloads;
+    // First token of the supplied final assistant content in a continued turn; absent otherwise
+    // or when that byte boundary splits a token.
+    std::optional<std::uint32_t> continuation_frontier;
 
     [[nodiscard]] InputPrefixView prefix_view() const noexcept {
         return {token_ids, identity.media};

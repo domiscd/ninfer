@@ -61,6 +61,17 @@ void encode_prompt(PreparedPromptData& output, const text::Tokenizer& tokenizer,
             offsets.push_back(span.end);
         }
     }
+    // A continued final assistant turn ends with its supplied text-only content, after any
+    // media expansion; its first byte is the scoring boundary.
+    std::optional<std::size_t> continuation;
+    if (!chat.continuation_content.empty()) {
+        const std::string_view text = chat.output.text;
+        const auto& content          = chat.continuation_content;
+        if (text.size() < content.size() || text.substr(text.size() - content.size()) != content)
+            throw std::logic_error("Inkling2 continuation content is not the prompt suffix");
+        continuation = text.size() - content.size();
+        offsets.push_back(*continuation);
+    }
     std::sort(offsets.begin(), offsets.end());
     offsets.erase(std::unique(offsets.begin(), offsets.end()), offsets.end());
     const auto start = Clock::now();
@@ -88,6 +99,7 @@ void encode_prompt(PreparedPromptData& output, const text::Tokenizer& tokenizer,
         sort_unique(values);
         return values;
     };
+    if (continuation) output.continuation_frontier = frontier(*continuation);
     std::vector<std::optional<std::uint32_t>> markers;
     for (const auto marker : boundaries.markers)
         markers.push_back(marker ? frontier(*marker) : std::nullopt);
@@ -157,7 +169,8 @@ PromptSummary PreparedPrompt::summary() const {
     return {.starts_in_reasoning = data.output.initial_block == InitialBlock::Thinking,
             .thinking_enabled    = data.output.thinking_enabled,
             .prompt_tokens       = checked_count(data.token_ids.size()),
-            .has_media           = !data.identity.media.empty()};
+            .has_media           = !data.identity.media.empty(),
+            .continuation_frontier = data.continuation_frontier};
 }
 
 PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept {

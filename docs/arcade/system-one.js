@@ -24,9 +24,14 @@ const SystemOne = (() => {
         if (!Number.isInteger(body.usage?.input_tokens)||body.usage.input_tokens<0||!Number.isInteger(body.usage?.output_tokens)||body.usage.output_tokens<0) throw new Error('Unexpected System One token usage.');
         return {option:options.find(o=>o.code===answer.choice), probabilities:p, probabilityTotal, choiceWarning, confidence:answer.confidence, usage:body.usage};
       }
-      async function decide(endpoint,request,options,{signal,apiKey='',fetchImpl=fetch,now=()=>performance.now()}={}) {
+      // One System One call. Resolves {body, ms, fail} for a JSON answer; `fail` builds an error
+      // that carries the receipt. Rejections keep TypeSafe's detail message.
+      async function post(endpoint,request,{signal,apiKey='',fetchImpl=fetch,now=()=>performance.now()}={}) {
         const headers={'Content-Type':'application/json'};
         if (apiKey) headers.Authorization='Bearer '+apiKey;
+        // TypeSafe requires this header on every request with image assets or a Box question.
+        const boxes=Object.values(request.questions||{}).some(q=>q?.type==='box');
+        if ((request.assets&&Object.keys(request.assets).length)||boxes) headers['TypeSafe-Danger-Zone-Images']='true';
         const start=now();
         let response,text;
         const fail=(message,kind,body)=>Object.assign(new Error(message),{kind,status:response?.status??null,receipt:{request,response:body??null,ms:now()-start}});
@@ -49,9 +54,13 @@ const SystemOne = (() => {
           throw fail('HTTP '+response.status+': '+message,'http',body??text);
         }
         if(body===undefined)throw fail('The API response is not valid JSON.','response',text);
+        return {body,ms:now()-start,fail};
+      }
+      async function decide(endpoint,request,options,transport={}) {
+        const {body,ms,fail}=await post(endpoint,request,transport);
         try {
           const decoded=decode(body,options,Object.keys(request.questions)[0]);
-          return {...decoded,ms:now()-start,body};
+          return {...decoded,ms,body};
         } catch(error) {throw fail(error.message,'response',body);}
       }
       // A deadline is a real race: expiry aborts transport and a late answer cannot mutate the game.
@@ -78,5 +87,5 @@ const SystemOne = (() => {
           misses:records.filter(r=>r.deadlineMet===false).length};
       }
 
-  return {CODES, decodeChoice:decode, decide, withDeadline, summary};
+  return {CODES, decodeChoice:decode, post, decide, withDeadline, summary};
 })();

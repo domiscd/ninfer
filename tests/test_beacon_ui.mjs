@@ -30,7 +30,8 @@ async function exported(ui){ui.$('export').click();return JSON.parse(await ui.bl
 test('run verifies vision, moves only after a decision, shows exact sent image and exports no key',async()=>{
   const ui=app();ui.$('key').value='do-not-export';ui.$('run').click();await ui.frame();
   assert.equal(ui.calls.length,1);assert.equal(ui.$('vision-tokens').textContent,80);assert.match(ui.$('action-detail').textContent,/Warm-up/);
-  assert.equal(ui.$('observation').src,JSON.parse(ui.calls[0].init.body).images[0]);
+  const [sent]=Object.values(JSON.parse(ui.calls[0].init.body).assets);
+  assert.equal(ui.$('observation').src,'data:image/png;base64,'+sent.data_base64);assert.equal(ui.calls[0].init.headers['TypeSafe-Danger-Zone-Images'],'true');
   await ui.frame(250);assert.equal(ui.calls.length,2);assert.equal(ui.$('action-detail').textContent,'applied');
   const data=await exported(ui);assert.equal(data.records.length,2);assert.ok(!JSON.stringify(data).includes('do-not-export'));assert.equal(data.records[0].warmup,true);
   ui.$('reset').click();assert.equal(ui.$('mode').textContent,'READY');assert.equal(ui.$('export').disabled,true);assert.equal(ui.$('observation').hidden,true);

@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>NInfer · Box Finder</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Barlow:wght@400;500&family=Kode+Mono:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="arcade/instrument.css"><link rel="stylesheet" href="arcade/box.css">
+</head>
+<body>
+<main class="panel box-console">
+  <span class="screw tr" aria-hidden="true"></span><span class="screw bl" aria-hidden="true"></span>
+  <aside class="side" aria-label="Box Finder controls">
+    <header class="plate"><nav class="game-switch" aria-label="Demos"><a href="index.html">DEMOS</a><a href="beacon-demo.html">BEACON</a><a href="box-demo.html" aria-current="page">BOX</a></nav><div class="brand">NInfer</div><h1 class="model">BOX FINDER</h1><div class="power"><span class="led" id="led" aria-hidden="true"></span><span id="power-label">READY</span></div></header>
+    <p class="intro">Show it a picture.<br>Ask where.</p>
+    <fieldset class="block settings"><legend>THE IMAGE</legend>
+      <label id="drop" class="drop" for="file"><span>Drop an image here, paste one, or click to choose.</span><input id="file" type="file" accept="image/*"></label>
+      <button id="sample" type="button" class="secondary">Use the sample scene</button>
+      <p class="field-note" id="image-note">No image loaded.</p>
+      <p class="field-note">The page re-encodes the picture as an upright JPEG of at most 1568 pixels per side. The model sees exactly the pixels on the right.</p>
+    </fieldset>
+    <fieldset class="block settings"><legend>THE QUESTION</legend>
+      <label for="target">What should it find?</label><input id="target" type="text" value="" placeholder="the red mug" spellcheck="false" autocomplete="off">
+      <p class="field-note">One System One call: a <code>box</code> question for where, and a <code>noul</code> for whether it is there at all. A Box always draws something.</p>
+    </fieldset>
+    <details class="block connection" open><summary>QWEN CONNECTION</summary><label for="endpoint">NInfer API base URL</label><input id="endpoint" type="url" value="http://127.0.0.1:8010" spellcheck="false"><label for="model">Model name sent</label><input id="model" value="jev-latest" spellcheck="false"><label for="key">Bearer token, if required</label><input id="key" type="password" autocomplete="off"><p class="field-note">Needs a server with Box support, --vision and --cors. The default is a local server on port 8010; a Colab tunnel answers on 18010. Keys stay in this page.</p></details>
+    <details class="block rules"><summary>HOW IT WORKS</summary><p>The image travels as a TypeSafe asset that the state names by reference, with the <code>TypeSafe-Danger-Zone-Images: true</code> header.</p><p>The box is the model's own grounding: one generation writes four coordinates on a 0–1000 grid. The Box confidence, shown as edge certainty, is the spread of each edge's digit distribution; the least certain edge sets it. It says how sure the model is about where the edges are, not whether the thing it boxed is what you asked for.</p><p>Whether the target is there comes from the presence question. Below 50% the box is dashed red and its caption ends in a question mark: the model drew its best guess for something it probably does not see, often a confident box around the closest match.</p></details>
+    <footer class="repo"><code>POST /v1/systemone</code><br>Image in. A box out.<br><a href="decision-arcade.md">Arcade guide &amp; measurements</a></footer>
+  </aside>
+  <section class="frame" aria-label="Box Finder instrument"><div class="crt">
+    <header class="status"><span><b>BOX FINDER</b> <span class="dim">/</span> <span id="mode" role="status">READY</span></span><span>TYPE · BOX</span></header>
+    <div class="box-layout">
+      <section id="viewer" class="viewer" aria-label="The sent image with the answer drawn on it"><div class="readout-heading"><h2>WHAT QWEN SAW</h2><span>EXACT SENT PIXELS</span></div>
+        <canvas id="view" width="960" height="640" aria-label="The sent image with the located box" hidden></canvas>
+        <div id="empty">Drop, paste or choose an image.<br>Or use the sample scene.</div>
+      </section>
+      <section class="answer" aria-label="Answer"><div class="readout-heading"><h2>ANSWER</h2></div>
+        <div class="verdict"><span>RESULT</span><strong id="verdict">—</strong><span id="verdict-detail">Load an image to begin.</span></div>
+        <dl class="telemetry">
+          <div><dt>Present · is it there?</dt><dd id="present">—</dd></div>
+          <div><dt>Edge certainty · where exactly?</dt><dd id="certainty">—</dd></div>
+          <div><dt>Top / bottom</dt><dd><span id="edge-top">—</span> / <span id="edge-bottom">—</span></dd></div>
+          <div><dt>Left / right</dt><dd><span id="edge-left">—</span> / <span id="edge-right">—</span></dd></div>
+          <div><dt>Box in pixels</dt><dd id="pixel-box">—</dd></div>
+          <div><dt>Request time</dt><dd id="latency">—</dd></div>
+          <div><dt>Vision tokens</dt><dd id="vision-tokens">—</dd></div>
+          <div><dt>Input / output tokens</dt><dd id="tokens">—</dd></div>
+        </dl>
+        <p class="screen-note">Present comes from the companion Noul: is the target in the picture at all? Edge certainty is the Box confidence: how precisely the model placed the edges of whatever it boxed. It stays high when the model boxes the closest thing to an absent target. Edges are fractions of the image from its top-left corner.</p>
+      </section>
+    </div>
+    <div id="fault" class="fault" role="alert"></div>
+    <details class="inspector" open><summary>INSPECT THE CALL</summary><div class="wire"><pre id="request-wire">No request yet.</pre><pre id="response-wire">No response yet.</pre></div><p class="screen-note">The image's base64 is abbreviated here; everything else is exactly what was sent and received.</p></details>
+  </div><nav class="softkeys" aria-label="Actions"><div class="softkey lit"><button id="find" disabled>FIND</button></div><div class="softkey"><button id="clear" disabled>CLEAR</button></div></nav><div class="bezel-note"><span>SEE · LOCATE · ANSWER</span><span>ONE IMAGE · ONE BOX</span></div></section>
+</main>
+<script src="arcade/system-one.js"></script><script src="arcade/box-session.js"></script><script src="arcade/box-ui.js"></script>
+</body>
+</html>

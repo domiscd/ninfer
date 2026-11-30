@@ -184,6 +184,46 @@ void test_jpeg_orientation() {
     }
 }
 
+// Clearing the tag yields the stored grid for every orientation and byte order, and leaves bytes
+// without a non-default tag untouched.
+void test_clear_exif_orientation() {
+    const auto& fixture = jpeg_fixtures::cases[2];
+    const auto encoded  = decode_base64(fixture.encoded);
+    const auto stored   = decode_base64(fixture.rgb);
+    for (const bool little : {true, false}) {
+        for (int orientation = 1; orientation <= 8; ++orientation) {
+            std::array<std::uint8_t, 36> exif = {
+                0xff, 0xe1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0,
+                1,    0,    0x12, 0x01, 3,   0,   1,   0,   0, 0, 1,   0,   0,  0, 0, 0, 0, 0};
+            if (!little) {
+                // The same IFD in Motorola order: header, entry count, tag, type, count, value.
+                exif = {0xff, 0xe1, 0x00, 0x22, 'E', 'x', 'i', 'f', 0, 0, 'M', 'M', 0, 42, 0, 0, 0, 8,
+                        0,    1,    0x01, 0x12, 0,   3,   0,   0,   0, 1, 0,   1,   0, 0,  0, 0, 0, 0};
+                exif[29] = static_cast<std::uint8_t>(orientation);
+            } else {
+                exif[28] = static_cast<std::uint8_t>(orientation);
+            }
+            auto oriented = encoded;
+            oriented.insert(oriented.begin() + 2, exif.begin(), exif.end());
+            const auto before = oriented;
+            const bool changed = ninfer::media::decode::clear_exif_orientation(oriented);
+            const std::string label = std::string(little ? "little" : "big") +
+                                      "-endian orientation " + std::to_string(orientation);
+            if (changed != (orientation != 1) || oriented.size() != before.size()) {
+                throw std::runtime_error("clear_exif_orientation result: " + label);
+            }
+            if (orientation == 1 && oriented != before) {
+                throw std::runtime_error("clear_exif_orientation changed default bytes: " + label);
+            }
+            expect_image(oriented, fixture.width, fixture.height, stored, "cleared " + label);
+        }
+    }
+    auto plain = encoded;
+    if (ninfer::media::decode::clear_exif_orientation(plain) || plain != encoded) {
+        throw std::runtime_error("clear_exif_orientation changed a JPEG without EXIF");
+    }
+}
+
 void test_ffmpeg_odd_width() {
     const auto& fixture = jpeg_fixtures::cases[0];
     const auto encoded  = decode_base64(fixture.encoded);
@@ -255,6 +295,7 @@ int main() {
         test_issue_20_unaligned_jpeg();
         test_jpeg_references();
         test_jpeg_orientation();
+        test_clear_exif_orientation();
         test_ffmpeg_odd_width();
         test_jpeg_errors();
         std::cout << "ok\n";

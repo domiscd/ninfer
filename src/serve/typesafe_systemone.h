@@ -5,21 +5,96 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ninfer::serve {
 
 // TypeSafe System One (`POST /v1/systemone`) served from next-token probabilities. The request,
-// answer and error shapes follow TypeSafe's published contract (openapi.json 0.2.0) and the
-// behaviour of its hosted jev-1.13 service, so a client written for Jev runs unchanged.
+// answer and error shapes follow TypeSafe's published contract (openapi.json 0.2.0, images from
+// Jev 1.14) and the behaviour of its hosted jev service, so a client written for Jev runs
+// unchanged.
 
 using SystemOneJson = nlohmann::ordered_json;
+
+// Image assets (Jev 1.14). `assets` maps opaque reference strings to images; wherever a reference
+// appears as plain text in a string of `state`, a question's `instructions` or its `criteria`,
+// the model sees the image there. A request with assets needs this header set to `true`.
+inline constexpr const char* kSystemOneImagesHeader = "TypeSafe-Danger-Zone-Images";
+constexpr std::size_t kMaximumAssetReferenceBytes   = 1024;
+constexpr std::size_t kMaximumAssetReferencesBytes  = 65536; // all references together
+constexpr std::size_t kMaximumAssetImageBytes       = 16ULL << 20; // per image, after base64
+constexpr std::size_t kMaximumImagesBytes           = 32ULL << 20; // all distinct images
+// Image bytes with every reference expanded, `state` counted once (Jev's expanded-request limit),
+// and the number of references, which bounds the copies a prompt can hold.
+constexpr std::size_t kMaximumExpandedImagesBytes = 32ULL << 20;
+constexpr std::size_t kMaximumImageOccurrences    = 1024;
+
+struct SystemOneImage {
+    std::string reference;
+    // The image as a base64 data URI, its JPEG EXIF orientation cleared: TypeSafe drops image
+    // metadata, so the model sees the stored pixel grid.
+    std::string data_uri;
+    std::size_t bytes = 0; // decoded size
+};
+
+// Prompt content in reading order: text, and images by index into SystemOneRequest::images.
+// Adjacent text is merged and no text part is empty, so content without images is one text
+// part (or none) whose bytes are the whole text.
+class SystemOneContent {
+public:
+    struct Part {
+        std::string text;
+        std::optional<std::size_t> image;
+
+        bool operator==(const Part&) const = default;
+    };
+
+    SystemOneContent() = default;
+    SystemOneContent(std::string text); // NOLINT(google-explicit-constructor): text is content
+    SystemOneContent(const char* text) : SystemOneContent(std::string(text)) {} // NOLINT
+
+    SystemOneContent& operator+=(const SystemOneContent& other);
+    void append_text(std::string_view text);
+    void append_image(std::size_t image);
+
+    [[nodiscard]] const std::vector<Part>& parts() const noexcept { return parts_; }
+    [[nodiscard]] bool empty() const noexcept { return parts_.empty(); }
+    [[nodiscard]] bool has_images() const noexcept;
+    // The text with images left out: for content without images, all of it.
+    [[nodiscard]] std::string text() const;
+    // Whether this is exactly `text`, with no image.
+    [[nodiscard]] bool is_text(std::string_view text) const;
+
+    friend SystemOneContent operator+(SystemOneContent lhs, const SystemOneContent& rhs) {
+        lhs += rhs;
+        return lhs;
+    }
+
+private:
+    std::vector<Part> parts_;
+};
+
+// A multipart/form-data part other than `request`. Views borrow the HTTP request.
+struct SystemOneUpload {
+    std::string_view name;
+    std::string_view content_type; // empty when the part declares none
+    std::string_view content;
+};
+
+// What a request carries beside its JSON body.
+struct SystemOneTransport {
+    bool images_enabled = false; // `TypeSafe-Danger-Zone-Images: true`
+    std::vector<SystemOneUpload> uploads;
+};
 
 // TypeSafe accepts 1 to 255 options per Choice and 1 to 10 levels per Score. It bounds the number
 // of questions only by tokens; here every question is its own branch, so a count bound keeps one
@@ -53,6 +128,8 @@ private:
 [[noreturn]] void systemone_rule_error(std::string message);
 // 400 {"error_type": "api_usage_error", "message": ...}.
 [[noreturn]] void systemone_usage_error(std::string message);
+// 413 {"error_type": "api_usage_error", "message": ...}: an image or reference over its limit.
+[[noreturn]] void systemone_too_large(std::string message);
 // Engine, transport and authentication failures carried as ApiError, in TypeSafe's shape.
 [[nodiscard]] SystemOneError systemone_error_from(const ApiError& error);
 [[nodiscard]] SystemOneError systemone_missing_api_key();
@@ -63,26 +140,27 @@ enum class SystemOneQuestionType : std::uint8_t {
     Noul,
     Choice,
     Score,
+    Box,
 };
 
 struct SystemOneChoiceOption {
     std::string key;
-    std::string description; // prompt text; empty when the option is undescribed
-    std::string label;       // "A" (one token) or "A0" (letter token, then digit token)
+    SystemOneContent description; // prompt content; empty when the option is undescribed
+    std::string label;            // "A" (one token) or "A0" (letter token, then digit token)
 };
 
 struct SystemOneQuestion {
     std::string id;
     SystemOneQuestionType type = SystemOneQuestionType::Noul;
-    std::string instructions; // prompt text; empty when not given
+    SystemOneContent instructions; // prompt content; empty when not given
     // Noul
-    std::string true_criteria;
-    std::string false_criteria;
+    SystemOneContent true_criteria;
+    SystemOneContent false_criteria;
     // Choice
     std::vector<SystemOneChoiceOption> choice_options;
     bool two_token_labels = false;
-    // Score: prompt text per level, and the levels exactly as sent for the answer's legend.
-    std::vector<std::string> score_levels;
+    // Score: prompt content per level, and the levels exactly as sent for the answer's legend.
+    std::vector<SystemOneContent> score_levels;
     SystemOneJson score_legend = SystemOneJson::array();
 };
 
@@ -96,9 +174,9 @@ struct SystemOneQuestion {
 constexpr std::size_t kMaximumPolicyOptions = 26;
 
 struct SystemOneRequest {
-    std::string state_text;
-    // NInfer extension: observations acquired through the shared product media route.
-    std::vector<std::string> images;
+    SystemOneContent state;
+    // The assets in request order; content parts refer to them by index.
+    std::vector<SystemOneImage> images;
     double temperature = 1.0;
     std::vector<SystemOneQuestion> questions;
     ninfer::product::SystemOnePolicy policy;
@@ -106,11 +184,15 @@ struct SystemOneRequest {
 
 // Parses the JSON body text; malformed or empty bodies fail with Jev's 422 `json_invalid`/`missing`.
 [[nodiscard]] SystemOneJson parse_systemone_body(std::string_view text);
-// Validates a request against TypeSafe's schema (422, every violation listed) and rules (400).
-// `temperature`, `images` and `policy` are the only accepted fields beyond TypeSafe's own; a
-// request without `policy` takes `defaults`.
+// Validates a request against TypeSafe's schema (422, every violation listed) and rules (400,
+// 413 for an image or reference over its limit). `temperature` and `policy` are the only
+// accepted fields beyond TypeSafe's own; a request without `policy` takes `defaults`. Assets
+// read their `part` from `transport.uploads`, which must each be named by exactly one asset.
 [[nodiscard]] SystemOneRequest parse_systemone_request(const SystemOneJson& body,
-                                                       const ninfer::product::SystemOnePolicy& defaults = {});
+                                                       const ninfer::product::SystemOnePolicy& defaults = {},
+                                                       const SystemOneTransport& transport = {});
+// Whether a `TypeSafe-Danger-Zone-Images` header value turns images on.
+[[nodiscard]] bool systemone_images_enabled(std::string_view header_value);
 // The model identity an answer reports: the served id, with `-t<T>` when the candidate logits are
 // scaled. Requested names (`jev-latest`, the served id, anything else) never change execution.
 [[nodiscard]] std::string systemone_executed_model(std::string_view served_model_id,
@@ -121,13 +203,28 @@ struct SystemOneRequest {
 // two-token labels, "Yes"/"No" for a Noul and the level digits for a Score.
 [[nodiscard]] std::vector<std::string> first_token_candidates(const SystemOneQuestion& question);
 
-[[nodiscard]] nlohmann::ordered_json build_systemone_messages(const SystemOneRequest& request);
-[[nodiscard]] std::string build_question_prompt(const SystemOneQuestion& question);
+struct SystemOneTurn {
+    enum class Role : std::uint8_t { System, User, Assistant };
+    Role role = Role::User;
+    SystemOneContent content;
+    bool cache_breakpoint = false; // an explicit prompt-cache boundary after this turn
+};
+using SystemOneMessages = std::vector<SystemOneTurn>;
+
+// The Chat Completions messages a prompt runs as. Content without images stays a string, so a
+// text-only prompt keeps its bytes; images become `image_url` parts with the asset's data URI.
+[[nodiscard]] nlohmann::ordered_json systemone_chat_messages(const SystemOneMessages& messages,
+                                                             const std::vector<SystemOneImage>& images);
+
+// The shared prefix: the evaluation system prompt with the state. Chat templates and the media
+// route take images only in user turns, so a state with images moves into a user turn.
+[[nodiscard]] SystemOneMessages build_systemone_messages(const SystemOneRequest& request);
+[[nodiscard]] SystemOneContent build_question_prompt(const SystemOneQuestion& question);
 
 // Policy readouts. Options are listed in policy order: a Noul as `no`, `yes`; a Choice by key in
 // request order; a Score by level index. Letter j names option (j + rotation) mod n.
 struct SystemOneLetterPrompt {
-    nlohmann::ordered_json messages;
+    SystemOneMessages messages;
     std::vector<std::string> letters; // candidate tokens in letter order
     std::vector<std::size_t> options; // option index of each letter
 };
@@ -161,13 +258,88 @@ average_distributions(const std::vector<std::vector<double>>& members);
 [[nodiscard]] double calculate_score_confidence(const std::vector<double>& probabilities);
 [[nodiscard]] double calculate_expected_score(const std::vector<double>& probabilities);
 
+// Box (Jev 1.14). Edges are fractions of the image from its top-left corner, left < right and
+// top < bottom.
+struct SystemOneBox {
+    double top    = 0.0;
+    double bottom = 0.0;
+    double left   = 0.0;
+    double right  = 0.0;
+};
+
+// The model grounds in Qwen-VL form, `[{"bbox_2d": [x1, y1, x2, y2], ...}]` with integers 0 to
+// 1000 relative to the image. A Box generation continues the assistant turn after this head, held
+// by `box_output_regex()` to four such integers and the closing bracket.
+inline constexpr std::string_view kBoxAnswerHead = "```json\n[\n\t{\"bbox_2d\": [";
+constexpr std::uint32_t kBoxCoordinateScale      = 1000;
+[[nodiscard]] std::string box_output_regex();
+// x1, y1, x2, y2 on the 0..1000 grid as edges: each clamped to [0, 1], swapped into order, and a
+// degenerate edge pair widened by one grid step.
+[[nodiscard]] SystemOneBox box_from_coordinates(const std::array<std::uint32_t, 4>& xyxy);
+
+// P(digit d) over the whole vocabulary at one position; the remaining mass ends the number.
+using SystemOneDigits = std::array<double, 10>;
+
+// The greedy coordinates of a Box generation, in output order x1, y1, x2, y2, and each edge's digit
+// distribution at every greedy prefix: path[e][k] is read before the edge's k-th digit and
+// path[e][size] after its last one.
+struct SystemOneBoxPath {
+    std::array<std::string, 4> edges;
+    std::array<std::vector<SystemOneDigits>, 4> path;
+};
+// Reads a generation position by position: the digit generated there (none for any other token)
+// and the digit distribution it was drawn from. Nullopt unless four numbers are complete.
+[[nodiscard]] std::optional<SystemOneBoxPath>
+read_box_path(const std::vector<std::optional<int>>& digits,
+              const std::vector<SystemOneDigits>& distributions);
+
+// Box confidence: each edge's distribution over 0..1000 is read as a digit tree and scored with
+// the Score confidence over 1001 levels, 1 - E|v - mode| / (floor(1001^2 / 4) / 1001); the box
+// takes its least certain edge. Nodes below `kBoxTreePrune` path mass are not read.
+constexpr double kBoxTreePrune = 1e-2;
+// A Box costs a generation and its confidence reads (a median of about 56, a few hundred at most),
+// so a request holds at most this many Box questions, and its reads share one budget: once spent,
+// the remaining boxes answer with a null confidence, which TypeSafe's contract allows.
+constexpr std::size_t kMaximumBoxQuestions = 64;
+constexpr std::size_t kMaximumBoxReads     = 1024;
+
+// One edge's tree. A node is the digit string read so far. Every string of three digits is a
+// value except "100", which may still become 1000; "0" is a value on its own.
+class SystemOneEdgeTree {
+public:
+    explicit SystemOneEdgeTree(double prune = kBoxTreePrune);
+    // The next node whose digit distribution the tree needs, breadth first; nullopt when done.
+    [[nodiscard]] std::optional<std::string> next() const;
+    // Expands `node`, which must be the one next() names.
+    void supply(const std::string& node, const SystemOneDigits& digits);
+    // Value -> probability mass reached so far, before normalisation.
+    [[nodiscard]] const std::vector<std::pair<std::uint32_t, double>>& values() const noexcept {
+        return values_;
+    }
+    [[nodiscard]] double confidence() const;
+    [[nodiscard]] std::size_t supplied() const noexcept { return supplied_; }
+
+private:
+    void add_value(std::uint32_t value, double mass);
+
+    double prune_;
+    std::vector<std::pair<std::string, double>> pending_; // FIFO: node, path mass
+    std::size_t front_ = 0;
+    std::vector<std::pair<std::uint32_t, double>> values_;
+    std::size_t supplied_ = 0;
+};
+
 struct SystemOneAnswer {
     // Per option (Choice) or level (Score) in request order; {P(yes)} for a Noul.
     std::vector<double> probabilities;
+    // Box: the box and its confidence.
+    SystemOneBox box;
+    std::optional<double> confidence;
 };
 
 struct SystemOneUsage {
     std::int64_t input_tokens   = 0;
+    std::int64_t output_tokens  = 0; // Box coordinates are generated
     std::uint64_t vision_tokens = 0;
     // Reported as `usage.policy` when a policy was active.
     bool policy                    = false;

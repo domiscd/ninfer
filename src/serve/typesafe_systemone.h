@@ -297,6 +297,11 @@ read_box_path(const std::vector<std::optional<int>>& digits,
 // the Score confidence over 1001 levels, 1 - E|v - mode| / (floor(1001^2 / 4) / 1001); the box
 // takes its least certain edge. Nodes below `kBoxTreePrune` path mass are not read.
 constexpr double kBoxTreePrune = 1e-2;
+// A Box costs a generation and its confidence reads (a median of about 56, a few hundred at most),
+// so a request holds at most this many Box questions, and its reads share one budget: once spent,
+// the remaining boxes answer with a null confidence, which TypeSafe's contract allows.
+constexpr std::size_t kMaximumBoxQuestions = 64;
+constexpr std::size_t kMaximumBoxReads     = 1024;
 
 // One edge's tree. A node is the digit string read so far. Every string of three digits is a
 // value except "100", which may still become 1000; "0" is a value on its own.

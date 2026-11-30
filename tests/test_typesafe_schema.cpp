@@ -948,6 +948,15 @@ int main() {
                     {}, 400, "a Box needs the images header");
         box_refused(box_request("photo", Json{{"b", {{"type", "box"}, {"instructions", 5}}}}), images_on, 422,
                     "Box instructions are content");
+        Json boxes = Json::object();
+        for (std::size_t i = 0; i < kMaximumBoxQuestions; ++i) {
+            boxes["b" + std::to_string(i)] = Json{{"type", "box"}, {"instructions", "the mug"}};
+        }
+        failures += check(parse_systemone_request(box_request("photo", boxes), {}, images_on).questions.size() ==
+                              kMaximumBoxQuestions,
+                          "64 Box questions are accepted");
+        boxes["one more"] = Json{{"type", "box"}, {"instructions", "the mug"}};
+        box_refused(box_request("photo", boxes), images_on, 400, "at most 64 Box questions");
 
         // Edges: 0..1000 grid to fractions, swapped into order, clamped, never degenerate.
         const auto same = [](const SystemOneBox& box, double top, double bottom, double left, double right) {

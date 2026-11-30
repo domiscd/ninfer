@@ -882,8 +882,12 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
                               " is not referenced in state, instructions or criteria.");
     }
     // A Box locates something in an image: TypeSafe gates it like images, and it needs one.
+    std::size_t boxes = 0;
     for (const SystemOneQuestion& question : request.questions) {
         if (question.type != SystemOneQuestionType::Box) { continue; }
+        if (++boxes > kMaximumBoxQuestions) {
+            systemone_rule_error("Too many box questions. Must have at most 64 box questions.");
+        }
         if (!transport.images_enabled) {
             systemone_usage_error(std::string("Box questions are not turned on. Send the header ") +
                                   kSystemOneImagesHeader + ": true with requests that have them.");

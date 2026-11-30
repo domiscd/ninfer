@@ -1396,6 +1396,9 @@ fractions of the image from its top-left corner, with left < right and top < bot
 - A Box always answers: there is no "not found". As TypeSafe recommends, ask a companion Noul
   when the thing may be absent. Send one image per Box; with several, the box refers to whichever
   image the model grounds in.
+- A request holds at most 64 Box questions (400 `Too many box questions. Must have at most 64 box
+  questions.`). Their confidence reads share a budget of 1,024 per request; a Box whose tree that
+  budget cannot finish answers with `"confidence": null`, which TypeSafe's contract allows.
 
 How the answer is produced:
 
@@ -1524,7 +1527,7 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 | Status | `detail` | When |
 |---|---|---|
 | 422 | list of `{"type", "loc", "msg", "input"}` (and `"ctx"`) | the body is not valid JSON or is empty, or violates the schema: a missing or mistyped field, empty `questions`, a Score without levels, a null level, `assets` that is not a nonempty map of objects with string fields. Every violation is listed. |
-| 400 | message | `Question key cannot be empty.`, `Noul question must have criteria or instructions: <id>`, `Choice question must have at least one choice: <id>`, `Too many choices. Must have at most 255 choices.`, `Too many score levels. Must have at most 10 levels.` |
+| 400 | message | `Question key cannot be empty.`, `Noul question must have criteria or instructions: <id>`, `Choice question must have at least one choice: <id>`, `Too many choices. Must have at most 255 choices.`, `Too many score levels. Must have at most 10 levels.`, `Too many box questions. Must have at most 64 box questions.` |
 | 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field or question type, an empty `model`, an invalid `temperature`; assets or a Box question without the `TypeSafe-Danger-Zone-Images: true` header, a Box without an image, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
 | 400 | `{"error_type": "max_tokens_exceeded"}` | a branch longer than `--max-context`, or more than 8,192 questions |
 | 413 | `{"error_type": "api_usage_error", "message"}` | an image over 16 MiB (after base64 decoding); images over 32 MiB together, or over 32 MiB with every reference expanded (`state` counted once); more than 1,024 references to images; a reference over 1,024 UTF-8 bytes, references over 65,536 bytes together; or a body over `--max-request-bytes` |

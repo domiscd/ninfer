@@ -423,7 +423,8 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         }
         return digits;
     };
-    bool billed_first = !branches.empty();
+    bool billed_first      = !branches.empty();
+    std::size_t reads_left = kMaximumBoxReads;
     for (const std::size_t q : box_questions) {
         const SystemOneQuestion& question = request.questions[q];
         SystemOneMessages messages        = base;
@@ -470,9 +471,11 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         }
         answers[q].box = box_from_coordinates(xyxy);
 
+        // A tree the call's read budget cannot finish gives no confidence rather than a partial one.
         double confidence = 1.0;
+        bool complete      = true;
         std::string prefix = head;
-        for (std::size_t e = 0; e < path->edges.size(); ++e) {
+        for (std::size_t e = 0; e < path->edges.size() && complete; ++e) {
             const std::string& greedy = path->edges[e];
             SystemOneEdgeTree tree;
             while (const std::optional<std::string> node = tree.next()) {
@@ -480,6 +483,11 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                     tree.supply(*node, path->path[e][node->size()]);
                     continue;
                 }
+                if (reads_left == 0) {
+                    complete = false;
+                    break;
+                }
+                --reads_left;
                 SystemOneMessages read = base;
                 read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::User,
                                              .content = messages.back().content});
@@ -500,7 +508,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             confidence = std::min(confidence, tree.confidence());
             prefix += greedy + ", ";
         }
-        answers[q].confidence = confidence;
+        if (complete) { answers[q].confidence = confidence; }
     }
     return SystemOneExecution{.answers = std::move(answers),
                               .usage    = usage,

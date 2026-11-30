@@ -1,6 +1,7 @@
 #include "serve/typesafe_systemone.h"
 #include "serve/http_server.h"
 #include "serve/openai_chat.h"
+#include "text/grammar.h"
 
 #include <nlohmann/json.hpp>
 
@@ -885,6 +886,219 @@ int main() {
         failures += check(plain_input.body == json_text && !plain_input.transport.images_enabled &&
                               plain_input.transport.uploads.empty(),
                           "a JSON request's body is the request");
+    }
+
+    // 11. Box (Jev 1.14): request rules, the grounding prompt, edges, the output constraint, the
+    // greedy path and the digit tree.
+    {
+        using Part  = SystemOneContent::Part;
+        using Parts = std::vector<Part>;
+        const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + "pixels";
+        const Json assets{{"photo", {{"type", "image"}, {"format", "png"}, {"data_base64", encode64(png)}}}};
+        const SystemOneTransport images_on{.images_enabled = true};
+        const auto box_request = [&](Json state, Json questions) {
+            return Json{{"model", "jev-latest"}, {"state", std::move(state)},
+                        {"questions", std::move(questions)}, {"assets", assets}};
+        };
+        const Json find_mug{{"mug", {{"type", "box"}, {"instructions", "the red mug"}}},
+                            {"present", {{"type", "noul"}, {"instructions", "Is there a red mug?"}}}};
+
+        SystemOneRequest request = parse_systemone_request(box_request("photo", find_mug), {}, images_on);
+        const SystemOneQuestion& mug = request.questions[0];
+        failures += check(mug.type == SystemOneQuestionType::Box &&
+                              policy_option_count(mug) == 0 &&
+                              text_of(build_question_prompt(mug)) ==
+                                  "Locate the object described as \"the red mug\" in this image, and "
+                                  "output its bbox coordinates in JSON format.",
+                          "a Box question asks for the native grounding JSON");
+        failures += check(first_token_candidates(mug) ==
+                              std::vector<std::string>{"0", "1", "2", "3", "4", "5", "6", "7", "8", "9"},
+                          "a Box reads digit candidates");
+        request = parse_systemone_request(
+            box_request("Kitchen counter.",
+                        Json{{"b", {{"type", "box"}, {"instructions", "In photo, the mug"},
+                                    {"criteria", {{"ignored", true}}}}}}),
+            {}, images_on);
+        failures += check(build_question_prompt(request.questions[0]).parts() ==
+                              Parts{{.text = "Locate the object described as \"In "},
+                                    {.image = 0},
+                                    {.text = ", the mug\" in this image, and output its bbox "
+                                             "coordinates in JSON format."}},
+                          "an image in Box instructions sits in its prompt; criteria are ignored");
+        request = parse_systemone_request(box_request("photo", Json{{"b", {{"type", "box"}}}}), {},
+                                          images_on);
+        failures += check(text_of(build_question_prompt(request.questions[0]))
+                              .starts_with("Locate the object described as \"the main object\""),
+                          "a Box without instructions locates the main object");
+
+        const auto box_refused = [&](const Json& body, const SystemOneTransport& transport, int status,
+                                     const std::string& label) {
+            try {
+                (void)parse_systemone_request(body, {}, transport);
+                failures += check(false, label);
+            } catch (const SystemOneError& error) {
+                failures += check(error.status() == status, label);
+            }
+        };
+        box_refused(Json{{"model", "jev-latest"}, {"state", "s"},
+                         {"questions", {{"b", {{"type", "box"}, {"instructions", "the mug"}}}}}},
+                    images_on, 400, "a Box needs an image");
+        box_refused(Json{{"model", "jev-latest"}, {"state", "s"},
+                         {"questions", {{"b", {{"type", "box"}, {"instructions", "the mug"}}}}}},
+                    {}, 400, "a Box needs the images header");
+        box_refused(box_request("photo", Json{{"b", {{"type", "box"}, {"instructions", 5}}}}), images_on, 422,
+                    "Box instructions are content");
+
+        // Edges: 0..1000 grid to fractions, swapped into order, clamped, never degenerate.
+        const auto same = [](const SystemOneBox& box, double top, double bottom, double left, double right) {
+            return close_to(box.top, top, 1e-12) && close_to(box.bottom, bottom, 1e-12) &&
+                   close_to(box.left, left, 1e-12) && close_to(box.right, right, 1e-12);
+        };
+        failures += check(same(box_from_coordinates({100, 200, 300, 400}), 0.2, 0.4, 0.1, 0.3) &&
+                              same(box_from_coordinates({300, 400, 100, 200}), 0.2, 0.4, 0.1, 0.3) &&
+                              same(box_from_coordinates({0, 0, 1200, 1000}), 0.0, 1.0, 0.0, 1.0) &&
+                              same(box_from_coordinates({500, 500, 500, 500}), 0.5, 0.501, 0.5, 0.501) &&
+                              same(box_from_coordinates({1000, 7, 1000, 7}), 0.007, 0.008, 0.999, 1.0),
+                          "box edges from coordinates");
+
+        // The constraint, compiled the way the Engine compiles it: the head is the assistant's own
+        // continuation, then exactly four integers 0..1000 and the bracket.
+        {
+            std::vector<std::string> vocabulary;
+            for (int i = 0; i < 256; ++i) { vocabulary.emplace_back(1, static_cast<char>(i)); }
+            vocabulary.emplace_back();
+            ninfer::text::GrammarCompiler compiler(std::move(vocabulary), {256}, 16 * 1024 * 1024);
+            const auto accepts = [&](std::string_view rest) {
+                auto session = compiler.compile(ninfer::OutputConstraint::regex(box_output_regex()), {},
+                                                kBoxAnswerHead);
+                std::vector<std::uint32_t> words(session->mask_words());
+                const auto allows = [&](unsigned token) {
+                    return session->masks({}, words) == 0 && (words[token / 32] & (1U << (token % 32)));
+                };
+                for (const unsigned char token : rest) {
+                    if (!allows(token)) { return false; }
+                    session->accept(static_cast<std::int32_t>(token));
+                    session->confirm();
+                }
+                return allows(256);
+            };
+            failures += check(accepts("123, 4, 1000, 0]") && accepts("0, 0, 999, 10]"),
+                              "the box constraint accepts four coordinates");
+            for (const char* rejected : {"1001, 0, 1, 1]", "012, 0, 1, 1]", "1,2, 3, 4]", "1, 2, 3, 4",
+                                         "1, 2, 3]", "1, 2, 3, 4, 5]", "-1, 2, 3, 4]"}) {
+                failures += check(!accepts(rejected), std::string("the box constraint rejects ") + rejected);
+            }
+        }
+
+        // The greedy path: digits per edge and the distribution before each digit and after the last.
+        {
+            const std::vector<std::string> tokens{"1", "2", "3", ",", " ", "4", "5", ",", " ",
+                                                  "6", ",", " ", "1", "0", "0", "0", "]", ""};
+            std::vector<std::optional<int>> digits;
+            std::vector<SystemOneDigits> distributions;
+            for (std::size_t i = 0; i < tokens.size(); ++i) {
+                const bool digit = tokens[i].size() == 1 && tokens[i][0] >= '0' && tokens[i][0] <= '9';
+                digits.push_back(digit ? std::optional<int>(tokens[i][0] - '0') : std::nullopt);
+                SystemOneDigits marker{};
+                marker[0] = static_cast<double>(i) / 100.0; // identifies the position
+                distributions.push_back(marker);
+            }
+            const auto path = read_box_path(digits, distributions);
+            failures += check(path && path->edges == std::array<std::string, 4>{"123", "45", "6", "1000"},
+                              "greedy coordinates");
+            failures += check(path && path->path[0].size() == 4 && path->path[1].size() == 3 &&
+                                  path->path[2].size() == 2 && path->path[3].size() == 5 &&
+                                  close_to(path->path[0][3][0], 0.03) && close_to(path->path[1][0][0], 0.05) &&
+                                  close_to(path->path[1][2][0], 0.07) && close_to(path->path[3][0][0], 0.12) &&
+                                  close_to(path->path[3][4][0], 0.16),
+                              "each edge's path distributions");
+            digits.resize(15);
+            distributions.resize(15);
+            failures += check(!read_box_path(digits, distributions),
+                              "a generation cut inside the last number has no box");
+        }
+
+        // The digit tree against an explicit value distribution: the oracle derives each node's
+        // exact conditional digit probabilities from it, and an unpruned tree must recover it.
+        const std::vector<std::pair<std::uint32_t, double>> truth{
+            {0, 0.05}, {7, 0.1}, {70, 0.15}, {100, 0.1}, {1000, 0.2}, {345, 0.25}, {999, 0.15}};
+        const auto conditional = [&](const std::string& node) {
+            double below = 0.0;
+            SystemOneDigits digits{};
+            for (const auto& [value, mass] : truth) {
+                const std::string text = std::to_string(value);
+                if (!text.starts_with(node)) { continue; }
+                below += mass;
+                if (text.size() > node.size()) { digits[text[node.size()] - '0'] += mass; }
+            }
+            for (double& p : digits) { p /= below; }
+            return digits;
+        };
+        SystemOneEdgeTree exact(0.0);
+        while (const auto node = exact.next()) { exact.supply(*node, conditional(*node)); }
+        std::vector<double> levels(1001, 0.0);
+        for (const auto& [value, mass] : truth) { levels[value] = mass; }
+        double recovered = 0.0;
+        bool matches     = true;
+        for (const auto& [value, mass] : exact.values()) {
+            recovered += mass;
+            matches = matches && close_to(mass, levels[value], 1e-12);
+        }
+        failures += check(matches && close_to(recovered, 1.0, 1e-12) &&
+                              close_to(exact.confidence(), calculate_score_confidence(levels), 1e-12),
+                          "an unpruned tree recovers the distribution and its Score confidence");
+        SystemOneEdgeTree pruned(0.2);
+        std::size_t reads = 0;
+        while (const auto node = pruned.next()) {
+            pruned.supply(*node, conditional(*node));
+            ++reads;
+        }
+        double kept = 0.0;
+        for (const auto& [value, mass] : pruned.values()) { kept += mass; }
+        failures += check(reads == pruned.supplied() && reads < exact.supplied() && kept < 1.0 &&
+                              kept >= 0.6,
+                          "pruning reads fewer nodes and drops light branches");
+        SystemOneEdgeTree certain;
+        SystemOneDigits five{};
+        five[5] = 1.0;
+        certain.supply("", five);
+        SystemOneDigits none{};
+        certain.supply("5", none);
+        failures += check(!certain.next() && close_to(certain.confidence(), 1.0) &&
+                              certain.values().size() == 1 && certain.values()[0].first == 5,
+                          "a certain edge has confidence 1");
+        try {
+            certain.supply("7", five);
+            failures += check(false, "the tree rejects an unexpected node");
+        } catch (const std::logic_error&) {}
+
+        // The answer in TypeSafe's shape.
+        request = parse_systemone_request(box_request("photo", find_mug), {}, images_on);
+        std::vector<SystemOneAnswer> answers(2);
+        answers[0].box        = SystemOneBox{.top = 0.2, .bottom = 0.6, .left = 0.1, .right = 0.35};
+        answers[0].confidence = 0.8;
+        answers[1].probabilities = {0.9};
+        Json out = make_systemone_response_json(request, "qwen3.8-27b", answers,
+                                                SystemOneUsage{.input_tokens = 900, .output_tokens = 21});
+        std::vector<std::string> keys;
+        for (auto field = out["answers"]["mug"].begin(); field != out["answers"]["mug"].end(); ++field) {
+            keys.push_back(field.key());
+        }
+        std::vector<std::string> edges;
+        for (auto field = out["answers"]["mug"]["box"].begin(); field != out["answers"]["mug"]["box"].end();
+             ++field) {
+            edges.push_back(field.key());
+        }
+        failures += check(keys == std::vector<std::string>{"type", "box", "confidence"} &&
+                              edges == std::vector<std::string>{"top", "bottom", "left", "right"} &&
+                              out["answers"]["mug"]["type"] == "box" &&
+                              out["answers"]["mug"]["box"]["right"] == 0.35 &&
+                              out["answers"]["mug"]["confidence"] == 0.8 &&
+                              out["usage"]["output_tokens"] == 21,
+                          "Box answer shape and generated tokens");
+        answers[0].confidence.reset();
+        out = make_systemone_response_json(request, "qwen3.8-27b", answers, {});
+        failures += check(out["answers"]["mug"]["confidence"].is_null(), "an unread confidence is null");
     }
 
     // Decision policy: parsing, defaults, prompts, mathematics.

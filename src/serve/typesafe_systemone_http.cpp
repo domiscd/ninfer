@@ -6,6 +6,7 @@
 #include "serve/openai_common.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,6 +23,10 @@ namespace ninfer::serve {
 namespace {
 
 using Json = nlohmann::ordered_json;
+
+// Four coordinates of up to four digit tokens, three ", " separators of two tokens, the bracket
+// and the end of turn.
+constexpr std::uint32_t kBoxGenerationTokens = 32;
 
 // One Engine request. Every question has a first branch that reads the first answer token. A
 // Choice with two-token labels adds one branch per label letter: the answer continues with that
@@ -178,16 +183,22 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     // A read-only run publishes neither. The policy readouts render the state in their own
     // prompts and publish nothing.
     const SystemOneMessages base = build_systemone_messages(request);
-    const bool publish_state     = !read_only && request.questions.size() > 1;
+    // The first prompt to run publishes the state. Box questions run after the readout branches.
+    bool state_unpublished = !read_only && request.questions.size() > 1;
     const std::string protocol(endpoint);
     const ninfer::product::SystemOnePolicy& policy = request.policy;
     std::vector<bool> policy_question(request.questions.size(), false);
+    std::vector<std::size_t> box_questions;
     for (std::size_t q = 0; q < request.questions.size(); ++q) {
         const SystemOneQuestion& question           = request.questions[q];
+        if (question.type == SystemOneQuestionType::Box) {
+            box_questions.push_back(q);
+            continue;
+        }
         const SystemOneContent prompt               = build_question_prompt(question);
         const std::vector<std::string> first_tokens = first_token_candidates(question);
 
-        const bool state_here       = publish_state && q == 0;
+        const bool state_here       = std::exchange(state_unpublished, false);
         const bool publish_question = !read_only && question.two_token_labels;
         SystemOneBranch first;
         first.question = q;
@@ -333,6 +344,7 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
     }
     for (std::size_t q = 0; q < request.questions.size(); ++q) {
         const SystemOneQuestion& question = request.questions[q];
+        if (question.type == SystemOneQuestionType::Box) { continue; }
         std::vector<double> label_logprobs;
         if (question.two_token_labels) {
             for (std::size_t i = 0; i < question.choice_options.size(); ++i) {
@@ -386,6 +398,109 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         }
         if (question.type == SystemOneQuestionType::Noul) { ordered = {ordered.at(1)}; }
         answers[q].probabilities = std::move(ordered);
+    }
+
+    // Box: one greedy generation of the coordinates after the native JSON head, held to four
+    // integers by the regex constraint. Candidate logprobs give the digit distribution at every
+    // generated position, so the greedy path of every edge's digit tree is already read; only
+    // nodes off that path cost a one-token continuation read.
+    const std::string head(kBoxAnswerHead);
+    Json digit_ids = Json::array();
+    std::unordered_map<ninfer::TokenId, int> digit_of;
+    for (int digit = 0; digit < 10; ++digit) {
+        const ninfer::TokenId id = token_id(std::string(1, static_cast<char>('0' + digit)));
+        digit_ids.push_back(id);
+        digit_of.emplace(id, digit);
+    }
+    const auto digits_at = [](const TokenLogprobPosition& position) {
+        if (position.candidates.size() != 10) {
+            throw std::runtime_error("System One box read returned no digit distribution");
+        }
+        SystemOneDigits digits{};
+        for (std::size_t d = 0; d < digits.size(); ++d) {
+            const double raw = position.candidates[d].raw_logprob;
+            digits[d]        = std::isfinite(raw) ? std::exp(raw) : 0.0;
+        }
+        return digits;
+    };
+    bool billed_first = !branches.empty();
+    for (const std::size_t q : box_questions) {
+        const SystemOneQuestion& question = request.questions[q];
+        SystemOneMessages messages        = base;
+        messages.back().cache_breakpoint  = std::exchange(state_unpublished, false);
+        messages.push_back(SystemOneTurn{.role             = SystemOneTurn::Role::User,
+                                         .content          = build_question_prompt(question),
+                                         .cache_breakpoint = !read_only});
+        SystemOneMessages generation = messages;
+        generation.push_back(SystemOneTurn{.role = SystemOneTurn::Role::Assistant, .content = head});
+        OpenAIChatRequest chat = parse_chat_completion_request(
+            Json{{"model", served_model_names_.id},
+                 {"messages", systemone_chat_messages(generation, request.images)},
+                 {"max_tokens", kBoxGenerationTokens},
+                 {"temperature", 0},
+                 {"logprobs", true},
+                 {"logprob_candidates", digit_ids},
+                 {"structured_outputs", Json{{"regex", box_output_regex()}}},
+                 {"prompt_cache_read_only", read_only},
+                 {"prompt_cache_options", Json{{"mode", read_only ? "implicit" : "explicit"}}},
+                 {"chat_template_kwargs", Json{{"enable_thinking", false}}}},
+            limits);
+        chat.generation.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+        const GenerationOutcome outcome = run_chat(chat);
+        usage.input_tokens += systemone_billed_input_tokens(
+            outcome.prompt_tokens, outcome.stats.reused_prompt_tokens,
+            !std::exchange(billed_first, true));
+        usage.output_tokens += std::max(0, outcome.completion_tokens);
+
+        std::vector<std::optional<int>> generated;
+        std::vector<SystemOneDigits> distributions;
+        for (const TokenLogprobPosition& position : outcome.token_logprobs) {
+            const auto digit = digit_of.find(position.sampled.token_id);
+            generated.push_back(digit == digit_of.end() ? std::nullopt
+                                                        : std::optional<int>(digit->second));
+            distributions.push_back(digits_at(position));
+        }
+        const std::optional<SystemOneBoxPath> path = read_box_path(generated, distributions);
+        if (!path) {
+            throw std::runtime_error("System One box generation did not produce four coordinates");
+        }
+        std::array<std::uint32_t, 4> xyxy{};
+        for (std::size_t e = 0; e < xyxy.size(); ++e) {
+            xyxy[e] = static_cast<std::uint32_t>(std::stoul(path->edges[e]));
+        }
+        answers[q].box = box_from_coordinates(xyxy);
+
+        double confidence = 1.0;
+        std::string prefix = head;
+        for (std::size_t e = 0; e < path->edges.size(); ++e) {
+            const std::string& greedy = path->edges[e];
+            SystemOneEdgeTree tree;
+            while (const std::optional<std::string> node = tree.next()) {
+                if (node->size() <= greedy.size() && greedy.starts_with(*node)) {
+                    tree.supply(*node, path->path[e][node->size()]);
+                    continue;
+                }
+                SystemOneMessages read = base;
+                read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::User,
+                                             .content = messages.back().content});
+                read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::Assistant,
+                                             .content = prefix + *node});
+                OpenAIChatRequest branch =
+                    branch_request(systemone_chat_messages(read, request.images), digit_ids, false);
+                branch.generation.continuation =
+                    ninfer::PromptContinuationMode::ContinueFinalAssistant;
+                const GenerationOutcome node_outcome = run_chat(branch);
+                usage.input_tokens += systemone_billed_input_tokens(
+                    node_outcome.prompt_tokens, node_outcome.stats.reused_prompt_tokens, false);
+                if (node_outcome.token_logprobs.empty()) {
+                    throw std::runtime_error("System One box read returned no distribution");
+                }
+                tree.supply(*node, digits_at(node_outcome.token_logprobs.front()));
+            }
+            confidence = std::min(confidence, tree.confidence());
+            prefix += greedy + ", ";
+        }
+        answers[q].confidence = confidence;
     }
     return SystemOneExecution{.answers = std::move(answers),
                               .usage    = usage,

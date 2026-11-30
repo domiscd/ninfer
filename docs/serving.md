@@ -1296,9 +1296,10 @@ Noul criteria each accept a string, an object or an array; objects and arrays re
 | `noul` | optional when a criterion describes yes or no | optional `{"true": ..., "false": ...}`; either may be null (undescribed); other keys are ignored | `noul` |
 | `choice` | optional | required object of 1 to 255 options; a description may be null | `choice`, `confidence`, `probabilities` |
 | `score` | optional | required array of 1 to 10 levels; a level cannot be null | `score`, `confidence`, `legend`, `probabilities` |
+| `box` | what to locate; optional | none; ignored if sent | `box`, `confidence` (see [Box](#box)) |
 
 A Noul reads the candidates `Yes` and `No` and answers P(Yes). A Score reads the level digits
-`0` to `N-1`.
+`0` to `N-1`. A Box generates the box's coordinates.
 
 #### Choice labels
 
@@ -1370,6 +1371,59 @@ curl http://127.0.0.1:8080/v1/systemone \
   -F 'door-photo=@door-camera.jpg;type=image/jpeg'
 ```
 
+#### Box
+
+A Box question (Jev 1.14, [docs.typesafe.ai/primitives/box](https://docs.typesafe.ai/primitives/box))
+locates one thing in an image. Its `instructions` say what to find; it has no `criteria`.
+
+```json
+{
+  "model": "jev-latest",
+  "state": "3f6c1e2a-door",
+  "questions": {
+    "handle": {"type": "box", "instructions": "the door handle"},
+    "has_handle": {"type": "noul", "instructions": "Does the image show a door handle?"}
+  },
+  "assets": {"3f6c1e2a-door": {"type": "image", "format": "jpg", "data_base64": "/9j/4AAQ..."}}
+}
+```
+
+The answer is `{"type": "box", "box": {"top", "bottom", "left", "right"}, "confidence"}`. Edges are
+fractions of the image from its top-left corner, with left < right and top < bottom.
+
+- A request with a Box question must send `TypeSafe-Danger-Zone-Images: true`, and the Box needs
+  an image in `state` or in its own `instructions`.
+- A Box always answers: there is no "not found". As TypeSafe recommends, ask a companion Noul
+  when the thing may be absent. Send one image per Box; with several, the box refers to whichever
+  image the model grounds in.
+
+How the answer is produced:
+
+1. The question becomes the grounding request Qwen-VL models answer natively:
+   `Locate the object described as "<instructions>" in this image, and output its bbox
+   coordinates in JSON format.` (`the main object` without instructions). The model answers
+   `[{"bbox_2d": [x1, y1, x2, y2], ...}]` with integers 0 to 1000 relative to the image.
+2. One greedy generation, thinking off, continues the assistant turn after
+   ```` ```json\n[\n\t{"bbox_2d": [ ```` and is held by a regex constraint to four integers 0 to
+   1000 and the closing bracket, so it always parses. The box is left = x1/1000, top = y1/1000,
+   right = x2/1000, bottom = y2/1000, swapped into order; an edge pair of zero width is widened by
+   1/1000.
+3. `confidence` measures how spread each edge's value is. Every digit is one token, so an edge's
+   distribution over 0 to 1000 is a digit tree: a node's next-digit probabilities are read over
+   the whole vocabulary at one position, and the remaining mass ends the number (`100` may still
+   become `1000`). The generation's own candidate logprobs give every node on the greedy path;
+   each other node with path mass of at least 0.01 costs one one-token read from the cached
+   prefix. Each edge is scored with the Score confidence over 1,001 levels,
+   $1 - E|v - k| \,/\, (\lfloor 1001^2/4 \rfloor / 1001)$ with $k$ the edge's mode, and the box
+   takes its least certain edge. It ranks boxes; it is not a calibrated probability.
+4. `usage.output_tokens` counts the generated coordinate tokens. `usage.input_tokens` bills the
+   generation prompt and every read past its prefix-cache hit.
+
+Box questions run after the other questions of a call and are not read through a `policy`. On 100
+RefCOCO validation boxes the Qwen3.8-27B NVFP4 artifact answered with mean IoU 0.834, the same as
+its unconstrained Chat answer, in a median of 0.91 s per one-question call; see
+[Box measurements](decision-arcade.md#box-measurements).
+
 ### Response
 
 ```json
@@ -1398,14 +1452,16 @@ curl http://127.0.0.1:8080/v1/systemone \
 
 - `model` is what answered: the served id, with `-t<T>` when the logits were scaled. TypeSafe
   reports the versioned model the same way, so a client that logs it records the substitution.
-- Answer fields appear in Jev's order: `type`, `choice`, `confidence`, `probabilities` for a Choice
-  and `type`, `score`, `confidence`, `legend`, `probabilities` for a Score.
+- Answer fields appear in Jev's order: `type`, `choice`, `confidence`, `probabilities` for a Choice,
+  `type`, `score`, `confidence`, `legend`, `probabilities` for a Score and `type`, `box`
+  (`top`, `bottom`, `left`, `right`), `confidence` for a Box.
 - `probabilities` are exact renormalised values that sum to 1 (Jev rounds to two decimals), and
   `choice` is their first maximum.
 - `legend` returns every level exactly as sent, including objects and arrays.
 - `usage.input_tokens` counts the shared state once plus each branch's tokens past a prefix-cache
-  hit; image tokens are input tokens like any other. `usage.output_tokens` is 0: the answer is a
-  readout, not generated text. `vision_tokens` (NInfer extension, requests with images only) is
+  hit; image tokens are input tokens like any other. `usage.output_tokens` is 0, as the answer is
+  a readout rather than generated text, except for the coordinate tokens a Box generates.
+  `vision_tokens` (NInfer extension, requests with images only) is
   the largest vision-token count of one branch prompt, so a state's images count once; a client
   can require it to be nonzero before treating an answer as image-grounded.
 - Every System One response, successful or not, carries `x-typesafe-request-id`, the same value as
@@ -1469,7 +1525,7 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 |---|---|---|
 | 422 | list of `{"type", "loc", "msg", "input"}` (and `"ctx"`) | the body is not valid JSON or is empty, or violates the schema: a missing or mistyped field, empty `questions`, a Score without levels, a null level, `assets` that is not a nonempty map of objects with string fields. Every violation is listed. |
 | 400 | message | `Question key cannot be empty.`, `Noul question must have criteria or instructions: <id>`, `Choice question must have at least one choice: <id>`, `Too many choices. Must have at most 255 choices.`, `Too many score levels. Must have at most 10 levels.` |
-| 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field or question type, an empty `model`, an invalid `temperature`; assets without the `TypeSafe-Danger-Zone-Images: true` header, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
+| 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field or question type, an empty `model`, an invalid `temperature`; assets or a Box question without the `TypeSafe-Danger-Zone-Images: true` header, a Box without an image, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
 | 400 | `{"error_type": "max_tokens_exceeded"}` | a branch longer than `--max-context`, or more than 8,192 questions |
 | 413 | `{"error_type": "api_usage_error", "message"}` | an image over 16 MiB (after base64 decoding); images over 32 MiB together, or over 32 MiB with every reference expanded (`state` counted once); more than 1,024 references to images; a reference over 1,024 UTF-8 bytes, references over 65,536 bytes together; or a body over `--max-request-bytes` |
 | 401, 403 | `{"error_type": "authentication_error", "message"}` | with `--api-key`: a wrong key (401) or none (403) |
@@ -1491,8 +1547,11 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
    prefills it once and publishes it. Later branches read it and prefill only their own question.
 4. A Choice with letter-digit labels also publishes its question, so each letter branch prefills
    only the answer opener and one letter.
-5. Branches run one after another as separate Engine requests, so a call's latency grows with its
-   question count and with the letters of a large Choice. Jev evaluates a whole call in one pass.
+5. Box questions run after the others. A Box generation publishes its question, image included,
+   and each confidence read prefills only the answer head, the earlier coordinates and its digits.
+6. Branches run one after another as separate Engine requests, so a call's latency grows with its
+   question count, with the letters of a large Choice and with a Box's confidence reads. Jev
+   evaluates a whole call in one pass.
    The Python SDK's default timeout is 10 seconds; raise it for calls with hundreds of questions.
 
 ### Differences from Jev
@@ -1515,7 +1574,11 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
   `--max-request-bytes` rather than Jev's 32 MiB, and the `request` part may sit anywhere in a
   multipart form. Jev's 32 MiB limits on all images and on the expanded request do apply, and
   this server also caps a request at 1,024 references to images.
-- The `box` question type is not served; it is an unknown type (`400 Invalid request.`).
+- A Box answers the box of one greedy generation, where TypeSafe defines each edge as the expected
+  value of its predicted position. On 300 RefCOCO validation boxes the per-edge expected value was
+  slightly worse (mean IoU 0.846 against 0.860), as it averages between candidate objects when an
+  edge's distribution has two peaks, and it would cost about 85 reads per box. Box confidence is
+  this server's dispersion measure, not Jev's.
 - Error messages are this server's own; their statuses and shapes follow Jev.
 
 ### Client usage examples

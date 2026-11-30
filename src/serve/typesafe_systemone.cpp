@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -468,10 +469,11 @@ bool validate_question_schema(SchemaErrors& errors, const std::string& id, const
     }
     if (!type->is_string()) { return false; }
     const std::string& tag = type->get_ref<const std::string&>();
-    if (tag != "noul" && tag != "choice" && tag != "score") { return false; }
+    if (tag != "noul" && tag != "choice" && tag != "score" && tag != "box") { return false; }
 
     const Json typed = with(loc, tag);
     validate_optional_content(errors, question, "instructions", typed);
+    if (tag == "box") { return true; } // no criteria
     if (tag == "noul") {
         const Json* criteria = member(question, "criteria");
         if (criteria == nullptr) { return true; }
@@ -561,6 +563,10 @@ SystemOneQuestion build_question(const std::string& id, const Json& value, Conte
             question.false_criteria.empty()) {
             systemone_rule_error("Noul question must have criteria or instructions: " + id);
         }
+        return question;
+    }
+    if (tag == "box") {
+        question.type = SystemOneQuestionType::Box;
         return question;
     }
 
@@ -875,6 +881,18 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
         systemone_usage_error("Asset " + shown(request.images[*unused].reference) +
                               " is not referenced in state, instructions or criteria.");
     }
+    // A Box locates something in an image: TypeSafe gates it like images, and it needs one.
+    for (const SystemOneQuestion& question : request.questions) {
+        if (question.type != SystemOneQuestionType::Box) { continue; }
+        if (!transport.images_enabled) {
+            systemone_usage_error(std::string("Box questions are not turned on. Send the header ") +
+                                  kSystemOneImagesHeader + ": true with requests that have them.");
+        }
+        if (!request.state.has_images() && !question.instructions.has_images()) {
+            systemone_usage_error("Box question needs an image in state or its instructions: " +
+                                  shown(question.id));
+        }
+    }
     return request;
 }
 
@@ -906,6 +924,8 @@ std::vector<PolicyOption> policy_options(const SystemOneQuestion& question) {
             options.push_back({std::to_string(level), question.score_levels[level]});
         }
         break;
+    case SystemOneQuestionType::Box:
+        break;
     }
     return options;
 }
@@ -920,8 +940,16 @@ SystemOneContent question_or_default(const SystemOneQuestion& question) {
         return "Which option best fits the state?";
     case SystemOneQuestionType::Score:
         return "Which rating level best fits the state?";
+    case SystemOneQuestionType::Box:
+        return "the main object";
     }
     return {};
+}
+
+double digit_mass(const SystemOneDigits& digits) {
+    double mass = 0.0;
+    for (const double p : digits) { mass += p; }
+    return mass;
 }
 
 const char* role_name(SystemOneTurn::Role role) {
@@ -973,8 +1001,128 @@ std::size_t policy_option_count(const SystemOneQuestion& question) {
         return question.choice_options.size();
     case SystemOneQuestionType::Score:
         return question.score_levels.size();
+    case SystemOneQuestionType::Box:
+        return 0;
     }
     return 0;
+}
+
+std::string box_output_regex() {
+    // The head literally, then four integers 0..1000 without leading zeros and the bracket.
+    const std::string number = "(0|[1-9][0-9]?[0-9]?|1000)";
+    return std::string(R"(```json\n\[\n\t\{"bbox_2d": \[)") + number + ", " + number + ", " +
+           number + ", " + number + R"(\])";
+}
+
+SystemOneBox box_from_coordinates(const std::array<std::uint32_t, 4>& xyxy) {
+    const auto edges = [](std::uint32_t a, std::uint32_t b) {
+        a = std::min(a, kBoxCoordinateScale);
+        b = std::min(b, kBoxCoordinateScale);
+        std::uint32_t low = std::min(a, b), high = std::max(a, b);
+        if (low == high) {
+            if (high < kBoxCoordinateScale) {
+                ++high;
+            } else {
+                --low;
+            }
+        }
+        const auto scale = static_cast<double>(kBoxCoordinateScale);
+        return std::pair<double, double>{low / scale, high / scale};
+    };
+    const auto [left, right] = edges(xyxy[0], xyxy[2]);
+    const auto [top, bottom] = edges(xyxy[1], xyxy[3]);
+    return SystemOneBox{.top = top, .bottom = bottom, .left = left, .right = right};
+}
+
+std::optional<SystemOneBoxPath> read_box_path(const std::vector<std::optional<int>>& digits,
+                                              const std::vector<SystemOneDigits>& distributions) {
+    if (digits.size() != distributions.size()) { return std::nullopt; }
+    SystemOneBoxPath path;
+    std::size_t edge = 0;
+    for (std::size_t i = 0; i < digits.size() && edge < path.edges.size(); ++i) {
+        if (digits[i]) {
+            if (*digits[i] < 0 || *digits[i] > 9) { return std::nullopt; }
+            path.path[edge].push_back(distributions[i]);
+            path.edges[edge] += static_cast<char>('0' + *digits[i]);
+        } else if (!path.edges[edge].empty()) {
+            path.path[edge].push_back(distributions[i]); // whether the number goes on
+            ++edge;
+        }
+    }
+    if (edge != path.edges.size()) { return std::nullopt; }
+    return path;
+}
+
+SystemOneEdgeTree::SystemOneEdgeTree(double prune) : prune_(prune) { pending_.emplace_back("", 1.0); }
+
+std::optional<std::string> SystemOneEdgeTree::next() const {
+    if (front_ == pending_.size()) { return std::nullopt; }
+    return pending_[front_].first;
+}
+
+void SystemOneEdgeTree::add_value(std::uint32_t value, double mass) {
+    if (!(mass > 0.0)) { return; }
+    for (auto& [known, total] : values_) {
+        if (known == value) {
+            total += mass;
+            return;
+        }
+    }
+    values_.emplace_back(value, mass);
+}
+
+void SystemOneEdgeTree::supply(const std::string& node, const SystemOneDigits& digits) {
+    if (front_ == pending_.size() || pending_[front_].first != node) {
+        throw std::logic_error("box tree supplied out of order");
+    }
+    const double mass = pending_[front_].second;
+    ++front_;
+    ++supplied_;
+    SystemOneDigits p{};
+    for (std::size_t d = 0; d < p.size(); ++d) {
+        p[d] = std::isfinite(digits[d]) && digits[d] > 0.0 ? digits[d] : 0.0;
+    }
+    if (!node.empty()) {
+        add_value(static_cast<std::uint32_t>(std::stoul(node)),
+                  mass * std::max(0.0, 1.0 - digit_mass(p)));
+    }
+    if (node == "100") { // only 1000 lies beyond
+        add_value(kBoxCoordinateScale, mass * p[0]);
+        return;
+    }
+    for (std::size_t d = 0; d < p.size(); ++d) {
+        const double child_mass = mass * p[d];
+        if (!(child_mass > 0.0)) { continue; }
+        const std::string child = node + static_cast<char>('0' + d);
+        if (child == "0") { // no leading zeros
+            add_value(0, child_mass);
+        } else if (child.size() == 3 && child != "100") {
+            add_value(static_cast<std::uint32_t>(std::stoul(child)), child_mass);
+        } else if (child_mass >= prune_) {
+            pending_.emplace_back(child, child_mass);
+        }
+    }
+}
+
+double SystemOneEdgeTree::confidence() const {
+    double total = 0.0;
+    std::uint32_t mode = 0;
+    double best        = -1.0;
+    for (const auto& [value, mass] : values_) {
+        total += mass;
+        if (mass > best || (mass == best && value < mode)) {
+            best = mass;
+            mode = value;
+        }
+    }
+    if (!(total > 0.0)) { return 0.0; }
+    double spread = 0.0;
+    for (const auto& [value, mass] : values_) {
+        spread += mass * (value > mode ? value - mode : mode - value);
+    }
+    constexpr std::uint64_t levels = kBoxCoordinateScale + 1;
+    const double uniform = static_cast<double>((levels * levels) / 4) / static_cast<double>(levels);
+    return std::clamp(1.0 - spread / total / uniform, 0.0, 1.0);
 }
 
 SystemOneLetterPrompt build_letter_prompt(const SystemOneRequest& request,
@@ -1106,6 +1254,9 @@ std::vector<std::string> first_token_candidates(const SystemOneQuestion& questio
             candidates.push_back(std::to_string(level));
         }
         break;
+    case SystemOneQuestionType::Box: // a generation reads the coordinate digits
+        for (char digit = '0'; digit <= '9'; ++digit) { candidates.emplace_back(1, digit); }
+        break;
     }
     return candidates;
 }
@@ -1125,6 +1276,11 @@ SystemOneMessages build_systemone_messages(const SystemOneRequest& request) {
 SystemOneContent build_question_prompt(const SystemOneQuestion& question) {
     SystemOneContent prompt;
     switch (question.type) {
+    case SystemOneQuestionType::Box:
+        // The grounding request Qwen-VL models answer in their native JSON.
+        prompt += "Locate the object described as \"" + question_or_default(question) +
+                  "\" in this image, and output its bbox coordinates in JSON format.";
+        break;
     case SystemOneQuestionType::Noul: {
         prompt += "Question: " + question_or_default(question) + "\n";
         if (!question.true_criteria.empty() || !question.false_criteria.empty()) {
@@ -1283,11 +1439,23 @@ nlohmann::ordered_json make_systemone_response_json(const SystemOneRequest& requ
                                            {"probabilities", std::move(probabilities)}};
             break;
         }
+        case SystemOneQuestionType::Box: {
+            const SystemOneAnswer& answer = answers.at(q);
+            answer_map[question.id] =
+                Json{{"type", "box"},
+                     {"box", Json{{"top", answer.box.top},
+                                  {"bottom", answer.box.bottom},
+                                  {"left", answer.box.left},
+                                  {"right", answer.box.right}}},
+                     {"confidence", answer.confidence ? Json(*answer.confidence) : Json(nullptr)}};
+            break;
+        }
         }
     }
     Json result{{"model", model},
                 {"answers", std::move(answer_map)},
-                {"usage", Json{{"input_tokens", usage.input_tokens}, {"output_tokens", 0}}}};
+                {"usage", Json{{"input_tokens", usage.input_tokens},
+                               {"output_tokens", usage.output_tokens}}}};
     if (usage.vision_tokens != 0) { result["usage"]["vision_tokens"] = usage.vision_tokens; }
     if (usage.policy) {
         result["usage"]["policy"] = Json{{"readout", usage.readout},

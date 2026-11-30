@@ -5,6 +5,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -12,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ninfer::serve {
@@ -138,6 +140,7 @@ enum class SystemOneQuestionType : std::uint8_t {
     Noul,
     Choice,
     Score,
+    Box,
 };
 
 struct SystemOneChoiceOption {
@@ -255,13 +258,83 @@ average_distributions(const std::vector<std::vector<double>>& members);
 [[nodiscard]] double calculate_score_confidence(const std::vector<double>& probabilities);
 [[nodiscard]] double calculate_expected_score(const std::vector<double>& probabilities);
 
+// Box (Jev 1.14). Edges are fractions of the image from its top-left corner, left < right and
+// top < bottom.
+struct SystemOneBox {
+    double top    = 0.0;
+    double bottom = 0.0;
+    double left   = 0.0;
+    double right  = 0.0;
+};
+
+// The model grounds in Qwen-VL form, `[{"bbox_2d": [x1, y1, x2, y2], ...}]` with integers 0 to
+// 1000 relative to the image. A Box generation continues the assistant turn after this head, held
+// by `box_output_regex()` to four such integers and the closing bracket.
+inline constexpr std::string_view kBoxAnswerHead = "```json\n[\n\t{\"bbox_2d\": [";
+constexpr std::uint32_t kBoxCoordinateScale      = 1000;
+[[nodiscard]] std::string box_output_regex();
+// x1, y1, x2, y2 on the 0..1000 grid as edges: each clamped to [0, 1], swapped into order, and a
+// degenerate edge pair widened by one grid step.
+[[nodiscard]] SystemOneBox box_from_coordinates(const std::array<std::uint32_t, 4>& xyxy);
+
+// P(digit d) over the whole vocabulary at one position; the remaining mass ends the number.
+using SystemOneDigits = std::array<double, 10>;
+
+// The greedy coordinates of a Box generation, in output order x1, y1, x2, y2, and each edge's digit
+// distribution at every greedy prefix: path[e][k] is read before the edge's k-th digit and
+// path[e][size] after its last one.
+struct SystemOneBoxPath {
+    std::array<std::string, 4> edges;
+    std::array<std::vector<SystemOneDigits>, 4> path;
+};
+// Reads a generation position by position: the digit generated there (none for any other token)
+// and the digit distribution it was drawn from. Nullopt unless four numbers are complete.
+[[nodiscard]] std::optional<SystemOneBoxPath>
+read_box_path(const std::vector<std::optional<int>>& digits,
+              const std::vector<SystemOneDigits>& distributions);
+
+// Box confidence: each edge's distribution over 0..1000 is read as a digit tree and scored with
+// the Score confidence over 1001 levels, 1 - E|v - mode| / (floor(1001^2 / 4) / 1001); the box
+// takes its least certain edge. Nodes below `kBoxTreePrune` path mass are not read.
+constexpr double kBoxTreePrune = 1e-2;
+
+// One edge's tree. A node is the digit string read so far. Every string of three digits is a
+// value except "100", which may still become 1000; "0" is a value on its own.
+class SystemOneEdgeTree {
+public:
+    explicit SystemOneEdgeTree(double prune = kBoxTreePrune);
+    // The next node whose digit distribution the tree needs, breadth first; nullopt when done.
+    [[nodiscard]] std::optional<std::string> next() const;
+    // Expands `node`, which must be the one next() names.
+    void supply(const std::string& node, const SystemOneDigits& digits);
+    // Value -> probability mass reached so far, before normalisation.
+    [[nodiscard]] const std::vector<std::pair<std::uint32_t, double>>& values() const noexcept {
+        return values_;
+    }
+    [[nodiscard]] double confidence() const;
+    [[nodiscard]] std::size_t supplied() const noexcept { return supplied_; }
+
+private:
+    void add_value(std::uint32_t value, double mass);
+
+    double prune_;
+    std::vector<std::pair<std::string, double>> pending_; // FIFO: node, path mass
+    std::size_t front_ = 0;
+    std::vector<std::pair<std::uint32_t, double>> values_;
+    std::size_t supplied_ = 0;
+};
+
 struct SystemOneAnswer {
     // Per option (Choice) or level (Score) in request order; {P(yes)} for a Noul.
     std::vector<double> probabilities;
+    // Box: the box and its confidence.
+    SystemOneBox box;
+    std::optional<double> confidence;
 };
 
 struct SystemOneUsage {
     std::int64_t input_tokens   = 0;
+    std::int64_t output_tokens  = 0; // Box coordinates are generated
     std::uint64_t vision_tokens = 0;
     // Reported as `usage.policy` when a policy was active.
     bool policy                    = false;

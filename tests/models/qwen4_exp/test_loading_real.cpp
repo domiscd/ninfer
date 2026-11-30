@@ -37,8 +37,10 @@ void rank_loading(const artifact::Reader& reader, DeviceContext& device, std::ui
     DeploymentOptions deployment;
     deployment.control_host = "127.0.0.1";
     deployment.parallel     = {2, ep, 1, 1};
-    deployment.nodes        = {{0, {}, "/worker", "/model.ninfer", {}},
-                               {1, "rank1", "/worker", "/model.ninfer", {}}};
+    // Deployment requires absolute paths; "/worker" has no root name on Windows.
+    const auto worker   = std::filesystem::absolute("worker");
+    const auto artifact = std::filesystem::absolute("model.ninfer");
+    deployment.nodes    = {{0, {}, worker, artifact, {}}, {1, "rank1", worker, artifact, {}}};
     deployment.ranks        = {{0, 0, 0}, {1, 1, 0}};
     const auto parallel     = q4::plan_parallel(*definition, deployment);
     const auto& r           = parallel.ranks.at(rank);

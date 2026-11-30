@@ -96,6 +96,21 @@ the G4 below.
   explicit includes in adopted tests. The two dynamic-speculation graph-launch counting checks
   rely on dynamic-linker interposition and run on Linux only, like the existing prefix-real
   instance-failure case.
+- After the merge, an MSVC 19.50 build reported the pre-19.51 C2326 alias rejection at three
+  launchers that arrived with this sync. They now name the kernel template at the launch, like the
+  earlier five:
+  - the NVFP4 A4 TMA split-K linear (`nvfp4_a4_tma_split.cuh`);
+  - the RTX 5090 BF16 pair sliced launch (`small_launch.cuh`);
+  - the sigmoid-route TMA launch (`h2304_e128_k8.cu`).
+
+  MSVC 19.51 already accepted the aliases, and the kernels do not change. Rebuilt on MSVC 19.51,
+  the four affected objects have identical SASS and PTX apart from `-lineinfo` line numbers and
+  the per-file hash nvcc puts in anonymous-namespace symbol names. MSVC 19.50 itself is not
+  qualified here.
+- The deployment fixtures of the Inkling-2-Mini loading suite and the Flash-Next real loading
+  suite use `std::filesystem::absolute` worker and artifact paths. `validate_deployment` requires
+  absolute paths, and `/worker` has no root name on Windows, so the fixtures failed there before
+  reaching their checks. The GLM5Next fixture has the same pattern but is not built.
 
 #### G4 qualification (November 30, 2026)
 
@@ -419,7 +434,8 @@ skips only its instance-failure case, which needs dynamic-linker interposition.
 
 Host compilers before MSVC 19.51 reject a `constexpr` kernel alias read inside a nested lambda
 (C2326). Five launchers therefore name the kernel template at the launch; the kernels, schedules
-and arguments are unchanged.
+and arguments are unchanged. The `22c225b60` sync brought three more, now eight (see its Windows
+verification).
 The three new Spark expert-partition benchmarks depending on that rewritten
 fixture suite are deferred with the unsupported target, rather than registered
 against absent fixtures in the Windows/RTX build.

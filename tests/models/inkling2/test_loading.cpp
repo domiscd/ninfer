@@ -262,7 +262,9 @@ void verify_host(const std::filesystem::path& artifact_path) {
         DeploymentOptions single_dep;
         single_dep.control_host = "127.0.0.1";
         single_dep.parallel     = {.tp = 1, .ep = 1, .dp = 1, .pp = 1, .adp = 1};
-        single_dep.nodes        = {{0, {}, "/worker", artifact_path, {}}};
+        // Deployment requires absolute paths; "/worker" has no root name on Windows.
+        single_dep.nodes        = {{0, {}, std::filesystem::absolute("worker"),
+                                    std::filesystem::absolute(artifact_path), {}}};
         single_dep.ranks        = {{0, 0, 0}};
         const auto single_plan  = ink::plan_parallel(*full, single_dep);
         require(single_plan.ranks.size() == 1 && single_plan.topology.ranks.size() == 1,

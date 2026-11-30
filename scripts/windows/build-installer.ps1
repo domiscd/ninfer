@@ -36,6 +36,8 @@ $licenses = @{
     'utf8proc.txt' = (Join-Path $repo 'third_party/utf8proc/LICENSE.md')
     'xgrammar.txt' = (Join-Path $repo 'third_party/xgrammar/LICENSE')
     'dlpack.txt' = (Join-Path $repo 'third_party/xgrammar/3rdparty/dlpack/LICENSE')
+    'zlib.txt' = (Join-Path $repo 'third_party/zlib/LICENSE')
+    'zstd.txt' = (Join-Path $repo 'third_party/zstd/LICENSE')
 }
 foreach ($entry in $licenses.GetEnumerator()) {
     Copy-Item -LiteralPath $entry.Value -Destination (Join-Path $payload ('licenses/' + $entry.Key))

@@ -1992,6 +1992,12 @@ int test_frontend_routing() {
                "the supervisor's key replaces the page's credentials only when it has one");
     f += check(!forward_request_header("X-NInfer-Supervisor"),
                "the supervisor's control header is not forwarded to the engine");
+    // The proxy's server decodes a compressed request body and its client a compressed answer,
+    // so neither hop may carry the other's Content-Encoding.
+    f += check(!forward_request_header("Content-Encoding") &&
+                   !forward_response_header("content-encoding") &&
+                   !forward_response_header("Vary") && forward_response_header("x-request-id"),
+               "decoded bodies are forwarded without their original Content-Encoding");
     // The API bench forwards engine routes only, query intact, never with dot segments.
     const std::pair<const char*, const char*> bench[] = {
         {"/api/engine/v1/models", "/v1/models"},

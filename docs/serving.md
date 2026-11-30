@@ -816,8 +816,9 @@ builds from deadlocking the memory account.
 An expanded prompt beyond `--max-context` returns HTTP 400 `context_length_exceeded`, including
 the prepared token count and configured context ceiling. A media preprocessing resource rejection
 returns HTTP 400 `media_budget_exceeded`. HTTP 413 `request_too_large` is reserved for a raw request
-body that exceeds `--max-request-size` before JSON parsing; it is not used for model-context or media
-resource errors.
+body that exceeds `--max-request-size` before JSON parsing, on the wire or once decoded (see
+[Request and response compression](#request-and-response-compression)); it is not used for
+model-context or media resource errors.
 
 ## OpenAI prompt caching
 
@@ -1418,6 +1419,7 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 | 400 | `{"error_type": "max_tokens_exceeded"}` | a branch longer than `--max-context`, or more than 8,192 questions |
 | 401, 403 | `{"error_type": "authentication_error", "message"}` | with `--api-key`: a wrong key (401) or none (403) |
 | 405 | `"Method Not Allowed"` | any method but POST; the response carries `Allow: POST` |
+| 400, 413, 415 | `{"error_type": "api_usage_error", "message"}` | a compressed body that does not decode (400), decodes past `--max-request-size` (413), or uses a coding other than one `gzip`, `deflate` or `zstd` (415); see [Request and response compression](#request-and-response-compression) |
 | 429, 503 | `{"error_type": "rate_limit_error"` or `"api_error", "message"}` | the request queue is full or its wait timed out; both SDKs retry these |
 | 500 | `{"error_type": "api_error", "message"}` | an internal failure |
 
@@ -1446,6 +1448,9 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 - Model names are not validated.
 - Beyond Jev's limits: `temperature`, `images`, state up to `--max-context` tokens per branch (Jev
   allows 32k tokens of state and longest question, 64k in total) and up to 8,192 questions.
+- Request compression: Jev accepts `gzip`, `x-gzip` and `zstd` within 32 MiB; this server accepts
+  `gzip`, `deflate` and `zstd` within `--max-request-size` and answers `x-gzip` with 415. The
+  SDKs send `zstd`.
 
 ### Client usage examples
 
@@ -1631,7 +1636,36 @@ curl http://127.0.0.1:8080/v1/models \
   -H 'Authorization: Bearer local-secret'
 ```
 
-`--cors` adds permissive browser CORS headers. It is disabled by default.
+`--cors` adds permissive browser CORS headers. It is disabled by default. Preflight allows the
+request headers `Authorization`, `Content-Type`, `Content-Encoding`, `X-API-Key`,
+`anthropic-version`, `anthropic-beta`, `anthropic-user-profile-id`,
+`TypeSafe-Danger-Zone-Images` and `TypeSafe-Danger-Zone-Long-Context`.
+
+## Request and response compression
+
+Every route accepts a request body sent with one `Content-Encoding` of `gzip`, `deflate` (zlib
+format) or `zstd`, in any letter case; `identity` and no header mean an uncompressed body. The
+body is decoded before the handler reads it, so a compressed request behaves exactly like the same
+request sent uncompressed. The current TypeSafe SDKs compress every body of 1 KiB or more with
+`zstd` by default. `--max-request-size` bounds the body both on the wire and once decoded.
+
+| Request body | Status | Error |
+|---|---|---|
+| decodes past `--max-request-size` | 413 | `request_too_large` |
+| not valid data for its coding | 400 | `invalid_content_encoding` |
+| any other coding (`x-gzip`, `br`, `compress`, ...) or more than one coding | 415 | `unsupported_content_encoding` |
+
+Errors use the route's protocol: the OpenAI error object, the Anthropic error envelope, or
+TypeSafe's `{"detail": {"error_type": "api_usage_error", "message": ...}}` on System One. A `br`
+body is refused before it is read, and closing a socket with unread bytes can reset the
+connection before that 415 arrives.
+
+Responses are compressed when the client's `Accept-Encoding` allows `gzip` or `zstd` (`gzip`
+preferred) and the body is JSON or text, with `Vary: Accept-Encoding`. Server-sent event streams,
+including every streamed generation, are never compressed, so events are not held back. Common
+clients such as `requests`, `httpx` (used by the OpenAI and Anthropic Python SDKs) and Node and
+browser `fetch` advertise gzip and decode it transparently; `curl` asks for none unless given
+`--compressed`.
 
 ## Idle unload and reload
 

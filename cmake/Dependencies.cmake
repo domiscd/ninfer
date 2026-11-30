@@ -114,9 +114,30 @@ if(NINFER_BUILD_PRODUCT_SUPPORT)
     pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET GLOBAL libcurl>=7.85)
     add_library(ninfer::libcurl ALIAS PkgConfig::LIBCURL)
   endif()
+  # cpp-httplib decodes gzip, deflate and zstd request bodies (TypeSafe's SDKs zstd-compress
+  # every body from 1 KiB) and encodes responses for clients that accept gzip or zstd. Every
+  # consumer sees the same definitions, so httplib's inline code is identical in each
+  # translation unit.
+  if(WIN32)
+    # A DLL keeps its own copy private, so the vendored static libraries add no runtime library
+    # and meet no other zlib or zstd in the process.
+    add_subdirectory(third_party/zlib EXCLUDE_FROM_ALL)
+    add_subdirectory(third_party/zstd EXCLUDE_FROM_ALL)
+    set(ninfer_http_codecs ninfer_zlib ninfer_zstd)
+  else()
+    # The distribution's libcurl and FFmpeg normally link the system zlib, and libcurl libzstd.
+    # A second static copy in the executable would interpose on theirs through ELF symbol
+    # resolution, so Linux links the system libraries.
+    pkg_check_modules(NINFER_ZLIB REQUIRED IMPORTED_TARGET GLOBAL zlib)
+    pkg_check_modules(NINFER_ZSTD REQUIRED IMPORTED_TARGET GLOBAL libzstd>=1.4)
+    set(ninfer_http_codecs PkgConfig::NINFER_ZLIB PkgConfig::NINFER_ZSTD)
+  endif()
   add_library(ninfer::httplib INTERFACE IMPORTED GLOBAL)
   target_include_directories(ninfer::httplib INTERFACE
     ${PROJECT_SOURCE_DIR}/third_party/cpp-httplib)
+  target_compile_definitions(ninfer::httplib INTERFACE
+    CPPHTTPLIB_ZLIB_SUPPORT CPPHTTPLIB_ZSTD_SUPPORT)
+  target_link_libraries(ninfer::httplib INTERFACE ${ninfer_http_codecs})
   add_subdirectory(third_party/spdlog)
 endif()
 

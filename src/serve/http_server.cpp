@@ -159,6 +159,41 @@ std::string response_request_id(const httplib::Response& response) {
     return {};
 }
 
+bool ascii_iequals(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) { return false; }
+    for (std::size_t index = 0; index < lhs.size(); ++index) {
+        char a = lhs[index];
+        char b = rhs[index];
+        if (a >= 'A' && a <= 'Z') { a = static_cast<char>(a - 'A' + 'a'); }
+        if (b >= 'A' && b <= 'Z') { b = static_cast<char>(b - 'A' + 'a'); }
+        if (a != b) { return false; }
+    }
+    return true;
+}
+
+// Every Content-Encoding header value, comma-joined as sent.
+std::string content_encoding_value(const httplib::Request& request) {
+    std::string value;
+    const std::size_t count = request.get_header_value_count("Content-Encoding");
+    for (std::size_t index = 0; index < count; ++index) {
+        if (index != 0) { value += ", "; }
+        value += request.get_header_value("Content-Encoding", "", index);
+    }
+    return value;
+}
+
+// An error in the protocol the request's route speaks.
+void write_route_error(const httplib::Request& request, httplib::Response& response,
+                       const ApiError& error) {
+    if (request.path.rfind("/v1/messages", 0) == 0) {
+        write_anthropic_error(response, error, response.get_header_value("request-id"));
+    } else if (is_systemone_path(request.path)) {
+        write_typesafe_error(response, error);
+    } else {
+        write_openai_error(response, error);
+    }
+}
+
 } // namespace
 
 void write_openai_error(httplib::Response& response, const ApiError& error) {
@@ -214,17 +249,44 @@ httplib::Server::HandlerResponse handle_unrendered_http_error(const product::Ser
         error.status  = 404;
         error.code    = "not_found";
         error.message = "requested Anthropic resource was not found";
+    } else if (response.status == 415) {
+        if (std::optional<ApiError> unsupported = unsupported_content_encoding(request)) {
+            error = std::move(*unsupported);
+        } else {
+            error.status  = 415;
+            error.type    = "invalid_request_error";
+            error.code    = "unsupported_content_encoding";
+            error.message = "unsupported request body encoding";
+        }
+    } else if (response.status == 400 && request.has_header("Content-Encoding")) {
+        error.status  = 400;
+        error.type    = "invalid_request_error";
+        error.code    = "invalid_content_encoding";
+        error.message = "request body could not be read or decoded as Content-Encoding \"" +
+                        content_encoding_value(request) + "\"";
     } else {
         return httplib::Server::HandlerResponse::Unhandled;
     }
-    if (request.path.rfind("/v1/messages", 0) == 0) {
-        write_anthropic_error(response, error, response.get_header_value("request-id"));
-    } else if (is_systemone_path(request.path)) {
-        write_typesafe_error(response, error);
-    } else {
-        write_openai_error(response, error);
-    }
+    write_route_error(request, response, error);
     return httplib::Server::HandlerResponse::Handled;
+}
+
+std::optional<ApiError> unsupported_content_encoding(const httplib::Request& request) {
+    const std::size_t count = request.get_header_value_count("Content-Encoding");
+    if (count == 0) { return std::nullopt; }
+    if (count == 1) {
+        const std::string coding = request.get_header_value("Content-Encoding");
+        for (const std::string_view accepted : {"", "identity", "gzip", "deflate", "zstd"}) {
+            if (ascii_iequals(coding, accepted)) { return std::nullopt; }
+        }
+    }
+    ApiError error;
+    error.status  = 415;
+    error.type    = "invalid_request_error";
+    error.code    = "unsupported_content_encoding";
+    error.message = "unsupported request Content-Encoding \"" + content_encoding_value(request) +
+                    "\": send the body uncompressed or with one gzip, deflate or zstd coding";
+    return error;
 }
 
 bool matches_bearer_credential(std::string_view authorization, std::string_view api_key) noexcept {
@@ -427,8 +489,9 @@ void HttpServer::register_routes() {
             {{"Access-Control-Allow-Origin", "*"},
              {"Access-Control-Expose-Headers", "x-request-id, request-id, x-typesafe-request-id"},
              {"Access-Control-Allow-Headers",
-              "Authorization, Content-Type, X-API-Key, anthropic-version, anthropic-beta, "
-              "anthropic-user-profile-id"},
+              "Authorization, Content-Type, Content-Encoding, X-API-Key, anthropic-version, "
+              "anthropic-beta, anthropic-user-profile-id, TypeSafe-Danger-Zone-Images, "
+              "TypeSafe-Danger-Zone-Long-Context"},
              {"Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"}});
         // CORS preflight: browsers send OPTIONS with no credentials before the real
         // request; answer it without auth so the actual GET/POST can carry the key.
@@ -542,11 +605,17 @@ void HttpServer::register_routes() {
     });
     // A rejection must follow reading the body: closing a socket with unread request bytes resets
     // the connection, and the reset can overtake the 401. Exact POST routes therefore authenticate
-    // in their handler; the pre-routing check covers every other request.
+    // in their handler; the pre-routing check covers every other request. A body httplib left
+    // encoded is refused here too, once it has been read.
     const auto post = [this](const std::string& path, auto handler) {
         handler_authenticated_posts_.insert(path);
         server_.Post(path, [this, handler](const httplib::Request& req, httplib::Response& res) {
-            if (!reject_unauthenticated(req, res)) { std::invoke(handler, this, req, res); }
+            if (reject_unauthenticated(req, res)) { return; }
+            if (const std::optional<ApiError> error = unsupported_content_encoding(req)) {
+                write_route_error(req, res, *error);
+                return;
+            }
+            std::invoke(handler, this, req, res);
         });
     };
     post("/v1/chat/completions", &HttpServer::handle_chat_completions);

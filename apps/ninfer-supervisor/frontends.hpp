@@ -205,26 +205,30 @@ inline bool frontend_origin_allowed(std::string_view origin, int port) {
 }
 
 // Hop-by-hop and framing headers belong to each connection. The proxy also drops the page's own
-// credentials and context (cookies, Origin, Referer) and compression negotiation.
+// credentials and context (cookies, Origin, Referer) and compression negotiation. The body it
+// forwards is the one its own server already decoded, so Content-Encoding no longer applies.
 inline bool forward_request_header(std::string_view name) {
     const std::string n = lower_ascii(name);
     for (const std::string_view drop :
          {"host", "connection", "keep-alive", "proxy-connection", "proxy-authorization", "te",
-          "trailer", "transfer-encoding", "upgrade", "content-length", "accept-encoding",
-          "cookie", "origin", "referer", "remote_addr", "remote_port", "local_addr",
-          "local_port", "x-ninfer-supervisor"}) {
+          "trailer", "transfer-encoding", "upgrade", "content-length", "content-encoding",
+          "accept-encoding", "cookie", "origin", "referer", "remote_addr", "remote_port",
+          "local_addr", "local_port", "x-ninfer-supervisor"}) {
         if (n == drop) { return false; }
     }
     return true;
 }
 
 // The page and the proxy share one origin, so the engine's CORS headers (present when it runs
-// with --cors) would only widen who may read a response.
+// with --cors) would only widen who may read a response. The proxy's client hands on a decoded
+// body, which its own server may encode again for the page, so the engine's Content-Encoding and
+// Vary are not forwarded.
 inline bool forward_response_header(std::string_view name) {
     const std::string n = lower_ascii(name);
     if (n.rfind("access-control-", 0) == 0) { return false; }
     for (const std::string_view drop : {"connection", "keep-alive", "transfer-encoding",
-                                        "content-length", "content-type", "set-cookie"}) {
+                                        "content-length", "content-type", "content-encoding",
+                                        "vary", "set-cookie"}) {
         if (n == drop) { return false; }
     }
     return true;

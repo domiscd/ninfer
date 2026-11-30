@@ -43,6 +43,9 @@ use INT8 group-64 KV. Each model page records its build and run conditions.
 
 The fork's [RTX PRO 6000 workstation records](performance/rtx-pro-6000.md) keep its pre-v3
 DFlash2, OrcaRouter and NVFP4 prefill-schedule measurements with their own conditions.
+The fork's Inkling-2-Mini and Qwen3.8-27B measurements on the RTX PRO 6000 (Colab G4) for the
+[upstream sync through `22c225b60`](#upstream-sync-22c225b60-and-inkling-2-mini-on-colab-g4-2026-11-30)
+are at the end of this page.
 
 Qwen3.8-Flash-Next is supported, but has no published result page in this campaign.
 The Qwen3.8-27B measurements above describe a different architecture and artifact.
@@ -1925,3 +1928,138 @@ The changed benchmark inputs and prefix warmup also prevent direct comparison
 with the historical fixed-token matrix. These smokes do not qualify fresh
 prefill performance, other concurrency levels, Windows resident Flash, physical
 RTX 5090, offload, or System One quality/calibration.
+
+## Upstream sync `22c225b60` and Inkling-2-Mini on Colab G4 (2026-11-30)
+
+Linux Colab G4: RTX PRO 6000 Blackwell Server Edition (97,887 MiB), driver 580.82.07, CUDA
+13.3.73, Release builds of `sync/upstream-22c225b60` (`NINFER_TARGET=rtx5090`, `sm_120a`): the
+serving runs use `66da72835`, and the reference runs name their builds. Clocks are not locked.
+These are the fork's first Inkling-2-Mini measurements. Nothing here ran on an RTX 5090;
+upstream's own RTX 5090 results are on the [Inkling-2-Mini page](performance/inkling2-mini.md).
+
+Two Inkling artifacts are measured:
+
+- **published**: `neroued/Inkling-2-Mini-NInfer` revision
+  `7345d2665de03b6aace54bc1aca7bafd4c4ed8a7`, whose NVFP4 routed experts carry calibrated A4
+  activation multipliers from a conversion step that is not in the tree;
+- **fork conversion**: converted on the G4 from `thinkingmachines/Inkling-2-Mini` revision
+  `c9d028302cd0f035fdf8e7e91f089a4ce94d2195` with the in-tree `inkling2` recipe (text, vision and
+  DSpark; 892 objects, 18.89 GiB, 71 s), whose NVFP4 experts run with BF16 activations.
+
+### Agreement with the reference implementation
+
+The reference is the official checkpoint run by Hugging Face Transformers 5.25.0.dev0 built from
+source at `656b55a4181c` (the released 5.22.1 does not know `inkling2_loop`; the run held about
+77 GiB of GPU memory, as for BF16 weights), with FP32 log-softmax after the model's own
+logit soft cap. Its weights are the same NVFP4/MXFP8 checkpoint, so this measures implementation
+agreement, not quantization error; no BF16 checkpoint exists. The corpus is 24 sequences of 4,096
+tokens from pinned public sources (WikiText-103 test, MATH-500, CPython standard-library source,
+and Belebele passages in Portuguese, Chinese, Spanish, German and Japanese): 98,280 scored
+positions. `ninfer-perplexity --reference` reads the reference's top 32 tokens at every position.
+
+| Artifact | KV | KL mean | KL p50 | KL p99 | Top-1 agreement | NLL difference (nats) |
+|---|---|---:|---:|---:|---:|---:|
+| Fork conversion | BF16 | 2.459e-3, 2.458e-3 | 1.02e-3 | 2.33e-2–2.36e-2 | 97.19%, 97.15% | +0.0005, +0.0002 |
+| Fork conversion | FP8 | 2.690e-3, 2.750e-3 | 1.10e-3–1.11e-3 | 2.60e-2–2.62e-2 | 97.04%, 97.05% | +0.0002, +0.0005 |
+| Published | BF16 | 7.564e-3, 7.790e-3 | 3.08e-3–3.09e-3 | 6.99e-2–7.37e-2 | 95.67%, 95.65% | +0.0041, +0.0033 |
+| Published | FP8 | 7.787e-3, 7.779e-3 | 3.11e-3–3.12e-3 | 7.15e-2–7.28e-2 | 95.60%, 95.62% | +0.0037, +0.0030 |
+
+Each cell gives the two runs (builds `bba2e1655` and `66da72835`, which share Inkling's numerical
+route); NLL difference is the artifact's mean NLL minus the reference's. Two more back-to-back
+runs of the fork conversion with BF16 KV on one build (`936955374`) gave KL mean 2.473e-3 and
+2.457e-3, top-1 97.20% and 97.17%, NLL difference +0.0002 and +0.0001: the evaluation is not
+bitwise repeatable, and differences of this size between runs are run-to-run variation.
+
+The fork conversion's KL mean is about a third of the published artifact's, and its NLL
+difference from the reference is 0.0002–0.0005 nats against 0.0030–0.0041 across the runs. The
+published artifact computes its NVFP4 experts with A4 activations; the fork conversion with BF16
+activations. FP8 KV changes either artifact by under 0.3e-3 in KL mean.
+
+### Serving runs
+
+Upstream's harness (`tools/bench/run_serve_concurrency.py`) with its common stochastic profile,
+FP8 group-128 Full KV, BF16 SWA KV, a 4,096-token prefill chunk, an automatic Device context pool,
+no Host context, CUDA Graphs, GPU timing on, vision and prefix reuse off, and a fresh server per
+point; engine concurrency equals C. The fork's lane cap is 8, so upstream's C=16 and C=32 points
+do not apply. Decode saturation uses a reconstructed copy-edit prompt: the fork's
+`src/models/common/speculative/controller.cpp` (about 10K tokens) with the instruction to
+reproduce it verbatim except for renaming one identifier, thinking off, 8,192 output tokens.
+Upstream's own copy-edit fixture is not published, so its acceptance is comparable in kind, not
+token for token.
+
+#### Decode saturation (DSpark K=7, copy-edit, 8,192 tokens per request)
+
+Steady decode counts only one-second intervals whose batch equals C; step is the mean full-batch
+execution; acceptance covers the whole wave. One wave per point.
+
+| C | Fork conversion, fixed (tok/s / step ms / acceptance) | Fork conversion, adaptive | Published artifact, fixed |
+|---:|---|---|---|
+| 1 | 564.6 / 13.42 / 94.2% | 569.1 / 13.31 / 94.2% | 525.5 / 14.39 / 93.8% |
+| 2 | 709.0 / 21.30 / 93.7% | 725.0 / 20.84 / 94.2% | 880.3 / 17.19 / 93.9% |
+| 4 | 1,127.5 / 26.81 / 93.9% | 1,102.2 / 27.40 / 94.0% | 1,520.0 / 19.82 / 93.4% |
+| 8 | 1,717.0 / 35.26 / 94.0% | 1,699.9 / 35.40 / 93.7% | 2,614.0 / 23.04 / 93.5% |
+
+Every request produced 8,191 decode tokens (the output limit). The published artifact, with A4
+expert activations, is 7% slower at one stream and 24%, 35% and 52% faster at C=2, 4 and 8; the fork
+conversion keeps BF16 activations and its closer agreement (above). Which kernels account for
+the difference was not profiled. Adaptive and fixed
+verification differ by 0.8–2.3% in either direction at this acceptance (single waves; no noise
+estimate). Upstream's RTX 5090 page reports 568.8, 970.2, 1,711.6 and 2,802.3 tok/s at C=1–8
+for the published artifact with adaptive verification and its own copy-edit prompt: a different
+GPU, prompt and policy, listed for orientation only.
+
+#### Context profile (one request, 128-token answers, thinking off; mean ± sd over 5 seeds)
+
+| Prompt tokens | Fork, prefill tok/s | Fork, decode tok/s (none / DSpark fixed / DSpark adaptive) | Published, prefill tok/s | Published, DSpark fixed decode tok/s |
+|---:|---:|---|---:|---:|
+| 8,142 | 18,832 / 18,677 | 153.9 / 499.0 ± 0.5 / 415.9 ± 76.9 | 32,678 | 476.6 ± 1.6 |
+| 68,362 | 15,497 / 15,395 | 137.6 / 348.7 ± 110.5 / 231.0 ± 41.3 | 24,161 | 444.9 ± 0.8 |
+| 137,668 | 12,928 / 12,870 | 123.4 / 396.4 ± 79.2 / 295.5 ± 28.8 | 18,488 | 385.5 ± 58.1 |
+| 275,395 | 9,740 / 9,727 | 103.2 / 381.2 ± 7.9 / 273.0 ± 1.1 | 12,648 | 320.5 ± 64.4 |
+
+Fork prefill is shown for the no-speculation and DSpark servers; server TTFT at 275,395 tokens is
+28.3 s for the fork conversion and 21.8 s for the published artifact. The published artifact,
+with A4 expert activations, prefills 30–74% faster (not profiled). On these short answers adaptive
+verification decoded 17–34% slower than fixed at every length, unlike the copy-edit waves, where
+the two were within 2.3%; this supports keeping `fixed` as the fork default.
+Upstream's RTX 5090 page reports 27.5K–10.9K tok/s prefill for the published artifact at the
+same lengths.
+
+#### Corpus makespan (fork conversion, DSpark K=7 fixed, C=8)
+
+Upstream's fixed 75-request corpus (AIME reasoning with 65,536-token budgets, code, stories,
+translation, structured output; shuffle seed 20260811): makespan 955.8 s, 0.0785 requests/s,
+718,694 decode tokens (562,175 of them reasoning) at 751.9 tok/s, full-batch step 40.5 ms,
+acceptance 44.8%. 45 requests ended on a stop token and 30 at their output limit; no request,
+CUDA or allocation error occurred in any serving point. Upstream's RTX 5090 page reports 647.9 s
+and 1,224.5 tok/s at C=8 for the published artifact with adaptive verification; the published
+artifact's corpus was not run here.
+
+### Qwen3.8-27B
+
+The published Qwen3.8-27B NVFP4 artifact (`neroued/Qwen3.8-27B-nvfp4-NInfer` revision
+`a107ba1b5b06`), FP8 KV, a 1,024-token prefill chunk, measured with the fork baseline build
+`7be9f613a` and with this sync (`66da72835`), back to back on the same VM with the same harness.
+The baseline writes request-log schema 32, so its runs use the harness with that one constant
+changed (schema 33 adds only speculative bypass fields the harness does not read). One wave or
+five seeds per point.
+
+| C | MTP3 decode, baseline → sync (tok/s) | Step ms | Acceptance |
+|---:|---|---|---|
+| 1 | 225.5 → 224.6 (−0.4%) | 16.95 → 17.02 | 94.1% → 94.1% |
+| 2 | 417.4 → 415.3 (−0.5%) | 18.04 → 18.15 | 92.3% → 92.4% |
+| 4 | 764.0 → 761.3 (−0.4%) | 19.84 → 20.01 | 93.2% → 93.8% |
+| 8 | 1,328.0 → 1,339.9 (+0.9%) | 22.65 → 22.69 | 92.3% → 93.7% |
+
+| Prompt tokens | No-speculation prefill, baseline → sync (tok/s) | Decode (tok/s) |
+|---:|---|---|
+| 7,680 | 14,512 → 14,511 | 67.8 → 67.9 |
+| 64,512 | 10,128 → 10,177 | 62.1 → 62.2 |
+| 130,048 | 7,553 → 7,567 | 57.0 → 57.0 |
+| 260,096 | 5,043 → 5,056 | 49.1 → 49.1 |
+
+On the RTX PRO 6000 the sync's 27B route changes (`dc2a56fb6`, `bc72f8533`, the GDN tiles, the
+vocabulary routes) move decode by −0.5% to +0.9% and prefill by 0.0% to +0.5%: within what single
+waves resolve, so neither a gain nor a regression is established. Every request ended normally.
+Their RTX 5090 effect is not measured. With `--yarn-factor 4` and a 1,048,576-token context the
+same artifact answered a needle at 400,036 prompt tokens.

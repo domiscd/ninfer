@@ -19,6 +19,7 @@ enum class Bf16LinearAddScheduleId : std::uint8_t {
     SmallT,
     AggregateMma,
     Mma,
+    Upstream, // upstream RTX 5090 shape route (ops/linear/add/dispatch.h)
 };
 
 bool bf16_linear_add_admits(std::int32_t output_rows, std::int32_t input_rows,

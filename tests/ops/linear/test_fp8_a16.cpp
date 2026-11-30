@@ -1,6 +1,7 @@
 #include "core/weight.h"
 #include "cuda_fixture.h"
 #include "core/buffer.h"
+#include "core/platform.h"
 #include "ops/linear/linear_test_common.h"
 
 #include <array>
@@ -135,6 +136,12 @@ int run_fp8_a16() {
     invalid               = weight;
     invalid.payload_bytes = invalid.payload_bytes - 1;
     expect_invalid("payload bound", invalid);
+    invalid        = weight;
+    invalid.scales = weight.qdata;
+    expect_invalid("overlapping planes", invalid);
+    invalid       = weight;
+    invalid.qdata = static_cast<const std::byte*>(weight.qdata) + 256;
+    expect_invalid("code range overlapping scales", invalid);
     failures += device_output.verify_guards("FP8 metadata output");
     failures += test::linear_common::verify_preserved(
         device_input.data(), std::as_bytes(std::span(input_bits)), "FP8 metadata input");
@@ -144,6 +151,16 @@ int run_fp8_a16() {
                         std::pair{248320, 5120}, std::pair{5120, 6144}, std::pair{5120, 17408}}) {
         failures += verify_workspace_envelopes(QType::FP8_E4M3FN_ROW_BF16, n, k);
     }
+#if NINFER_TARGET_RTX5090
+    // RTX 5090 [14976,5120] and [5120,5120] FP8 projections at their A16 extents.
+    for (auto [n, k, seed] : {std::array{14976, 5120, 861}, std::array{5120, 5120, 875}}) {
+        const std::vector<Invocation> a16{
+            {1, CallForm::A16Convenience}, {2}, {16}, {24}, {32}, {64}, {128}, {2048}};
+        failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
+                              {n, k, std::uint32_t(seed), Comparison::Sampled, true, a16});
+        failures += verify_workspace_envelopes(QType::FP8_E4M3FN_ROW_BF16, n, k);
+    }
+#endif
     return failures;
 }
 

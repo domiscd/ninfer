@@ -78,7 +78,7 @@ int run_batch_case(int width, int batch, bool dense) {
     for (int b = 0; b < batch; ++b) {
         anchors[b] = 9173 + 111 * b;
         lengths[b] = 37 + 1009 * b;
-        valid[b] = dense ? width : 1 + (3 * b) % width;
+        valid[b]   = dense ? width : (3 * b) % (width + 1);
     }
     DeviceBuffer device_anchors = to_device(anchors);
     DeviceBuffer device_lengths = to_device(lengths);
@@ -101,7 +101,7 @@ int run_batch_case(int width, int batch, bool dense) {
     };
     launch();
     CUDA_CHECK(cudaStreamSynchronize(stream));
-    if (width == 16 && batch == 8) {
+    if (width == 16 && (batch == 8 || batch == 17)) {
         cudaGraph_t graph;
         cudaGraphExec_t executable;
         CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
@@ -110,7 +110,11 @@ int run_batch_case(int width, int batch, bool dense) {
         CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
         CUDA_CHECK(cudaGraphLaunch(executable, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        for (int b = 0; b < batch; ++b) { anchors[b] += 11; lengths[b] += 7; valid[b] = 1 + valid[b] % width; }
+        for (int b = 0; b < batch; ++b) {
+            anchors[b] += 11;
+            lengths[b] += 7;
+            valid[b] = (valid[b] + 1) % (width + 1);
+        }
         CUDA_CHECK(cudaMemcpyAsync(device_anchors.data(), anchors.data(), device_anchors.size(),
                                    cudaMemcpyHostToDevice, stream));
         CUDA_CHECK(cudaMemcpyAsync(device_lengths.data(), lengths.data(), device_lengths.size(),
@@ -126,8 +130,9 @@ int run_batch_case(int width, int batch, bool dense) {
     std::vector<std::int32_t> expected_ids(width * batch), expected_positions(width * batch);
     for (int b = 0; b < batch; ++b)
         for (int j = 0; j < width; ++j) {
-            expected_ids[b * width + j] = j == 0 ? anchors[b] : mask;
-            expected_positions[b * width + j] = lengths[b] + std::min(j, valid[b] - 1);
+            expected_ids[b * width + j] = !valid[b] ? 0 : j == 0 ? anchors[b] : mask;
+            expected_positions[b * width + j] =
+                !valid[b] ? 0 : lengths[b] + std::min(j, valid[b] - 1);
         }
     int failures = verify_exact("DFlash2 masked ids", from_device<std::int32_t>(ids.data(), expected_ids.size()), expected_ids);
     failures += verify_exact("DFlash2 masked positions", from_device<std::int32_t>(positions.data(), expected_positions.size()), expected_positions);
@@ -156,12 +161,16 @@ int main() {
     for (int width = 2; width <= 16; ++width)
         for (int batch : {1, 8})
             for (bool dense : {false, true}) failures += run_batch_case(width, batch, dense);
+    failures += run_batch_case(16, 17, false);
+    failures += run_batch_case(7, 64, false);
     failures += run_batch_case(7, 3, false);
 
     if (failures != 0) {
-        std::cerr << "prepare_masked_block failures=" << failures << '\n';
+        std::cerr << "prepare_masked_block failures=" << failures << '
+';
         return 1;
     }
-    std::cout << "prepare_masked_block: PASS\n";
+    std::cout << "prepare_masked_block: PASS
+";
     return 0;
 }

@@ -27,7 +27,7 @@ from .methods import (
     PreparedMethod,
     METHODS,
     cast_direct,
-    grouped_absmax,
+    grouped_mse,
     fp8_block_maxabs,
     fp8_row_maxabs,
     import_encoded,
@@ -587,7 +587,7 @@ class Recipe:
         # its weight divisor from the complete parent, so grouped inputs share it by construction.
         standard = (
             cast_direct,
-            grouped_absmax,
+            grouped_mse,
             fp8_row_maxabs,
             import_encoded,
             nvfp4_maxabs,

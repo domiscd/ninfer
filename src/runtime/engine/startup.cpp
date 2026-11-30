@@ -3,6 +3,7 @@
 #include "models/qwen3_5/startup.h"
 #include "models/qwen3_5/measurement.h"
 #include "models/qwen4_exp/startup.h"
+#include "models/inkling2/startup.h"
 #include "runtime/engine/prepared_startup.inl"
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "runtime/engine/distributed_startup.inl"
@@ -26,8 +27,8 @@ void validate_options(const EngineOptions& options) {
     if (options.max_context == 0) {
         throw std::invalid_argument("Engine max_context must be nonzero");
     }
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+    if (options.max_concurrency == 0) {
+        throw std::invalid_argument("Engine max_concurrency must be positive");
     }
     if (options.max_pending_requests == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine pending request capacity and timeout must be nonzero");
@@ -58,8 +59,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     default:
         throw std::invalid_argument("Engine purpose is invalid");
     }
-    if (options.max_concurrency == 0 || options.max_concurrency > kMaximumConcurrency) {
-        throw std::invalid_argument("Engine max_concurrency must be in [1,8]");
+    if (options.max_concurrency == 0) {
+        throw std::invalid_argument("Engine max_concurrency must be positive");
     }
 
     if (!options.context_cache.checkpoint_interval)
@@ -84,6 +85,11 @@ ConstructedModel construct_model(EngineOptions& options) {
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
     switch (models::resolve_architecture(reader.directory())) {
+    case models::Architecture::Inkling2: {
+        auto built =
+            detail::build_prepared_local_model<models::inkling2::Startup>(reader, options, start);
+        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+    }
     case models::Architecture::Qwen4Exp: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {

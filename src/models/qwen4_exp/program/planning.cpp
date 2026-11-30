@@ -13,7 +13,7 @@ namespace {
 PersistentLayout persistent(const execution::ModelProfile& p, const EngineOptions& o) {
     LayoutBuilder b;
     PersistentLayout out;
-    out.state = plan_state_image(p.config, p.local.gdn);
+    out.state = plan_state_image(p.config, p.local.gdn, o.linear_state_dtype);
     out.main  = plan_qsa_cache(b, p.local.qsa, p.config.text.qsa_layers, o.max_context,
                                o.max_concurrency, o.kv_cache);
     if (p.mtp)
@@ -58,8 +58,7 @@ std::shared_ptr<const moe::Plan> describe_moe_plan(const execution::ModelProfile
 namespace {
 EngineOptions options(const execution::ModelProfile& profile, const EngineOptions& supplied) {
     auto o = supplied;
-    if (load_options(o) != profile.options || o.max_concurrency == 0 ||
-        o.max_concurrency > kMaximumConcurrency || !o.max_context ||
+    if (load_options(o) != profile.options || o.max_concurrency == 0 || !o.max_context ||
         o.max_context > profile.config.text.max_context)
         throw std::invalid_argument(
             "execution options differ from selected Qwen4Exp components or domain");
@@ -82,15 +81,24 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
 
 ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profile,
                             ple::disk::TableGeometry table, const EngineOptions& o,
+                            std::shared_ptr<const BatchExecutionPlan> batches,
                             DeviceContext& device, const moe::Plan* schedule) {
     ExecutionPlan out;
-    out.profile    = std::move(profile);
-    out.shape      = describe_execution_shape(*out.profile, o);
-    out.persistent = persistent(*out.profile, o);
-    out.workspace  = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
-                                               device.multiprocessor_count(), schedule);
-    out.ple.max_positions =
-        std::max(o.prefill_chunk, o.max_concurrency * (o.speculative.draft_tokens + 1));
+    if (!batches || batches->resident_capacity() != o.max_concurrency ||
+        batches->attention_owners() != 1)
+        throw std::invalid_argument("Qwen4Exp batch plan differs from execution configuration");
+    out.batches = std::move(batches);
+    out.profile = std::move(profile);
+    out.shape   = describe_execution_shape(*out.profile, o);
+    if (out.shape.cuda_graph)
+        out.decode_routes = std::make_shared<const speculative::DecodeGraphRoutes>(
+            *out.batches, o.speculative.backend, out.shape.draft_tokens);
+    out.persistent        = persistent(*out.profile, o);
+    out.workspace         = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
+                                                      device.multiprocessor_count(), schedule);
+    out.ple.max_rows      = o.max_concurrency;
+    out.ple.max_positions = dimension(std::max<std::uint64_t>(
+        o.prefill_chunk, std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1)));
     if (out.profile->ple_placement == ple::Placement::Disk) {
         out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2);
         out.ple_prepare_bytes = ple::disk::PrepareService::memory_bytes(table, out.ple, 2);
@@ -116,7 +124,8 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     if (out.persistent.buffers.sampled_ids) {
         out.pinned_sampling_bytes = out.persistent.buffers.grammar_masks->region.bytes;
         const auto& buffers       = out.persistent.buffers;
-        const auto end            = *buffers.output_counts;
+        const auto& end =
+            buffers.draft_confidences ? *buffers.draft_confidences : *buffers.output_counts;
         out.pinned_output_bytes =
             end.region.offset + end.region.bytes - buffers.sampled_ids->region.offset;
     }
@@ -138,7 +147,9 @@ ExecutionShape describe_execution_shape(const execution::ModelProfile& profile,
             o.purpose,
             o.context_cache.enabled,
             o.use_cuda_graph,
-            o.observability.gpu_timing};
+            o.observability.gpu_timing,
+            o.speculative.length_policy,
+            o.linear_state_dtype};
 }
 
 std::size_t ExecutionPlan::device_bytes() const {
@@ -233,13 +244,15 @@ runtime::ContextCapacityPlan capacity_plan(const ExecutionPlan& base, const Engi
 
 std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::ModelProfile> profile,
                                             ple::disk::TableGeometry table,
-                                            const EngineOptions& supplied, DeviceContext& device,
-                                            std::size_t available,
+                                            const EngineOptions& supplied,
+                                            std::shared_ptr<const BatchExecutionPlan> batches,
+                                            DeviceContext& device, std::size_t available,
                                             std::shared_ptr<const moe::Plan> prototype,
                                             bool control_owner, std::size_t available_host_bytes) {
     if (!profile) throw std::invalid_argument("execution planning requires a model profile");
-    const auto o       = options(*profile, supplied);
-    auto out           = physical_plan(std::move(profile), table, o, device, prototype.get());
+    const auto o = options(*profile, supplied);
+    auto out =
+        physical_plan(std::move(profile), table, o, std::move(batches), device, prototype.get());
     auto budget        = capacity_plan(out, o);
     const auto& policy = o.context_capacity;
     if (policy.mode == ContextCapacityMode::Explicit &&
@@ -253,11 +266,14 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
             ((control_owner && NINFER_SHARED_PHYSICAL_MEMORY != 0) ? budget.control_bytes(capacity)
                                                                    : 0);
         if (required > available) return {};
-        out.moe =
-            prototype->resolve(available - required, out.ple.max_positions, o.moe.cpu_workers);
+        const auto geometries =
+            moe::decode_geometries(*out.batches, o.speculative.draft_tokens + 1);
+        out.moe = prototype->resolve(available - required, out.ple.max_positions, geometries,
+                                     o.moe.cpu_workers);
         if (!out.moe) return {};
-        budget.fixed_device_bytes = out.device_reservation_bytes();
-        budget.fixed_host_bytes   = out.host_reservation_bytes();
+        out.workspace = execution::plan_workspace(*out.profile, o, o.prefill_chunk,
+                                                  device.multiprocessor_count(), out.moe.get());
+        budget        = capacity_plan(out, o);
     }
     const auto minimum  = budget.minimum_capacity();
     const auto required = policy.mode == ContextCapacityMode::Explicit
@@ -277,11 +293,13 @@ std::optional<ExecutionPlan> plan_execution(std::shared_ptr<const execution::Mod
 
 ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile> profile,
                                ple::disk::TableGeometry table, const EngineOptions& supplied,
+                               std::shared_ptr<const BatchExecutionPlan> batches,
                                DeviceContext& device, std::shared_ptr<const moe::Plan> schedule,
                                GraphProbeBacking backing) {
     auto o                              = options(*profile, supplied);
     o.context_cache.host_capacity_bytes = 0;
-    auto plan           = physical_plan(std::move(profile), table, o, device, schedule.get());
+    auto plan =
+        physical_plan(std::move(profile), table, o, std::move(batches), device, schedule.get());
     plan.moe            = std::move(schedule);
     plan.graph_probe    = true;
     auto budget         = capacity_plan(plan, o);
@@ -299,9 +317,11 @@ ExecutionPlan plan_graph_probe(std::shared_ptr<const execution::ModelProfile> pr
 runtime::ContextCapacityPlan
 describe_execution_capacity(std::shared_ptr<const execution::ModelProfile> profile,
                             ple::disk::TableGeometry table, const EngineOptions& supplied,
+                            std::shared_ptr<const BatchExecutionPlan> batches,
                             DeviceContext& device) {
     const auto o = options(*profile, supplied);
-    return capacity_plan(physical_plan(profile, table, o, device, nullptr), o);
+    // Fork: single-rank resident execution also describes its capacity (Supervisor planning).
+    return capacity_plan(physical_plan(profile, table, o, std::move(batches), device, nullptr), o);
 }
 
 } // namespace ninfer::models::qwen4_exp

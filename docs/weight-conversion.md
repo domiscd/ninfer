@@ -67,6 +67,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_orcarouter_nvfp4` | Imported compressed-tensors NVFP4/FP8, BF16 embedding and full output head | None |
 | `qwen3_8_flash_next_mixed` | Official BF16 checkpoint to NVFP4 expert banks, FP8 row-FP32 Text mixers, U4Z8 PLE; BF16 MTP mixers/Vision/vocabulary | None |
 | `qwen3_8_flash_next` | Q8 main projections, NVIDIA NVFP4 expert banks, NVIDIA block-FP8 MTP experts, paged NF4 PLE, BF16 auxiliary projections/Vision | `nvidia` |
+| `inkling2` | Native `nvfp4_mul` (layers 0-19) and `mxfp8` (layers 20-23) routed MoE experts; BF16/FP32 backbone, PE-Lang Vision and 3-layer DSpark | None (`mtp.safetensors` from `--model` or `--source dspark=PATH`) |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
 configuration and actual bindings stored in the artifact. `--name` sets the public model name;
@@ -281,7 +282,7 @@ def configure(model, recipe, sources):
     recipe.assign(
         "text/layers/0/mlp/down",
         format="q6_g64_fp16",
-        method="grouped_absmax",
+        method="grouped_mse",
     )
 ```
 
@@ -346,19 +347,27 @@ The converter currently writes these formats:
 | `u4z8_g16_fp16` | `u4z8_maxabs` | Custom encoded source |
 | `fp8_e4m3fn_block128x128_bf16` | None | `import_encoded` |
 | `nvfp4` | `stored_scale_mse` | `import_encoded` |
+| `nvfp4_mul` | None | `import_encoded`, including native CSF planes |
+| `mxfp8` | None | `import_encoded` |
 | `nf4_g16_e4m3fn` | `stored_scale_mse` | Supply encoded words through `TensorOutput` |
 
-`grouped_absmax` stores one FP16 scale per group and signed integer codes. `fp8_row_maxabs` first
+`grouped_mse` stores one signed finite FP16 scale per group and signed integer codes (including
+full two's-complement `[-128, 127]` codes for `q8_g32_fp16`), selecting the globally optimal
+discrete FP16 scale per group under exact FP64 pairwise SSE with deterministic tie-breaking across
+both CPU and CUDA extension paths. `fp8_row_maxabs` first
 rounds input values to BF16, then produces E4M3FN codes and one BF16 multiplier per row.
-`import_encoded` preserves compatible code and scale words, including NVFP4's matrix weight divisor.
-It does not dequantize and requantize them.
-Rank-three NVFP4 targets select `batched_block_scale_k16_m128x4_v1` explicitly; each matrix owns
-its divisor. Block-FP8 uses `block_scale_m128_k128_v1` for matrices and banks.
+`import_encoded` preserves compatible code and scale words. `nvfp4` uses a matrix divisor;
+`nvfp4_mul` preserves a multiplier. MXFP8 has one UE8M0 multiplier per K32 group; block-FP8 preserves
+the declared BF16 or FP32 scale words. Import does not dequantize and requantize the weights.
+Rank-three divisor NVFP4 targets select `batched_block_scale_k16_m128x4_v1`; native multiplier
+weights can also use `csf_32x2_v1`. Each bank matrix owns its scale domain. Block-FP8 uses
+`block_scale_m128_k128_v1` for matrices and banks.
 
 `stored_scale_mse` computes one FP32 divisor from the complete parent amax, then searches stored
 E4M3FN scales per G16 group using FP64 reconstruction error. NF4 uses the fixed codebook;
-NVFP4 uses E2M1. The method provides no activation calibration. ModelOpt import preserves
-packed codes and scale bytes while converting FP32 global multipliers to stored reciprocals.
+NVFP4 uses E2M1. The method provides no activation calibration. ModelOpt import into `nvfp4`
+converts FP32 global multipliers to stored reciprocals; native `nvfp4_mul` import keeps them as
+multipliers. The recipe selects which numerical representation to preserve.
 
 The exact numeric and packing rules are in [numeric formats](maintainer/tensor-formats.md) and
 [storage layouts](maintainer/storage-layouts.md). Source format names alone do not establish
@@ -377,9 +386,10 @@ shares one activation across several projections must respect the intersection o
 permissions. `recipe.use(parameter, input_name, ...)` can set one mathematical input independently;
 the names are available in `parameter.inputs`.
 
-An NVFP4 A4 input requires a positive finite activation divisor. `import_encoded` obtains it from
-the selected source, or a recipe supplies it through
-`recipe.use(..., auxiliaries={"activation_input_divisor": value})`. Shared weights retain separate
+An `nvfp4` A4 input requires a positive finite `activation_input_divisor`; `nvfp4_mul` uses
+`activation_input_multiplier`. `import_encoded` obtains the appropriate value from the selected
+source, or the recipe supplies it through `recipe.use(..., auxiliaries={...})`. Expert-indexed
+calibration can reference a range in a shared auxiliary tensor. Shared weights retain separate
 Use records; sharing weights does not share calibration implicitly.
 
 ## Fused parents and logical projections
@@ -415,11 +425,14 @@ For explicit organization, `recipe.group([names...])` concatenates compatible se
 given order, `recipe.separate(names)` disables automatic grouping for those parameters, and
 `recipe.share(parameter, target)` binds equal-shaped parameters to the same physical data.
 Explicit groups must be disjoint and use unsplit selections with matching format, layout, method
-and method parameters. NVFP4 parents also require a common weight divisor. Automatic grouping is
-limited to built-in methods; custom methods can request explicit groups.
+and method parameters. NVFP4 parents also require a common matrix scale with the format's
+multiplication or division semantics. Automatic grouping is limited to built-in methods;
+custom methods can request explicit groups.
 
-Grouping chooses storage. Model execution code chooses the supported fused implementation. The
-loader uploads the stored representation, without repacking an inconvenient arrangement.
+Grouping chooses storage. Model execution code chooses the supported fused implementation.
+Loading can materialize declared rank slices while preserving represented values; execution consumes
+those prepared views. Slicing and backing ownership are described in
+[weights and loading](maintainer/weights-and-loading.md).
 
 ## Read another source
 
@@ -436,7 +449,7 @@ recipe.assign(
     name,
     source=model.source(name, sources["alternate"]),
     format="q6_g64_fp16",
-    method="grouped_absmax",
+    method="grouped_mse",
 )
 ```
 
@@ -468,14 +481,15 @@ def configure(model, recipe, sources):
         return torch.from_numpy(values)
 
     source = LogicalSource(tuple(data.shape), str(path), read_values)
-    recipe.assign(name, source=source, format="q6_g64_fp16", method="grouped_absmax")
+    recipe.assign(name, source=source, format="q6_g64_fp16", method="grouped_mse")
 ```
 
 Use this as an override. The NumPy file must already follow the logical row/column order. For an
 unfamiliar quantized source, its reader performs the corresponding decoding before returning
 values. To preserve existing compatible encoded words, also provide `encoded_format` (a format
 name or metadata-only resolver), `read_encoded` returning `EncodedRows`, and the format's required
-divisor accessors. Their definitions are in
+weight-scale and activation-scale accessors. CSF sources additionally expose their native planes.
+Their definitions are in
 [`sources/logical.py`](../tools/convert/sources/logical.py).
 
 ## Write a conversion method

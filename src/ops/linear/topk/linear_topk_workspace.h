@@ -35,7 +35,6 @@ struct LinearTopKWorkspace {
     Tensor partial_keys;
     Tensor group_keys;
     Tensor secondary_keys;
-    Tensor group_done;
     std::int32_t producer_groups   = 0;
     std::int32_t merge_groups      = 0;
     std::int32_t secondary_groups  = 0;
@@ -61,7 +60,6 @@ allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std
         out.secondary_keys =
             allocator.alloc(DType::I64, {kLinearTopK, secondary_groups, columns}, 256);
     }
-    out.group_done        = allocator.alloc(DType::I32, {columns}, 256);
     out.producer_groups   = producer_groups;
     out.merge_groups      = merge_groups;
     out.secondary_groups  = secondary_groups;

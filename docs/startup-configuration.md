@@ -129,6 +129,8 @@ HTTP(S)、data URI、绝对路径保持原含义；显式 `--media-root` 的工�
 | `engine.max_context` | `--max-context` | 正 uint32 / 8192 | 单请求逻辑 context 上限，包含已处理输入和后续生成；不得超过模型的位置容量 |
 | `engine.yarn_factor` | `--yarn-factor` | (1,4] 实数或 `none` / `none` | 启动时选择的静态 YaRN RoPE 缩放，不写入 artifact。位置容量变为 floor(F × 原生 `max_position_embeddings`)，例如 Qwen3.8-27B 取 4 时为 1,048,576。对所有请求生效，短文本质量可能下降；只有 Qwen3.5 系列 Text RoPE 支持，MTP 随之缩放，DFlash/DFlash2 draft 仍受自身位置容量限制。见[模型数学](maintainer/qwen3_5-model.md#static-yarn-extension) |
 | `engine.kv_dtype` | `--kv-dtype` | 枚举 / `bf16` | `bf16/int8/fp8/nvfp4/k8v4`，实际表示支持由消费者判断 |
+| `engine.swa_kv_dtype` | `--swa-kv-dtype` | `bf16/fp8` / `bf16` | Inkling2 sliding-window attention KV representation |
+| `engine.linear_state_dtype` | `--linear-state-dtype` | `fp32/bf16` / `fp32` | Linear-attention (GDN/KDA) recurrent state representation; conv history stays BF16. The fork qualifies only `fp32` |
 | `engine.context_capacity` | `--context-capacity` | 字节容量或 `auto` / `auto` | 每 rank Device Context 总容量，State 与各 KV history 共用；资源准备验证完整工作集与预算 |
 | `engine.prefill_chunk` | `--prefill-chunk` | 128 的正整数倍或 `default` / `default` | default 为 Qwen4Exp/CPU expert offload 4096，其余 1024；实际窗口还受 context 限制；不接受 `auto` 或 0 |
 | `engine.cuda_graph` | `--cuda-graph` / `--no-cuda-graph` | bool / true | 选择当前已有 Graph 执行路径；Graph 粒度由原生执行计划决定 |
@@ -175,8 +177,9 @@ MoE CPU team override 保留原有调用/模型接口；这些内部选项不属
 
 | TOML 字段 | 命令行 | 类型 / 默认 | 含义与行为 |
 |---|---|---|---|
-| `speculative.backend` | `--spec` | `none/mtp/dflash/dflash2` / `none` | 选一个启动固定的 backend |
-| `speculative.draft_tokens` | `--draft-tokens` | 非负整数 / 0 | none 为 0；MTP 为 1..5；DFlash/DFlash2 为 1..15 |
+| `speculative.backend` | `--spec` | `none/mtp/dflash/dflash2/dspark` / `none` | 选一个启动固定的 backend；`dspark` 仅用于 Inkling-2-Mini |
+| `speculative.draft_tokens` | `--draft-tokens` | 非负整数 / 0 | none 为 0；MTP 为 1..5；DFlash/DFlash2 为 1..15；DSpark 为 1..7 |
+| `speculative.length_policy` | `--spec-length-policy` | `default/adaptive/fixed` / `default` | Fork: `default` resolves to `fixed` for every entry point (upstream resolves `ninfer-serve` and `ninfer_bench` to `adaptive`). `adaptive` calibrates execution cost at startup and can shorten or bypass verification per row |
 | `speculative.proposal_head` | `--proposal-head` | `full/optimized` / `full` | 选择 proposal head；实际可用表示由参数绑定与执行准备检查 |
 
 切换 backend 时使用最终 K，合法的低优先级 K 可保留；显式关闭按 1.3 节清除

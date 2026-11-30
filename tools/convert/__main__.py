@@ -18,6 +18,7 @@ from .methods import SOURCE_CACHE_BYTES
 from .pipeline import convert
 from .proposal import DEFAULT_RANKING, add_official_proposal
 from . import qwen4_exp
+from .inkling2 import build_model as build_inkling2
 from .recipe import Recipe
 from .sources.safetensors import SafetensorsSource
 
@@ -133,7 +134,7 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2 (qwen4_exp: text,vision,mtp)",
+        help="comma-separated text,vision,mtp,dflash,dflash2,dspark (qwen4_exp: text,vision,mtp)",
     )
     parser.add_argument(
         "--resource",
@@ -187,10 +188,32 @@ def main(argv=None):
         companions = {
             key: sources[key] for key in ("dflash", "dflash2") if key in components
         }
+        if "dspark" in components:
+            if "dspark" in paths:
+                companions["dspark"] = sources["dspark"]
+            else:
+                mtp_path = base.root / "mtp.safetensors"
+                if not mtp_path.is_file():
+                    raise ValueError(
+                        f"selected dspark requires {mtp_path} or --source dspark=PATH"
+                    )
+                companions["dspark"] = stack.enter_context(SafetensorsSource(mtp_path))
         # Source metadata selects the native architecture adapter.
+        architectures = base.config.get("architectures", [])
         is_qwen4_exp = qwen4_exp.accepts(base.config)
-        adapter = qwen4_exp if is_qwen4_exp else qwen3_5
-        model = adapter.build_model(
+        inkling = {
+            "Inkling2ForCausalLM",
+            "Inkling2ForConditionalGeneration",
+            "Inkling2LoopForCausalLM",
+            "Inkling2LoopForConditionalGeneration",
+        }
+        if is_qwen4_exp:
+            build_model = qwen4_exp.build_model
+        elif len(architectures) == 1 and architectures[0] in inkling:
+            build_model = build_inkling2
+        else:
+            build_model = qwen3_5.build_model
+        model = build_model(
             base,
             components=components,
             companions=companions,

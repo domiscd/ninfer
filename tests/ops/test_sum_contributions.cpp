@@ -1,7 +1,9 @@
 #include "ops/op_tester.h"
 #include "ninfer/ops/sum_contributions.h"
+#include "core/decode_graph.h"
 
 #include <array>
+#include <limits>
 
 namespace {
 using namespace ninfer;
@@ -34,7 +36,7 @@ int test_sum(CudaExecutionView execution) {
                 }
                 ops::sum_contributions(std::span(terms).first(n),
                                        add ? (residual_mode == 2 ? &output : &r) : nullptr, output,
-                                       execution);
+                                       {}, 1, execution);
                 cuda_synchronize(execution.stream());
                 std::vector<double> expected(count);
                 for (int i = 0; i < count; ++i) {
@@ -51,12 +53,74 @@ int test_sum(CudaExecutionView execution) {
     }
     return failures;
 }
+
+int test_prefix_sum(CudaExecutionView execution) {
+    constexpr int h = 13, width = 3, rows = 9, tokens = width * rows, count = h * tokens;
+    std::vector<float> first(count), second(count);
+    std::vector<std::uint16_t> residual(count), expected(count);
+    std::vector<int> lengths(rows);
+    auto da = to_device(first), db = to_device(second), dr = to_device(residual);
+    auto valid = to_device(lengths);
+    std::array terms{Tensor(da.span(), DType::FP32, {h, tokens}),
+                     Tensor(db.span(), DType::FP32, {h, tokens})};
+    Tensor r(dr.span(), DType::BF16, {h, tokens});
+    Tensor prefixes(valid.span(), DType::I32, {rows});
+    GuardedDeviceBuffer storage(count * 2);
+    Tensor output(storage.span(), DType::BF16, {h, tokens});
+    int failures = 0;
+    for (int n : {1, 2}) {
+        for (int residual_mode : {0, 1, 2}) {
+            const Tensor* skip = residual_mode == 0 ? nullptr : residual_mode == 1 ? &r : &output;
+            DecodeGraphDefinition definition;
+            DecodeGraphExecutable graph;
+            definition.capture(execution.stream(), [&] {
+                ops::sum_contributions(std::span(terms).first(n), skip, output, prefixes, width,
+                                       execution);
+            });
+            graph.instantiate(definition);
+            for (int replay = 0; replay < 2; ++replay) {
+                for (int row = 0; row < rows; ++row) lengths[row] = (row + replay) % (width + 1);
+                for (int token = 0; token < tokens; ++token) {
+                    const bool live = token % width < lengths[token / width];
+                    for (int row = 0; row < h; ++row) {
+                        const int i = token * h + row;
+                        first[i]    = live ? 1.F : std::numeric_limits<float>::quiet_NaN();
+                        second[i]   = live ? 2.F : std::numeric_limits<float>::quiet_NaN();
+                        residual[i] = live ? 0x3f00 : row % 2 ? 0x8000 : 0x7fc5;
+                        expected[i] =
+                            live ? f32_to_bf16((n == 2 ? 3.F : 1.F) + (residual_mode ? .5F : 0.F))
+                            : residual_mode ? residual[i]
+                                            : 0;
+                    }
+                }
+                const auto upload = [&](void* target, const void* source, std::size_t bytes) {
+                    cuda_check(cudaMemcpyAsync(target, source, bytes, cudaMemcpyHostToDevice,
+                                               execution.stream()),
+                               "sum prefix inputs");
+                };
+                upload(da.data(), first.data(), da.size());
+                upload(db.data(), second.data(), db.size());
+                upload(dr.data(), residual.data(), dr.size());
+                upload(valid.data(), lengths.data(), valid.size());
+                upload(storage.data(), residual.data(), storage.bytes());
+                graph.launch(execution.stream());
+                cuda_synchronize(execution.stream());
+                const auto actual = from_device<std::uint16_t>(output.data, count);
+                if (actual != expected) ++failures;
+                failures += storage.verify_guards("sum prefix output");
+            }
+        }
+    }
+    return failures;
+}
 } // namespace
 
 int main() {
     if (ninfer::test::cuda_unavailable()) { return 77; }
     try {
-        const int failures = test_sum(ninfer::test::cuda_environment().default_execution);
+        int failures = test_sum(ninfer::test::cuda_environment().default_execution);
+        failures +=
+            test_prefix_sum(ninfer::test::cuda_environment().context.execution_view());
         std::cout << (failures ? "FAIL" : "OK") << " sum contributions\n";
         return failures ? 1 : 0;
     } catch (const std::exception& error) {

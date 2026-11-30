@@ -38,7 +38,7 @@ from tools.artifact.schema import binding_parts
 
 from .official_recipes import _nvfp4full_allocation, _nvfp4full_site
 from .qwen3_5 import build_model
-from .quantization.groupwise import quantize_matrix
+from .quantization.groupwise_absmax import quantize_matrix
 from .quantization.nvfp4 import FULL_RANGE, encode_rows
 from .sources.safetensors import SafetensorsSource
 

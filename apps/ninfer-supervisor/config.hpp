@@ -101,6 +101,11 @@ inline ArtifactPositionLimits artifact_position_limits(const std::string& path) 
     if (!json.is_object()) return out;
     out.text  = positions("text");
     out.draft = std::max(positions("dflash2"), positions("dflash"));
+    try {
+        const auto& names = json.at("components").at("text").at("config").at("architectures");
+        if (names.is_array() && names.size() == 1 && names[0].is_string())
+            out.architecture = names[0].get<std::string>();
+    } catch (const std::exception&) {}
     return out;
 }
 

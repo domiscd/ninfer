@@ -366,6 +366,20 @@ int run_cases(std::string_view label, WeightFormat format, const InvocationCase&
                 ? ops::linear_add_workspace_capacity_bytes(qtype, shape.n, shape.k,
                                                            *invocation.policy, t, t)
                 : ops::linear_add_workspace_capacity_bytes(qtype, shape.n, shape.k, t, t);
+        auto interval_capacity = ops::linear_add_workspace_capacity_bytes(
+            qtype, shape.n, shape.k, invocation.policy.value_or(ops::LinearPolicy::A16Only), 1,
+            maximum_t);
+        for (auto policy : {invocation.graph_policy, invocation.followup_policy}) {
+            if (policy)
+                interval_capacity =
+                    std::max(interval_capacity, ops::linear_add_workspace_capacity_bytes(
+                                                    qtype, shape.n, shape.k, *policy, 1, maximum_t));
+        }
+        if (capacity > interval_capacity) {
+            std::cerr << label << " [" << shape.n << ',' << shape.k << "] T=" << t
+                      << ": interval workspace misses execution capacity\n";
+            ++failures;
+        }
         GuardedDeviceBuffer scratch(std::max<std::size_t>(capacity, 256));
         MemoryArena workspace(scratch.span());
         const std::string case_label =

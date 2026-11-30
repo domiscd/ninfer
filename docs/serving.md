@@ -57,7 +57,10 @@ whichever model it serves, so a client configured with `default` works against a
 Vision is disabled by default: its weights and Vision-specific unified-workspace extent are not
 allocated, and media requests and token-count requests fail with HTTP 400 `vision_disabled`. Add
 `--vision` when the server must accept image or video input. Speculative residency is likewise
-frozen by `--spec mtp|dflash|dflash2` and `--draft-tokens`; omitting `--spec` loads no speculative backend.
+frozen by `--spec mtp|dflash|dflash2|dspark` and `--draft-tokens`; omitting `--spec` loads no speculative backend.
+`dspark` is Inkling-2-Mini's backend and uses `--proposal-head full`. Verification length follows
+`--spec-length-policy`: the fork defaults to `fixed` on every entry point, while `adaptive` adds a
+startup cost calibration and lets the Engine shorten or bypass verification per row.
 `--proposal-head optimized` additionally loads the optimized proposal head. DFlash on 35B-A3B and DFlash2 on Qwen3.8-27B can be combined
 with `--vision`; each accelerates generated-text decode after multimodal prefill, while Vision encode
 and prefill remain outside speculative acceleration. A later request cannot enable a capability
@@ -1791,22 +1794,25 @@ curl http://127.0.0.1:8080/metrics
 
 | Metrics | Meaning |
 |---|---|
-| `ninfer_model_info`, `ninfer_max_concurrency`, `ninfer_max_context_tokens` | Model/backend identity and startup limits |
-| `ninfer_requests_running`, `waiting`, `paused`, `prefilling`, `decode_ready`, `replaying`, `materializing` | Current Engine gauges; prefill/decode/replay are subsets of resident requests |
+| `ninfer_model_info{model_name,speculative_backend,speculative_length_policy}` | Resident model, backend, and effective length policy |
+| `ninfer_max_concurrency`, `ninfer_max_context_tokens`, `ninfer_spec_decode_draft_window` | Startup limits for active requests, per-request context, and draft window |
+| `ninfer_requests_{running,waiting,paused,prefilling,decode_ready,replaying,materializing}` | Current Engine gauges. Prefill, decode, and replay are subsets of resident requests |
 | `ninfer_prompt_tokens_total`, `ninfer_prompt_tokens_cached_total` | Full input and reused tokens counted once on initial binding |
 | `ninfer_prefill_tokens_total`, `ninfer_replayed_tokens_total` | Actual initial prefill and separate recovery recomputation |
 | `ninfer_generation_tokens_total`, `ninfer_decode_tokens_total` | All committed outputs, or decode/control outputs excluding the first token; include thinking and injected control tokens |
-| `ninfer_spec_decode_{rounds,draft_tokens,accepted_tokens,fallback_steps}_total` | Live native speculative work, including MTP and DFlash/DFlash2 |
+| `ninfer_spec_decode_{rounds,proposed_tokens,draft_tokens,accepted_tokens,bypass_steps,fallback_steps}_total` | Row-level verification rounds, drafts generated before narrowing, drafts evaluated by verification, accepted drafts, steps with a grant and zero verified drafts (bypass), and steps without a grant (fallback) |
+| `ninfer_spec_decode_committed_draft_tokens_total` | Accepted drafts retained after output limits, stops, and cancellation |
+| `ninfer_spec_decode_position_tokens_total{kind,position}` | Attempted and accepted draft tokens at each zero-based position |
 | `ninfer_{preemptions,snapshot_restores,replay_restores}_total` | Pressure pauses and recovery routes |
 | `ninfer_context_pool_bytes{rank,domain,kind}` | Per-rank Device/Host capacity, live, reserved, pending retirement, padding, assigned/unassigned free and tail bytes |
+| `ninfer_context_pool_live_bytes{rank,domain,kind}` | Disjoint `in_use` and `cached` portions of live records |
 | `ninfer_context_pool_reserved_detail_bytes{rank,domain,kind}`, `ninfer_context_pool_peak_bytes{rank,domain}` | Relocation subset, future reservations and peak physical occupancy |
 | `ninfer_context_{state,history}_objects`, `ninfer_context_kv_page_groups{pool_id}` | Logical object counts, without independent capacity quotas |
 | `ninfer_context_metadata_{budget,allocated,reserved}_bytes` | Coordinator Context metadata budget and usage |
 | `ninfer_context_transfer_bytes_total{resource,pool_id,direction}` | Completed State or KV payload transfers; `pool_id` is present for KV |
-| `ninfer_host_work_seconds_total{phase}`, `ninfer_device_wait_seconds_total` | Instrumented worker wall time; device wait is not CUDA kernel time |
+| `ninfer_host_work_seconds_total{phase}`, `ninfer_scheduler_yield_seconds_total`, `ninfer_executor_flush_seconds_total` | Worker call wall time by phase, scheduler yield/relock wall time, and executor flush wall time. The flush counter reports the `executor_flush` Host phase separately |
 | `ninfer_constraint_requests_total{outcome}`, `ninfer_constraint_cache_total{result}` | Settled constrained requests by completion state and compilation-cache access |
 | `ninfer_constraint_{prepare,mask,matcher}_seconds_total`, `ninfer_constraint_mask_{positions,upload_bytes}_total` | Constraint work aggregated at request settlement, including truncated/cancelled results |
-| `ninfer_constraint_draft_wait_seconds_total` | Live draft-ready wait counted once per batch; a subset of device wait |
 | `ninfer_requests_total{outcome}`, `ninfer_response_failures_total` | Generation attempts entering preparation and subsequent response failures; protocol/model validation failures and token-count requests are excluded |
 | `ninfer_time_to_first_token_seconds` | Histogram updated once at the first committed token, including preparation, queueing and binding |
 | `ninfer_request_duration_seconds`, `ninfer_request_queue_seconds` | Histograms for settled generation outcomes, including cancellation; exceptional failures have separate counts |
@@ -1857,7 +1863,7 @@ that replays it are documented in `tools/bench/expert_trace/README.md`.
 ## Structured request log
 
 `--request-log-jsonl FILE` enables the machine-readable measurement log. The server opens `FILE`
-in append mode and flushes every event, so successive model or MTP blocks may share one campaign
+in append mode and flushes every event, so successive model or speculation blocks may share one campaign
 file. The parent directory must already exist. Failure to open the file aborts startup; the log path
 is also rejected if it resolves to the model artifact.
 
@@ -1935,30 +1941,24 @@ When Vision is enabled, `vision_workspace` reports the aggregate prompt and maxi
 bounds plus encode peak and handoff layout/usage within that same allocation; these bytes must not
 be added to `workspace.capacity_bytes`. The field is `null` when Vision is disabled.
 
-`request_done.engine_timing` separates FIFO `queue_wait_seconds`, blocking
-`device_wait_exposed_seconds`, and five mutually exclusive Host-active exposure phases under
-`host_exposed_seconds`: `engine_boundary`, `program_submit`, `program_post`,
-`engine_commit_output`, and `engine_maintenance`. `total` is exactly their sum and excludes Device
-wait. The nested `decode` object reports the request's decode-class Host exposure, Device wait, and
-round count; `units` reports its prefill/control unit counts. In a compact batch every participating
-request is delayed by the full round, so these values explain request latency but **must not be
-summed across concurrent requests**.
-`constraint_draft_wait_exposed_seconds` is the request's exposure to the batch's draft-ready wait,
-already included in `device_wait_exposed_seconds`. The `throughput.host_work.constraint_draft_wait_seconds`
-interval and Prometheus counter count each batch once.
+`request_done.engine_timing` reports `queue_wait_seconds`, `scheduler_yield_exposed_seconds`, and
+`host_exposed_seconds`. Host exposure has six mutually exclusive phases (`engine_boundary`,
+`session_call`, `executor_poll`, `executor_flush`, `engine_commit_output`, and `engine_maintenance`),
+with `total` equal to their sum. The nested `decode` object contains `host_exposed_seconds`,
+`scheduler_yield_exposed_seconds`, and `rounds`. The `units` object counts `prefill` and `control`
+units. Each participating request sees the batch's exposure, so use interval Host-work deltas
+for aggregation across concurrent requests.
 
 `request_done.first_output_timing` freezes observations immediately before Engine publishes its
 first nonempty text or tool-argument delta; call metadata does not count. It is `null` when no such
-output exists. This boundary differs from the first accepted model token and the client's first
-HTTP output. Engine elapsed time begins at submit:
-initial queue ends when the successful binding attempt starts, initial binding ends when the
-binding is installed, and paused time includes pause preparation, waiting and restoration. The remaining
-interval is resident time. Its `engine` observations describe resident Host/Device-wait exposure;
-`prefill` and `replay` describe this request's submitted work. Terminal `engine_timing` still covers
-the whole request.
+output exists. This boundary differs from the first committed model token and the client's first
+HTTP output. Engine elapsed time begins at submission. Initial queue time ends when the successful
+binding attempt starts, initial binding ends when the binding is installed, and paused time
+includes pause preparation, waiting, and restoration. The `engine` object uses the
+`engine_timing` fields with observations up to first output, including Host and scheduler-yield
+exposure. The `prefill` and `replay` objects report execution exposure, and `pending_execution`
+describes work still in flight when available. Terminal `engine_timing` covers the whole request.
 
-The work `gpu_seconds` measures Text prefill stream intervals, including their MTP/DFlash work;
-Vision encode, standalone bridges and exact-hit sampling fall outside that interval.
 `context_transfers` contains `state` and a `kv_pools` array indexed by startup `pool_id`. Each
 resource reports `d2h`, `h2d`, `d2d` entries with `images`, `page_groups`, `bytes`, `copy_operations`
 and transfer-event `seconds`. Only completed request-owned copies are included, also when the
@@ -1992,10 +1992,12 @@ transfers, tail-page COW and pressure spills as interval deltas; `occupancy` and
 end-of-interval gauges. The separate `scheduling` object reports preemptions, restores and replayed
 tokens. Occupancy includes Host reservations while transfers are in flight.
 
-The JSONL `throughput.host_work` object is the aggregation authority: the Engine worker counts each
-wall-time segment once, independent of batch size. `elapsed_seconds` contains the same five
-mutually exclusive Host phases and their `total`; `device_wait_seconds` is separate.
-`work_class_seconds` splits Host and Device-wait time into decode, prefill, and control classes.
+Use the JSONL `throughput.host_work` object for aggregation. The Engine worker counts each
+wall-time segment once, independent of batch size. `elapsed_seconds` contains the same six
+mutually exclusive Host phases as `engine_timing.host_exposed_seconds` and their `total`.
+`scheduler_yield_seconds` counts yield/relock time separately. `executor_flush_seconds` repeats
+the `executor_flush` phase already included in `total`. `work_class_seconds` reports Host and
+scheduler-yield times for decode, prefill, and control.
 `detail_subset_seconds` and `detail_invocations` expose stats-publication work; these detail values
 are already contained in a top-level Host phase and must not be added to `total`.
 Per-round, per-row-round, and per-invocation normalized values are

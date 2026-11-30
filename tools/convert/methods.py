@@ -29,6 +29,7 @@ from tools.artifact.tensor_output import TensorOutput
 from .quantization.fp8_block import quantize_blocks
 from .quantization.fp8_row import quantize_bf16_rows, quantize_bf16_rows_fp32_scale
 from .quantization.groupwise import quantize_matrix
+from .quantization.groupwise_absmax import quantize_matrix as quantize_matrix_absmax
 from .quantization.nvfp4 import encode_rows as encode_nvfp4_rows
 from .quantization.nvfp4 import weight_divisor as nvfp4_weight_divisor
 from .quantization.u4z8 import encode_rows as encode_u4z8_rows
@@ -242,8 +243,38 @@ def cast_direct(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce)
 
 
+def grouped_mse(request: PrepareRequest) -> PreparedMethod:
+    """Use the grouped 1D discrete FP16-scale MSE optimization algorithm."""
+    if (
+        not isinstance(get_format(request.target.format), QuantFormat)
+        or len(request.target.shape) != 2
+    ):
+        raise ValueError("grouped_mse requires a grouped-integer matrix target")
+    _preflight(request)
+    n, k = request.target.shape
+    chunk = request.chunk_rows(k * 4)
+
+    def produce(output):
+        for begin, end, values in request.read_chunks(request.values, n * k, chunk * k):
+            values = values.reshape((end - begin) // k, k)
+            if not values.dtype.is_floating_point:
+                raise TypeError(
+                    "grouped_mse source must provide floating-point values"
+                )
+            encoded = quantize_matrix(
+                values, request.target.format, device=request.device
+            )
+            output.write_codes(begin // k, encoded.codes, encoded.scales)
+
+    return request.job(produce=produce)
+
+
 def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
-    """Use the existing grouped max-abs, FP16-scale and code-rounding algorithm."""
+    """Fork: grouped max-abs FP16-scale quantization (the pre-``grouped_mse`` algorithm).
+
+    Retained for the fork's published recipes, whose re-conversion and verifiers require the
+    same codes and scales as the published artifacts.
+    """
     if (
         not isinstance(get_format(request.target.format), QuantFormat)
         or len(request.target.shape) != 2
@@ -257,10 +288,8 @@ def grouped_absmax(request: PrepareRequest) -> PreparedMethod:
         for begin, end, values in request.read_chunks(request.values, n * k, chunk * k):
             values = values.reshape((end - begin) // k, k)
             if not values.dtype.is_floating_point:
-                raise TypeError(
-                    "grouped_absmax source must provide floating-point values"
-                )
-            encoded = quantize_matrix(
+                raise TypeError("grouped_absmax source must provide floating-point values")
+            encoded = quantize_matrix_absmax(
                 values, request.target.format, device=request.device
             )
             output.write_codes(begin // k, encoded.codes, encoded.scales)
@@ -594,6 +623,7 @@ def stored_scale_mse(request: PrepareRequest) -> PreparedMethod:
 
 METHODS: dict[str, Method] = {
     "cast_direct": cast_direct,
+    "grouped_mse": grouped_mse,
     "grouped_absmax": grouped_absmax,
     "fp8_row_maxabs": fp8_row_maxabs,
     "fp8_block_maxabs": fp8_block_maxabs,

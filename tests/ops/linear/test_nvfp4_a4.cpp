@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "ops/linear/linear_test_common.h"
 
 #include <vector>
@@ -45,6 +46,42 @@ int run_nvfp4_a4() {
                           {5120, 6144, 723U, Comparison::Sampled, true, invocations});
     failures += run_shape("NVFP4_A4", ActivationCompute::A4, make_nvfp4_weight,
                           {5120, 17408, 725U, Comparison::Sampled, true, invocations});
+#if NINFER_TARGET_RTX5090
+    const std::vector<Invocation> n28672{{1, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {4, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {8, CallForm::Policy, ops::LinearPolicy::AllowA4, true},
+                                         {32, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {128, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {129, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {512, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {513, CallForm::Policy, ops::LinearPolicy::AllowA4, true},
+                                         {1024, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {2048, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {2049, CallForm::Policy, ops::LinearPolicy::AllowA4}};
+    failures += run_shape("NVFP4_A4", ActivationCompute::A4, make_nvfp4_weight,
+                          {28672, 5120, 737U, Comparison::Sampled, true, n28672});
+    const std::vector<Invocation> n28672_tail{{128, CallForm::Policy, ops::LinearPolicy::AllowA4}};
+    failures += run_shape("NVFP4_A4 K tail", ActivationCompute::A4, make_nvfp4_weight,
+                          {28672, 5120, 743U, Comparison::Sampled, true, n28672_tail,
+                           ActivationPattern::KTail});
+    const std::vector<Invocation> k14336{{1, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {5, CallForm::Policy, ops::LinearPolicy::AllowA4, true},
+                                         {17, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {32, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {64, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {128, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {129, CallForm::Policy, ops::LinearPolicy::AllowA4, true},
+                                         {512, CallForm::Policy, ops::LinearPolicy::AllowA4, true},
+                                         {257, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {2048, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                                         {1536, CallForm::Policy, ops::LinearPolicy::AllowA4}};
+    failures += run_shape("NVFP4_A4", ActivationCompute::A4, make_nvfp4_weight,
+                          {5120, 14336, 753U, Comparison::Sampled, true, k14336});
+    const std::vector<Invocation> k14336_tail{{512, CallForm::Policy, ops::LinearPolicy::AllowA4}};
+    failures += run_shape("NVFP4_A4 K tail", ActivationCompute::A4, make_nvfp4_weight,
+                          {5120, 14336, 755U, Comparison::Sampled, true, k14336_tail,
+                           ActivationPattern::KTail});
+#endif
     return failures;
 }
 

@@ -2,6 +2,8 @@
 add_library(ninfer_model_loading STATIC
   registry.cpp
   common/frontend/resources.cpp
+  inkling2/frontend/resources.cpp
+  inkling2/frontend/processor_config.cpp
   common/bindings.cpp
   common/dflash/config.cpp
   common/dflash/weights.cpp
@@ -17,9 +19,19 @@ target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ni
 
 # Coordinator-owned sessions, context directories and frontend policy.
 add_library(ninfer_model_control STATIC
+  common/batch.cpp
   common/token_input.cpp
   common/frontend/chat_template.cpp
   common/frontend/prompt.cpp
+  inkling2/frontend/chat_template.cpp
+  inkling2/frontend/prompt_layout.cpp
+  inkling2/frontend/frontend.cpp
+  inkling2/frontend/output.cpp
+  inkling2/frontend/tool_contract.cpp
+  inkling2/frontend/block_decoder.cpp
+  inkling2/frontend/tool_grammar.cpp
+  inkling2/frontend/processor.cpp
+  inkling2/prefix_identity.cpp
   common/frontend/output_resources.cpp
   common/frontend/output_session.cpp
   common/frontend/tools.cpp
@@ -32,7 +44,14 @@ add_library(ninfer_model_control STATIC
   common/context/directory/state.cpp
   common/context/directory/pages.cpp
   common/context/directory/history.cpp
-  common/context/work.cpp)
+  common/context/prefix.cpp
+  common/context/request_ledger.cpp
+  common/context/work.cpp
+  common/speculative/calibration.cpp
+  common/speculative/controller.cpp
+  common/speculative/cost_model.cpp
+  common/speculative/growth.cpp
+  common/speculative/round_plan.cpp)
 ninfer_internal_includes(ninfer_model_control)
 target_link_libraries(ninfer_model_control
   PUBLIC ninfer_model_loading ninfer_runtime_support
@@ -51,6 +70,9 @@ endif()
 # Rank-owned storage, mathematical execution and graph preparation.
 add_library(ninfer_model_execution STATIC
   common/graph.cpp
+  common/graph/patch_site.cpp
+  common/graph/target_body.cpp
+  common/graph/suite.cpp
   common/graph_preparation.cpp
   common/vocabulary.cpp
   common/vision/execution.cpp
@@ -79,9 +101,13 @@ endif()
 
 include(qwen3_5/loading_sources.cmake)
 include(qwen4_exp/loading_sources.cmake)
+include(inkling2/loading_sources.cmake)
 include(common/qwen/sources.cmake)
 include(qwen3_5/execution_sources.cmake)
 include(qwen4_exp/execution_sources.cmake)
+include(inkling2/execution_sources.cmake)
 include(qwen3_5/program_sources.cmake)
 include(qwen3_5/session_sources.cmake)
 include(qwen4_exp/session_sources.cmake)
+
+include(inkling2/session_sources.cmake)

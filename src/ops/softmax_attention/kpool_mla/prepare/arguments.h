@@ -45,10 +45,22 @@ struct PrepareArguments {
     int tokens, batch, rows, query_rank, heads, norm_dim;
     int splits = 1, stage_columns = 0;
     int first_row = 0, first_column = 0, first_span = 0, last_row = 0, last_stop = 0;
+    int first_pool_jobs = 0, pool_jobs_per_row = 0, middle_pool_jobs = 0, pool_jobs = 0;
     std::uint32_t token_multiplier = 0, token_shift = 0;
+    std::uint32_t pool_multiplier = 0, pool_shift = 0;
     float rms_epsilon, key_epsilon;
     bool update, fp8_index, fp8_latent;
 };
+
+struct PackedPrepareArguments : PrepareArguments {
+    const int *cu_seqlens, *token_to_seq;
+    int window_begin, read_slot, write_slot;
+    // One anchor for each possible pool, independent of the replay-time phase.
+    std::uint16_t pool_columns[kPrepareWindowColumns];
+};
+
+void launch_packed_prepare(const PackedPrepareArguments&, const PrepareGeometry&,
+                           const RaggedSequenceView&, int window_columns, cudaStream_t);
 
 void launch_prepare(const PrepareArguments& args, const PrepareGeometry& geometry,
                     int window_columns, cudaStream_t stream);

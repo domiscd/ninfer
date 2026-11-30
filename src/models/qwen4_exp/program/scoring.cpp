@@ -1,7 +1,6 @@
 #include "models/qwen4_exp/program/internal.h"
 #include "core/transfer.h"
 #include "ninfer/ops/target_logprobs.h"
-#include "ninfer/ops/argmax.h"
 
 #include <algorithm>
 
@@ -58,7 +57,14 @@ void RankProgramImpl::score_next() {
     copy_bytes_async(resources.egress().subspan(0, buffers.logprobs.bytes()),
                      {buffers.logprobs.data, buffers.logprobs.bytes(), cuda.device()}, cuda);
     if (work.readout.reference_count) {
-        ops::argmax(buffers.logits, buffers.argmax, parameters.profile->public_tokens, cuda);
+        {
+            // Greedy top-1 per scored column (the deleted ops::argmax): ties prefer the lower id.
+            auto scope = resources.workspace.scope();
+            auto top1  = resources.workspace.alloc(DType::FP32, {static_cast<int>(n)});
+            vocabulary().propose_greedy(
+                buffers.logits.view({buffers.logits.ne[0], 1, static_cast<int>(n)}), {},
+                buffers.argmax, top1);
+        }
         ops::target_logprobs(buffers.logits, buffers.argmax, parameters.profile->public_tokens,
             buffers.argmax_logprobs, cuda);
         auto offset = buffers.logprobs.bytes();

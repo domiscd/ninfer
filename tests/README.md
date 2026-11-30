@@ -17,12 +17,18 @@
   Engine text/MTP/image/video, graph, batch, cache, scoring, causal-prefix independence and
   constrained-output checks; native bank binding and state/page-group transfers; PLE disk
   binding, exact hash/NF4 reconstruction, incremental windows, cancellation and buffer lifetimes;
+- `models/inkling2/` — Inkling2 frontend (chat template, streaming block decoder, grammar
+  constraints, image processor), artifact loading and native execution on Host and GPU;
 - `ops/` — semantic Op qualification with independent mathematical or state-transition oracles;
   Linear and fused Linear suites are separated by their supported weight/activation paths;
-  supplemental `ninfer_draft_*_test` and `ninfer_gathered_sampling_test` targets cover gathered
-  normalization/selection, sparse vocabulary, extended convolution and embedding geometry,
-  configurable RoPE, BF16 context materialization and sliding attention. Their independent
-  fixtures coexist with the retained fork suites; Spark top-k keys are target-gated;
+  supplemental `ninfer_draft_*_test` targets cover gathered normalization, extended convolution
+  and embedding geometry, configurable RoPE, BF16 context materialization and sliding attention.
+  Upstream's sampling suite (`ninfer_sampling_test`: vocabulary candidates, decisions and
+  acceptance, gathered/sparse selection, candidate selector, plus the fork's repetition-penalty
+  cases) and the upstream case files without a flat equivalent (`elementwise/`, `normalization/`,
+  `rope/`, PLE lookup, Inkling2 Op directories) register through small per-directory drivers.
+  `ninfer_add_op_test` links the OpSuite library into every Op target. These
+  independent fixtures coexist with the retained fork suites; Spark top-k keys are target-gated;
 - `runtime/` — scheduler fairness, cache resource policy, capacity and context-cost calculations;
 - `distributed/` — typed native work, bounded transport, and opt-in two-rank GPU execution;
 - `cpu/` — topology/ISA, bounded task admission, bound collectives, publication and shutdown;
@@ -100,6 +106,10 @@ Run a focused target for a localized change:
 cmake --build build --parallel --target ninfer_sampling_test
 ctest --test-dir build -R ninfer_sampling_test --output-on-failure
 ```
+
+Multi-format Op suites registered with `ninfer_add_op_test(... FORMATS ...)` become one CTest
+entry per format. `PROCESSORS` and `COST` let `ctest -j` schedule heavy suites; their fixture
+construction and independent CPU oracles also run in parallel inside the test.
 
 Enable uniform floating-point error records when establishing or reviewing an Op criterion:
 
@@ -601,7 +611,7 @@ From the configured coordinator:
 ./build/dgx-spark-dev/tests/ninfer_distributed_execution_test --config distributed.local.toml
 ```
 
-这个入口使用生产 transport、Executor 与 NCCL，小型 Program 提供独立计算参考；
+这个入口使用生产 transport、Executor 与通信后端，小型 Program 提供独立计算参考；
 它不证明某个真实模型已经正确集成。模型验证通过现有原生检查与公共 Engine/产品入口完成。
 
 ## 验证边界

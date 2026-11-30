@@ -1,6 +1,8 @@
 #pragma once
 
 #include "models/common/token_input.h"
+#include "models/common/batch.h"
+#include "models/common/speculative/round_plan.h"
 
 #include "models/common/context/contract.h"
 #include "models/qwen4_exp/route_trace.h"
@@ -47,6 +49,7 @@ struct WorkRow {
     ResolvedSamplingParameters sampling;
     std::uint32_t sampling_position = 0;
     bool constrained                = false;
+    bool sample                     = false;
     TokenLogprobOptions logprobs;
 };
 
@@ -73,11 +76,15 @@ struct ForwardWork {
     std::optional<PlePrefetch> prefetch;
     std::optional<PromptReadout> readout;
     std::optional<qwen::VisionWork> visual;
+    PhysicalBatchShape shape;
+    std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
 };
 
 struct MtpWork {
     std::vector<WorkRow> rows;
     std::vector<std::uint32_t> draft_extents;
+    PhysicalBatchShape shape;
+    std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
 };
 
 struct ResidencyBinding {
@@ -97,6 +104,7 @@ struct ScoreWork {
     std::vector<TokenId> targets;
     std::uint32_t first_target_column = 0;
     CausalScoreReadout readout;
+    PhysicalBatchShape shape;
 };
 
 struct Work {
@@ -112,6 +120,8 @@ struct RowResult {
     std::uint32_t dead_positions = 0;
     std::vector<TokenLogprobs> logprobs, prompt_logprobs;
     std::vector<float> reasoning_features;
+    std::vector<float> draft_confidences;
+    std::optional<float> target_top1_probability;
 };
 
 struct ComputeResult {
@@ -158,7 +168,9 @@ struct WorkContract {
     std::uint32_t vocabulary, public_tokens;
     bool mtp, vision;
     std::uint32_t control_token_limit = 0;
+    std::shared_ptr<const BatchExecutionPlan> batches;
 
+    std::shared_ptr<const speculative::DecodeGraphRoutes> decode_routes;
     [[nodiscard]] runtime::WorkPayloadCapacity payload_capacity(std::uint32_t rank_count) const;
     void validate(const Work&, runtime::FrameKind) const;
     void validate(const Work&, const Result&, const Commit&) const;
@@ -168,6 +180,8 @@ struct WorkContract {
 };
 
 [[nodiscard]] std::span<const WorkRow> work_rows(const Work&);
+[[nodiscard]] const PhysicalBatchShape& work_shape(const Work&);
+void plan_work_batch(Work&, const BatchExecutionPlan&);
 void validate_decision_rows(const runtime::DecisionInput&, std::uint32_t stage,
                             std::uint32_t vocabulary, std::span<const std::uint32_t> positions);
 

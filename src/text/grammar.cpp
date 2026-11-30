@@ -102,33 +102,37 @@ xgrammar::Grammar choice_grammar(const std::vector<std::string>& choices) {
 // be deterministic: a delimiter can end with its own prefix, and a body allowed to stop at any
 // partial match would let a second delimiter start inside the first.
 xgrammar::Grammar reasoning_prefix(std::string_view delimiter) {
-    if (delimiter.empty()) throw std::logic_error("invalid reasoning delimiter");
-    const auto byte_at = [&](int index) { return static_cast<unsigned char>(delimiter[index]); };
-    const int size     = static_cast<int>(delimiter.size());
-    std::vector<int> failure(delimiter.size());
-    for (int index = 1, matched = 0; index < size; ++index) {
-        while (matched && byte_at(index) != byte_at(matched)) matched = failure[matched - 1];
-        if (byte_at(index) == byte_at(matched)) ++matched;
-        failure[index] = matched;
+    if (delimiter.empty()) throw std::logic_error("empty reasoning delimiter");
+    const int length = static_cast<int>(delimiter.size());
+    std::vector<int> failure(length);
+    for (int i = 1, matched = 0; i < length; ++i) {
+        while (matched && delimiter[i] != delimiter[matched]) matched = failure[matched - 1];
+        if (delimiter[i] == delimiter[matched]) ++matched;
+        failure[i] = matched;
     }
-    xgrammar::FSM fsm(size + 1);
-    for (int state = 0; state < size; ++state) {
-        const auto next = [&](int byte) {
+    xgrammar::FSM fsm;
+    for (int state = 0; state <= length; ++state) fsm.AddState();
+    // The first complete delimiter is terminal. A separate arbitrary-prefix rule
+    // would also accept overlapping delimiters across its concatenation boundary.
+    for (int state = 0; state < length; ++state) {
+        const auto advance = [&](int byte) {
             int matched = state;
-            while (matched && byte != byte_at(matched)) matched = failure[matched - 1];
-            return byte == byte_at(matched) ? matched + 1 : 0;
+            while (matched && byte != static_cast<unsigned char>(delimiter[matched]))
+                matched = failure[matched - 1];
+            return matched + (byte == static_cast<unsigned char>(delimiter[matched]));
         };
-        for (int low = 0; low < 256;) {
-            const int target = next(low);
-            int high         = low;
-            while (high < 255 && next(high + 1) == target) ++high;
-            fsm.AddEdge(state, target, low, high);
-            low = high + 1;
+        int begin = 0, destination = advance(0);
+        for (int byte = 1; byte <= 256; ++byte) {
+            const int next = byte < 256 ? advance(byte) : -1;
+            if (next == destination) continue;
+            fsm.AddEdge(state, destination, begin, byte - 1);
+            begin       = byte;
+            destination = next;
         }
     }
     xgrammar::GrammarBuilder builder;
     const auto value = xgrammar::AddScalarStringFSM(
-        builder, xgrammar::FSMWithStartEnd(fsm, 0, {size}), "reasoning", false);
+        builder, xgrammar::FSMWithStartEnd(fsm, 0, {length}), "reasoning", false);
     return xgrammar::GrammarNormalizer::Apply(builder.Get(builder.AddRuleWithHint("root", value)));
 }
 
@@ -287,6 +291,48 @@ GrammarCompiler::compile_model(std::string_view identity,
     return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
 }
 
+xgrammar::Grammar GrammarCompiler::build_constraint(const OutputConstraint& constraint) const {
+    const auto error_kind = constraint_error_kind(constraint.kind);
+    try {
+        auto choices = constraint.choices;
+        if (constraint.kind == OutputConstraintKind::Choice) {
+            if (!constraint.source.empty())
+                throw std::invalid_argument("choice uses literal alternatives, not source text");
+            std::sort(choices.begin(), choices.end());
+            choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
+        } else if (!choices.empty()) {
+            throw std::invalid_argument("literal alternatives require a choice constraint");
+        }
+        if (constraint.kind == OutputConstraintKind::Grammar) {
+            auto parsed = xgrammar::Grammar::FromEBNF(constraint.source, "root");
+            validate(parsed, impl_->vocab, impl_->eos);
+            return parsed;
+        }
+        if (constraint.kind == OutputConstraintKind::Choice) { return choice_grammar(choices); }
+        if (constraint.kind == OutputConstraintKind::Regex) {
+            validate_utf8(constraint.source);
+            return xgrammar::GrammarNormalizer::Apply(
+                ScalarRegex().Apply(xgrammar::Grammar::FromRegex(
+                    xgrammar::NormalizeRegexPattern(constraint.source, true))));
+        }
+        return build_json_grammar(constraint);
+    } catch (const xgrammar::JSONSchemaCompileError& error) {
+        RequestErrorKind kind = RequestErrorKind::InvalidJsonSchema;
+        if (error.kind == xgrammar::SchemaErrorType::kUnsupportedSchema)
+            kind = RequestErrorKind::UnsupportedJsonSchema;
+        else if (error.kind == xgrammar::SchemaErrorType::kUnsatisfiableSchema)
+            kind = RequestErrorKind::UnsatisfiableJsonSchema;
+        throw RequestError(kind,
+                           std::string(error.what()) + " at " +
+                               (error.pointer.empty() ? "/" : error.pointer),
+                           error.pointer);
+    } catch (const xgrammar::LogFatalError& error) {
+        throw RequestError(error_kind, error.what());
+    } catch (const RequestError&) { throw; } catch (const std::invalid_argument& error) {
+        throw RequestError(error_kind, error.what());
+    }
+}
+
 std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint& constraint,
                                                          std::string_view close,
                                                          std::string_view continuation) {
@@ -309,22 +355,7 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
         auto compiled = impl_->compiler.CompileCachedGrammar(
             key,
             [&] {
-                auto grammar = [&]() -> xgrammar::Grammar {
-                    if (constraint.kind == OutputConstraintKind::Grammar) {
-                        auto parsed = xgrammar::Grammar::FromEBNF(constraint.source, "root");
-                        validate(parsed, impl_->vocab, impl_->eos);
-                        return parsed;
-                    } else if (constraint.kind == OutputConstraintKind::Choice) {
-                        return choice_grammar(choices);
-                    } else if (constraint.kind == OutputConstraintKind::Regex) {
-                        validate_utf8(constraint.source);
-                        return xgrammar::GrammarNormalizer::Apply(
-                            ScalarRegex().Apply(xgrammar::Grammar::FromRegex(
-                                xgrammar::NormalizeRegexPattern(constraint.source, true))));
-                    } else {
-                        return build_json_grammar(constraint);
-                    }
-                }();
+                auto grammar = build_constraint(constraint);
                 if (!close.empty())
                     grammar = xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
                 return grammar;

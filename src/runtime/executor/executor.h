@@ -7,11 +7,20 @@
 
 #include <thread>
 
+#include <algorithm>
+#include <stdexcept>
+
 namespace ninfer::runtime {
 
 template <class Types>
 class Executor {
 public:
+    explicit Executor(std::uint32_t max_decode_rows) : decode_statistics_(max_decode_rows) {
+        if (!max_decode_rows)
+            throw std::invalid_argument(
+                "executor decode statistics require a positive row capacity");
+    }
+
     virtual ~Executor()                                                              = default;
     virtual void bind_to_current_thread()                                            = 0;
     [[nodiscard]] virtual SessionEpoch epoch() const noexcept                        = 0;
@@ -32,6 +41,20 @@ public:
     [[nodiscard]] virtual bool has_pending_work() const noexcept          = 0;
     virtual void measure(MeasurementCommand command)                      = 0;
     virtual void observe_in_flight(std::vector<ExecutionProgress>&) const = 0;
+
+    void reset_startup_observations() {
+        measure({MeasurementAction::ResetStartup});
+        execution_statistics_ = {};
+        std::ranges::fill(decode_statistics_, ExecutionCounters{});
+        for (auto& rank : observations_) {
+            rank.host                = {};
+            rank.gpu_intervals       = {};
+            rank.attention           = {};
+            rank.communication_eager = {};
+            rank.communication_graph = {};
+            rank.compute_paths       = {};
+        }
+    }
 
     [[nodiscard]] std::span<const RankSnapshot> observations() const noexcept {
         return observations_;
@@ -81,7 +104,7 @@ protected:
     std::vector<RankSnapshot> observations_;
     std::vector<RankDescriptor> rank_descriptions_;
     ExecutionStatistics execution_statistics_{};
-    std::array<ExecutionCounters, kMaximumConcurrency> decode_statistics_{};
+    std::vector<ExecutionCounters> decode_statistics_;
 };
 
 } // namespace ninfer::runtime

@@ -12,16 +12,18 @@ namespace ninfer::models::qwen3_5::detail {
 RankProgramImpl::RankProgramImpl(const execution::Parameters& values, const SequencePlanImpl& plan,
                                  DeviceContext& context, const StartupObserver& observer)
     : parameters(values), device(context), capacity(plan.capacity),
-      max_concurrency(plan.max_concurrency), prefill_chunk(plan.prefill_chunk),
+      max_concurrency(plan.max_concurrency), batch_execution(plan.batch_execution),
+      decode_routes(plan.decode_routes), prefill_chunk(plan.prefill_chunk),
       draft_window(plan.draft_window), backend(plan.speculative_backend),
       proposal_head(plan.proposal_head), use_cuda_graph(plan.use_cuda_graph),
       kv_storage(plan.kv_storage), workspace_plan(plan.workspace),
       resources(context, plan.persistent, plan.workspace, observer),
-      context_counts(plan.causal_scoring ? 0
-                                         : std::size_t(values.profile->public_tokens) *
-                                               plan.max_concurrency * sizeof(std::int32_t)),
-      context_prompt_presence(plan.causal_scoring ? 0 :
-          std::size_t((values.profile->public_tokens + 31) / 32) * plan.max_concurrency * sizeof(std::int32_t)),
+      context_counts(plan.persistent.pinned_context_counts_bytes()),
+      context_prompt_presence(plan.causal_scoring
+                                  ? 0
+                                  : std::size_t((values.profile->public_tokens + 31) / 32) *
+                                        plan.max_concurrency * sizeof(std::int32_t)),
+      residencies(plan.max_concurrency), validation_marks(plan.max_concurrency),
       result_ready(context), drafts_ready(context), compute_retired(context),
       context_ready(context), prefill_timer(context), gpu_timer(context, plan.gpu_timing) {
     if (parameters.profile != plan.profile || parameters.profile->options != plan.features)
@@ -102,9 +104,8 @@ void RankProgramImpl::install_residencies(const ContextWork& work) {
                                        device.transfer_stream()));
             continue;
         }
-        auto* row_counts = counts + lane * vocabulary;
-        binding.counts.restore({row_counts, vocabulary});
-        CUDA_CHECK(cudaMemcpyAsync(destination.data, row_counts, vocabulary * sizeof(std::int32_t),
+        binding.counts.restore({counts, vocabulary});
+        CUDA_CHECK(cudaMemcpyAsync(destination.data, counts, vocabulary * sizeof(std::int32_t),
                                    cudaMemcpyHostToDevice, device.transfer_stream()));
     }
 }
@@ -184,7 +185,7 @@ void RankProgramImpl::drain() {
     };
     attempt([&] { device.bind_to_current_thread(); });
     if (compute && compute->text) attempt([&] { compute->text->cancel(); });
-    if (graphs) attempt([&] { graphs->cancel(); });
+    if (compute && compute->graph_target) attempt([&] { compute->graph_target->cancel(); });
     if (resources.moe) {
         attempt([&] { resources.moe->cancel(); });
         attempt([&] { resources.moe->synchronize(); });

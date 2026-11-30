@@ -9,5 +9,5 @@ struct Reference {
 
 Reference reference(const Fixture& fixture);
 std::vector<double> grouped_norm(std::span<const double> input, std::span<const float> weight,
-                                 int columns, float epsilon);
+                                 int columns, float epsilon, int width = kWidth);
 } // namespace ninfer::test::hc

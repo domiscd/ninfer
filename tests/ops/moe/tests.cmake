@@ -44,5 +44,18 @@ foreach(isa IN ITEMS avx2 fma)
 endforeach()
 
 ninfer_add_op_test(ninfer_moe_block_scaled_test
+  PROCESSORS 2 COST 75
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_block_scaled.cpp"
   LIBRARIES ninfer_ops)
+
+# Independent FP64 represented-weight oracle; RTX 5090 qualifies H=2304,E=128,K=8.
+ninfer_add_op_test(ninfer_sigmoid_route_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sigmoid_route.cpp"
+  LIBRARIES ninfer_ops ninfer_linear_test_support ninfer_op_suite)
+
+if(NINFER_TARGET STREQUAL "rtx5090")
+  ninfer_add_op_test(ninfer_moe_softcap_test
+    PROCESSORS 2 COST 100
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_softcap.cpp"
+    LIBRARIES ninfer_ops ninfer_op_suite)
+endif()

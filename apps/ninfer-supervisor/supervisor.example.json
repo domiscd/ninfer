@@ -140,6 +140,40 @@
         "--vision",
         "--cors"
       ]
+    },
+    {
+      "id": "inkling2-mini",
+      "name": "Inkling-2-Mini",
+      "description": "Inkling-2-Mini MoE with image vision and DSpark drafts. Its context stays on the GPU (no host cache).",
+      "artifact": "C:/models/Inkling-2-Mini/inkling2_mini.ninfer",
+      "args": [
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8010",
+        "--model-id",
+        "inkling2-mini",
+        "--max-context",
+        "131072",
+        "--context-capacity",
+        "auto",
+        "--max-concurrency",
+        "4",
+        "--prefill-chunk",
+        "4096",
+        "--kv-dtype",
+        "fp8",
+        "--swa-kv-dtype",
+        "bf16",
+        "--host-cache-capacity",
+        "0",
+        "--spec",
+        "dspark",
+        "--draft-tokens",
+        "7",
+        "--vision",
+        "--cors"
+      ]
     }
   ],
   "active_model": "qwen3.8-27b-dflash2",

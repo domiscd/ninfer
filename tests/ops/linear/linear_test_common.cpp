@@ -484,8 +484,10 @@ int verify_workspace_envelopes(QType qtype, std::int32_t n, std::int32_t k) {
     int failures = 0;
     for (auto policy :
          {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8, ops::LinearPolicy::AllowA4}) {
-        for (auto [first, last] : {std::pair{1, 4}, std::pair{2, 4}, std::pair{1, 128},
-                                   std::pair{9, 25}, std::pair{24, 129}}) {
+        std::vector<std::pair<int, int>> intervals{{1, 4},  {2, 4},    {1, 128},
+                                                   {9, 25}, {24, 129}, {1, 2048}};
+        if (qtype == QType::NVFP4) intervals.emplace_back(1, 4097);
+        for (auto [first, last] : intervals) {
             const auto capacity =
                 ops::linear_workspace_capacity_bytes(qtype, n, k, policy, first, last);
             for (int t = first; t <= last; ++t) {

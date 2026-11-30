@@ -1,5 +1,7 @@
+#include "core/platform.h"
 #include "ops/linear/linear_test_common.h"
 
+#include <array>
 #include <utility>
 #include <vector>
 #include <exception>
@@ -29,10 +31,36 @@ int run_nvfp4_a16() {
                           {5120, 6144, 705U, Comparison::Sampled, true, invocations});
     failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
                           {5120, 17408, 707U, Comparison::Sampled, true, invocations});
+    const std::vector<Invocation> output_prefill{
+        {2048}, {4096}, {4097, CallForm::Policy, ops::LinearPolicy::A16Only, true}};
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {5120, 6144, 709U, Comparison::Sampled, true, output_prefill});
     for (auto [n, k] : {std::pair{14336, 5120}, std::pair{16384, 5120}, std::pair{34816, 5120},
                         std::pair{5120, 6144}, std::pair{5120, 17408}}) {
         failures += verify_workspace_envelopes(QType::NVFP4, n, k);
     }
+#if NINFER_TARGET_RTX5090
+    const std::vector<Invocation> n28672{
+        {1, CallForm::A16Convenience}, {2}, {8}, {32}, {128}, {2048}};
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {28672, 5120, 733U, Comparison::Sampled, true, n28672});
+    const std::vector<Invocation> k14336{
+        {1, CallForm::A16Convenience}, {2}, {16}, {24}, {32}, {64}, {128}, {2048}};
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {5120, 14336, 751U, Comparison::Sampled, true, k14336});
+    const std::vector<Invocation> k14336_prefill{
+        {4096}, {4097, CallForm::Policy, ops::LinearPolicy::A16Only, true}};
+    failures += run_shape("NVFP4_A16", ActivationCompute::A16, make_nvfp4_weight,
+                          {5120, 14336, 753U, Comparison::Sampled, true, k14336_prefill});
+    // AllowA8 keeps NVFP4 on its permissive route; judge it by that policy's criterion.
+    const std::array permissive{Invocation{33, CallForm::Policy, ops::LinearPolicy::AllowA8}};
+    failures += run_shape("NVFP4_A8", ActivationCompute::A8, make_nvfp4_weight,
+                          {28672, 5120, 733U, Comparison::Sampled, true, permissive});
+    failures += run_shape("NVFP4_A8", ActivationCompute::A8, make_nvfp4_weight,
+                          {5120, 14336, 751U, Comparison::Sampled, true, permissive});
+    for (auto [n, k] : {std::pair{28672, 5120}, std::pair{5120, 14336}})
+        failures += verify_workspace_envelopes(QType::NVFP4, n, k);
+#endif
     return failures;
 }
 

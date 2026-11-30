@@ -60,12 +60,12 @@ struct Matrix {
                 scale_bytes  = std::size_t(n / 128) * (k / 128) * 2;
                 scale_offset = code_bytes;
                 bytes.resize(code_bytes + scale_bytes);
-                for (std::size_t b = 0; b < code_bytes; ++b) {
+                parallel_elements(code_bytes, [&](std::size_t b) {
                     unsigned code =
                         quantized_weight::detail::mix64(b + seed + slot * 998123ULL) & 255;
                     if ((code & 127) == 127) { --code; }
                     bytes[b] = code;
-                }
+                });
                 for (int nr = 0; nr < n / 128; ++nr) {
                     for (int kc = 0; kc < k / 128; ++kc) {
                         const int index = nr * (k / 128) + kc;
@@ -77,31 +77,35 @@ struct Matrix {
                                                                f32_to_bf16(scale));
                     }
                 }
-                for (int r = 0; r < n; ++r) {
-                    for (int c = 0; c < k; ++c) {
-                        const auto index = std::size_t(r) * k + c;
-                        const auto scale = quantized_weight::detail::load_u16_le(
-                            bytes, scale_offset + ((r / 128) * (k / 128) + c / 128) * 2);
-                        values[index] = quantized_weight::detail::decode_e4m3fn(bytes[index]) *
-                                        quantized_weight::detail::bf16_to_f32(scale);
+                parallel_rows(n, values.size(), [&](int first, int last) {
+                    for (int r = first; r < last; ++r) {
+                        for (int c = 0; c < k; ++c) {
+                            const auto index = std::size_t(r) * k + c;
+                            const auto scale = quantized_weight::detail::load_u16_le(
+                                bytes, scale_offset + ((r / 128) * (k / 128) + c / 128) * 2);
+                            values[index] = quantized_weight::detail::decode_e4m3fn(bytes[index]) *
+                                            quantized_weight::detail::bf16_to_f32(scale);
+                        }
                     }
-                }
+                });
             } else {
                 auto p = quantized_weight::make_patterned_weight(
                     QType::NVFP4, n, k, seed + slot, {.weight_scale = 1, .input_scale = 1});
-                for (std::size_t b = 0; b < p.code_plane_bytes; ++b) {
+                parallel_elements(p.code_plane_bytes, [&](std::size_t b) {
                     p.payload[b] =
                         quantized_weight::detail::mix64(b + seed + slot * 998123ULL) & 255;
-                }
+                });
                 code_bytes   = p.code_plane_bytes;
                 scale_bytes  = p.scale_plane_bytes;
                 scale_offset = p.scale_plane_offset;
-                for (int r = 0; r < n; ++r) {
-                    for (int c = 0; c < k; ++c) {
-                        values[std::size_t(r) * k + c] =
-                            quantized_weight::logical_weight_fp64(p, r, c);
+                parallel_rows(n, values.size(), [&](int first, int last) {
+                    for (int r = first; r < last; ++r) {
+                        for (int c = 0; c < k; ++c) {
+                            values[std::size_t(r) * k + c] =
+                                quantized_weight::logical_weight_fp64(p, r, c);
+                        }
                     }
-                }
+                });
                 bytes = std::move(p.payload);
             }
             payload.push_back(std::move(bytes));
@@ -253,7 +257,8 @@ struct Fixture {
 std::array<std::vector<std::uint8_t>, 4> single_token_rows;
 
 int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKind kind,
-        bool shared, bool complete, DType dtype, ops::MoeEpilogue mode, bool graph) {
+        bool shared, bool complete, DType dtype, ops::MoeEpilogue mode, bool graph,
+        bool padded = false) {
     const auto& profile = f.profile;
     std::vector<float> x(std::size_t(tokens) * H), residual = random_values(x.size(), 906, .002F);
     std::vector<int> ids(tokens * TopK), mask(E);
@@ -278,9 +283,14 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
     Tensor selected(observed.span(), DType::I32, {TopK, tokens});
     MemoryArena arena(scratch.span());
     Tensor output(result.span(), dtype, {H, tokens});
+    std::vector<int> columns(padded ? tokens / 2 : 0);
+    DeviceBuffer valid(execution.device(), columns.size() * sizeof(int));
+    const ops::MoeTokenValidity validity{
+        padded ? Tensor(valid.span(), DType::I32, {int(columns.size())}) : Tensor{}, 2};
     auto invoke = [&] {
         if (complete) {
-            ops::topk_softmax_swiglu_moe(input, profile, f.weights, subset, mode, output, arena, execution, {}, &selected);
+            ops::topk_softmax_swiglu_moe(input, profile, f.weights, subset, mode, output, validity,
+                                         arena, execution, {}, &selected);
         } else {
             const auto experts =
                 kind == ops::ExpertSubsetKind::None ? ops::CudaSwiGLUExperts{} : f.weights.routed;
@@ -310,6 +320,8 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
         kind == ops::ExpertSubsetKind::MaskOnes || kind == ops::ExpertSubsetKind::MaskZeros;
     const int replays = graph ? (masked ? 4 : 3) : 1;
     for (int replay = 0; replay < replays; ++replay) {
+        for (std::size_t row = 0; row < columns.size(); ++row) columns[row] = (row + replay) % 3;
+        if (padded) valid.copy_from_host(columns.data(), valid.size());
         const bool flip = replay == 2;
         for (int e = 0; e < E; ++e) {
             mask[e] = replay == 3 ? int(kind == ops::ExpertSubsetKind::MaskZeros)
@@ -317,17 +329,38 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
         }
         f.publish(mask, complete ? ops::ExpertSubsetKind::All : kind, flip);
         std::vector<double> ref(x.size());
+        std::array<std::vector<int>, 3> orders;
+        if (complete) {
+            for (int p = 0; p < 3; ++p) {
+                auto& order = orders[p];
+                order.resize(E);
+                std::iota(order.begin(), order.end(), 0);
+                std::stable_sort(order.begin(), order.end(),
+                                 [&](int a, int b) { return f.logits[p][a] > f.logits[p][b]; });
+            }
+        }
+
+        struct TokenReference {
+            std::array<double, TopK> coefficients{};
+            std::array<const std::vector<double>*, TopK> experts{};
+            double shared_coefficient = 0;
+        };
+
+        std::vector<TokenReference> tokens_ref(tokens);
         for (int t = 0; t < tokens; ++t) {
             const int p = (t + replay) % 3;
-            std::copy(f.x[p].begin(), f.x[p].end(), x.begin() + std::size_t(t) * H);
-            std::vector<int> order(E);
-            std::iota(order.begin(), order.end(), 0);
-            const auto& logits = f.logits[p];
-            if (complete) {
-                std::stable_sort(order.begin(), order.end(),
-                                 [&](int a, int b) { return logits[a] > logits[b]; });
+            if (padded && t % 2 >= columns[t / 2]) {
+                for (int j = 0; j < TopK; ++j) {
+                    ids[t * TopK + j]   = -1;
+                    alpha[t * TopK + j] = 0;
+                }
+                beta[t] = 0;
+                continue;
             }
-            std::array<double, TopK> coefficients;
+            const auto& order  = orders[p];
+            const auto& logits = f.logits[p];
+            auto& record       = tokens_ref[t];
+            auto& coefficients = record.coefficients;
             double total = 0;
             for (int j = 0; j < TopK; ++j) {
                 const int e       = complete ? order[j] : (replay == 1 ? j : (t * 13 + j * 31) % E);
@@ -338,28 +371,41 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
                 total += coefficients[j];
             }
             beta[t]                         = .25F + p * .125F;
-            const double shared_coefficient = complete ? 1 / (1 + std::exp(-logits[E])) : beta[t];
+            record.shared_coefficient       = complete ? 1 / (1 + std::exp(-logits[E])) : beta[t];
             for (int j = 0; j < TopK; ++j) {
                 if (complete) { coefficients[j] /= total; }
                 const int e        = ids[t * TopK + j];
                 const bool include = complete || kind == ops::ExpertSubsetKind::All ||
                                      (kind == ops::ExpertSubsetKind::MaskOnes && mask[e]) ||
                                      (kind == ops::ExpertSubsetKind::MaskZeros && !mask[e]);
-                if (include) {
-                    const auto& value = f.expert(p, e, flip);
-                    for (int h = 0; h < H; ++h) {
-                        ref[std::size_t(t) * H + h] += coefficients[j] * value[h];
-                    }
-                }
-            }
-            for (int h = 0; h < H; ++h) {
-                const auto i = std::size_t(t) * H + h;
-                if (shared) { ref[i] += shared_coefficient * f.shared_values[p][h]; }
-                if (mode == ops::MoeEpilogue::AddResidual) { ref[i] += residual[i]; }
+                if (include) record.experts[j] = &f.expert(p, e, flip);
             }
         }
-        std::vector<std::uint16_t> bits(x.size());
-        std::transform(x.begin(), x.end(), bits.begin(), f32_to_bf16);
+        parallel_rows(tokens, std::uint64_t(tokens) * H * TopK, [&](int first, int last) {
+            for (int t = first; t < last; ++t) {
+                const int p       = (t + replay) % 3;
+                const auto offset = std::size_t(t) * H;
+                std::copy(f.x[p].begin(), f.x[p].end(), x.begin() + offset);
+                const bool live = !padded || t % 2 < columns[t / 2];
+                if (!live) {
+                    if (mode == ops::MoeEpilogue::AddResidual)
+                        std::copy_n(residual.begin() + offset, H, ref.begin() + offset);
+                    continue;
+                }
+                const auto& record = tokens_ref[t];
+                for (int j = 0; j < TopK; ++j)
+                    if (const auto* value = record.experts[j])
+                        for (int h = 0; h < H; ++h)
+                            ref[offset + h] += record.coefficients[j] * (*value)[h];
+                for (int h = 0; h < H; ++h) {
+                    if (shared)
+                        ref[offset + h] += record.shared_coefficient * f.shared_values[p][h];
+                    if (mode == ops::MoeEpilogue::AddResidual)
+                        ref[offset + h] += residual[offset + h];
+                }
+            }
+        });
+        auto bits = bf16_words(x);
         dx.copy_from_host(bits.data(), dx.size());
         di.copy_from_host(ids.data(), di.size());
         da.copy_from_host(alpha.data(), da.size());
@@ -382,6 +428,17 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
             const auto values = from_device<float>(output.data, x.size());
             actual.assign(values.begin(), values.end());
         }
+        if (padded)
+            for (int t = 0; t < tokens; ++t) {
+                if (t % 2 < columns[t / 2]) continue;
+                for (int h = 0; h < H; ++h) {
+                    const auto i        = std::size_t(t) * H + h;
+                    const auto expected = mode == ops::MoeEpilogue::AddResidual
+                                              ? double(bf16_to_f32(f32_to_bf16(residual[i])))
+                                              : 0;
+                    if (actual[i] != expected) ++failures;
+                }
+            }
         const std::string label =
             std::string(complete ? "complete" : "routed") + (f.fp8 ? " fp8 M=" : " nvfp4 M=") +
             std::to_string(tokens) + " subset=" + std::to_string(int(kind)) +
@@ -418,7 +475,7 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
         }
         // A row keeps its single-token arithmetic through the vector limit: batch width selects
         // a different kernel, and must not change that row's public output.
-        if (!f.fp8 && complete && shared && kind == ops::ExpertSubsetKind::All &&
+        if (!f.fp8 && !padded && complete && shared && kind == ops::ExpertSubsetKind::All &&
             mode == ops::MoeEpilogue::Write && tokens <= 48) {
             const auto row = from_device<std::uint8_t>(output.data, output.bytes() / tokens);
             auto& single   = single_token_rows[replay];
@@ -457,7 +514,7 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
             cudaGraphExec_t executable;
             cuda_check(cudaStreamBeginCapture(execution.stream(), cudaStreamCaptureModeGlobal),
                        "capture route");
-            ops::topk_softmax_route(x, {H, E, TopK}, f.weights.control, routes, shared, arena,
+            ops::topk_softmax_route(x, {H, E, TopK}, f.weights.control, routes, shared, {}, arena,
                                     execution);
             cuda_check(cudaStreamEndCapture(execution.stream(), &graph), "end route capture");
             cuda_check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0),
@@ -475,7 +532,7 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
             cuda_check(cudaGraphExecDestroy(executable), "destroy route exec");
             cuda_check(cudaGraphDestroy(graph), "destroy route graph");
         } else {
-            ops::topk_softmax_route(x, {H, E, TopK}, f.weights.control, routes, shared, arena,
+            ops::topk_softmax_route(x, {H, E, TopK}, f.weights.control, routes, shared, {}, arena,
                                     execution);
             cuda_synchronize(execution.stream());
         }
@@ -608,6 +665,16 @@ int main(int argc, char** argv) {
             if (!fp8) { failures += route_cases(fixture, execution); }
             using ops::ExpertSubsetKind;
             using ops::MoeEpilogue;
+            // Width-2 token validity: dead complete tokens write zero or keep the residual bits;
+            // dead routed tokens carry -1 IDs and contribute nothing.
+            for (auto mode : {MoeEpilogue::Write, MoeEpilogue::AddResidual}) {
+                failures += run(fixture, execution, 18, ExpertSubsetKind::All, true, true,
+                                DType::BF16, mode, true, true);
+            }
+            for (int m : {2, 130}) {
+                failures += run(fixture, execution, m, ExpertSubsetKind::MaskZeros, false, false,
+                                DType::FP32, MoeEpilogue::Write, true, true);
+            }
             for (int m : {1,   2,   3,   7,   8,   9,    15,   16,   17,   18,  31,  32,
                           33,  34,  47,  48,  49,  63,  64,  65,  66,   127,  128,  129,  130, 255, 256,
                           257, 258, 511, 512, 513, 1024, 3583, 3584, 3585, 4097}) {

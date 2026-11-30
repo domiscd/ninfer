@@ -256,10 +256,12 @@ void Session::skip_capture(SequenceHandle h, runtime::CaptureSkip reason) {
     if (s.next_capture < s.captures.size()) ++s.next_capture;
 }
 
+// Fork: the Engine admits a structurally discovered shared prefix only once another request
+// has crossed it. Intermediate points inserted by this Sequence carry no such evidence.
 bool Session::capture_is_discovered_prefix(SequenceHandle h) const {
     const auto& s = impl_->sequence(h);
-    if (s.next_capture >= s.request->captures.size()) return false;
-    const auto& point = s.request->captures[s.next_capture];
+    if (s.next_capture >= s.captures.size()) return false;
+    const auto& point = s.captures[s.next_capture];
     return point.roles.size() == 1 &&
            point.roles.front() == runtime::CheckpointRole::SharedPrefix &&
            point.evidence == SharedCandidateEvidence::EngineStructural;

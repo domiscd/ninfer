@@ -339,7 +339,7 @@ The converter currently writes these formats:
 | Format | Built-in method for floating-point input | Import of already encoded input |
 |---|---|---|
 | `bf16`, `fp32`, `int32`, `int64` | `cast_direct` | Direct words through the source reader |
-| `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | `grouped_absmax` | Supply a custom method/source if needed |
+| `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | `grouped_mse`; `grouped_absmax` stays selectable and the fork's `nvfp4full` and OrcaRouter recipes pin it so re-conversion reproduces their published artifacts | Supply a custom method/source if needed |
 | `fp8_e4m3fn_row_bf16` | `fp8_row_maxabs` | `import_encoded` |
 | `fp8_e4m3fn_row_fp32` | `fp8_row_maxabs` | Custom encoded source |
 | `nvfp4` matrix with calibrated A4 Uses | `nvfp4_maxabs` | `import_encoded` |
@@ -354,7 +354,8 @@ The converter currently writes these formats:
 `grouped_mse` stores one signed finite FP16 scale per group and signed integer codes (including
 full two's-complement `[-128, 127]` codes for `q8_g32_fp16`), selecting the globally optimal
 discrete FP16 scale per group under exact FP64 pairwise SSE with deterministic tie-breaking across
-both CPU and CUDA extension paths. `fp8_row_maxabs` first
+both CPU and CUDA extension paths. `grouped_absmax` is the earlier rule: one positive FP16 scale
+per group from the group's maximum magnitude, codes symmetric about zero. `fp8_row_maxabs` first
 rounds input values to BF16, then produces E4M3FN codes and one BF16 multiplier per row.
 `import_encoded` preserves compatible code and scale words. `nvfp4` uses a matrix divisor;
 `nvfp4_mul` preserves a multiplier. MXFP8 has one UE8M0 multiplier per K32 group; block-FP8 preserves

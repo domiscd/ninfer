@@ -40,7 +40,7 @@
     ctx.lineWidth=line;ctx.strokeStyle=color;ctx.setLineDash(verdict.found?[]:[line*4,line*3]);
     ctx.fillStyle=verdict.found?'rgba(255,176,0,0.14)':'rgba(255,90,60,0.12)';
     ctx.fillRect(r.x,r.y,r.width,r.height);ctx.strokeRect(r.x,r.y,r.width,r.height);
-    const label=`${answer.target} · ${answer.confidence==null?'confidence —':'confidence '+Math.round(answer.confidence*100)+'%'}`;
+    const label=BoxSession.caption(answer.target,answer);
     const font=Math.max(13,Math.round(Math.max(image.width,image.height)/48));
     ctx.setLineDash([]);ctx.font=`600 ${font}px "Kode Mono", monospace`;
     const w=ctx.measureText(label).width+font*0.8,h=font*1.5;
@@ -50,12 +50,14 @@
   }
   function clearReadouts(){
     $('verdict').textContent='—';$('verdict-detail').textContent=image?'Type what to find, then FIND.':'Load an image to begin.';
-    for(const id of ['edge-top','edge-bottom','edge-left','edge-right','pixel-box','latency','vision-tokens','tokens'])$(id).textContent='—';
+    for(const id of ['present','certainty','edge-top','edge-bottom','edge-left','edge-right','pixel-box','latency','vision-tokens','tokens'])$(id).textContent='—';
     $('request-wire').textContent='No request yet.';$('response-wire').textContent='No response yet.';
   }
   function show(result){
     const verdict=BoxSession.verdict(result),r=BoxSession.pixels(result.box,image.width,image.height);
     $('verdict').textContent=verdict.title;$('verdict-detail').textContent=verdict.detail;
+    $('present').textContent=Math.round(result.present*100)+'%';
+    $('certainty').textContent=result.confidence==null?'not given':Math.round(result.confidence*100)+'%';
     for(const edge of ['top','bottom','left','right'])$('edge-'+edge).textContent=result.box[edge].toFixed(3);
     $('pixel-box').textContent=`${Math.round(r.x)}, ${Math.round(r.y)} · ${Math.round(r.width)} × ${Math.round(r.height)} px`;
     $('latency').textContent=result.ms.toFixed(0)+' ms';

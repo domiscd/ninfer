@@ -531,15 +531,19 @@ type what to find, and press **FIND** or Enter. **Use the sample scene** draws a
 with a deliberately small target. The page sends one `POST /v1/systemone` call with the picture as
 an image asset, a [Box question](serving.md#box) for where the thing is and a companion Noul for
 whether it is there at all, since a Box always draws something. It needs a server with Box
-support, `--vision` and `--cors`; the default endpoint is `http://127.0.0.1:18010`, the local end
-of the Colab tunnel below.
+support, `--vision` and `--cors`; the default endpoint is a local server at
+`http://127.0.0.1:8010`.
 
 The page re-encodes every picture through a canvas as an upright JPEG of at most 1,568 pixels per
 side. The browser applies EXIF orientation when it draws, and the server does not, so the box
 always refers to exactly the pixels on the screen. The answer is drawn over those pixels: a solid
-amber box when the presence Noul is at least 50%, a dashed red box when the model probably does
-not see the target. The readout lists the four edges as fractions, the box in pixels, the box
-confidence, request time and token usage. **INSPECT THE CALL** shows the exact request (the image's
+amber box when the presence Noul is at least 50%, a dashed red box with a question mark in its
+caption when the model probably does not see the target. The caption carries presence only. The
+readout keeps the two numbers apart: **Present** is the Noul, whether the target is in the picture
+at all; **Edge certainty** is the Box confidence, how precisely the model placed the edges of
+whatever it boxed. Asked for a dog in a photo of a fox, the model boxes the fox with edge certainty
+near 99% while presence stays low. The readout also lists the four edges as fractions, the box in
+pixels, request time and token usage. **INSPECT THE CALL** shows the exact request (the image's
 base64 abbreviated) and the full response.
 
 ### Run it against a Colab G4
@@ -551,7 +555,7 @@ serve the demo through a private SSH tunnel (see `scripts/colab/README.md`):
 bun scripts/colab/colab-ninfer.ts tunnel --session <session> --port 18010
 ```
 
-With the tunnel open, open `docs/box-demo.html` in a browser; the page talks to
+With the tunnel open, open `docs/box-demo.html` in a browser and set the API base URL to
 `http://127.0.0.1:18010`. A server started by `scripts/colab/setup-g4.sh` needs
 `NINFER_EXTRA_ARGS="--vision --cors"`, and its branch must include Box support.
 

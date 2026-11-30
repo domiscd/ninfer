@@ -44,7 +44,10 @@ test('a loaded image is re-encoded, sent as an asset with a Box and drawn with i
   assert.equal(sent.questions.box.type,'box');assert.equal(sent.questions.box.instructions,'the red mug');
   assert.equal(sent.questions.present.type,'noul');
   assert.deepEqual(Object.values(sent.assets),[{type:'image',format:'jpg',data_base64:'SENT'}]);
-  assert.equal(ui.$('verdict').textContent,'FOUND');assert.equal(ui.$('verdict-detail').textContent,'97% present · box confidence 82%');
+  assert.equal(ui.$('verdict').textContent,'FOUND');assert.equal(ui.$('verdict-detail').textContent,'97% present · edge certainty 82%');
+  assert.equal(ui.$('present').textContent,'97%');assert.equal(ui.$('certainty').textContent,'82%');
+  const captions=ui.$('view').draws.filter(([name])=>name==='fillText').map(([,text])=>text);
+  assert.deepEqual(captions,['the red mug · 97% present']);
   assert.equal(ui.$('edge-right').textContent,'0.350');assert.equal(ui.$('pixel-box').textContent,'157, 157 · 392 × 314 px');
   assert.equal(ui.$('vision-tokens').textContent,'1054');assert.equal(ui.$('tokens').textContent,'1300 / 22');
   assert.match(ui.$('request-wire').textContent,/\[4 base64 characters\]/);assert.match(ui.$('response-wire').textContent,/"box"/);

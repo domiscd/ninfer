@@ -53,8 +53,16 @@ test('answers are checked against the Box contract',()=>{
 
 test('edges map to pixels of the sent image and presence decides the verdict',()=>{
   assert.deepEqual(plain(B.pixels({top:0.25,bottom:0.75,left:0.125,right:0.625},800,600)),{x:100,y:150,width:400,height:300});
-  assert.deepEqual(plain(B.verdict({present:0.97,confidence:0.82})),{found:true,title:'FOUND',detail:'97% present · box confidence 82%'});
-  assert.deepEqual(plain(B.verdict({present:0.12,confidence:null})),{found:false,title:'PROBABLY NOT HERE',detail:'12% present · box confidence not given'});
+  assert.deepEqual(plain(B.verdict({present:0.97,confidence:0.82})),{found:true,title:'FOUND',detail:'97% present · edge certainty 82%'});
+  assert.deepEqual(plain(B.verdict({present:0.12,confidence:null})),{found:false,title:'PROBABLY NOT HERE',detail:'12% present · edge certainty not given'});
+});
+
+test('the caption on the box names presence, never the edge certainty',()=>{
+  // A fox asked for as "dog": the model boxes it precisely, yet the dog is not there.
+  const fox={present:0.15,confidence:0.99};
+  assert.equal(B.caption('dog',fox),'dog? · 15% present');
+  assert.equal(B.caption('the red mug',{present:0.97,confidence:0.82}),'the red mug · 97% present');
+  assert.doesNotMatch(B.caption('dog',fox),/99|certain|confidence/);
 });
 
 test('find posts the call with the images header and returns the decoded answer',async()=>{

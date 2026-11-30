@@ -50,10 +50,19 @@ const BoxSession = (() => {
     return {x:box.left*width,y:box.top*height,width:(box.right-box.left)*width,height:(box.bottom-box.top)*height};
   }
   const percent=value=>Math.round(value*100)+'%';
+  // Two different questions, kept apart: presence (the Noul) says whether the target is there at
+  // all; the Box confidence only says how precisely the model placed the edges of whatever it
+  // boxed, so it is shown as edge certainty and never as a match score.
+  function certainty(answer){
+    return answer.confidence==null?'edge certainty not given':'edge certainty '+percent(answer.confidence);
+  }
   function verdict(answer){
     const found=answer.present>=PRESENT;
-    return {found,title:found?'FOUND':'PROBABLY NOT HERE',
-      detail:`${percent(answer.present)} present · ${answer.confidence==null?'box confidence not given':'box confidence '+percent(answer.confidence)}`};
+    return {found,title:found?'FOUND':'PROBABLY NOT HERE',detail:`${percent(answer.present)} present · ${certainty(answer)}`};
+  }
+  // The caption drawn on the box: the target and its presence, with a question mark when absent.
+  function caption(target,answer){
+    return `${target}${answer.present>=PRESENT?'':'?'} · ${percent(answer.present)} present`;
   }
   async function find(endpoint,model,target,dataURL,transport={}){
     const wire=request(model,target,dataURL);
@@ -66,5 +75,5 @@ const BoxSession = (() => {
     return {...wire,assets:Object.fromEntries(Object.entries(wire.assets).map(([key,value])=>
       [key,{...value,data_base64:value.data_base64.slice(0,48)+`… [${value.data_base64.length} base64 characters]`}]))};
   }
-  return {MAX_SIDE,REFERENCE,PRESENT,fit,asset,request,decode,pixels,verdict,find,abbreviated};
+  return {MAX_SIDE,REFERENCE,PRESENT,fit,asset,request,decode,pixels,certainty,verdict,caption,find,abbreviated};
 })();

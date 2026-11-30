@@ -23,8 +23,8 @@
       <label for="target">What should it find?</label><input id="target" type="text" value="" placeholder="the red mug" spellcheck="false" autocomplete="off">
       <p class="field-note">One System One call: a <code>box</code> question for where, and a <code>noul</code> for whether it is there at all. A Box always draws something.</p>
     </fieldset>
-    <details class="block connection" open><summary>QWEN CONNECTION</summary><label for="endpoint">NInfer API base URL</label><input id="endpoint" type="url" value="http://127.0.0.1:18010" spellcheck="false"><label for="model">Model name sent</label><input id="model" value="jev-latest" spellcheck="false"><label for="key">Bearer token, if required</label><input id="key" type="password" autocomplete="off"><p class="field-note">Needs a server with Box support, --vision and --cors. Port 18010 is the Colab tunnel; change it to your server. Keys stay in this page.</p></details>
-    <details class="block rules"><summary>HOW IT WORKS</summary><p>The image travels as a TypeSafe asset that the state names by reference, with the <code>TypeSafe-Danger-Zone-Images: true</code> header.</p><p>The box is the model's own grounding: one generation writes four coordinates on a 0–1000 grid. Its confidence is the spread of each edge's digit distribution; the least certain edge sets it.</p><p>A dashed red box means the presence question came back below 50%: the model drew its best guess for something it probably does not see.</p></details>
+    <details class="block connection" open><summary>QWEN CONNECTION</summary><label for="endpoint">NInfer API base URL</label><input id="endpoint" type="url" value="http://127.0.0.1:8010" spellcheck="false"><label for="model">Model name sent</label><input id="model" value="jev-latest" spellcheck="false"><label for="key">Bearer token, if required</label><input id="key" type="password" autocomplete="off"><p class="field-note">Needs a server with Box support, --vision and --cors. The default is a local server on port 8010; a Colab tunnel answers on 18010. Keys stay in this page.</p></details>
+    <details class="block rules"><summary>HOW IT WORKS</summary><p>The image travels as a TypeSafe asset that the state names by reference, with the <code>TypeSafe-Danger-Zone-Images: true</code> header.</p><p>The box is the model's own grounding: one generation writes four coordinates on a 0–1000 grid. The Box confidence, shown as edge certainty, is the spread of each edge's digit distribution; the least certain edge sets it. It says how sure the model is about where the edges are, not whether the thing it boxed is what you asked for.</p><p>Whether the target is there comes from the presence question. Below 50% the box is dashed red and its caption ends in a question mark: the model drew its best guess for something it probably does not see, often a confident box around the closest match.</p></details>
     <footer class="repo"><code>POST /v1/systemone</code><br>Image in. A box out.<br><a href="decision-arcade.md">Arcade guide &amp; measurements</a></footer>
   </aside>
   <section class="frame" aria-label="Box Finder instrument"><div class="crt">
@@ -37,6 +37,8 @@
       <section class="answer" aria-label="Answer"><div class="readout-heading"><h2>ANSWER</h2></div>
         <div class="verdict"><span>RESULT</span><strong id="verdict">—</strong><span id="verdict-detail">Load an image to begin.</span></div>
         <dl class="telemetry">
+          <div><dt>Present · is it there?</dt><dd id="present">—</dd></div>
+          <div><dt>Edge certainty · where exactly?</dt><dd id="certainty">—</dd></div>
           <div><dt>Top / bottom</dt><dd><span id="edge-top">—</span> / <span id="edge-bottom">—</span></dd></div>
           <div><dt>Left / right</dt><dd><span id="edge-left">—</span> / <span id="edge-right">—</span></dd></div>
           <div><dt>Box in pixels</dt><dd id="pixel-box">—</dd></div>
@@ -44,7 +46,7 @@
           <div><dt>Vision tokens</dt><dd id="vision-tokens">—</dd></div>
           <div><dt>Input / output tokens</dt><dd id="tokens">—</dd></div>
         </dl>
-        <p class="screen-note">Edges are fractions of the image from its top-left corner. Confidence ranks boxes; it is not a calibrated probability.</p>
+        <p class="screen-note">Present comes from the companion Noul: is the target in the picture at all? Edge certainty is the Box confidence: how precisely the model placed the edges of whatever it boxed. It stays high when the model boxes the closest thing to an absent target. Edges are fractions of the image from its top-left corner.</p>
       </section>
     </div>
     <div id="fault" class="fault" role="alert"></div>

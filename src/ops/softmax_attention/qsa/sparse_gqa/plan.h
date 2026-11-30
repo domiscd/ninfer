@@ -8,6 +8,11 @@ namespace ninfer::ops::detail::qsa {
 // Slabs bound grid.x. Scratch and output indexing stay global.
 inline constexpr int kSparseGqaSlab              = 1 << 24;
 inline constexpr int kSparseGqaPackedSkewQueries = 32;
+// Decode and verification windows up to this many queries (8 lanes x 6 columns) take the
+// one-query plan. FP16 probabilities depend on each partition's maximum, so a column's
+// partitions, tile rows and softmax schedule must not change with the number of columns
+// that share the launch (fork width-independence contract).
+inline constexpr int kSparseGqaWidthIndependentQueries = 48;
 
 std::int64_t sparse_gqa_direct_queries(int kv_heads, int sms);
 enum class SparseGqaInstance { Mma, FullPrefix, Grouped };

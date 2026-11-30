@@ -172,6 +172,7 @@ std::vector<SystemOneImage> parse_assets(const Json* assets, const SystemOneTran
                                   kSystemOneImagesHeader + ": true with requests that have assets.");
         }
         std::size_t reference_bytes = 0;
+        std::size_t image_bytes     = 0;
         for (auto entry = assets->begin(); entry != assets->end(); ++entry) {
             const std::string& reference = entry.key();
             if (is_blank(reference)) {
@@ -245,11 +246,16 @@ std::vector<SystemOneImage> parse_assets(const Json* assets, const SystemOneTran
                 bytes = std::move(*decoded);
             }
             if (bytes.empty()) { systemone_usage_error("Asset " + name + " image is empty."); }
+            image_bytes += bytes.size();
+            if (image_bytes > kMaximumImagesBytes) {
+                systemone_too_large("The request's images are larger than 32 MiB together.");
+            }
             (void)ninfer::media::decode::clear_exif_orientation(bytes);
             images.push_back(SystemOneImage{
                 .reference = reference,
                 .data_uri  = "data:" + image_media_type(bytes, format) + ";base64," +
                             base64_encode(bytes),
+                .bytes     = bytes.size(),
             });
         }
     }
@@ -268,6 +274,10 @@ std::vector<SystemOneImage> parse_assets(const Json* assets, const SystemOneTran
 // position, never overlapping. Object keys stay text. Objects and arrays render as 2-space
 // indented JSON; a string that is exactly a reference becomes the bare image, and other strings
 // keep their quotes around the text and images they hold.
+//
+// Every occurrence is one more copy of its image in a prompt, so occurrences are bounded as they
+// are read: Jev's 32 MiB of images in the expanded request (`state` read once, every question's
+// own references), and a count no prompt could use, before any branch copies an image.
 class ContentReader {
 public:
     explicit ContentReader(const std::vector<SystemOneImage>& images)
@@ -328,6 +338,15 @@ private:
             pieces.append_image(best_image);
             used_[best_image] = true;
             matched           = true;
+            expanded_bytes_ += images_[best_image].bytes;
+            if (++occurrences_ > kMaximumImageOccurrences) {
+                systemone_too_large("The request references images more than " +
+                                    std::to_string(kMaximumImageOccurrences) + " times.");
+            }
+            if (expanded_bytes_ > kMaximumExpandedImagesBytes) {
+                systemone_too_large(
+                    "The request's images are larger than 32 MiB with every reference expanded.");
+            }
             cursor            = best + images_[best_image].reference.size();
         }
         const std::string_view rest = text.substr(cursor);
@@ -383,6 +402,8 @@ private:
 
     const std::vector<SystemOneImage>& images_;
     std::vector<bool> used_;
+    std::size_t occurrences_    = 0;
+    std::size_t expanded_bytes_ = 0;
 };
 
 // Validation errors in pydantic's shape, collected over the whole body like FastAPI reports them.

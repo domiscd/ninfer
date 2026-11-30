@@ -772,6 +772,30 @@ int main() {
                               Json{{"r", asset(std::string((kMaximumAssetImageBytes + 2) / 3 * 4, 'A'))}}),
                 images_on, 413, "decoded image over 16 MiB");
 
+        // Each reference is one more copy in a prompt: distinct images, the expanded request and
+        // the number of references are bounded before any copy is made.
+        const std::string twelve_mib = encode64(std::string(12U << 20, 'p'));
+        refused(image_request("a b c", urgent,
+                              Json{{"a", asset(twelve_mib)}, {"b", asset(twelve_mib)}, {"c", asset(twelve_mib)}}),
+                images_on, 413, "distinct images over 32 MiB");
+        const std::string one_mib = encode64(std::string(1U << 20, 'p'));
+        std::string repeated;
+        for (int i = 0; i < 33; ++i) { repeated += "m "; }
+        refused(image_request(repeated, urgent, Json{{"m", asset(one_mib)}}), images_on, 413,
+                "expanded images over 32 MiB");
+        std::string many_references;
+        for (std::size_t i = 0; i <= kMaximumImageOccurrences; ++i) { many_references += "@ "; }
+        refused(image_request(many_references, urgent, Json{{"@", asset(png64)}}), images_on, 413,
+                "more than 1024 references");
+        std::string allowed_references;
+        for (std::size_t i = 0; i < kMaximumImageOccurrences; ++i) { allowed_references += "@ "; }
+        failures += check(parse_systemone_request(image_request(allowed_references, urgent,
+                                                                Json{{"@", asset(png64)}}),
+                                                  {}, images_on)
+                                  .state.parts()
+                                  .size() == 2 * kMaximumImageOccurrences,
+                          "1024 references are accepted");
+
         Json detail = refused(image_request("r", urgent, "x"), images_on, 422, "assets not an object");
         failures += check(detail[0]["type"] == "dict_type" &&
                               detail[0]["loc"] == Json::array({"body", "assets"}),

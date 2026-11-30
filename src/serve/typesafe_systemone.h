@@ -30,12 +30,18 @@ inline constexpr const char* kSystemOneImagesHeader = "TypeSafe-Danger-Zone-Imag
 constexpr std::size_t kMaximumAssetReferenceBytes   = 1024;
 constexpr std::size_t kMaximumAssetReferencesBytes  = 65536; // all references together
 constexpr std::size_t kMaximumAssetImageBytes       = 16ULL << 20; // per image, after base64
+constexpr std::size_t kMaximumImagesBytes           = 32ULL << 20; // all distinct images
+// Image bytes with every reference expanded, `state` counted once (Jev's expanded-request limit),
+// and the number of references, which bounds the copies a prompt can hold.
+constexpr std::size_t kMaximumExpandedImagesBytes = 32ULL << 20;
+constexpr std::size_t kMaximumImageOccurrences    = 1024;
 
 struct SystemOneImage {
     std::string reference;
     // The image as a base64 data URI, its JPEG EXIF orientation cleared: TypeSafe drops image
     // metadata, so the model sees the stored pixel grid.
     std::string data_uri;
+    std::size_t bytes = 0; // decoded size
 };
 
 // Prompt content in reading order: text, and images by index into SystemOneRequest::images.

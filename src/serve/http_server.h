@@ -19,6 +19,7 @@
 #include <functional>
 #include <mutex>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -38,12 +39,20 @@ void write_typesafe_failure(httplib::Response& response, const SystemOneError& e
 void write_authentication_failure(std::string_view path, httplib::Response& response,
                                   bool credential_supplied);
 
-// cpp-httplib invokes the error handler for every application response with status >= 400. Only
-// an empty 413 is its own pre-routing payload-limit rejection; application-authored errors must be
-// left untouched.
+// cpp-httplib invokes the error handler for every application response with status >= 400. Its
+// own body-reading rejections arrive empty and are rendered in the route's protocol: 413 for a
+// body, wire or decoded, over the payload limit; 415 for a content coding it was built without
+// (brotli); 400 for a compressed body it could not decode. Application-authored errors, and an
+// empty 400 for a request without Content-Encoding, are left untouched.
 httplib::Server::HandlerResponse handle_unrendered_http_error(const product::ServeOptions& options,
                                                               const httplib::Request& request,
                                                               httplib::Response& response);
+
+// cpp-httplib decodes a request body sent with exactly one gzip, deflate or zstd coding (any
+// case) and passes any other coding through undecoded. This returns the 415 for a body it left
+// encoded: an unknown coding, x-gzip, or more than one coding. No Content-Encoding, an empty one
+// and identity are accepted.
+[[nodiscard]] std::optional<ApiError> unsupported_content_encoding(const httplib::Request& request);
 
 [[nodiscard]] bool matches_bearer_credential(std::string_view authorization,
                                              std::string_view api_key) noexcept;

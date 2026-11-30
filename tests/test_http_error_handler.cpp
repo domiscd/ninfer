@@ -3,6 +3,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <initializer_list>
 #include <iostream>
 #include <string>
 
@@ -205,6 +206,55 @@ int main() {
     failures += check(other_result == httplib::Server::HandlerResponse::Unhandled &&
                           other_response.body.empty(),
                       "non-413 response was changed by the payload-limit handler");
+
+    // httplib decodes exactly one gzip, deflate or zstd coding in any case; everything else
+    // reaches the handler still encoded and must be refused rather than parsed.
+    const auto with_encoding = [](std::initializer_list<const char*> codings) {
+        httplib::Request request;
+        request.path = "/v1/systemone";
+        for (const char* coding : codings) { request.headers.emplace("Content-Encoding", coding); }
+        return request;
+    };
+    bool accepted = true;
+    for (const auto& codings : std::initializer_list<std::initializer_list<const char*>>{
+             {}, {""}, {"identity"}, {"gzip"}, {"GZIP"}, {"deflate"}, {"zstd"}, {"Zstd"}}) {
+        accepted = accepted && !ninfer::serve::unsupported_content_encoding(with_encoding(codings));
+    }
+    failures += check(accepted, "a coding httplib decodes was refused");
+    bool refused = true;
+    for (const auto& codings : std::initializer_list<std::initializer_list<const char*>>{
+             {"x-gzip"}, {"br"}, {"compress"}, {"zstd, gzip"}, {"identity, zstd"}, {"gzip", "gzip"}}) {
+        const auto error = ninfer::serve::unsupported_content_encoding(with_encoding(codings));
+        refused = refused && error && error->status == 415 &&
+                  error->code == "unsupported_content_encoding";
+    }
+    failures += check(refused, "a coding httplib leaves encoded was accepted");
+
+    // httplib's own 415 (a known coding it was built without) and its 400 for an undecodable body
+    // arrive empty and are rendered in the route's protocol.
+    httplib::Request brotli_request = with_encoding({"br"});
+    httplib::Response brotli_response;
+    brotli_response.status = 415;
+    const auto brotli_result =
+        ninfer::serve::handle_unrendered_http_error(options, brotli_request, brotli_response);
+    const Json brotli_body = Json::parse(brotli_response.body);
+    failures += check(brotli_result == httplib::Server::HandlerResponse::Handled &&
+                          brotli_response.status == 415 &&
+                          brotli_body.at("detail").at("error_type") == "api_usage_error" &&
+                          brotli_body.at("detail").at("message").get<std::string>().find("\"br\"") !=
+                              std::string::npos,
+                      "empty SystemOne 415 did not name the unsupported coding");
+    httplib::Request corrupt_request = with_encoding({"zstd"});
+    corrupt_request.path             = "/v1/chat/completions";
+    httplib::Response corrupt_response;
+    corrupt_response.status = 400;
+    const auto corrupt_result =
+        ninfer::serve::handle_unrendered_http_error(options, corrupt_request, corrupt_response);
+    const Json corrupt_body = Json::parse(corrupt_response.body);
+    failures += check(corrupt_result == httplib::Server::HandlerResponse::Handled &&
+                          corrupt_response.status == 400 &&
+                          corrupt_body.at("error").at("code") == "invalid_content_encoding",
+                      "empty 400 for an encoded body did not become a decoding error");
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

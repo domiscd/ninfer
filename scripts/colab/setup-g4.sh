@@ -107,6 +107,8 @@ if [[ -z "$SERVE_BIN" ]]; then
     libhwloc-dev \
     liburing-dev \
     libjpeg-dev \
+    libzstd-dev \
+    zlib1g-dev \
     >"$WORKDIR/logs/apt.log" 2>&1
 
   export PATH="/usr/local/cuda-13.3/bin:/usr/local/cuda/bin:$PATH"

@@ -75,7 +75,7 @@ DLLs on `PATH` when running from the build tree. For build options and tests, se
 
 Use 64-bit Linux, a CUDA toolkit supporting `sm_120a`, CMake >= 3.28, a C++20 host compiler, Ninja,
 `pkg-config`, libjpeg, hwloc (>= 2.5), liburing (>= 2.5), FFmpeg development libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`),
-and libcurl >= 7.85. Upstream validates CUDA 13.1; the fork also builds with CUDA 13.3.
+libcurl >= 7.85, zlib and libzstd (>= 1.4). Upstream validates CUDA 13.1; the fork also builds with CUDA 13.3.
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

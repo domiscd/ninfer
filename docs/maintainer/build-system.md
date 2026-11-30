@@ -155,6 +155,12 @@ ctest --test-dir build-win -C Release
 `cmake/Dependencies.cmake` discovers system CUDA, Threads, FFmpeg and conditional curl (as
 `ninfer::ffmpeg` and `ninfer::libcurl`), and exposes the repository-pinned JSON/HTTP headers and
 conditional spdlog library. External include requirements follow their consuming targets.
+`ninfer::httplib` carries `CPPHTTPLIB_ZLIB_SUPPORT` and `CPPHTTPLIB_ZSTD_SUPPORT`, so every
+httplib consumer decodes gzip, deflate and zstd request bodies and encodes responses. Windows links
+the vendored static `ninfer_zlib` and `ninfer_zstd` (`third_party/zlib`, `third_party/zstd`; see
+their `README.ninfer.md`), which add no runtime DLL. Linux links the system `zlib` and `libzstd`
+(1.4 or later) through pkg-config, the copies its libcurl and FFmpeg normally load: a second static
+copy in the executable would interpose on theirs.
 `cmake/NinferTargets.cmake` provides private project includes and the two CUDA archive policies.
 
 `src/CMakeLists.txt` explicitly enters the component directories. Each component's

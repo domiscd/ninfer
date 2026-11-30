@@ -14,8 +14,10 @@ RUN apt-get update \
         libjpeg-dev \
         libswscale-dev \
         liburing-dev \
+        libzstd-dev \
         ninja-build \
         pkg-config \
+        zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Link against the toolkit stub when the build stage has no host GPU driver.
@@ -45,6 +47,8 @@ RUN apt-get update \
         libjpeg-turbo8 \
         libswscale7 \
         liburing2 \
+        libzstd1 \
+        zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /build/apps/ninfer /usr/local/bin/ninfer

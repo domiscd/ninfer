@@ -289,6 +289,14 @@ void RankProgramImpl::validate_work(const Work& work, runtime::FrameKind kind) c
                         static_cast<std::uint32_t>(row.anchor) >= parameters.profile->public_tokens)
                         throw std::invalid_argument(
                             "Qwen3.5 decode extent exceeds its execution permit");
+                    if (row.lookup.count &&
+                        (!resources.frame.spec.lookup_drafts || row.lookup.count > extent ||
+                         std::ranges::any_of(row.lookup.view(), [&](TokenId id) {
+                             return id < 0 || static_cast<std::uint32_t>(id) >=
+                                                  parameters.profile->public_tokens;
+                         })))
+                        throw std::invalid_argument(
+                            "Qwen3.5 lookup drafts exceed their verification window");
                 }
             } else if constexpr (std::is_same_v<T, NormalizeWork>) {
                 validate_members(op.rows,

@@ -77,6 +77,9 @@ struct SpeculativeOptions {
     // direct Engine use to Adaptive (startup calibration plus per-row verification depth); the
     // fork enables it only by explicit choice until a per-task A/B qualifies it.
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Fixed;
+    // Lookup drafts: a row may take its draft window from the continuation of an earlier place
+    // in its own token history that agrees on at least this many tokens. 0 disables.
+    std::uint32_t lookup_min_match = 0;
 };
 
 enum class StartupPhase : std::uint8_t {

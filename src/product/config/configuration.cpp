@@ -181,6 +181,10 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::SpecLengthPolicy:
             value = std::string(speculative_length_policy_name(e.speculative.length_policy));
             break;
+        case Field::LookupDraft:
+            if (e.speculative.backend == SpeculativeBackend::None) continue;
+            value = std::uint64_t{e.speculative.lookup_min_match};
+            break;
         case Field::MediaCache:
             value = std::uint64_t{e.media_cache_bytes};
             break;

@@ -44,6 +44,8 @@ void validate(const FrameSpec& spec) {
         (spec.backend != SpeculativeBackend::None || spec.batch_capacity != 1)) {
         throw std::invalid_argument("Qwen3.5 scoring requires one non-speculative row");
     }
+    if (spec.lookup_drafts && !is_masked_draft_backend(spec.backend))
+        throw std::invalid_argument("Qwen3.5 lookup drafts require a masked draft frame");
 }
 
 Tensor prefix(const Tensor& tensor, std::initializer_list<std::int32_t> shape) {
@@ -174,6 +176,11 @@ FrameControlLayout plan_frame_controls(const FrameSpec& spec, std::uint32_t row_
         result.ingress.step_valid = input.add_tensor(DType::I32, {rows, steps}, 4, "draft lengths");
         result.ingress.step_rope  = input.add_tensor(
             DType::I32, {dimension(std::uint64_t(rows) * 3), steps}, 4, "draft RoPE");
+    }
+    if (spec.lookup_drafts) {
+        result.ingress.lookup_counts = row(DType::I32);
+        result.ingress.lookup_drafts =
+            input.add_tensor(DType::I32, {dimension(spec.draft_window), rows}, 4, "lookup drafts");
     }
     result.ingress.bytes = input.finish(kAlignment);
     LayoutBuilder commit;
@@ -492,6 +499,14 @@ void ExecutionFrame::bind_rows(std::uint32_t rows) {
     host_ingress.sampling = {
         static_cast<ops::SamplingConfig*>(layout.ingress.sampling.bind(host_ingress_bytes).data),
         rows};
+    if (layout.ingress.lookup_counts) {
+        lookup_counts              = layout.ingress.lookup_counts->bind(ingress);
+        lookup_drafts              = layout.ingress.lookup_drafts->bind(ingress);
+        host_ingress.lookup_counts = span.template operator()<std::int32_t>(
+            *layout.ingress.lookup_counts, host_ingress_bytes);
+        host_ingress.lookup_drafts = span.template operator()<std::int32_t>(
+            *layout.ingress.lookup_drafts, host_ingress_bytes);
+    }
     commit_destination_offsets            = layout.commit.state_destination_offsets.bind(commit);
     last_columns                          = layout.commit.last_columns.bind(commit);
     accepted_columns                      = layout.commit.accepted_columns.bind(commit);

@@ -229,6 +229,9 @@ void check_layer(const StartupPatch& patch, EntryPoint entry, const std::filesys
             policy && !std::holds_alternative<DefaultValue>(policy->value))
             fail(Field::SpecLengthPolicy,
                  "disabled speculative backend requires default length policy");
+        if (const auto& lookup = assignment(patch, Field::LookupDraft);
+            lookup && std::get<std::uint64_t>(lookup->value) != 0)
+            fail(Field::LookupDraft, "disabled speculative backend requires zero lookup match");
     }
     if (entry != EntryPoint::Cli) return;
     if (assignment(patch, Field::Prompt) && assignment(patch, Field::Messages))
@@ -264,6 +267,7 @@ void merge_layer(StartupPatch& merged, StartupPatch layer, EntryPoint entry) {
         assignment(merged, Field::DraftTokens)  = Assignment{std::uint64_t{0}, backend->source};
         assignment(merged, Field::ProposalHead) = Assignment{std::string("full"), backend->source};
         assignment(merged, Field::SpecLengthPolicy) = Assignment{DefaultValue{}, backend->source};
+        assignment(merged, Field::LookupDraft)  = Assignment{std::uint64_t{0}, backend->source};
     }
     if (entry == EntryPoint::Cli) {
         if (assignment(layer, Field::Prompt) || assignment(layer, Field::Messages)) {
@@ -457,6 +461,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             break;
         case Field::SpecLengthPolicy:
             engine.speculative.length_policy = parse_speculative_length_policy(string());
+            break;
+        case Field::LookupDraft:
+            engine.speculative.lookup_min_match = u32();
             break;
         case Field::MediaCache:
             engine.media_cache_bytes = u64();

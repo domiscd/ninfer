@@ -192,6 +192,7 @@ SessionPlan plan_session(const SequencePlan& sequence) {
     out.draft_window        = source.draft_window;
     out.speculative_backend = source.speculative_backend;
     out.length_policy            = source.length_policy;
+    out.lookup_min_match         = source.lookup_min_match;
     if (source.moe && !source.moe->description().layers.empty())
         out.hybrid_max_tokens = source.moe->description().layers.front().hybrid_max_tokens;
     out.context_cache       = source.context_cache;

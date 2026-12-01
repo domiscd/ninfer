@@ -351,6 +351,11 @@ struct SpeculativeStats {
     std::uint64_t bypass_steps = 0;
     // Zero verified drafts because no drafts were granted.
     std::uint64_t fallback_steps = 0;
+    // Rounds whose verified drafts came from the token-history lookup; a subset of rounds,
+    // drafted_tokens and accepted_tokens.
+    std::uint64_t lookup_rounds          = 0;
+    std::uint64_t lookup_drafted_tokens  = 0;
+    std::uint64_t lookup_accepted_tokens = 0;
     std::vector<std::uint64_t> attempted_per_position;
     std::vector<std::uint64_t> accepted_per_position;
 };

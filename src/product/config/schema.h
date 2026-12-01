@@ -33,6 +33,7 @@ enum class Field {
     DraftTokens,
     ProposalHead,
     SpecLengthPolicy,
+    LookupDraft,
     MediaCache,
     MediaLive,
     MediaThreads,

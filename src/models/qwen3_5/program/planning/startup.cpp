@@ -117,6 +117,7 @@ ResourceLayout persistent_layout(const SequencePlanImpl& plan) {
         .batch_capacity      = plan.max_concurrency,
         .draft_window        = plan.draft_window,
         .backend             = plan.speculative_backend,
+        .lookup_drafts       = plan.lookup_min_match != 0,
         .causal_scoring      = plan.causal_scoring,
         .vision              = plan.features.vision,
         .control_token_limit = profile.control_token_limit,
@@ -660,6 +661,15 @@ void validate_target_options(const execution::ModelProfile& profile, DeviceConte
     case SpeculativeBackend::DSpark:
         throw std::invalid_argument("DSpark speculative backend is not supported by Qwen3.5");
     }
+    if (options.speculative.lookup_min_match) {
+        if (options.speculative.backend != SpeculativeBackend::DFlash2 ||
+            options.purpose != EnginePurpose::Generation)
+            throw std::invalid_argument("Qwen3.5 lookup drafts require DFlash2 generation");
+        if (options.speculative.lookup_min_match > speculative::kLookupMinMatchMaximum)
+            throw std::invalid_argument("lookup minimum match must be in [1," +
+                                        std::to_string(speculative::kLookupMinMatchMaximum) +
+                                        "]");
+    }
     if (device.compute_capability() != 120) {
         throw std::invalid_argument("Qwen3.5 family runtime requires compute capability 12.0");
     }
@@ -678,6 +688,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->draft_window        = inputs.draft_window;
     impl->speculative_backend = inputs.speculative_backend;
     impl->length_policy       = inputs.length_policy;
+    impl->lookup_min_match    = inputs.lookup_min_match;
     impl->decode_routes       = std::make_shared<const speculative::DecodeGraphRoutes>(
         *impl->batch_execution, impl->speculative_backend, impl->draft_window,
         inputs.target_widths);
@@ -738,6 +749,7 @@ make_sequence_planner_impl(std::shared_ptr<const execution::ModelProfile> profil
         .draft_window               = options.speculative.draft_tokens,
         .speculative_backend        = options.speculative.backend,
         .length_policy              = options.speculative.length_policy,
+        .lookup_min_match           = options.speculative.lookup_min_match,
         .kv_storage                 = options.kv_cache,
         .linear_state_dtype         = options.linear_state_dtype,
         .proposal_head              = options.speculative.proposal_head,

@@ -2,6 +2,7 @@
 
 #include "models/common/token_input.h"
 #include "models/common/speculative/controller.h"
+#include "models/common/speculative/lookup.h"
 
 #include "models/common/context/contract.h"
 #include "models/common/context/directory/state.h"
@@ -79,6 +80,9 @@ struct DecodeRow {
     ExecutionRow binding;
     TokenId anchor = 0;
     SamplingInput sampling;
+    // When non-empty, these tokens replace the drafter's leading proposals for this row. The
+    // count never exceeds the row's planned verification depth.
+    speculative::LookupDrafts lookup;
 };
 
 struct SplitProposalNarrowingInput {

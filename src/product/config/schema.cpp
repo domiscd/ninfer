@@ -75,6 +75,9 @@ constexpr FieldSpec kFields[] = {
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
      "default|adaptive|fixed", "Draft verification length policy; default resolves to fixed.",
      Scope::Generation},
+    {Field::LookupDraft, "speculative.lookup_min_match", "--lookup-draft", "", "N",
+     "Lookup drafts from the token history after N matching tokens (1..16); 0 disables.",
+     Scope::Generation},
     {Field::MediaCache, "media.cache_capacity", "--media-cache-capacity", "", "SIZE",
      "Retained media cache (1GiB); 0B disables reuse.", Scope::Generation,
      ConfigurationUnit::Bytes},
@@ -384,6 +387,8 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return integer(value, command_line, 1, kU32Max);
     case Field::DraftTokens:
         return integer(value, command_line, 0, kU32Max);
+    case Field::LookupDraft:
+        return integer(value, command_line, 0, 16);
     case Field::MaxConcurrency:
         return integer(value, command_line, 1, kMaximumConcurrency);
     case Field::ServerPort:

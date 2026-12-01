@@ -39,12 +39,17 @@ void RankProgramImpl::request_decision(ComputeOperation& operation) {
         runtime::DecisionRequest::Row member;
         member.member = row;
         if (operation.verifies_drafts()) {
-            const auto count = resources.frame.host_ingress.extents[row];
+            const auto& ingress = resources.frame.host_ingress;
+            const auto count    = ingress.extents[row];
+            // The handoff precedes substitution on the device; lookup rows verify their own
+            // tokens, which the frame already holds on the host.
+            const auto lookup = ingress.lookup_counts.empty() ? 0 : ingress.lookup_counts[row];
             for (int step = 0; step < count; ++step)
                 member.drafts.push_back(
-                    drafts[backend == SpeculativeBackend::Mtp
-                               ? step * operation.shape.rows + row
-                               : row * operation.proposal_route().head_columns + step]);
+                    step < lookup ? ingress.lookup_drafts[row * draft_window + step]
+                    : drafts[backend == SpeculativeBackend::Mtp
+                                 ? step * operation.shape.rows + row
+                                 : row * operation.proposal_route().head_columns + step]);
         }
         request.rows.push_back(std::move(member));
     }

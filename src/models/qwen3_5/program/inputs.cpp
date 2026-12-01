@@ -334,6 +334,9 @@ void RankProgramImpl::initialize_decode(ComputeOperation& operation, const Decod
         frame.host_ingress.proposal_valid_columns[i] =
             extents[i] ? static_cast<int>(draft_window + 1) : 0;
         frame.host_ingress.proposal_live_rows[i] = extents[i] != 0;
+        if (row.lookup.count)
+            std::ranges::copy(row.lookup.view(),
+                              frame.host_ingress.lookup_drafts.begin() + i * draft_window);
         frame.host_ingress.sampling[i]           = sampling_config(row.binding, row.sampling, i);
         for (int axis = 0; axis < 3; ++axis)
             frame.host_ingress.previous_rope[axis * operation.shape.rows + i] =
@@ -353,9 +356,14 @@ void RankProgramImpl::prepare_target_ingress(const ComputeOperation& operation,
     auto* positions    = static_cast<std::int32_t*>(host.cache_positions.data);
     auto* rope         = static_cast<std::int32_t*>(host.rope_positions.data);
     const auto columns = operation.width * operation.shape.rows;
+    const auto& work   = std::get<DecodeWork>(operation.request.work.operation);
     for (std::size_t row = 0; row < operation.rows.size(); ++row) {
         const auto& binding                   = operation.rows[row];
         frame.host_ingress.extents[row]       = static_cast<int>(extents[row]);
+        // A narrowed target keeps only the lookup drafts inside its executed depth.
+        if (!frame.host_ingress.lookup_counts.empty())
+            frame.host_ingress.lookup_counts[row] =
+                static_cast<int>(std::min(work.rows[row].lookup.count, extents[row]));
         frame.host_ingress.valid_columns[row] = static_cast<int>(extents[row] + 1);
         frame.host_ingress.history_skip[row]  = binding.main_frontier == 0 || extents[row] > 0;
         for (std::uint32_t column = 0; column < operation.width; ++column) {

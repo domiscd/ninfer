@@ -291,6 +291,9 @@ Json speculative_json(const RequestStats& metrics) {
                 {"committed_draft_tokens", metrics.speculative.committed_draft_tokens},
                 {"bypass_steps", metrics.speculative.bypass_steps},
                 {"fallback_steps", metrics.speculative.fallback_steps},
+                {"lookup_rounds", metrics.speculative.lookup_rounds},
+                {"lookup_drafted_tokens", metrics.speculative.lookup_drafted_tokens},
+                {"lookup_accepted_tokens", metrics.speculative.lookup_accepted_tokens},
                 {"attempted_per_position", metrics.speculative.attempted_per_position},
                 {"accepted_per_position", metrics.speculative.accepted_per_position}};
 }

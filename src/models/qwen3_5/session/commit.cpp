@@ -397,15 +397,41 @@ CommitResult SessionImpl::commit(PendingBatch&& pending,
                 drafted ? std::span<const float>(generated.draft_confidences)
                               .subspan(b * generated.draft_stride, generated.draft_stride)
                         : std::span<const float>{};
-            auto* feedback = plan.length_policy == SpeculativeLengthPolicy::Adaptive
-                                 ? &request.speculative_state
-                                 : nullptr;
+            const auto accepted = generated.counts[b] - 1;
+            const auto* lookup  = current.lookup.empty() ? nullptr : &current.lookup[b];
+            const bool from_lookup = lookup && lookup->used && drafted;
+            // Lookup rows carry no drafter evidence for the adaptive length controller.
+            auto* feedback =
+                plan.length_policy == SpeculativeLengthPolicy::Adaptive && !from_lookup
+                    ? &request.speculative_state
+                    : nullptr;
             speculative::record_speculative_commit(
-                stats, feedback, d, current.could_speculate[b], proposed, drafted,
-                generated.counts[b] - 1, confidences,
+                stats, feedback, d, current.could_speculate[b], proposed, drafted, accepted,
+                confidences,
                 generated.target_top1_probabilities.empty()
                     ? std::nullopt
                     : std::optional{generated.target_top1_probabilities[b]});
+            if (lookup && drafted && request.lookup && !d.cancelled && !d.failed) {
+                auto& arbiter = request.lookup->arbiter;
+                // A narrowed target verifies only the lookup drafts inside its depth.
+                const auto offered =
+                    lookup->drafts.view().first(std::min(drafted, lookup->drafts.count));
+                if (lookup->match) {
+                    // The round decided generated.counts[b] tokens whichever source drafted.
+                    const auto emitted = std::span<const TokenId>(pending.tokens_)
+                                             .subspan(b * pending.stride_, generated.counts[b]);
+                    arbiter.observe_lookup(lookup->match,
+                                           speculative::score_lookup(offered, emitted));
+                }
+                if (from_lookup) {
+                    ++stats.lookup_rounds;
+                    stats.lookup_drafted_tokens += offered.size();
+                    stats.lookup_accepted_tokens +=
+                        std::min<std::uint64_t>(accepted, offered.size());
+                } else {
+                    arbiter.observe_model(drafted, accepted);
+                }
+            }
         }
         auto& row         = result.rows[b];
         row.disposition   = d.cancelled  ? runtime::CommitDisposition::CancelledReleased

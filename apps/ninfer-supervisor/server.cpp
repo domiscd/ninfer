@@ -593,7 +593,10 @@ nlohmann::json DashboardServer::state_json() {
                            {"mtp_fallback_steps", snap.requests.mtp_fallback_steps},
                            {"mtp_rounds", snap.requests.mtp_rounds},
                            {"mtp_accepted_per_position", snap.requests.mtp_accepted_per_position},
-                           {"mtp_last_accept_rate", snap.requests.mtp_last_accept_rate}};
+                           {"mtp_last_accept_rate", snap.requests.mtp_last_accept_rate},
+                           {"lookup_rounds", snap.requests.lookup_rounds},
+                           {"lookup_drafted", snap.requests.lookup_drafted},
+                           {"lookup_accepted", snap.requests.lookup_accepted}};
     req["clients"] = snap.requests.clients;
     nlohmann::json health = {{"status", snap.health_status}, {"body", snap.health_body}};
     // Health observation and engine-state transitions are driven by the

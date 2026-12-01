@@ -687,6 +687,8 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
          0, 0, {"default", "fixed", "adaptive"}},
         {"--proposal-head", "proposal_head", ParamKind::Enum, "model", "Proposal head",
          "Which output layer scores the drafts: optimized is a smaller, faster one, full is the model's own. Optimized is recommended for the 27B presets.", 0, 0, {"full", "optimized"}},
+        {"--lookup-draft", "lookup_draft", ParamKind::Int, "model", "Lookup drafts",
+         "Also drafts from text already in the conversation: when the latest tokens repeat an earlier place in the prompt or reply, what followed there is offered as drafts. Speeds up copy-like output such as code edits and rewrites; the model still checks every token. The value is how many tokens must match: start with 3, and 0 or empty is off. DFlash2 only.", 0, 16, {}},
         {"--no-prefix-reuse", "no_prefix_reuse", ParamKind::Flag, "requests", "Disable prefix reuse",
          "Turns off cross-request prefix caching. Multi-turn TTFT gets much worse.", 0, 0, {}},
         {"--no-cuda-graph", "no_cuda_graph", ParamKind::Flag, "logs", "Disable CUDA graphs",
@@ -986,6 +988,12 @@ inline std::vector<std::string> validate_engine_param_combination(
     }
     if (model_identity == "qwen3.8-flash-next" && head != nullptr && *head == "optimized") {
         errors.emplace_back("Flash-Next MTP requires the full output head");
+    }
+    // The Engine accepts lookup drafts only beside the DFlash2 drafter.
+    if (const std::string* lookup = find_param_value(params, "lookup_draft");
+        lookup != nullptr && !lookup->empty() && *lookup != "0" &&
+        (spec_backend == nullptr || *spec_backend != "dflash2")) {
+        errors.emplace_back("Lookup drafts work only with the DFlash2 backend");
     }
     if (spec_backend != nullptr && *spec_backend == "none") {
         if ((draft_tokens && *draft_tokens != "0") || (head && *head == "optimized"))

@@ -1374,10 +1374,13 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
         <div><dt>Acceptance rate</dt><dd id="kpi-mtp-pct">—</dd></div>
         <div><dt>Accepted / drafted</dt><dd id="kpi-mtp-ratio">—</dd></div>
         <div><dt>Fallback steps</dt><dd id="kpi-mtp-fallbacks">—</dd></div>
+        <div id="kpi-drafter-row" hidden><dt>Drafter alone</dt><dd id="kpi-drafter">—</dd></div>
+        <div><dt>Lookup drafts</dt><dd id="kpi-lookup">—</dd></div>
         <div><dt>Prefix reuse</dt><dd id="dt-reuse-mix">—</dd></div>
       </dl>
       <h2 class="cdu-subhead">Accepted tokens by draft position <span id="dt-mtp-rate-badge" class="cdu-tag">—</span></h2>
-      <div id="mtp-bars-container" class="mtp-bars"><div class="mtp-col"><div class="mtp-track"><div class="mtp-bar"></div></div><span>P1</span></div><div class="mtp-col"><div class="mtp-track"><div class="mtp-bar"></div></div><span>P2</span></div><div class="mtp-col"><div class="mtp-track"><div class="mtp-bar"></div></div><span>P3</span></div><div class="mtp-col"><div class="mtp-track"><div class="mtp-bar"></div></div><span>P4</span></div><div class="mtp-col"><div class="mtp-track"><div class="mtp-bar"></div></div><span>P5</span></div></div>
+      <div id="mtp-bars-container" class="mtp-bars"></div>
+      <p id="mtp-bars-note" class="cdu-small" hidden>The bars count every accepted draft, lookup drafts included.</p>
       <p class="cdu-small">Conversation-prefix reuse can avoid processing the same opening text again. Seed, append and reset describe how the engine reused that state.</p>
     </section>
 
@@ -3076,23 +3079,47 @@ window.NInferCapacity = (() => {
     } else if (!reqs.mtp_drafted) {
       $('kpi-mtp-pct').textContent = '—'; $('kpi-mtp-ratio').textContent = 'no drafts yet'; $('kpi-mtp-fallbacks').textContent = '—'; $('dt-mtp-rate-badge').textContent = 'Idle';
     }
+    // Lookup drafts are a subset of the drafts above: the ones copied from the token history.
+    // Taking them out leaves what the drafter itself earned, which a high lookup rate would hide.
+    const lookupDrafted = reqs.lookup_drafted || 0, lookupAccepted = reqs.lookup_accepted || 0;
+    const share = (accepted, drafted) => `${accepted.toLocaleString()} / ${drafted.toLocaleString()} (${(accepted / drafted * 100).toFixed(1)}%)`;
+    $('kpi-lookup').textContent = specOff ? '—' : lookupDrafted
+      ? `${share(lookupAccepted, lookupDrafted)} · ${(reqs.lookup_rounds || 0).toLocaleString()} of ${(reqs.mtp_rounds || 0).toLocaleString()} steps`
+      : 'none in the recorded requests';
+    const drafterDrafted = (reqs.mtp_drafted || 0) - lookupDrafted;
+    $('kpi-drafter-row').hidden = specOff || !lookupDrafted;
+    $('kpi-drafter').textContent = drafterDrafted > 0 ? share((reqs.mtp_accepted || 0) - lookupAccepted, drafterDrafted) : 'no drafts of its own';
     $('mtp-bars-container').hidden = specOff || !reqs.mtp_drafted;
+    $('mtp-bars-note').hidden = specOff || !reqs.mtp_drafted || !lookupDrafted;
     if (!specOff && reqs.mtp_drafted) {
-      const ratePct = ((reqs.mtp_last_accept_rate || 0) * 100).toFixed(1);
-      $('kpi-mtp-pct').textContent = ratePct + '%';
+      // The rate is over every recorded request, the same span as the ratio beside it; the
+      // latest request alone is named as such.
+      const ratePct = ((reqs.mtp_accepted || 0) / reqs.mtp_drafted * 100).toFixed(1);
+      const lastPct = ((reqs.mtp_last_accept_rate || 0) * 100).toFixed(1);
+      $('kpi-mtp-pct').textContent = `${ratePct}% · last request ${lastPct}%`;
       $('kpi-mtp-ratio').textContent = `${(reqs.mtp_accepted || 0).toLocaleString()} / ${(reqs.mtp_drafted || 0).toLocaleString()}`;
       $('kpi-mtp-fallbacks').textContent = reqs.mtp_fallback_steps || 0;
       $('dt-mtp-rate-badge').textContent = `${ratePct}% accepted`;
-      // One bar per configured draft position; extra columns are hidden rather
-      // than drawn empty, which would read as "accepted nothing at position 5".
+      // One bar per draft position of the configured window, however wide it is.
       const pos = reqs.mtp_accepted_per_position || [];
+      const count = Math.max(pos.length, reqs.mtp_draft_window || 0);
+      const container = $('mtp-bars-container');
+      if (container.children.length !== count) {
+        container.replaceChildren(...Array.from({length: count}, (_, idx) => {
+          const col = document.createElement('div'); col.className = 'mtp-col';
+          const track = document.createElement('div'); track.className = 'mtp-track';
+          const bar = document.createElement('div'); bar.className = 'mtp-bar';
+          const label = document.createElement('span'); label.textContent = (count > 8 ? '' : 'P') + (idx + 1);
+          track.appendChild(bar); col.append(track, label);
+          return col;
+        }));
+        container.style.maxWidth = Math.max(420, count * 48) + 'px';
+      }
       const maxPos = Math.max(1, ...pos);
-      const bars = document.querySelectorAll('#mtp-bars-container .mtp-bar');
-      document.querySelectorAll('#mtp-bars-container .mtp-col').forEach((col, idx) => { col.style.display = idx < Math.max(pos.length, reqs.mtp_draft_window || 0) ? '' : 'none'; });
-      pos.forEach((pVal, idx) => {
-        if (!bars[idx]) return;
-        bars[idx].style.transform = `scaleY(${Math.max(0.04, pVal / maxPos)})`;
-        bars[idx].parentElement.title = `Position ${idx + 1}: ${pVal} accepted (${((pVal / (reqs.mtp_accepted || 1)) * 100).toFixed(0)}%)`;
+      container.querySelectorAll('.mtp-bar').forEach((bar, idx) => {
+        const pVal = pos[idx] || 0;
+        bar.style.transform = `scaleY(${pVal ? Math.max(0.04, pVal / maxPos) : 0})`;
+        bar.parentElement.title = `Position ${idx + 1}: ${pVal.toLocaleString()} accepted (${((pVal / (reqs.mtp_accepted || 1)) * 100).toFixed(0)}%)`;
       });
     }
     $('dt-reuse-mix').textContent = `Seed ${reqs.reuse_seed || 0} · Append ${reqs.reuse_append || 0} · Reset ${reqs.reuse_full_reset || 0}`;
@@ -3235,6 +3262,7 @@ window.NInferCapacity = (() => {
     spec: 'speculation speculative decoding mtp dflash draft acceleration',
     draft_tokens: 'speculation speculative k',
     proposal_head: 'speculation speculative',
+    lookup_draft: 'speculation speculative suffix prompt lookup copy repeat edit rewrite',
     no_thinking: 'reasoning',
     model_id: 'name alias served',
     cors: 'browser origin cross-origin',
@@ -3387,6 +3415,10 @@ window.NInferCapacity = (() => {
           $('param-yarn_factor').focus();
         }
         if (spec.key === 'spec') {
+          // Lookup drafts exist only beside DFlash2: any other choice clears them, and coming
+          // back to DFlash2 brings the saved value back.
+          if (input.value !== 'dflash2') cfgEdit('params', 'lookup_draft', '', (cfgData.params || {}).lookup_draft || '');
+          else if (cfgEdits.params.lookup_draft === '') { delete cfgEdits.params.lookup_draft; cfgSetDirtyUi(); }
           if (!input.value || input.value === 'none') {
             cfgEdit('params', 'draft_tokens', '', (cfgData.params || {}).draft_tokens || '');
             cfgEdit('params', 'proposal_head', '', (cfgData.params || {}).proposal_head || '');
@@ -3424,6 +3456,7 @@ window.NInferCapacity = (() => {
     input.setAttribute('aria-describedby', help.id);
     row.appendChild(help);
     if (spec.key === 'draft_tokens' || spec.key === 'proposal_head') input.disabled = !backend || backend === 'none';
+    if (spec.key === 'lookup_draft') input.disabled = backend !== 'dflash2';
     return row;
   }
   function plainField(section, key, label, value, opts) {
@@ -3885,8 +3918,8 @@ window.NInferCapacity = (() => {
       }).filter(Boolean);
       return parts.length ? parts.join(' · ') : 'Engine defaults';
     };
-    const spec = draftParam('spec'), drafts = draftParam('draft_tokens');
-    set('model', [modelDisplayName(eng), flagOn('vision') ? 'vision' : null, spec && spec !== 'none' ? spec + (drafts ? `, ${drafts} drafts` : '') : 'no speculation'].filter(Boolean).join(' · '));
+    const spec = draftParam('spec'), drafts = draftParam('draft_tokens'), lookup = Number(draftParam('lookup_draft')) > 0;
+    set('model', [modelDisplayName(eng), flagOn('vision') ? 'vision' : null, spec && spec !== 'none' ? spec + (drafts ? `, ${drafts} drafts` : '') + (lookup ? ', lookup drafts' : '') : 'no speculation'].filter(Boolean).join(' · '));
     const capacity = String(draftParam('context_capacity') ?? ''), ctx = draftParam('max_context');
     const poolText = capacity === '' || capacity === 'auto' ? 'auto' : window.NInferCapacity.bytesOf(capacity) ? capacity.replace(/^(\d+(?:\.\d+)?)(\w+)$/, '$1 $2') : 'size needs fixing';
     set('memory', [`Pool ${poolText}`, (ctx ? shortTokens(ctx) : '8K') + ' context',

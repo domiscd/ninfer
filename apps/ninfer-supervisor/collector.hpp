@@ -48,6 +48,10 @@ struct RequestMix {
     std::uint64_t mtp_rounds           = 0;
     std::vector<std::uint64_t> mtp_accepted_per_position;
     double mtp_last_accept_rate        = 0;
+    // Rounds and drafts that came from the token-history lookup: a subset of the totals above.
+    std::uint64_t lookup_rounds        = 0;
+    std::uint64_t lookup_drafted       = 0;
+    std::uint64_t lookup_accepted      = 0;
     // Who is actually on the engine, busiest first, over a rolling window.
     nlohmann::json clients = nlohmann::json::array();
     std::uint64_t client_engine_starts = 0;

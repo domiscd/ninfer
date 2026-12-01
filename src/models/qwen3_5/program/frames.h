@@ -20,6 +20,7 @@ struct FrameSpec {
     std::uint32_t batch_capacity      = 1;
     std::uint32_t draft_window        = 0;
     SpeculativeBackend backend        = SpeculativeBackend::None;
+    bool lookup_drafts                = false;
     bool causal_scoring               = false;
     bool vision                       = false;
     std::uint32_t control_token_limit = 0;
@@ -47,6 +48,8 @@ struct FrameIngressLayout {
     TensorRegion step_rope;
     TensorRegion state_source_offsets;
     TensorRegion state_destination_offsets;
+    // Host-proposed drafts I32 [K,rows] and their per-row counts; present with lookup drafts.
+    std::optional<TensorRegion> lookup_counts, lookup_drafts;
     LayoutRegion sampling;
     std::size_t bytes = 0;
 };
@@ -95,6 +98,7 @@ struct FrameIngressView {
     std::span<std::int32_t> step_rope;
     std::span<std::int64_t> state_source_offsets;
     std::span<std::int64_t> state_destination_offsets;
+    std::span<std::int32_t> lookup_counts, lookup_drafts;
     std::span<ops::SamplingConfig> sampling;
 };
 
@@ -297,6 +301,7 @@ public:
     const ops::SamplingConfig* sampling = nullptr;
     Tensor sampling_positions, history_skip, previous_rope;
     Tensor decode_positions, decode_rope;
+    Tensor lookup_counts, lookup_drafts;
     Tensor commit_destination_offsets, last_columns, count_columns, accepted_columns;
     Tensor draft_append_starts, draft_append_ends;
     Tensor output_tokens, output_counts, top1_probabilities, draft_confidences;

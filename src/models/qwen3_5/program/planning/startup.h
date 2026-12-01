@@ -34,6 +34,7 @@ struct SequencePlanningInputs {
     std::uint32_t draft_window             = 0;
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
     SpeculativeLengthPolicy length_policy  = SpeculativeLengthPolicy::Adaptive;
+    std::uint32_t lookup_min_match         = 0;
     KvCacheStorage kv_storage              = KvCacheStorage::BFloat16;
     LinearStateDType linear_state_dtype    = LinearStateDType::Float32;
     ProposalHead proposal_head             = ProposalHead::Full;
@@ -59,6 +60,7 @@ struct SequencePlanImpl {
     std::uint32_t draft_window             = 0;
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
     SpeculativeLengthPolicy length_policy  = SpeculativeLengthPolicy::Adaptive;
+    std::uint32_t lookup_min_match         = 0;
     KvCacheStorage kv_storage              = KvCacheStorage::BFloat16;
     LinearStateDType linear_state_dtype    = LinearStateDType::Float32;
     ProposalHead proposal_head             = ProposalHead::Full;

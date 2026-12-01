@@ -131,6 +131,8 @@ struct RequestControl {
     std::vector<std::uint16_t> prompt_hidden_rows;
     SpeculativeStats speculative_stats;
     speculative::SequenceSpeculativeState speculative_state;
+    // Derived from this request's ledger; created at its first speculative decode round.
+    std::unique_ptr<speculative::LookupDraftState> lookup;
     std::shared_ptr<const RequestBasePlanImpl> base;
     std::optional<UnitDemand> permit;
     std::optional<RecoveryPermit> recovery;
@@ -501,6 +503,8 @@ public:
         std::unique_ptr<context::ContextTransaction> settlement;
         std::shared_ptr<const speculative::DecodeRoundPlan> round;
         std::vector<std::uint8_t> could_speculate;
+        // One entry per member when lookup drafts are enabled.
+        std::vector<speculative::LookupChoice> lookup;
         std::optional<speculative::CostQuery> cost_query;
         bool record_online_cost = true;
         std::optional<GeneratedResult> generated;

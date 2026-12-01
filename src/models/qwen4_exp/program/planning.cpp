@@ -68,6 +68,8 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
     } else if (o.speculative.backend != SpeculativeBackend::Mtp || !o.speculative.draft_tokens ||
                o.speculative.draft_tokens > 5)
         throw std::invalid_argument("Qwen4Exp MTP draft count must be in [1,5]");
+    if (o.speculative.lookup_min_match)
+        throw std::invalid_argument("Qwen4Exp does not support lookup drafts");
     if (o.purpose == EnginePurpose::CausalScoring &&
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))

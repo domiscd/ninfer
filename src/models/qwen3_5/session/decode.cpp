@@ -107,10 +107,12 @@ SessionImpl::start_decode_round(std::span<const SequenceHandle> members,
         decode.rows.reserve(size);
         pending.bases.reserve(size);
         pending.columns.reserve(size);
+        if (plan.lookup_min_match) pending.lookup.resize(size);
         for (std::size_t b = 0; b < size; ++b) {
-            auto& state         = sequences[lane(members[b])];
-            const auto& request = requests[state.lane];
-            const auto width    = 1 + pending.round->verify_drafts()[b];
+            auto& state      = sequences[lane(members[b])];
+            auto& request    = requests[state.lane];
+            const auto depth = pending.round->verify_drafts()[b];
+            const auto width = 1 + depth;
             pending.bases.push_back(state.continuation);
             pending.columns.push_back(width);
             ensure_sequence_kv_mapped(
@@ -123,6 +125,28 @@ SessionImpl::start_decode_round(std::span<const SequenceHandle> members,
                  {.parameters  = request.sampling_host,
                   .constrained = !constrained.empty() && constrained[b],
                   .logprobs    = request.base->logprobs}});
+            if (!plan.lookup_min_match || !depth) continue;
+            if (!request.lookup)
+                request.lookup =
+                    std::make_unique<speculative::LookupDraftState>(plan.lookup_min_match);
+            // The ledger ends with the anchor, so the continuation is this round's window.
+            request.lookup->index.sync(state.ledger.view());
+            auto& choice = pending.lookup[b];
+            choice.match =
+                request.lookup->index.propose(std::span(choice.drafts.tokens).first(depth));
+            // History may hold ids outside the sampled vocabulary; a draft row cannot.
+            std::uint32_t usable = 0;
+            while (choice.match && usable < depth &&
+                   static_cast<std::uint32_t>(choice.drafts.tokens[usable]) <
+                       plan.profile->public_tokens)
+                ++usable;
+            if (!usable) {
+                choice.match = 0;
+                continue;
+            }
+            choice.drafts.count = usable;
+            choice.used         = request.lookup->arbiter.prefer_lookup(choice.match, usable);
+            if (choice.used) decode.rows.back().lookup = choice.drafts;
         }
         return submit_execution(std::move(pending), std::move(*reservation),
                                 Work{.operation = std::move(decode)});

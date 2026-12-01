@@ -28,6 +28,8 @@ ExecutionShape make_shape(const execution::ModelProfile& p, const EngineOptions&
                     o.speculative.draft_tokens > 7)
                  : o.speculative.draft_tokens != 0)
         throw std::invalid_argument("Inkling2 draft window differs from its selected backend");
+    if (o.speculative.lookup_min_match)
+        throw std::invalid_argument("Inkling2 does not support lookup drafts");
     if (o.purpose == EnginePurpose::CausalScoring &&
         (o.max_concurrency != 1 || p.vision || p.dspark))
         throw std::invalid_argument(

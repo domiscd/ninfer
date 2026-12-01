@@ -51,6 +51,7 @@ add_library(ninfer_model_control STATIC
   common/speculative/controller.cpp
   common/speculative/cost_model.cpp
   common/speculative/growth.cpp
+  common/speculative/lookup.cpp
   common/speculative/round_plan.cpp)
 ninfer_internal_includes(ninfer_model_control)
 target_link_libraries(ninfer_model_control

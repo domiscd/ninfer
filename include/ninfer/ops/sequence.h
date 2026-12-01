@@ -104,6 +104,26 @@ void prepare_verify_ids(const Tensor& anchors, const Tensor& drafts, const Tenso
                         Tensor& verify_ids, CudaExecutionView execution);
 
 /**
+ * Replaces the leading draft columns of selected rows with caller-supplied tokens, as a
+ * deterministic proposal. For row b with n = counts[b] and 0<=j<n:
+ *     drafts[j,b] = replacement[j,b];
+ *   and, when the sparse proposal planes are given, column j becomes the one-hot law on it:
+ *     candidate_ids[0,j,b] = replacement[j,b],  candidate_ids[c,j,b] = INT_MAX for 1<=c<16;
+ *     proposal_q[0,j,b]    = 1,                 proposal_q[c,j,b]    = 0       for 1<=c<16.
+ *   Every other element of drafts, candidate_ids and proposal_q keeps its value. A row with
+ *   counts[b] = 0 reads nothing of replacement.
+ *
+ *   replacement is contiguous I32 [R,B] and counts contiguous I32 [B], with R,B>=1. drafts is
+ *   I32 [D,B], D>=1, with positive, naturally aligned, non-overlapping strides. candidate_ids
+ *   I32 [16,D,B] and proposal_q FP32 [16,D,B] are both given or both empty; their 16 candidates
+ *   are contiguous and their column and row strides are positive, aligned and non-overlapping.
+ *   The caller provides counts[b] in [0,min(R,D)]. Inputs overlap no output; outputs do not
+ *   overlap each other. No workspace or other state is used.
+ */
+void substitute_proposals(const Tensor& replacement, const Tensor& counts, Tensor& drafts,
+                          Tensor& candidate_ids, Tensor& proposal_q, CudaExecutionView execution);
+
+/**
  *   For T=K+1 and each row b with A=accepted[b], L=licensed_counts[b]:
  *     alignment_ids[j,b] = verify_ids[j+1,b]  for 0<=j<A
  *                          next_anchors[b]     otherwise;

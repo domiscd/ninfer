@@ -22,6 +22,8 @@ ExecutionShape shape(const execution::ModelProfile& p, const EngineOptions& o,
             "GLM5Next execution bounds differ from its model or batch contract");
     if (bool(p.mtp || p.draft) != bool(o.speculative.draft_tokens))
         throw std::invalid_argument("GLM5Next draft window differs from selected component");
+    if (o.speculative.lookup_min_match)
+        throw std::invalid_argument("GLM5Next does not support lookup drafts");
     if (o.purpose == EnginePurpose::CausalScoring &&
         (o.max_concurrency != 1 || p.mtp || p.draft || p.vision))
         throw std::invalid_argument(

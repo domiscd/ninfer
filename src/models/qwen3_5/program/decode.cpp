@@ -106,8 +106,22 @@ void RankProgramImpl::prepare_verification(const speculative::RoundRoute& target
     auto& frame          = resources.frame;
     const auto batch     = static_cast<int>(target.shape.rows);
     const auto produced  = proposal.mtp_steps + proposal.head_columns;
-    const auto proposals = draft_tokens(proposal).slice(0, 0, std::min(produced, target.width - 1));
-    auto ids             = frame.decode_view(target.width, batch).ids;
+    auto proposals = draft_tokens(proposal).slice(0, 0, std::min(produced, target.width - 1));
+    if (frame.lookup_counts.data) {
+        // Rows that took lookup drafts verify those tokens as a one-hot proposal; acceptance
+        // reads the same substituted tensors.
+        Tensor candidates, q;
+        if (frame.dflash->candidate_ids.data) {
+            const auto draft =
+                frame.dflash->proposal(batch, static_cast<int>(proposal.head_columns));
+            candidates       = draft.candidate_ids.slice(1, 0, proposals.ne[0]);
+            q                = draft.proposal_q.slice(1, 0, proposals.ne[0]);
+        }
+        ops::substitute_proposals(frame.lookup_drafts.slice(1, 0, batch),
+                                  frame.lookup_counts.slice(0, 0, batch), proposals, candidates, q,
+                                  device.execution_view());
+    }
+    auto ids = frame.decode_view(target.width, batch).ids;
     ops::prepare_verify_ids(frame.anchors.slice(0, 0, batch), proposals,
                             frame.extents.slice(0, 0, batch), ids, device.execution_view());
 }

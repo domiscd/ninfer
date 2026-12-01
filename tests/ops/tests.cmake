@@ -29,7 +29,8 @@ set(ninfer_op_tests
   scatter_columns
   scatter_state_fields
   prepare_causal_pairs
-  prepare_verify)
+  prepare_verify
+  substitute_proposals)
 foreach(op IN LISTS ninfer_op_tests)
   ninfer_add_op_test(ninfer_${op}_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"

@@ -337,6 +337,76 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
                 session.abort(members[3]).status == rt::ConsumeStatus::InvariantMismatch,
             "mixed commit lost a frontier or left a cancelled request resident");
 }
+
+// Fork: the discovered-prefix admission gate reads the Sequence's next capture point. An
+// intermediate point that the Sequence inserts ahead of an Engine-discovered shared prefix
+// carries no discovery evidence, and the discovered prefix keeps its own once it is next.
+void discovered_prefix_gate_follows_inserted_points(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::uint32_t prompt_tokens = 40, discovered = 24;
+    const auto spec = contract();
+    q4::SessionPlan plan{spec.shape, spec.batches};
+    plan.checkpoint_interval = 8;
+    plan.context             = {.ranks                 = {{0, 1 << 20, 0}},
+                                .state                 = {32, {{0, {{0, 256, 256}}}}},
+                                .pools                 = {{.pool_id       = 0,
+                                                           .logical_pages = 64,
+                                                           .histories     = 32,
+                                                           .page_capacity = 2,
+                                                           .table_rows    = batch,
+                                                           .parts         = {{0, {512, 256}}}}},
+                                .metadata_budget_bytes = 4 << 20};
+    Executor executor(spec);
+    q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+
+    models::qwen::PreparedPromptData prompt;
+    prompt.token_ids.assign(prompt_tokens, 7);
+    prompt.token_types.resize(prompt_tokens);
+    prompt.positions.resize(3 * prompt_tokens);
+    for (std::uint32_t axis = 0; axis < 3; ++axis)
+        std::iota(prompt.positions.begin() + axis * prompt_tokens,
+                  prompt.positions.begin() + (axis + 1) * prompt_tokens, 0);
+    prompt.context_cache.opportunities.push_back(
+        {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+         .evidence = SharedCandidateEvidence::EngineStructural,
+         .frontier = discovered});
+    const auto base =
+        session.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(prompt)),
+                             {.requested_output_tokens = 4, .allow_prefix_reuse = true});
+    const auto source = session.inspect_source(base, {});
+    require(source && session.start_binding(base, {0}, *source, nullptr,
+                                            q4::ExecutionUnitKind::Prefill, chunk),
+            "could not reserve the discovered-prefix binding");
+    auto bound = next<q4::ContextProgress>(session);
+    require(bound.published && bound.sequence, "discovered-prefix binding was not published");
+    const auto member = *bound.sequence;
+
+    // The first window ends 12 tokens short of the discovered prefix, so the Sequence inserts
+    // an intermediate point there ahead of the request's own capture points.
+    const q4::ExecutionUnit window{member, q4::ExecutionUnitKind::Prefill, chunk};
+    require(bool(session.reserve_units({&window, 1})), "could not reserve the first window");
+    const auto intermediate = session.prepare_capture(member);
+    require(intermediate && intermediate->frontier == chunk &&
+                intermediate->origin == rt::CheckpointOrigin::Intermediate &&
+                intermediate->evidence == SharedCandidateEvidence::None,
+            "the first window did not prepare an intermediate capture");
+    require(session.capture_is_shared(member) && !session.capture_is_discovered_prefix(member),
+            "an inserted intermediate point was gated as a discovered shared prefix");
+    session.skip_capture(member);
+    require(session.start_prefill(member).has_value(), "could not start the first window");
+    (void)next<rt::ExecutionComplete>(session);
+
+    require(bool(session.reserve_units({&window, 1})), "could not reserve the second window");
+    const auto prefix = session.prepare_capture(member);
+    require(prefix && prefix->frontier == discovered &&
+                prefix->evidence == SharedCandidateEvidence::EngineStructural,
+            "the second window did not prepare the discovered prefix");
+    require(session.capture_is_discovered_prefix(member),
+            "a discovered shared prefix after an inserted point escaped the admission gate");
+    session.skip_capture(member);
+    require(session.abort(member).status == rt::ConsumeStatus::Consumed,
+            "the discovered-prefix request did not release");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -344,7 +414,9 @@ int main(int argc, char** argv) {
         require(argc == 2, "expected a synthetic definition path");
         work_contract();
         const artifact::Reader reader(argv[1]);
-        mixed_session(q4::read_definition(reader));
+        const auto definition = q4::read_definition(reader);
+        mixed_session(definition);
+        discovered_prefix_gate_follows_inserted_points(definition);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

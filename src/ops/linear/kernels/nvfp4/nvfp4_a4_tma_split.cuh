@@ -90,7 +90,9 @@ void launch_nvfp4_a4_tma_split_linear(const Nvfp4A4Operands& p, Nvfp4A4Workspace
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const dim3 grid(p.rows / Schedule::kBlockRows,
                         common::div_up(count, Schedule::kBlockTokens), parts);
-        kernel<<<grid, Schedule::kThreads, shared_bytes, stream>>>(
+        // Named again here: MSVC cannot reach a constexpr local from inside this lambda (C2326).
+        nvfp4_a4_tma_kernel<Schedule, Nvfp4A4PartialStore, Nvfp4A4PartialOutput, Nvfp4IdentityRows,
+                            Descriptors><<<grid, Schedule::kThreads, shared_bytes, stream>>>(
             descriptors, p.alpha, Nvfp4A4PartialStore{},
             Nvfp4A4PartialOutput{workspace.partials, p.tokens}, offset + count, p.rows, p.k,
             offset);

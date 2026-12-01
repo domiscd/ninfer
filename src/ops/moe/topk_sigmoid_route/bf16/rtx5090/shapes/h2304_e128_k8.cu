@@ -244,7 +244,9 @@ void launch_fused_tma(const Bf16A16Operands& p, float*, RouteOutput out, cudaStr
     common::prepare_shared<bytes, kernel, true>();
     common::for_each_token_slice(p.tokens, TileTokens, [&](int offset, int count) {
         const dim3 grid(common::div_up(count, TileTokens) * Blocks, 1, Splits);
-        kernel<<<grid, Schedule::kThreads, bytes, stream>>>(maps, out, offset, count);
+        // Named again here: MSVC cannot reach a constexpr local from inside this lambda (C2326).
+        fused_tma<Schedule, Blocks, Splits>
+            <<<grid, Schedule::kThreads, bytes, stream>>>(maps, out, offset, count);
         CUDA_CHECK(cudaGetLastError());
     });
 }

@@ -1374,6 +1374,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
         <div><dt>Acceptance rate</dt><dd id="kpi-mtp-pct">—</dd></div>
         <div><dt>Accepted / drafted</dt><dd id="kpi-mtp-ratio">—</dd></div>
         <div><dt>Fallback steps</dt><dd id="kpi-mtp-fallbacks">—</dd></div>
+        <div><dt>Lookup drafts</dt><dd id="kpi-lookup">—</dd></div>
         <div><dt>Prefix reuse</dt><dd id="dt-reuse-mix">—</dd></div>
       </dl>
       <h2 class="cdu-subhead">Accepted tokens by draft position <span id="dt-mtp-rate-badge" class="cdu-tag">—</span></h2>
@@ -3076,6 +3077,11 @@ window.NInferCapacity = (() => {
     } else if (!reqs.mtp_drafted) {
       $('kpi-mtp-pct').textContent = '—'; $('kpi-mtp-ratio').textContent = 'no drafts yet'; $('kpi-mtp-fallbacks').textContent = '—'; $('dt-mtp-rate-badge').textContent = 'Idle';
     }
+    // Lookup drafts are a subset of the drafts above: the ones copied from the token history.
+    const lookupDrafted = reqs.lookup_drafted || 0;
+    $('kpi-lookup').textContent = specOff ? '—' : lookupDrafted
+      ? `${(reqs.lookup_accepted || 0).toLocaleString()} / ${lookupDrafted.toLocaleString()} accepted (${((reqs.lookup_accepted || 0) / lookupDrafted * 100).toFixed(1)}%), ${(reqs.lookup_rounds || 0).toLocaleString()} of ${(reqs.mtp_rounds || 0).toLocaleString()} steps`
+      : 'none in the recorded requests';
     $('mtp-bars-container').hidden = specOff || !reqs.mtp_drafted;
     if (!specOff && reqs.mtp_drafted) {
       const ratePct = ((reqs.mtp_last_accept_rate || 0) * 100).toFixed(1);
@@ -3235,6 +3241,7 @@ window.NInferCapacity = (() => {
     spec: 'speculation speculative decoding mtp dflash draft acceleration',
     draft_tokens: 'speculation speculative k',
     proposal_head: 'speculation speculative',
+    lookup_draft: 'speculation speculative suffix prompt lookup copy repeat edit rewrite',
     no_thinking: 'reasoning',
     model_id: 'name alias served',
     cors: 'browser origin cross-origin',
@@ -3387,6 +3394,10 @@ window.NInferCapacity = (() => {
           $('param-yarn_factor').focus();
         }
         if (spec.key === 'spec') {
+          // Lookup drafts exist only beside DFlash2: any other choice clears them, and coming
+          // back to DFlash2 brings the saved value back.
+          if (input.value !== 'dflash2') cfgEdit('params', 'lookup_draft', '', (cfgData.params || {}).lookup_draft || '');
+          else if (cfgEdits.params.lookup_draft === '') { delete cfgEdits.params.lookup_draft; cfgSetDirtyUi(); }
           if (!input.value || input.value === 'none') {
             cfgEdit('params', 'draft_tokens', '', (cfgData.params || {}).draft_tokens || '');
             cfgEdit('params', 'proposal_head', '', (cfgData.params || {}).proposal_head || '');
@@ -3424,6 +3435,7 @@ window.NInferCapacity = (() => {
     input.setAttribute('aria-describedby', help.id);
     row.appendChild(help);
     if (spec.key === 'draft_tokens' || spec.key === 'proposal_head') input.disabled = !backend || backend === 'none';
+    if (spec.key === 'lookup_draft') input.disabled = backend !== 'dflash2';
     return row;
   }
   function plainField(section, key, label, value, opts) {
@@ -3885,8 +3897,8 @@ window.NInferCapacity = (() => {
       }).filter(Boolean);
       return parts.length ? parts.join(' · ') : 'Engine defaults';
     };
-    const spec = draftParam('spec'), drafts = draftParam('draft_tokens');
-    set('model', [modelDisplayName(eng), flagOn('vision') ? 'vision' : null, spec && spec !== 'none' ? spec + (drafts ? `, ${drafts} drafts` : '') : 'no speculation'].filter(Boolean).join(' · '));
+    const spec = draftParam('spec'), drafts = draftParam('draft_tokens'), lookup = Number(draftParam('lookup_draft')) > 0;
+    set('model', [modelDisplayName(eng), flagOn('vision') ? 'vision' : null, spec && spec !== 'none' ? spec + (drafts ? `, ${drafts} drafts` : '') + (lookup ? ', lookup drafts' : '') : 'no speculation'].filter(Boolean).join(' · '));
     const capacity = String(draftParam('context_capacity') ?? ''), ctx = draftParam('max_context');
     const poolText = capacity === '' || capacity === 'auto' ? 'auto' : window.NInferCapacity.bytesOf(capacity) ? capacity.replace(/^(\d+(?:\.\d+)?)(\w+)$/, '$1 $2') : 'size needs fixing';
     set('memory', [`Pool ${poolText}`, (ctx ? shortTokens(ctx) : '8K') + ' context',

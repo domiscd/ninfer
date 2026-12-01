@@ -1867,6 +1867,32 @@ int test_engine_param_validation() {
     const auto head = parse_engine_args({"model.ninfer", "--spec", "dflash2", "--proposal-head", "optimized"});
     f += check(head.passthrough.empty() && find_param_value(head.params, "proposal_head"),
                "draft head is editable instead of passthrough");
+    const auto lookup = parse_engine_args(
+        {"model.ninfer", "--spec", "dflash2", "--draft-tokens", "10", "--lookup-draft", "3"});
+    f += check(lookup.passthrough.empty() && find_param_value(lookup.params, "lookup_draft") &&
+                   *find_param_value(lookup.params, "lookup_draft") == "3",
+               "lookup drafts are editable instead of passthrough");
+    f += check(render_engine_args(lookup) ==
+                   std::vector<std::string>{"model.ninfer", "--spec", "dflash2", "--draft-tokens",
+                                            "10", "--lookup-draft", "3"},
+               "lookup drafts render after the other speculation settings");
+    f += check(validate_engine_params({{"lookup_draft", "0"}, {"lookup_draft", "16"}}).empty() &&
+                   !validate_engine_params({{"lookup_draft", "17"}}).empty(),
+               "lookup drafts keep the engine's 0 to 16 range");
+    f += check(validate_engine_param_combination(
+                   {{"spec", "dflash2"}, {"draft_tokens", "10"}, {"lookup_draft", "3"}},
+                   "qwen3.8-27b-orcarouter")
+                   .empty(),
+               "DFlash2 permits lookup drafts");
+    f += check(!validate_engine_param_combination(
+                    {{"spec", "mtp"}, {"draft_tokens", "3"}, {"lookup_draft", "3"}}, "qwen3.8-27b")
+                    .empty() &&
+                   !validate_engine_param_combination({{"lookup_draft", "3"}}, "qwen3.8-27b").empty(),
+               "lookup drafts need the DFlash2 backend");
+    f += check(validate_engine_param_combination(
+                   {{"spec", "mtp"}, {"draft_tokens", "3"}, {"lookup_draft", "0"}}, "qwen3.8-27b")
+                   .empty(),
+               "zero lookup drafts is off under any backend");
     f += check(validate_engine_params({{"max_concurrency", "8"}}).empty(), "in-range value passes");
     f += check(!validate_engine_params({{"max_concurrency", "16"}}).empty(),
                "the engine's own concurrency limit is enforced");

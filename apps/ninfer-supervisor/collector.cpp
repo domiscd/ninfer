@@ -81,6 +81,9 @@ void fill_recent_mix(const std::vector<std::string_view>& lines, RequestMix& out
                 out.mtp_accepted += accepted;
                 out.mtp_fallback_steps += sp.value("fallback_steps", 0);
                 out.mtp_rounds += sp.value("rounds", 0);
+                out.lookup_rounds += sp.value("lookup_rounds", 0);
+                out.lookup_drafted += sp.value("lookup_drafted_tokens", 0);
+                out.lookup_accepted += sp.value("lookup_accepted_tokens", 0);
                 if (drafted > 0) {
                     out.mtp_last_accept_rate =
                         static_cast<double>(accepted) / static_cast<double>(drafted);

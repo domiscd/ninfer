@@ -41,11 +41,11 @@ change, a product change rather than dormant source.
 | Dynamic speculative verification (14 commits) | Carry the foundation. Fork divergence: the length policy defaults to `fixed` on every entry point; `adaptive` is opt-in (see divergences). |
 | ContextBucket attention and flat `DecodeGraphSuite` (14 commits) | Carry. Causal attention keeps the fork's 1,048,576-key envelope: buckets run through M1 and the pooled split redistribution forms its numerator in 64 bits (it overflows 32 bits above K256). Flash-Next adopts `DecodeGraphSuite` (the fork's graph files are removed) and re-attaches the expert route trace. The graph-patch test helper counts kernel parameters without `cudaFuncGetParamCount`, which Linux driver 580 lacks. |
 | `grouped_mse` (`2519b6fdc`) | Adapt. `grouped_mse` is the default of the official recipes; `grouped_absmax` stays registered and the fork's `nvfp4full` and OrcaRouter recipes pin it, so re-conversion reproduces their published artifacts and `verify_nvfp4full.py` stays bit-exact. Existing artifacts load unchanged. |
-| Packed ragged prefill (26 commits) | Adapt. On Qwen3.5 and Flash-Next, requests that carry readouts (token logprobs, prompt-position logprobs, hidden rows, reasoning features) are exclusive and take the sequential route, which keeps the fork's readouts. Inkling has only the packed route: it reads generated-token logprobs per sampled slot, and a window holding prompt positions prefills alone. |
+| Packed ragged prefill (26 commits) | Adapt. On Qwen3.5 and Flash-Next, requests that carry readouts (token logprobs, prompt-position logprobs, hidden rows, reasoning features) are exclusive and take the sequential route, which keeps the fork's readouts. Flash-Next prefills one request per step (see divergences). Inkling has only the packed route: it reads generated-token logprobs per sampled slot, and a window holding prompt positions prefills alone. |
 | Parallel Op tests (`362a0c562`) | Adapt for the files the fork keeps; the consolidated layout stays deferred. |
 | State (`65148de2a`, `a3f439d36`, `ed0dcce75`, `4ad5fe14a`, `35c28b500`) | Carry ReplaySSM (MTP/DFlash2 commit numerics change; upstream's FP64-oracle tests replace the fork's record tests), `linear_state_dtype` (FP32 default) and unified D128 KV. |
 | Vocabulary sampling (`afeab9fc9`) | Adapt. Upstream's `vocabulary_candidates` replaces the deleted argmax/sample/accept Ops; the fork's `repetition_penalty` and `prompt_presence` are ported into it with a new exact oracle. The fork's history overlay is superseded by upstream's draft overlay. |
-| QSA planner (`676e119c2`, `d01e04bac`, `51e30a8c3`) | Adapt. Upstream's four-head kernels and cost model are taken, but windows of up to 48 queries (8 lanes x 6 columns) keep the one-query plan, restoring the fork's width-independent short-window policy. The fork's single-query split-values kernel is dropped. |
+| QSA planner (`676e119c2`, `d01e04bac`, `51e30a8c3`) | Adapt. Upstream's four-head kernels and cost model are taken, but windows of up to 48 queries (8 lanes x 6 columns) keep the one-query plan, restoring the fork's width-independent short-window policy, and launches of 256 queries or more take one plan, restoring prefill chunk invariance (see divergences). The fork's single-query split-values kernel is dropped. |
 | Inkling-2-Mini (51 commits) | Take as a product change: registry, startup, recipe, DSpark, `swa_kv_dtype`, frontend, Ops. See below. |
 
 #### Inkling-2-Mini on the fork
@@ -200,6 +200,72 @@ The first G4 run (at `bba2e1655`) is retained with each failure's disposition:
 No numerical criterion was relaxed. The one test whose assertion changed is the causal capacity
 contract, from "K512 and M1 are rejected" to "M1 is accepted", which is the fork's documented
 envelope.
+
+#### Flash-Next real suites on the G4 (December 2, 2026)
+
+The November 30 qualification did not run the Flash-Next real suites. Run at `8dab6dcbe` on the
+same G4 configuration, with the published mixed artifact reframed for the current loader, they
+showed seven failures. All seven are absent on the pre-sync commit `ddbff32e5` and present from
+`2e94724cd`, the first post-merge commit where the Engine suite builds.
+
+| Failure | Cause | Disposition |
+|---|---|---|
+| Dynamic-speculation suite: `requires a full-vocabulary proposal head` | The adopted upstream suite keeps the default optimized proposal head; the published artifact stores only the full head | The suite selects the head the artifact carries |
+| `concurrency clamp matches pool`: `batch plan differs from execution configuration` | The batch plan was sized once for the requested lanes; the fork's clamp plans again at lower lane counts | Startup takes row geometry from the options of each call |
+| `batched matches single` (B=4 and B=8 leave B=1 at top-2 gaps of 0.125 to 0.5), `mtp graphs and ragged batches`, `mtp ragged route trace` | Multi-request packed prefill: the launch's token count selects Flash-Next's short-launch routes, and the route trace published positions past a row's end | One request per prefill step (see divergences). The same requests prefilled one at a time match exactly |
+| `prefill chunk invariance`: 3,365 of 3,599 scores differ, up to 7.51 nats | The sparse-GQA cost model plans by launch width | One plan for launches of 256 queries or more (see divergences) |
+| `mtp batch target parity`: speculative tokens leave ordinary decode | The replay redesign (`65148de2a`) replaces the bit-exact record and fold contract with mathematical agreement | Accepted (below); the case now holds speculation to itself |
+
+Speculative on/off differences. Before the sync, MTP at K=1, 3 and 5 reproduced ordinary decode
+bit for bit: over the eight prompts and 96 tokens of the case, every top-2 logit gap is
+identical. After it, the gap differs at about half of the positions, mostly by one to three BF16
+logit steps, with swings of several nats on one prompt, and 11 of 24 rows leave ordinary decode, 10 of them
+away from a tie.
+The effect does not depend on the lane count (identical at 1, 2 and 8 lanes). A control shows it
+is rounding-level noise amplified by the model, not a wrong state: ordinary decode with every GDN
+decode readout scaled by one FP32 ULP drifts the same way, with the same swings on the same
+prompt, and leaves the unperturbed run at the same token on three prompts.
+
+The same comparison on the first 600 GSM8K test problems (temperature 0, thinking off, at most
+400 output tokens, eight requests at a time, one build and artifact):
+
+| Arm | Accuracy | Difference to off (95% interval) | Lost / gained | McNemar p | Identical answers | First differences above 1 nat |
+|---|---|---|---|---|---|---|
+| Speculation off | 75.17% | | | | | |
+| Speculation off, repeated | 75.33% | +0.17 ± 0.33 | 0 / 1 | 1.00 | 599 | 0 |
+| Speculation off, one-ULP readout noise | 75.00% | −0.17 ± 1.82 | 16 / 15 | 1.00 | 300 | 16 |
+| MTP K=1 | 74.67% | −0.50 ± 1.63 | 14 / 11 | 0.69 | 316 | 10 |
+| MTP K=3 | 74.67% | −0.50 ± 1.70 | 15 / 12 | 0.70 | 311 | 11 |
+| MTP K=5 | 74.83% | −0.33 ± 1.67 | 14 / 12 | 0.85 | 312 | 13 |
+
+The criterion, fixed before the run, was no significant paired accuracy difference to speculation
+off; every MTP arm meets it, and none is distinguishable from the one-ULP arm. Limits: the three
+MTP differences share one noise source, 600 problems cannot exclude a loss below about two points,
+171 baseline answers end at the token limit, and the repeated baseline differs in one answer
+where the comparison expected none (prefix reuse order is the suspected cause, not verified). The one-ULP arm was added after
+the first results to explain differences at large top-2 gaps. "Above 1 nat" is the baseline's
+top-2 gap at the first differing token; the one-ULP arm shows such a gap is no measure of
+robustness on this model.
+
+On this evidence the maintainer accepted upstream's rule for speculation. `mtp batch target
+parity` keeps ordinary decode exact across batch widths and now requires each speculative request
+in a batch to match the same request alone under the same speculation, and its first token to
+match ordinary decode. This is the one criterion changed here; the packed-prefill Session test
+asserts the one-request policy instead of the lane count.
+
+With the fixes (Linux, G4): all 26 Engine cases, the dynamic-speculation, loading, state,
+score-state and reclaim suites and the packed-prefill Session test pass. The sparse-GQA Op suite
+passes in all five KV formats (164 to 197 cases each) with a new exact check, `prefill_windows`
+(a 768-query launch against the same queries as 256 and 512, at 2,048 and 8,192 tokens of
+history, two and four KV heads); without the planner change it fails in ten groups across the
+five formats. Not run: Windows beyond an MSVC 19.51 syntax check of the changed sources, the
+RTX 5090, the other Op suites (their sources are unchanged) and the 27B, whose packed prefill and
+speculative backends this change does not touch.
+
+Cost, measured on the G4 ([performance](../performance.md#flash-next-prefill-with-the-invariance-fixes-on-colab-g4-2026-12-02)):
+a single request's prefill is within 1.2% of the tip at every length from 257 to 35,412 tokens.
+Eight requests arriving together no longer share a launch: their prefill throughput falls by 74%
+at about 90 tokens each, 66% at about 265, 10% at 2.4K and 4% at 9.7K.
 
 ### Sync through `13ebb92f6` (November 11, 2026)
 
@@ -1981,7 +2047,8 @@ were produced with recipe overrides and are not committed recipes.
 | Resident lane capacity (`54466d120`) | `max_concurrency` without the 8-lane ceiling; Op contracts reach B=64 | `kMaximumConcurrency = 8` stays the startup limit on every entry point; Ops keep their wider contracts, and fork-only fused routes that stop at eight rows (FP8 k2560 GDN) materialize above it | The product contract is one to eight requests (AGENTS); the Supervisor plans and the desktop reserve are sized for it. Added 2026-11-30 |
 | Speculative length policy (`d1e00f8b2`, `df59d316c`) | `adaptive` by default: startup calibration, then shorter verification when drafts are unlikely to pay off | `fixed` by default on every entry point; `--spec-length-policy adaptive` (and `spec_length_policy` in the Supervisor) opts in | The fork's best draft length is per task, and the policy changes which drafts each row verifies; it stays opt-in until measured on the fork's own workloads (the 27B with MTP). Calibration runs at every Engine construction, including each idle reload (357 ms for Inkling-2-Mini on the G4). On Inkling-2-Mini (G4) adaptive verification was within 2.3% of fixed on copy-edit decode at C=1–8 and 17–34% slower on 8K–256K retrieval answers ([performance](../performance.md#upstream-sync-22c225b60-and-inkling-2-mini-on-colab-g4-2026-11-30)). Added 2026-11-30 |
 | Readout-bearing prefill (`74d0c8276` and the packed-prefill series) | every text prefill can join a packed ragged batch | a request with token logprobs, prompt-position logprobs, hidden rows or reasoning features prefills exclusively on the sequential route | The packed route publishes no per-position readouts, so System One, TypeSafe, text-form `/v1/score` and hidden rows would fail or read stale state. Added 2026-11-30 |
-| Short sparse-GQA windows (`676e119c2`, `d01e04bac`, `51e30a8c3`) | partitions, tile rows and softmax schedule follow a cost model over the total query count | windows of up to 48 queries take the one-query plan | FP16 probabilities depend on each partition's maximum, so the cost model made a decode column differ bitwise alone and inside a verification batch; the exact column-invariance check fails at 512 and 2,053 tokens without this. Restored 2026-11-30 (first restored in the October sync) |
+| Flash-Next multi-request prefill (the packed-prefill series) | several prompts share one packed prefill launch | Flash-Next prefills one request per step; Qwen3.5 and Inkling keep the packed batch | Flash-Next's short-launch routes (A16 MoE, small-T projection tiles, sparse-attention plans) follow the launch's token count, so a packed prompt's first token depended on which requests arrived with it: `batched matches single` diverged at B=4 and B=8 away from ties, while the same requests prefilled one at a time match exactly. The expert route trace also published positions past a row's end on the packed route. Added 2026-12-02 |
+| Sparse-GQA plans (`676e119c2`, `d01e04bac`, `51e30a8c3`) | partitions, tile rows and softmax schedule follow a cost model over the total query count | windows of up to 48 queries take the one-query plan; launches of 256 queries or more take the plan of a launch too wide to split; the cost model decides only in between | FP16 probabilities depend on each partition's maximum, so the cost model made a decode column differ bitwise alone and inside a verification batch, and a prompt's scores differ with its prefill chunking (3,365 of 3,599 scores, up to 7.51 nats, between 4,096- and 1,024-token chunks). The exact column check fails at 512 and 2,053 tokens without the first rule, the exact `prefill_windows` check without the second. Short windows restored 2026-11-30 (first restored in the October sync); wide launches 2026-12-02 |
 | Grouped integer conversion (`2519b6fdc`) | `grouped_mse` only | `grouped_mse` by default; `grouped_absmax` registered and pinned by the `nvfp4full` and OrcaRouter recipes | Re-conversion reproduces the published fork artifacts, and `verify_nvfp4full.py` stays bit-exact. Moving those recipes needs a KL gate of absmax against mse. Added 2026-11-30 |
 | Block-scaled MoE compute kernel (`a107b983a`) | shared compute kernel edited for the Spark dispatch | the fork's kernel generation (with expert subsets and token validity) is kept | The shared edits target a different kernel generation; Spark is not a fork target. Added 2026-11-30 |
 
@@ -2117,8 +2184,10 @@ row-256 KV are the supported cache representations.
 
 - **Upstream AGENTS numerical policy (`5aaa64869`, sync `22c225b60`).** It accepts cross-path
   differences and speculative on/off token differences that the fork's exact invariance checks
-  reject (QSA decode columns, graph/eager parity). Adopting it is a maintainer decision, not a
-  sync step.
+  reject. The maintainer accepted the speculative on/off part on December 2, 2026, on the
+  Flash-Next MTP evidence recorded under the sync: speculation is held to batch invariance
+  against itself, not to token identity with ordinary decode. The cross-path part stays deferred:
+  QSA decode columns, graph/eager parity, prefill chunking and ordinary batching remain exact.
 - **Shared block-scaled MoE compute edits (`a107b983a`, sync `22c225b60`).** They target
   upstream's kernel generation; reconsider only if the fork moves to it.
 - **Matched Flash-Next versus Qwen3.8-27B prefill study.** Resume with M3: same workstation,

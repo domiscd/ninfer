@@ -30,13 +30,23 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
     }
 }
 
+// Fork: under clamp_concurrency_to_pool the Engine plans again at lower lane counts, and every
+// later call carries the count it settled on. Row geometry therefore follows the options of the
+// call; the constructor's plan serves the common case where they agree.
+std::shared_ptr<const BatchExecutionPlan> Startup::batches(const EngineOptions& options) const {
+    if (batches_->resident_capacity() == options.max_concurrency) return batches_;
+    return std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
+        options.max_concurrency, 1,
+        options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
+}
+
 std::optional<Startup::ExecutionPlan>
 Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlacement placement,
               std::size_t available, std::size_t available_host_bytes) const {
     const bool host = placement == WeightPlacement::HostExperts;
     if (host && !offload_) return {};
-    auto planned = plan_execution(profile, table_->geometry(), options, batches_, device, available,
-                                  host ? offload_ : nullptr, true, available_host_bytes);
+    auto planned = plan_execution(profile, table_->geometry(), options, batches(options), device,
+                                  available, host ? offload_ : nullptr, true, available_host_bytes);
     if (!planned) return {};
     const auto capacity = planned->capacity;
     const auto chunk    = planned->shape.prefill_chunk;
@@ -87,13 +97,13 @@ std::unique_ptr<RankProgram> create_rank_program(const execution::Parameters& p,
 
 GraphPreparationPlan Startup::graph_plan(const EngineOptions& options,
                                          const ExecutionPreparation& preparation) const {
-    return describe_graph_preparation(options, *batches_, preparation.experts.get());
+    return describe_graph_preparation(options, *batches(options), preparation.experts.get());
 }
 
 Startup::Calibration Startup::calibrate(const execution::Parameters& parameters,
                                         DeviceContext& device, const EngineOptions& options,
                                         const ExecutionPreparation& preparation) const {
-    return calibrate_graphs(parameters, device, options, batches_, preparation.experts);
+    return calibrate_graphs(parameters, device, options, batches(options), preparation.experts);
 }
 
 std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe,

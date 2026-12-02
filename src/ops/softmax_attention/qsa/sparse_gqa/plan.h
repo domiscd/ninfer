@@ -13,6 +13,11 @@ inline constexpr int kSparseGqaPackedSkewQueries = 32;
 // partitions, tile rows and softmax schedule must not change with the number of columns
 // that share the launch (fork width-independence contract).
 inline constexpr int kSparseGqaWidthIndependentQueries = 48;
+// Prefill launches from this many queries take one plan, that of a launch too wide to split, for
+// the same reason: a prompt's chunking must not change its columns (fork chunk-invariance
+// contract). Narrower launches above the decode bound keep the cost model; they lie inside the
+// small-chunk routes that the contract already excludes.
+inline constexpr int kSparseGqaChunkIndependentQueries = 256;
 
 std::int64_t sparse_gqa_direct_queries(int kv_heads, int sms);
 enum class SparseGqaInstance { Mma, FullPrefix, Grouped };

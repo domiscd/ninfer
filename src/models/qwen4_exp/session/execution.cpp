@@ -33,12 +33,15 @@ std::optional<PlePrefetch> prefetch(const detail::SessionImpl& p, const detail::
 }
 } // namespace
 
+// Fork: one request per prefill step. Several prompts in one launch change its token count, and
+// this architecture's routes for short launches follow that count, so a prompt's first token
+// would depend on which requests arrived with it.
 runtime::PrefillBudgetPolicy Session::prefill_budget_policy() const noexcept {
     const auto& shape = impl_->shape;
     return {.max_tokens_global           = shape.prefill_chunk,
             .max_tokens_per_placement    = shape.prefill_chunk,
-            .max_sequences_per_step      = shape.max_concurrency,
-            .max_sequences_per_placement = shape.max_concurrency};
+            .max_sequences_per_step      = 1,
+            .max_sequences_per_placement = 1};
 }
 
 runtime::PrefillCandidateInfo Session::prefill_candidate(SequenceHandle handle) const {

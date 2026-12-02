@@ -45,6 +45,8 @@ public:
 
     std::shared_ptr<const execution::ModelProfile> profile;
 private:
+    [[nodiscard]] std::shared_ptr<const BatchExecutionPlan> batches(const EngineOptions&) const;
+
     std::shared_ptr<const BatchExecutionPlan> batches_;
     std::vector<WeightCandidate> placements_;
     std::shared_ptr<const moe::Plan> offload_;

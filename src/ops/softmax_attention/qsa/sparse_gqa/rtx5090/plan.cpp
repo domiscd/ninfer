@@ -299,6 +299,8 @@ SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int bat
     const auto queries = std::int64_t(tokens) * batch;
     auto plan          = queries <= kSparseGqaWidthIndependentQueries
                              ? select_plan(storage, 1, 1, kv_heads, bucket, sms)
+                         : queries >= kSparseGqaChunkIndependentQueries
+                             ? select_plan(storage, kSplitQueries + 1, 1, kv_heads, bucket, sms)
                              : select_plan(storage, queries, batch, kv_heads, bucket, sms);
     // Keep the merge slot even when this bucket's attention kernel writes output directly.
     const auto direct_queries = kv_heads == 4 && storage == KvCacheStorage::BFloat16

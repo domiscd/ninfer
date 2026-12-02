@@ -145,10 +145,21 @@ rate, first-token or whole-response time, output token count, prompt-cache reuse
 acceptance, token confidence and any non-normal finish status, alongside **Inspect** (which selects
 that turn in the **Reply inspector** to show its full telemetry breakdown and the **Sent** line with
 the exact parameters the request set) and the reply's actions (**Copy**, **Token view**,
-**Regenerate**). User prompts also carry a **Copy** button. Replies, and the reasoning above them, are formatted as Markdown while they arrive: headings,
-lists, task lists, tables, quotes, code blocks with their language and a **Copy** button that copies
-the code as written, and links. Only http, https and mailto addresses become links (opened in a new
-tab); images are never fetched, and HTML in a reply is shown as text. The page imposes no output
+**Regenerate**). User prompts carry **Copy** and **Edit**: an edited message is sent again in place
+of the original, and the turns after it are discarded (↑ in an empty composer edits the last one).
+Replies, and the reasoning above them, are formatted as Markdown while they arrive: headings,
+lists, task lists, tables, quotes, code blocks with their language, monochrome highlighting and a
+**Copy** button that copies the code as written, links, and math. TeX between `$…$`, `\(…\)`,
+`$$…$$` or `\[…\]` (and a bare `\begin{align}` block) is drawn as MathML by the browser; a dollar
+amount such as `$5 and $10` stays text, and a formula the page cannot read is shown as its source.
+Only http, https and mailto addresses become links (opened in a new tab); images are never fetched,
+and HTML in a reply is shown as text. Tool calls the model makes are shown as the function's name over
+its arguments and go back into the conversation with the reply. While a reply has not started, it
+shows how long it has waited, and while the model thinks, its time, token count and the line it is
+on; a finished reply's reasoning lists its tokens and time. **Esc** stops an answer. The log follows
+a reply only while you are at its end; scrolled up, it stays put and **Jump to latest** returns. A
+reply that ends without text says why, and one that fails keeps the text that arrived before the
+failure. The page imposes no output
 limit of its own: by default it sets no limit (`max_tokens` `-1`, which ends the answer only at a
 stop condition or a full context), while **Parameters** can switch to the engine's
 configured default (`generation.max_tokens` or `--max-tokens`, 8192 unless the launch
@@ -159,7 +170,8 @@ unsure tokens while an instant readout bar inspects each token's probability and
 read-only prompt-cache participation for tests that should not evict other apps' cached
 conversations, and extra request JSON merged into the request last. A field left empty sends
 nothing. Images can be attached, pasted or dropped when the model reads them, and **Open in API**
-carries the next request to the API page. The conversation lasts as long as the browser tab; the
+carries the next request to the API page. The conversation and the unsent draft last as long as the
+browser tab, and a reload while a reply arrives keeps the question and what had arrived; the
 parameters are kept in the browser.
 
 **API** is a test bench for every route the engine exposes (status, OpenAI, Anthropic, NInfer and

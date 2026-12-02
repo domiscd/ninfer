@@ -499,8 +499,15 @@ button.cdu-tab{cursor:pointer}
 .chat-settings .invalid{border-color:var(--s-bad)}
 .chat-settings .cfg-help.red{color:var(--s-bad)}
 .chat-settings-keys{flex-direction:row}
-.chat-log{position:relative;flex:1;min-height:150px;overflow:auto;display:flex;flex-direction:column;gap:0;padding:12px 6px 12px 0}
+.chat-log-wrap{position:relative;flex:1;min-height:150px;display:flex;flex-direction:column}
+.chat-log{position:relative;flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:0;padding:12px 6px 12px 0}
 .chat-log>*{flex-shrink:0}
+/* Jump to latest: shown only while the reader is scrolled away from the end of the log. */
+.chat-jump{position:absolute;left:50%;bottom:10px;transform:translateX(-50%);min-height:28px;padding:0 12px;border:1px solid var(--s-line-strong);border-radius:14px;background:var(--s-surface);color:var(--s-ink);font:600 12.5px var(--s-font);box-shadow:0 2px 10px rgba(0,0,0,.14);cursor:pointer}
+.chat-jump:hover{border-color:var(--s-gray-2)}
+.chat-jump[hidden]{display:none}
+.chat-empty-keys{margin-top:10px;font-size:12.5px}
+.chat-empty-keys kbd{padding:0 5px;border:1px solid var(--s-line-strong);border-radius:4px;background:var(--s-soft);font:11.5px var(--f-mono);color:var(--s-ink-2)}
 .chat-empty{margin:auto;max-width:58ch;text-align:center;font-size:14px;color:var(--s-gray)}
 .chat-empty-title{margin-bottom:6px;font:600 20px var(--s-display);letter-spacing:-.01em;color:var(--s-ink)}
 .msg+.msg{margin-top:18px}
@@ -562,6 +569,10 @@ button.cdu-tab{cursor:pointer}
 .md-copy.failed{color:var(--s-ink)}
 .md-code pre{margin:0;padding:3px 10px 8px;overflow-x:auto;font:12.5px/1.5 var(--f-mono);white-space:pre;overflow-wrap:normal;tab-size:4}
 .md-code code{padding:0;border-radius:0;background:none;box-shadow:none;font:inherit}
+.md-code .tk-k{font-weight:650;color:var(--s-ink)}
+.md-code .tk-s{color:var(--s-gray)}
+.md-code .tk-c{color:var(--s-gray);font-style:italic}
+.md-code .tk-n{color:var(--s-ink)}
 .md-table{max-width:100%;overflow-x:auto}
 .md-table table{border-collapse:collapse;font-size:13px;line-height:1.45;font-variant-numeric:tabular-nums;overflow-wrap:normal;word-break:normal}
 .md-table th,.md-table td{padding:3px 14px 3px 0;border-bottom:1px solid var(--s-line);text-align:left;vertical-align:top}
@@ -569,10 +580,38 @@ button.cdu-tab{cursor:pointer}
 .md-table :is(th,td):last-child{padding-right:2px}
 .md-table .md-al-r{text-align:right}
 .md-table .md-al-c{text-align:center}
+/* Math: MathML laid out by the browser in its math font; display formulas scroll sideways
+   instead of widening the message. A formula the page cannot read stays as its source. */
+.md-math math{font-size:1.08em;color:var(--s-ink)}
+.md-math-block{max-width:100%;overflow-x:auto;overflow-y:hidden;padding:.2em 0}
+.md-math-block math{margin:0 auto}
+.md-math mtd{padding:.15em .45em}
+.md-math mtd.md-al-l{text-align:left}
+.md-math mtd.md-al-r{text-align:right}
+.md-math mtd.md-al-c{text-align:center}
+.md-math .md-math-small{font-size:.8em}
+.md-math .md-math-box{padding:.1em .3em;border:1px solid var(--s-ink)}
+.md-math .md-math-unknown{font:.82em var(--f-mono);color:var(--s-gray)}
+.md-math-raw{white-space:pre-wrap}
+.md-math-block.md-math-raw code{display:block;padding:.3em .5em}
 .msg-images{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
 .msg-images img{max-width:220px;max-height:140px;border:1px solid var(--s-line-strong);border-radius:3px}
 .msg-reasoning{margin:2px 0 6px;color:var(--s-gray)}
-.msg-reasoning summary{width:fit-content;cursor:pointer;font:600 12.5px var(--s-font);color:var(--s-ink-2)}
+.msg-reasoning summary{width:fit-content;max-width:100%;cursor:pointer;font:600 12.5px var(--s-font);color:var(--s-ink-2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msg-reasoning-peek{margin-left:8px;font-weight:400;color:var(--s-gray)}
+.msg-reasoning-peek:empty{display:none}
+.msg-tools{max-width:100ch}
+.msg-tools:empty{display:none}
+.msg-tool+.msg-tool{margin-top:8px}
+.msg-tool{margin-top:6px}
+.msg-tool-head{display:flex;align-items:baseline;gap:8px;margin-bottom:4px;font-size:13px}
+.msg-tool-head .cdu-label{margin:0}
+.msg-tool-head code{font:600 12.5px var(--f-mono);color:var(--s-ink)}
+.msg-tool-id{font:11.5px var(--f-mono);color:var(--s-gray)}
+.msg-editing{padding-bottom:9px}
+.chat.busy .msg-user [data-act="edit"]{display:none}
+.chat-edit{min-height:52px;margin-top:2px;background:var(--s-surface)}
+.chat-edit-keys{display:flex;align-items:center;gap:8px;margin-top:8px}
 .msg-reasoning-body{max-height:40vh;overflow:auto;margin-top:4px;padding-left:10px;border-left:1px dotted var(--s-line-strong);font-size:13px;line-height:1.55;overflow-wrap:anywhere}
 .msg-progress{display:flex;align-items:center;gap:10px;margin:2px 0 4px;font-size:12.5px;color:var(--s-gray);font-variant-numeric:tabular-nums}
 .msg-bar{flex:none;width:160px;height:6px;border-radius:3px;background:var(--s-line);overflow:hidden}
@@ -610,7 +649,7 @@ button.cdu-tab{cursor:pointer}
 .msg-token-readout i{font-style:normal;font-size:12px;color:var(--s-gray);margin:0 4px}
 .msg-token-key{font-size:12px;color:var(--s-gray);white-space:nowrap}
 .chat-composer{display:flex;flex-direction:column;gap:8px;padding-top:12px;border-top:1px solid var(--s-line)}
-.chat-input{width:100%;min-height:62px;max-height:30vh;resize:vertical;padding:10px 12px;background:var(--s-surface);border:1px solid var(--s-line-strong);border-radius:10px;color:var(--s-ink);font:14px/1.5 var(--s-font)}
+.chat-input{width:100%;min-height:62px;max-height:40vh;resize:none;overflow-y:auto;padding:10px 12px;background:var(--s-surface);border:1px solid var(--s-line-strong);border-radius:10px;color:var(--s-ink);font:14px/1.5 var(--s-font)}
 .chat-input:hover{border-color:var(--s-gray-2)}
 .chat-input::placeholder{color:var(--s-gray)}
 .chat-composer.drop .chat-input{border-color:var(--s-accent);box-shadow:0 0 0 3px var(--s-ring)}
@@ -623,6 +662,8 @@ button.cdu-tab{cursor:pointer}
   #chat-settings-toggle,.msg-details{display:none}
 }
 @media (max-width:980px){
+  /* The page scrolls here, so the sheet takes nearly a whole window and the log gets room. */
+  .view-chat .cdu{min-height:max(440px,calc(100dvh - 40px))}
   .chat-panes{grid-template-columns:minmax(0,1fr)}
   .chat:not(.params-open) .chat-side{display:none}
   .chat.params-open .chat-main{display:none}
@@ -1160,11 +1201,15 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
     <div class="chat-panes">
       <div class="chat-main">
         <p id="chat-think-note" class="pad-line amber" hidden>Changing thinking in the middle of a conversation makes the engine read the whole conversation again instead of reusing it. Keep it the same for a conversation, or start a new chat.</p>
-        <div id="chat-log" class="chat-log" role="log" aria-label="Conversation" tabindex="0">
-          <div id="chat-empty" class="chat-empty">
-            <p class="chat-empty-title">Talk to your model</p>
-            <p>Each reply shows how long it took to start, how fast it generated, how much of the conversation the engine reused instead of reading it again, and the parameters it sent. An answer ends when the model finishes, at a stop string, or at the output budget shown above, which Parameters sets.</p>
+        <div class="chat-log-wrap">
+          <div id="chat-log" class="chat-log" role="log" aria-label="Conversation" tabindex="0">
+            <div id="chat-empty" class="chat-empty">
+              <p class="chat-empty-title">Talk to your model</p>
+              <p>Each reply shows how long it took to start, how fast it generated, how much of the conversation the engine reused instead of reading it again, and the parameters it sent. An answer ends when the model finishes, at a stop string, or at the output budget shown above, which Parameters sets.</p>
+              <p class="chat-empty-keys"><kbd>Enter</kbd> sends · <kbd>Shift</kbd>+<kbd>Enter</kbd> adds a line · <kbd>Esc</kbd> stops an answer · <kbd>↑</kbd> edits your last message</p>
+            </div>
           </div>
+          <button type="button" id="chat-jump" class="chat-jump" hidden>Jump to latest</button>
         </div>
         <form id="chat-form" class="chat-composer" autocomplete="off">
           <div id="chat-attachments" class="chat-attachments" hidden></div>
@@ -1176,7 +1221,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
             <span id="chat-hint" class="cfg-status"></span>
             <button type="button" id="chat-inspect" class="key key-small" title="Open this conversation's next request on the API page">Open in API</button>
             <button type="submit" id="chat-send" class="key key-insert">Send</button>
-            <button type="button" id="chat-stop" class="key key-stop" hidden>Stop</button>
+            <button type="button" id="chat-stop" class="key key-stop" title="Stop the answer (Esc)" hidden>Stop</button>
           </div>
         </form>
       </div>
@@ -1689,6 +1734,1012 @@ window.NInferCapacity = (() => {
   }
 
   return {GiB, bytesOf, normalize, baseline, project};
+})();
+</script>
+<script id="chat-markdown">
+// Chat markdown: a small, dependency-free subset of CommonMark and GFM. Model text is never
+// passed through as HTML: every character of it is escaped, and the only tags in the output
+// are the ones generated here. Links are made only for http, https and mailto addresses;
+// images are never fetched (an image becomes a link to its address). Blocks are paragraphs,
+// ATX headings, lists (nested, ordered with a start number, task items), block quotes, fenced
+// code, thematic breaks, GFM tables and display math. Inline: code spans, math, strong,
+// emphasis, strike, links, bare addresses, escapes and <br>. Parsing is one left-to-right pass per block; nesting,
+// delimiter and link scans are bounded, so no input costs more than a few times its length.
+// blocks() returns one HTML string per top-level block with the character offset where it
+// starts, and live() uses that to re-parse only the end of a growing reply: all but the last
+// two blocks are final once more text has arrived after them.
+window.NInferMarkdown = (() => {
+  'use strict';
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+  const MAX_DEPTH = 8, MAX_OPEN = 32, MAX_LINK_TEXT = 1000, MAX_URL = 2000;
+  const RE_FENCE = /^( {0,3})(`{3,}|~{3,})[ \t]*(.*)$/;
+  const RE_ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
+  const RE_HR = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
+  const RE_QUOTE = /^ {0,3}>[ \t]?(.*)$/;
+  const RE_BULLET = /^( *)([-*+])([ \t]+)(\S.*)$/;
+  const RE_ORDERED = /^( *)(\d{1,9})([.)])([ \t]+)(\S.*)$/;
+  const RE_CELL_SEP = /^:?-+:?$/;
+  const RE_PUNCT = /[\p{P}\p{S}]/u, RE_SPACE = /\s/, RE_ALNUM = /[\p{L}\p{N}]/u;
+  const RE_SPECIAL = /[\\`\[<*_~!$]|https?:\/\//gi;
+  const RE_BR = /<br[ \t]*\/?>/iy, RE_AUTOLINK = /<((?:https?:\/\/|mailto:)[^\s<>]+)>/iy;
+  const RE_URL = new RegExp('https?:\\/\\/[^\\s<>`]{1,' + MAX_URL + '}', 'iy');
+  const RE_SAFE_URL = /^(?:https?:\/\/[^\s\u0000-\u001f\u007f]+|mailto:[^\s\u0000-\u001f\u007f]+)$/i;
+
+  const isBlank = l => l.trim() === '';
+  // Lines keep their own tabs (code is shown and copied as written). Structure is read from
+  // norm(line), which has the leading whitespace expanded to spaces at tab stops of four.
+  const indentOf = l => {
+    let n = 0;
+    for (let i = 0; i < l.length; i++) { const c = l.charCodeAt(i); if (c === 32) n++; else if (c === 9) n += 4 - n % 4; else break; }
+    return n;
+  };
+  const norm = l => { const c = l.charCodeAt(0); return c === 9 || (c === 32 && /^ +\t/.test(l)) ? ' '.repeat(indentOf(l)) + l.replace(/^[ \t]+/, '') : l; };
+  // Removes up to `cols` columns of leading whitespace; a tab that straddles the cut leaves its remainder as spaces.
+  function stripIndent(l, cols) {
+    let col = 0, i = 0;
+    while (i < l.length && col < cols) {
+      const c = l.charCodeAt(i);
+      if (c === 32) { col++; i++; }
+      else if (c === 9) { const w = 4 - col % 4; if (col + w > cols) return ' '.repeat(col + w - cols) + l.slice(i + 1); col += w; i++; }
+      else break;
+    }
+    return l.slice(i);
+  }
+  const normalize = t => String(t == null ? '' : t).replace(/\r\n?/g, '\n');
+  const gapOf = ws => ws.indexOf('\t') >= 0 || ws.length > 4 ? 1 : ws.length;
+
+  // ---- math -----------------------------------------------------------------------
+  // TeX math to MathML Core, which Chromium and WebView2 lay out natively: fractions, roots,
+  // scripts and limits, big operators, matrices and cases, \left \right fences, accents, text
+  // and the Greek, symbol and math-alphabet commands models write. Every character of the
+  // source is escaped. An unknown command shows as its own name; a formula this subset cannot
+  // read, or one nested deeper than MAX_MATH_DEPTH, is shown as its source.
+  const TEX = (() => {
+    const MAX_MATH_DEPTH = 40, MAX_MATH_LEN = 6000;
+    const GREEK = {alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ϵ', varepsilon: 'ε', zeta: 'ζ', eta: 'η', theta: 'θ',
+      vartheta: 'ϑ', iota: 'ι', kappa: 'κ', lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', omicron: 'ο', pi: 'π', varpi: 'ϖ', rho: 'ρ',
+      varrho: 'ϱ', sigma: 'σ', varsigma: 'ς', tau: 'τ', upsilon: 'υ', phi: 'ϕ', varphi: 'φ', chi: 'χ', psi: 'ψ', omega: 'ω'};
+    // Upright identifiers: capital Greek and the letter-like symbols.
+    const UPRIGHT = {Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π', Sigma: 'Σ', Upsilon: 'Υ', Phi: 'Φ',
+      Psi: 'Ψ', Omega: 'Ω', infty: '∞', partial: '∂', nabla: '∇', emptyset: '∅', varnothing: '∅', hbar: 'ℏ', ell: 'ℓ',
+      aleph: 'ℵ', Re: 'ℜ', Im: 'ℑ', wp: '℘', imath: 'ı', jmath: 'ȷ', top: '⊤', bot: '⊥', angle: '∠', triangle: '△',
+      square: '□', checkmark: '✓', clubsuit: '♣', diamondsuit: '♢', heartsuit: '♡', spadesuit: '♠', flat: '♭', natural: '♮',
+      sharp: '♯', degree: '°', S: '§', P: '¶', copyright: '©', pounds: '£', euro: '€'};
+    const OPS = {le: '≤', leq: '≤', leqslant: '⩽', ge: '≥', geq: '≥', geqslant: '⩾', ne: '≠', neq: '≠', approx: '≈', sim: '∼',
+      simeq: '≃', cong: '≅', equiv: '≡', propto: '∝', ll: '≪', gg: '≫', prec: '≺', succ: '≻', preceq: '⪯', succeq: '⪰',
+      doteq: '≐', asymp: '≍', times: '×', cdot: '⋅', div: '÷', pm: '±', mp: '∓', ast: '∗', star: '⋆', circ: '∘', bullet: '∙',
+      oplus: '⊕', ominus: '⊖', otimes: '⊗', odot: '⊙', oslash: '⊘', dagger: '†', ddagger: '‡', wr: '≀',
+      to: '→', rightarrow: '→', leftarrow: '←', gets: '←', leftrightarrow: '↔', Rightarrow: '⇒', Leftarrow: '⇐',
+      Leftrightarrow: '⇔', implies: '⟹', impliedby: '⟸', iff: '⟺', mapsto: '↦', longmapsto: '⟼', longrightarrow: '⟶',
+      longleftarrow: '⟵', Longrightarrow: '⟹', Longleftarrow: '⟸', longleftrightarrow: '⟷', Longleftrightarrow: '⟺',
+      uparrow: '↑', downarrow: '↓', updownarrow: '↕', Uparrow: '⇑', Downarrow: '⇓', nearrow: '↗', searrow: '↘',
+      swarrow: '↙', nwarrow: '↖', hookrightarrow: '↪', hookleftarrow: '↩', rightharpoonup: '⇀', leftharpoonup: '↼',
+      rightleftharpoons: '⇌', leadsto: '⇝', in: '∈', notin: '∉', ni: '∋', subset: '⊂', subseteq: '⊆', subsetneq: '⊊',
+      supset: '⊃', supseteq: '⊇', supsetneq: '⊋', cup: '∪', cap: '∩', setminus: '∖', sqcup: '⊔', sqcap: '⊓',
+      sqsubseteq: '⊑', sqsupseteq: '⊒', uplus: '⊎', forall: '∀', exists: '∃', nexists: '∄', neg: '¬', lnot: '¬',
+      land: '∧', wedge: '∧', lor: '∨', vee: '∨', vdash: '⊢', dashv: '⊣', models: '⊨', therefore: '∴', because: '∵',
+      prime: '′', ldots: '…', cdots: '⋯', vdots: '⋮', ddots: '⋱', dots: '…', dotsc: '…', dotsb: '⋯', mid: '∣',
+      nmid: '∤', parallel: '∥', perp: '⊥', langle: '⟨', rangle: '⟩', lceil: '⌈', rceil: '⌉', lfloor: '⌊', rfloor: '⌋',
+      lbrace: '{', rbrace: '}', lbrack: '[', rbrack: ']', vert: '|', lvert: '|', rvert: '|', Vert: '‖', lVert: '‖',
+      rVert: '‖', backslash: '∖', colon: ':', lt: '<', gt: '>', cdotp: '⋅', ltimes: '⋉', rtimes: '⋊', bowtie: '⋈',
+      coloneqq: '≔', eqqcolon: '≕', triangleq: '≜', lesssim: '≲', gtrsim: '≳', nless: '≮', ngtr: '≯', nleq: '≰',
+      ngeq: '≱', nsim: '≁', ncong: '≇', nsubseteq: '⊈', nsupseteq: '⊉', deg: '°'};
+    // Big operators: sums and their kind take limits above and below in display; integrals beside.
+    const BIG = {sum: '∑', prod: '∏', coprod: '∐', bigcup: '⋃', bigcap: '⋂', bigoplus: '⨁', bigotimes: '⨂', bigodot: '⨀',
+      biguplus: '⨄', bigsqcup: '⨆', bigvee: '⋁', bigwedge: '⋀'};
+    const INTS = {int: '∫', iint: '∬', iiint: '∭', oint: '∮', oiint: '∯', intop: '∫', smallint: '∫'};
+    const FUNCS = new Set(['sin', 'cos', 'tan', 'cot', 'sec', 'csc', 'arcsin', 'arccos', 'arctan', 'sinh', 'cosh', 'tanh',
+      'coth', 'log', 'ln', 'lg', 'exp', 'dim', 'ker', 'arg', 'hom', 'sgn', 'Tr', 'tr', 'rank', 'diag', 'span']);
+    const LIMFUNCS = {lim: 'lim', max: 'max', min: 'min', sup: 'sup', inf: 'inf', limsup: 'lim sup', liminf: 'lim inf',
+      det: 'det', gcd: 'gcd', lcm: 'lcm', Pr: 'Pr', argmax: 'arg max', argmin: 'arg min'};
+    const SPACES = {',': '0.1667em', ':': '0.2222em', '>': '0.2222em', ';': '0.2778em', ' ': '0.25em', quad: '1em', qquad: '2em',
+      enspace: '0.5em', thinspace: '0.1667em', medspace: '0.2222em', thickspace: '0.2778em', '!': '', negthinspace: ''};
+    // Accents over or under their argument: [character, stretches with the argument, under].
+    const ACCENTS = {hat: ['^'], widehat: ['^', 1], check: ['ˇ'], widecheck: ['ˇ', 1], tilde: ['~'], widetilde: ['~', 1],
+      bar: ['¯'], overline: ['‾', 1], vec: ['→'], overrightarrow: ['→', 1], overleftarrow: ['←', 1], dot: ['˙'],
+      ddot: ['¨'], acute: ['´'], grave: ['`'], breve: ['˘'], mathring: ['˚'], underline: ['_', 1, 1],
+      overbrace: ['⏞', 1], underbrace: ['⏟', 1, 1], underrightarrow: ['→', 1, 1], underleftarrow: ['←', 1, 1]};
+    // Math alphabets as Unicode letters (MathML Core has no mathvariant beyond normal):
+    // [first capital, first small, first digit or 0, letters outside the block].
+    const ALPHA = {
+      bf: [0x1D400, 0x1D41A, 0x1D7CE, {}], bi: [0x1D468, 0x1D482, 0, {}], it: [0x1D434, 0x1D44E, 0, {h: 'ℎ'}],
+      cal: [0x1D49C, 0x1D4B6, 0, {B: 'ℬ', E: 'ℰ', F: 'ℱ', H: 'ℋ', I: 'ℐ', L: 'ℒ', M: 'ℳ', R: 'ℛ', e: 'ℯ', g: 'ℊ', o: 'ℴ'}],
+      frak: [0x1D504, 0x1D51E, 0, {C: 'ℭ', H: 'ℌ', I: 'ℑ', R: 'ℜ', Z: 'ℨ'}],
+      bb: [0x1D538, 0x1D552, 0x1D7D8, {C: 'ℂ', H: 'ℍ', N: 'ℕ', P: 'ℙ', Q: 'ℚ', R: 'ℝ', Z: 'ℤ'}],
+      sf: [0x1D5A0, 0x1D5BA, 0x1D7E2, {}], tt: [0x1D670, 0x1D68A, 0x1D7F6, {}]};
+    const FONTS = {mathbf: 'bf', textbf: 'bf', boldsymbol: 'bi', bm: 'bi', mathbb: 'bb', Bbb: 'bb', mathcal: 'cal',
+      mathscr: 'cal', mathfrak: 'frak', mathsf: 'sf', textsf: 'sf', mathtt: 'tt', texttt: 'tt', mathit: 'it', textit: 'it'};
+    const TEXTS = new Set(['text', 'textrm', 'textnormal', 'mbox', 'hbox', 'textup', 'textmd']);
+    const IGNORED = new Set(['displaystyle', 'textstyle', 'scriptstyle', 'scriptscriptstyle', 'nonumber', 'notag',
+      'allowbreak', 'nobreak', 'relax', 'strut', 'mathstrut', 'centering', 'hline', 'hfill']);
+    // Arguments shown as they are, without the command's effect (colour, cancel lines, spacing classes).
+    const PASS = new Set(['cancel', 'bcancel', 'xcancel', 'smash', 'mathclap', 'mathllap', 'mathrlap', 'mathbin',
+      'mathrel', 'mathord', 'mathpunct', 'mathinner', 'underbracket', 'overbracket']);
+    const BIGSIZE = {big: '1.2em', bigl: '1.2em', bigr: '1.2em', bigm: '1.2em', Big: '1.8em', Bigl: '1.8em', Bigr: '1.8em',
+      Bigm: '1.8em', bigg: '2.4em', biggl: '2.4em', biggr: '2.4em', biggm: '2.4em', Bigg: '3em', Biggl: '3em', Biggr: '3em',
+      Biggm: '3em'};
+    // Environments and the fences around them.
+    const ENVS = {matrix: ['', ''], pmatrix: ['(', ')'], bmatrix: ['[', ']'], Bmatrix: ['{', '}'], vmatrix: ['|', '|'],
+      Vmatrix: ['‖', '‖'], smallmatrix: ['', ''], cases: ['{', ''], dcases: ['{', ''], rcases: ['', '}'], aligned: ['', ''],
+      align: ['', ''], 'align*': ['', ''], alignat: ['', ''], 'alignat*': ['', ''], alignedat: ['', ''], gathered: ['', ''],
+      gather: ['', ''], 'gather*': ['', ''], split: ['', ''], array: ['', ''], subarray: ['', ''], equation: ['', ''],
+      'equation*': ['', ''], multline: ['', ''], 'multline*': ['', ''], eqnarray: ['', ''], 'eqnarray*': ['', '']};
+    const NEGATED = {'=': '≠', '∈': '∉', '<': '≮', '>': '≯', '≤': '≰', '≥': '≱', '∼': '≁', '≅': '≇', '⊂': '⊄', '⊃': '⊅',
+      '⊆': '⊈', '⊇': '⊉', '∃': '∄', '∣': '∤', '∥': '∦', '≡': '≢'};
+    const OPCHAR = {'-': '−', '*': '∗', "'": '′'};
+    // Command names come from the reply: no table may answer through Object.prototype (\constructor).
+    [GREEK, UPRIGHT, OPS, BIG, INTS, LIMFUNCS, SPACES, ACCENTS, ALPHA, FONTS, BIGSIZE, ENVS, NEGATED, OPCHAR]
+      .forEach(table => Object.setPrototypeOf(table, null));
+
+    function styled(font, ch) {
+      const t = ALPHA[font];
+      if (t[3][ch]) return t[3][ch];
+      const c = ch.charCodeAt(0);
+      if (c >= 65 && c <= 90) return String.fromCodePoint(t[0] + c - 65);
+      if (c >= 97 && c <= 122) return String.fromCodePoint(t[1] + c - 97);
+      if (c >= 48 && c <= 57 && t[2]) return String.fromCodePoint(t[2] + c - 48);
+      return ch;
+    }
+    const mo = (ch, attrs) => `<mo${attrs || ''}>${esc(ch)}</mo>`;
+    const fence = ch => ch ? mo(ch, ' stretchy="true" fence="true"') : '';
+    // A bracket in the middle of a row is an opening or closing fence, not an infix operator with
+    // space around it; like TeX's plain ( ), it keeps its size (\left and \right stretch).
+    const OPENING = new Set(['(', '[', '{', '⟨', '⌈', '⌊']), CLOSING = new Set([')', ']', '}', '⟩', '⌉', '⌋']);
+    const op = ch => OPENING.has(ch) ? mo(ch, ' form="prefix" stretchy="false"') : CLOSING.has(ch) ? mo(ch, ' form="postfix" stretchy="false"') : mo(ch);
+    const space = w => w ? `<mspace width="${w}"></mspace>` : '';
+    const isLetter = c => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    const isDigit = c => c >= '0' && c <= '9';
+
+    function convert(src, display) {
+      let i = 0, depth = 0;
+      const n = src.length;
+      const fail = why => { throw new Error(why); };
+      const ws = () => { while (i < n && /\s/.test(src[i])) i++; };
+      const at = s => src.startsWith(s, i);
+      function command() {   // at a backslash: the command's name, or the one character after it
+        i++;
+        if (i >= n) fail('lone backslash');
+        if (!isLetter(src[i])) return src[i++];
+        const s = i;
+        while (i < n && isLetter(src[i])) i++;
+        if (src[i] === '*' && /^(operatorname|begin|end)$/.test(src.slice(s, i))) i++;
+        return src.slice(s, i);
+      }
+      function rawGroup() {   // the source of one argument, unparsed: for text and environment names
+        ws();
+        if (src[i] === '\\') { const s = i; command(); return src.slice(s, i); }
+        if (src[i] !== '{') return i < n && src[i] !== '}' ? src[i++] : fail('missing argument');
+        let d = 0;
+        const s = i + 1;
+        for (; i < n; i++) {
+          if (src[i] === '\\') { i++; continue; }
+          if (src[i] === '{') d++;
+          else if (src[i] === '}' && --d === 0) return src.slice(s, i++);
+        }
+        return fail('unclosed brace');
+      }
+      function optional() {   // [ ... ] right after a command, or null
+        ws();
+        if (src[i] !== '[') return null;
+        let d = 0;
+        for (let j = i + 1; j < n; j++) {
+          if (src[j] === '\\') { j++; continue; }
+          if (src[j] === '{') d++;
+          else if (src[j] === '}') d--;
+          else if (src[j] === ']' && d === 0) { const s = i + 1; i = j + 1; return src.slice(s, j); }
+        }
+        return null;
+      }
+      const nested = text => {   // an optional argument, parsed from its own source
+        if (++depth > MAX_MATH_DEPTH) fail('too deep');
+        try { return convert(text, false); } finally { depth--; }
+      };
+      // \text{...}: literal text, where $...$ switches back to math.
+      function text(raw, font) {
+        let out = '', k = 0;
+        const plain = t => {
+          if (!t) return;
+          t = t.replace(/\\([{}$%&#_ ])/g, '$1').replace(/~/g, ' ');
+          out += `<mtext>${esc(font ? [...t].map(c => styled(font, c)).join('') : t)}</mtext>`;
+        };
+        while (k < raw.length) {
+          let a = raw.indexOf('$', k);
+          while (a > 0 && raw[a - 1] === '\\') a = raw.indexOf('$', a + 1);
+          const b = a < 0 ? -1 : raw.indexOf('$', a + 1);
+          if (b < 0) { plain(raw.slice(k)); break; }
+          plain(raw.slice(k, a));
+          out += nested(raw.slice(a + 1, b));
+          k = b + 1;
+        }
+        return out;
+      }
+      function letters(raw, font) {   // \mathbb{R}, \mathbf{x}: each letter in its math alphabet
+        let out = '';
+        for (const ch of raw.replace(/\s+/g, '')) {
+          out += isDigit(ch) ? `<mn>${esc(styled(font, ch))}</mn>` : `<mi mathvariant="normal">${esc(isLetter(ch) ? styled(font, ch) : ch)}</mi>`;
+        }
+        return out;
+      }
+      function delimiter() {   // after \left, \right, \middle and \big
+        ws();
+        if (i >= n) fail('missing delimiter');
+        if (src[i] !== '\\') { const c = src[i++]; return c === '.' ? '' : c; }
+        const c = command();
+        if (c === '{' || c === 'lbrace') return '{';
+        if (c === '}' || c === 'rbrace') return '}';
+        if (c === '|') return '‖';
+        return OPS[c] || fail('unknown delimiter');
+      }
+      function group() {   // after {: the row up to the matching }
+        i++;
+        const r = row(() => src[i] === '}');
+        if (src[i] !== '}') fail('unclosed brace');
+        i++;
+        return r;
+      }
+      function argument() {   // one argument: a braced group or a single atom
+        ws();
+        if (i >= n) fail('missing argument');
+        return src[i] === '{' ? group() : atom().m;
+      }
+      // Rows split by \\ (or \cr), cells by &, up to \end{env}; `env` null is the top level.
+      function table(env) {
+        const rows = [[]];
+        for (;;) {
+          rows[rows.length - 1].push(row(() => src[i] === '&' || at('\\\\') || at('\\cr') || at('\\end')));
+          if (i >= n) { if (env) fail('missing \\end{' + env + '}'); break; }
+          if (src[i] === '&') { i++; continue; }
+          if (at('\\\\') || at('\\cr')) { i += src[i + 1] === '\\' ? 2 : 3; optional(); rows.push([]); continue; }
+          if (!env) fail('\\end without \\begin');
+          i += 4;
+          const name = rawGroup();
+          if (name !== env) fail('\\end{' + name + '} closes \\begin{' + env + '}');
+          break;
+        }
+        const last = rows[rows.length - 1];
+        if (rows.length > 1 && last.every(c => c === '<mrow></mrow>')) rows.pop();
+        return rows;
+      }
+      function tableHtml(rows, env, cols) {
+        const align = /^(aligned|align\*?|alignat\*?|alignedat|split|eqnarray\*?)$/.test(env) ? k => (k % 2 ? 'l' : 'r')
+          : /cases$/.test(env) ? () => 'l' : cols ? k => cols[k] || 'c' : () => 'c';
+        const cls = env === 'smallmatrix' || env === 'subarray' ? ' class="md-math-small"' : '';
+        return `<mtable${cls}>` + rows.map(r => '<mtr>' + r.map((c, k) => `<mtd class="md-al-${align(k)}">${c}</mtd>`).join('') + '</mtr>').join('') + '</mtable>';
+      }
+      function environment() {
+        const name = rawGroup();
+        const fences = ENVS[name];
+        if (!fences) fail('unknown environment ' + name);
+        const cols = /^(array|subarray|alignat\*?|alignedat)$/.test(name) ? [...rawGroup().replace(/[^lcr]/g, '')] : null;
+        const t = tableHtml(table(name), name, name.startsWith('align') ? null : cols);
+        return fences[0] || fences[1] ? `<mrow>${fence(fences[0])}${t}${fence(fences[1])}</mrow>` : t;
+      }
+      // One atom without its scripts. `op` marks a base that takes limits above and below in display.
+      function atom() {
+        if (++depth > MAX_MATH_DEPTH) fail('too deep');
+        try {
+          ws();
+          const c = src[i];
+          if (c === '{') return {m: group()};
+          if (c === '}') fail('unexpected }');
+          if (isDigit(c) || (c === '.' && isDigit(src[i + 1] || ''))) {
+            const s = i;
+            while (i < n && isDigit(src[i])) i++;
+            if (src[i] === '.' && isDigit(src[i + 1] || '')) { i++; while (i < n && isDigit(src[i])) i++; }
+            return {m: `<mn>${esc(src.slice(s, i))}</mn>`};
+          }
+          if (isLetter(c)) { i++; return {m: `<mi>${c}</mi>`}; }
+          if (c === '^' || c === '_') return {m: '<mrow></mrow>'};
+          if (c === '~') { i++; return {m: space('0.25em')}; }
+          if (c === '&') fail('& outside a table');
+          if (c !== '\\') {
+            const ch = String.fromCodePoint(src.codePointAt(i));
+            i += ch.length;
+            if (/\p{L}/u.test(ch)) return {m: `<mi>${esc(ch)}</mi>`};
+            if (/\p{N}/u.test(ch)) return {m: `<mn>${esc(ch)}</mn>`};
+            return {m: op(OPCHAR[ch] || ch)};
+          }
+          const cmd = command();
+          if (GREEK[cmd]) return {m: `<mi>${GREEK[cmd]}</mi>`};
+          if (UPRIGHT[cmd]) return {m: `<mi mathvariant="normal">${UPRIGHT[cmd]}</mi>`};
+          if (BIG[cmd]) return {m: mo(BIG[cmd], ' largeop="true" movablelimits="true"'), op: true};
+          if (INTS[cmd]) return {m: mo(INTS[cmd], ' largeop="true"')};
+          if (OPS[cmd]) return {m: op(OPS[cmd])};
+          if (FUNCS.has(cmd)) return {m: `<mi>${cmd}</mi>`, fn: true};
+          if (LIMFUNCS[cmd]) return {m: `<mi>${LIMFUNCS[cmd]}</mi>`, op: true, fn: true};
+          if (cmd in SPACES) return {m: space(SPACES[cmd])};
+          if (IGNORED.has(cmd)) return {m: ''};
+          if (cmd === '{' || cmd === '}') return {m: op(cmd)};
+          if (cmd === '|') return {m: mo('‖')};
+          if (cmd === '$' || cmd === '%' || cmd === '#' || cmd === '&' || cmd === '_') return {m: mo(cmd)};
+          if (cmd === '\\') return {m: ''};
+          if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac' || cmd === 'cfrac') {
+            const f = `<mfrac>${argument()}${argument()}</mfrac>`;
+            return {m: cmd === 'dfrac' || cmd === 'cfrac' ? `<mstyle displaystyle="true">${f}</mstyle>` : cmd === 'tfrac' ? `<mstyle displaystyle="false">${f}</mstyle>` : f};
+          }
+          if (cmd === 'binom' || cmd === 'dbinom' || cmd === 'tbinom') {
+            return {m: `<mrow>${fence('(')}<mfrac linethickness="0">${argument()}${argument()}</mfrac>${fence(')')}</mrow>`};
+          }
+          if (cmd === 'sqrt') {
+            const index = optional();
+            const body = argument();
+            return {m: index != null ? `<mroot>${body}${nested(index)}</mroot>` : `<msqrt>${body}</msqrt>`};
+          }
+          if (cmd === 'left') {
+            const open = delimiter();
+            let inner = '';
+            for (;;) {
+              inner += row(() => at('\\right') || at('\\middle')).slice(6, -7);
+              if (at('\\middle')) { i += 7; inner += mo(delimiter(), ' stretchy="true"'); continue; }
+              break;
+            }
+            if (!at('\\right')) fail('\\left without \\right');
+            i += 6;
+            return {m: `<mrow>${fence(open)}${inner}${fence(delimiter())}</mrow>`};
+          }
+          if (cmd === 'right' || cmd === 'middle') fail('\\' + cmd + ' without \\left');
+          if (BIGSIZE[cmd]) {
+            const d = delimiter();
+            return {m: d ? mo(d, ` stretchy="true" symmetric="true" minsize="${BIGSIZE[cmd]}" maxsize="${BIGSIZE[cmd]}"`) : ''};
+          }
+          if (cmd === 'begin') return {m: environment()};
+          if (cmd === 'end') fail('\\end without \\begin');
+          if (TEXTS.has(cmd)) return {m: text(rawGroup())};
+          if (cmd === 'mathrm' || cmd === 'mathnormal' || cmd === 'mathup') {
+            const raw = rawGroup();
+            return {m: /\\/.test(raw) ? nested(raw) : raw.trim().length === 1 ? `<mi mathvariant="normal">${esc(raw.trim())}</mi>` : `<mi>${esc(raw.trim())}</mi>`};
+          }
+          if (cmd === 'operatorname' || cmd === 'operatorname*' || cmd === 'mathop') {
+            const raw = rawGroup().replace(/\\[,;:! ]|\s+/g, '');
+            return {m: `<mi>${esc(raw)}</mi>`, op: cmd !== 'operatorname', fn: true};
+          }
+          if (FONTS[cmd]) {
+            const raw = rawGroup();
+            return {m: cmd.startsWith('text') ? text(raw, FONTS[cmd]) : /\\/.test(raw) ? nested(raw) : letters(raw, FONTS[cmd])};
+          }
+          if (ACCENTS[cmd]) {
+            const [ch, stretch, under] = ACCENTS[cmd];
+            const body = argument(), acc = mo(ch, stretch ? ' stretchy="true"' : ' stretchy="false"');
+            return {m: under ? `<munder accentunder="true">${body}${acc}</munder>` : `<mover accent="true">${body}${acc}</mover>`,
+              op: cmd === 'overbrace' || cmd === 'underbrace'};
+          }
+          if (cmd === 'overset' || cmd === 'stackrel' || cmd === 'underset') {
+            const over = argument(), base = argument();
+            return {m: cmd === 'underset' ? `<munder>${base}${over}</munder>` : `<mover>${base}${over}</mover>`};
+          }
+          if (/^x(right|left|Right|Left)arrow$/.test(cmd)) {
+            const below = optional(), above = argument();
+            const arrow = mo({xrightarrow: '→', xleftarrow: '←', xRightarrow: '⇒', xLeftarrow: '⇐'}[cmd], ' stretchy="true"');
+            return {m: below != null ? `<munderover>${arrow}${nested(below)}${above}</munderover>` : `<mover>${arrow}${above}</mover>`};
+          }
+          if (cmd === 'not') {
+            const next = atom().m;
+            const k = /^<mo>([^<]*)<\/mo>$/.exec(next);
+            const ch = k && k[1].replace(/&lt;/, '<').replace(/&gt;/, '>');
+            return {m: k ? mo(NEGATED[ch] || ch + '̸') : next};
+          }
+          if (cmd === 'boxed' || cmd === 'fbox') return {m: `<mrow class="md-math-box">${cmd === 'fbox' ? text(rawGroup()) : argument()}</mrow>`};
+          if (cmd === 'color') { rawGroup(); return {m: ''}; }   // one ink: colours are dropped
+          if (cmd === 'textcolor' || cmd === 'colorbox') { rawGroup(); return {m: argument()}; }
+          if (PASS.has(cmd)) return {m: argument()};
+          if (cmd === 'phantom' || cmd === 'hphantom' || cmd === 'vphantom') { argument(); return {m: space('0.5em')}; }
+          if (cmd === 'pmod') return {m: `<mrow>${mo('(')}<mi>mod</mi>${space('0.3333em')}${argument()}${mo(')')}</mrow>`};
+          if (cmd === 'bmod' || cmd === 'mod') return {m: `${space('0.2222em')}<mi>mod</mi>${space('0.2222em')}`};
+          if (cmd === 'tag') return {m: `${space('2em')}<mtext>(${esc(rawGroup())})</mtext>`};
+          if (cmd === 'label' || cmd === 'ref' || cmd === 'eqref') { rawGroup(); return {m: ''}; }
+          if (/^(hspace|kern|mkern|hskip|mskip)$/.test(cmd)) {
+            ws();
+            if (src[i] === '{') rawGroup(); else while (i < n && /[-0-9.a-z]/.test(src[i])) i++;
+            return {m: space('0.25em')};
+          }
+          return {m: `<mtext class="md-math-unknown">\\${esc(cmd)}</mtext>`};
+        } finally { depth--; }
+      }
+      // An atom with its ^, _ and ' scripts.
+      function scripted() {
+        const base = atom();
+        let sup = null, low = null, primes = '';
+        for (;;) {
+          ws();
+          if (at('\\limits')) { i += 7; base.op = true; base.forced = true; continue; }
+          if (at('\\nolimits')) { i += 9; base.op = false; continue; }
+          const c = src[i];
+          if (c === "'") { primes += '′'; i++; continue; }
+          if (c === '^' && sup == null) { i++; sup = argument(); continue; }
+          if (c === '_' && low == null) { i++; low = argument(); continue; }
+          if (c === '^' || c === '_') fail('double script');
+          break;
+        }
+        if (primes) sup = sup == null ? mo(primes) : `<mrow>${mo(primes)}${sup}</mrow>`;
+        const b = /^<(mi|mn|mo|mtext|mrow|msqrt|mroot|mfrac|mover|munder|mstyle)[ >]/.test(base.m) && !/^<mi>[^<]*<\/mi>./.test(base.m) ? base.m : `<mrow>${base.m}</mrow>`;
+        const tail = base.fn && sup == null && low == null ? space('0.1667em') : '';
+        if (sup == null && low == null) return base.m + tail;
+        if (base.op && (display || base.forced)) {
+          return low != null && sup != null ? `<munderover>${b}${low}${sup}</munderover>` : low != null ? `<munder>${b}${low}</munder>` : `<mover>${b}${sup}</mover>`;
+        }
+        const s = low != null && sup != null ? `<msubsup>${b}${low}${sup}</msubsup>` : low != null ? `<msub>${b}${low}</msub>` : `<msup>${b}${sup}</msup>`;
+        return base.fn ? s + space('0.1667em') : s;
+      }
+      function row(stop) {
+        if (++depth > MAX_MATH_DEPTH) fail('too deep');
+        let out = '';
+        try {
+          for (;;) {
+            ws();
+            if (i >= n || stop()) break;
+            out += scripted();
+          }
+        } finally { depth--; }
+        return `<mrow>${out}</mrow>`;
+      }
+      // The top level may hold rows (\\) and columns (&) without an environment.
+      const rows = table(null);
+      if (rows.length === 1 && rows[0].length === 1) return rows[0][0];
+      return tableHtml(rows, rows.some(r => r.length > 1) ? 'aligned' : 'gathered');
+    }
+
+    const cache = new Map();
+    // MathML for one formula, or null when this subset cannot read it.
+    function toMathML(source, display) {
+      const src = String(source).trim();
+      if (!src || src.length > MAX_MATH_LEN) return null;
+      const key = (display ? 'D' : 'I') + src;
+      if (cache.has(key)) return cache.get(key);
+      let html = null;
+      try {
+        html = `<math${display ? ' display="block"' : ''}><semantics>${convert(src, display)}<annotation encoding="application/x-tex">${esc(src)}</annotation></semantics></math>`;
+      } catch (_) { html = null; }
+      if (cache.size >= 500) cache.delete(cache.keys().next().value);
+      cache.set(key, html);
+      return html;
+    }
+    return {toMathML};
+  })();
+  // A formula as HTML: MathML when the converter reads it, otherwise its source as code.
+  function mathHtml(source, display) {
+    const src = String(source).trim(), m = TEX.toMathML(src, display);
+    if (display) return m ? `<div class="md-math md-math-block" title="${esc(src)}">${m}</div>` : `<div class="md-math md-math-block md-math-raw"><code>${esc(src)}</code></div>`;
+    return m ? `<span class="md-math" title="${esc(src)}">${m}</span>` : `<code class="md-math-raw">${esc(src)}</code>`;
+  }
+
+
+  function fenceOpen(line) {
+    const m = RE_FENCE.exec(norm(line));
+    return m && !(m[2][0] === '`' && m[3].indexOf('`') >= 0) ? m : null;
+  }
+  // Tracks whether a line sits inside an open fence (no lazy continuation there).
+  function fenceStep(fence, line) {
+    if (!fence) { const m = fenceOpen(line); return m ? {ch: m[2][0], len: m[2].length} : null; }
+    const m = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(norm(line));
+    return m && m[1][0] === fence.ch && m[1].length >= fence.len ? null : fence;
+  }
+  function matchItem(line) {
+    line = norm(line);
+    let m = RE_BULLET.exec(line);
+    if (m) return {ordered: false, indent: m[1].length, mark: 1, gap: gapOf(m[3]), text: m[4], num: 1};
+    m = RE_ORDERED.exec(line);
+    return m ? {ordered: true, indent: m[1].length, mark: m[2].length + 1, gap: gapOf(m[4]), text: m[5], num: +m[2]} : null;
+  }
+
+  // ---- math blocks --------------------------------------------------------------
+  // $$ ... $$, \[ ... \] and a bare \begin{align} (and its kind) at the start of a line. A block
+  // whose closer has not arrived yet stays text, so a streaming formula appears once it is whole.
+  const RE_MATH_OPEN = /^ {0,3}(\$\$|\\\[|\\begin\{(equation|align|gather|multline|eqnarray|alignat)(\*?)\})(.*)$/;
+  function parseMathBlock(lines, i) {
+    const m = RE_MATH_OPEN.exec(norm(lines[i]));
+    if (!m) return null;
+    const env = m[2] ? m[2] + m[3] : null;
+    const close = env ? '\\end{' + env + '}' : m[1] === '$$' ? '$$' : '\\]';
+    const parts = [];
+    let rest = m[4];
+    for (let j = i; j < lines.length && j - i < 400; rest = lines[++j]) {
+      const k = rest.indexOf(close);
+      if (k < 0) { parts.push(rest); continue; }
+      if (rest.slice(k + close.length).trim()) return null;   // text after the closer: an inline formula
+      parts.push(rest.slice(0, k));
+      const body = parts.join('\n');
+      if (!body.trim()) return null;
+      return [mathHtml(env ? m[1] + body + close : body, true), j + 1];
+    }
+    return null;
+  }
+
+  // ---- tables -------------------------------------------------------------------
+  function splitRow(line) {
+    let s = line.trim();
+    if (s[0] === '|') s = s.slice(1);
+    if (s.length && s[s.length - 1] === '|' && s[s.length - 2] !== '\\') s = s.slice(0, -1);
+    const cells = [];
+    let cur = '';
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '\\' && s[i + 1] === '|') { cur += '|'; i++; }
+      else if (c === '\\' && s[i + 1] === '\\') { cur += '\\\\'; i++; }
+      else if (c === '|') { cells.push(cur.trim()); cur = ''; }
+      else cur += c;
+    }
+    cells.push(cur.trim());
+    return cells;
+  }
+  function tableAligns(line, columns) {
+    if (line == null || line.indexOf('|') < 0) return null;
+    const cells = splitRow(line);
+    if (cells.length !== columns || !cells.every(c => RE_CELL_SEP.test(c))) return null;
+    return cells.map(c => c[0] === ':' ? (c[c.length - 1] === ':' ? 'c' : 'l') : c[c.length - 1] === ':' ? 'r' : '');
+  }
+  function parseTable(lines, i) {
+    const head = splitRow(lines[i]);
+    const aligns = tableAligns(lines[i + 1], head.length);
+    if (!aligns) return null;
+    const cell = (tag, text, k) => `<${tag}${aligns[k] ? ` class="md-al-${aligns[k]}"` : ''}>${inline(text, false)}</${tag}>`;
+    let html = '<div class="md-table"><table><thead><tr>' + head.map((c, k) => cell('th', c, k)).join('') + '</tr></thead><tbody>';
+    let j = i + 2;
+    for (; j < lines.length; j++) {
+      const l = lines[j];
+      if (isBlank(l) || l.indexOf('|') < 0 || /^ {0,3}(?:>|#{1,6}[ \t]|`{3}|~{3})/.test(l)) break;
+      const row = splitRow(l);
+      html += '<tr>' + head.map((_, k) => cell('td', row[k] || '', k)).join('') + '</tr>';
+    }
+    return [html + '</tbody></table></div>', j];
+  }
+
+  // ---- code highlighting ----------------------------------------------------------
+  // One ink, as the page has: keywords carry weight, strings are gray, comments gray italic.
+  // One regular expression per language family; each token is escaped on its own, so the
+  // code's text (what Copy takes) is exactly the source. Unknown languages stay plain, and a
+  // block over MAX_HIGHLIGHT characters is shown plain to keep long outputs cheap.
+  const MAX_HIGHLIGHT = 200000;
+  const words = s => new Set(s.split(' '));
+  const KW_C = words('auto break case catch char class const constexpr continue default delete do double else enum explicit extern false float for friend goto if inline int long mutable namespace new noexcept nullptr operator override private protected public register return short signed sizeof static static_cast struct switch template this throw true try typedef typename union unsigned using virtual void volatile while bool final import package interface extends implements abstract boolean byte instanceof native super synchronized throws transient var let function async await yield of in typeof undefined null export from as get set readonly declare type keyof infer never unknown any number string symbol satisfies fn mut pub impl trait where match loop move ref self Self crate mod use dyn unsafe extern go chan defer fallthrough func map range select val fun when object companion data sealed init deinit guard lazy weak internal open is not and or elif def lambda pass raise with global nonlocal None True False __global__ __device__ __host__ __shared__');
+  const KW_PY = words('False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda match case nonlocal not or pass raise return try while with yield self cls print');
+  const KW_SH = words('if then else elif fi for while until do done case esac function in select return exit export local readonly declare set unset shift source alias echo cd sudo param begin process end foreach switch try catch finally throw trap');
+  const KW_SQL = words('select from where and or not insert into values update set delete create table index view drop alter add column primary key foreign references join inner left right outer full on as group by order having limit offset union all distinct case when then else end null is in like between exists with returning default unique check constraint asc desc count sum avg min max');
+  const KW_JSON = words('true false null');
+  const FAMILIES = {};
+  const family = (names, re, kw, ci) => names.split(' ').forEach(n => { FAMILIES[n] = {re, kw, ci}; });
+  // Groups: 1 comment, 2 string, 3 number, 4 word.
+  family('c cpp c++ cc cxx h hpp cu cuda cuh java cs csharp go rust rs swift kotlin kt scala dart objc zig glsl hlsl',
+    /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|("(?:[^"\\\n]|\\.)*"?|'(?:\\(?:x[\da-fA-F]{2}|u\{?[\da-fA-F]{1,6}\}?|[^\n])|[^'\\\n])')|(\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?)[uUlLfF]*\b)|([A-Za-z_][\w]*)/g, KW_C);
+  family('js javascript jsx mjs cjs ts typescript tsx json5 php',
+    /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?|`(?:[^`\\]|\\.)*`?)|(\b(?:0[xX][\da-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?n?)\b)|([A-Za-z_$][\w$]*)/g, KW_C);
+  family('py python python3 py3 pyi starlark',
+    /(#[^\n]*)|((?:\b[rRbBuUfF]{1,2})?(?:"""[\s\S]*?(?:"""|$)|'''[\s\S]*?(?:'''|$)|"(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?))|(\b(?:0[xXoObB][\da-fA-F_]+|\d[\d_]*(?:\.\d+)?(?:[eE][+-]?\d+)?j?)\b)|([A-Za-z_]\w*)/g, KW_PY);
+  family('sh bash shell zsh console shellsession ps1 powershell pwsh bat cmd fish',
+    /((?:^|(?<=\s))(?:#|REM\b|::)[^\n]*)|("(?:[^"\\]|\\.)*"?|'[^']*'?)|(\b\d+\b)|([A-Za-z_][\w-]*)/g, KW_SH);
+  family('sql mysql postgres postgresql sqlite plsql',
+    /(--[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:[^'\\]|\\.|'')*'?|"[^"\n]*"?)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_]\w*)/g, KW_SQL, true);
+  family('json jsonc jsonl ndjson',
+    /(\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|("(?:[^"\\\n]|\\.)*"?)|(-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b)|([A-Za-z_]\w*)/g, KW_JSON);
+  family('yaml yml toml ini conf cfg properties dockerfile makefile cmake nginx',
+    /(#[^\n]*|;[^\n]*)|("(?:[^"\\\n]|\\.)*"?|'[^'\n]*'?)|(\b\d+(?:\.\d+)?\b)|([A-Za-z_][\w.-]*(?=\s*[:=]))/g, null);
+  family('html xml svg vue xhtml',
+    /(<!--[\s\S]*?(?:-->|$))|("[^"]*"?|'[^']*'?)|(&\w+;)|(<\/?[A-Za-z][\w:-]*|\/?>)/g, null);
+  family('css scss sass less',
+    /(\/\*[\s\S]*?(?:\*\/|$))|("(?:[^"\\\n]|\\.)*"?|'(?:[^'\\\n]|\\.)*'?)|(-?\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms|deg)?\b|#[\da-fA-F]{3,8}\b)|(@[\w-]+|!important)/g, null);
+  Object.setPrototypeOf(FAMILIES, null);
+  function highlight(lang, code) {
+    const fam = FAMILIES[String(lang).toLowerCase()];
+    if (!fam || code.length > MAX_HIGHLIGHT) return esc(code);
+    const re = new RegExp(fam.re.source, fam.re.flags);
+    let out = '', at = 0, m;
+    while ((m = re.exec(code))) {
+      if (!m[0]) { re.lastIndex++; continue; }
+      let cls = m[1] != null ? 'c' : m[2] != null ? 's' : m[3] != null ? 'n' : '';
+      if (m[4] != null) {
+        if (!fam.kw) cls = 'k';
+        else if (fam.kw.has(fam.ci ? m[4].toLowerCase() : m[4])) cls = 'k';
+        else continue;
+      }
+      out += esc(code.slice(at, m.index)) + `<span class="tk-${cls}">${esc(m[0])}</span>`;
+      at = m.index + m[0].length;
+    }
+    return out + esc(code.slice(at));
+  }
+
+  // ---- blocks -------------------------------------------------------------------
+  // Would this line end the paragraph above it?
+  function interrupts(line, next, depth) {
+    if (fenceOpen(line)) return true;
+    line = norm(line);
+    if (RE_MATH_OPEN.test(line)) return true;
+    if (RE_HR.test(line)) return true;
+    const h = RE_ATX.exec(line);
+    if (h && h[2]) return true;
+    if (depth >= MAX_DEPTH) return false;
+    if (RE_QUOTE.test(line)) return true;
+    const it = matchItem(line);
+    if (it && it.indent <= 3 && (!it.ordered || it.num === 1)) return true;
+    return line.indexOf('|') >= 0 && next != null && tableAligns(next, splitRow(line).length) != null;
+  }
+  // A code block: a header row (language legend, Copy key) over the highlighted code. The Copy key
+  // reads the text of its own <code> element, which is the block's source exactly as written.
+  // `code` is returned with the HTML so a block that is still filling in can be updated in place.
+  function codeBlock(info, code) {
+    const lang = (info.split(/\s+/)[0] || '').replace(/^\{\.?/, '').replace(/[^\w.+#-]/g, '').slice(0, 24);
+    const html = '<div class="md-code"><div class="md-code-head">' + (lang ? `<span class="md-code-lang">${esc(lang)}</span>` : '') +
+      `<button type="button" class="md-copy" aria-label="Copy ${lang ? esc(lang) + ' ' : ''}code">Copy</button></div><pre><code>${highlight(lang, code)}</code></pre></div>`;
+    return [html, {lang, text: code}];
+  }
+  function parseFence(lines, i, m) {
+    const indent = m[1].length, ch = m[2][0], len = m[2].length;
+    const close = new RegExp('^ {0,3}' + (ch === '`' ? '`' : '~') + '{' + len + ',}[ \\t]*$');
+    const body = [];
+    let j = i + 1;
+    for (; j < lines.length && !close.test(norm(lines[j])); j++) body.push(indent ? stripIndent(lines[j], indent) : lines[j]);
+    while (body.length && isBlank(body[body.length - 1])) body.pop();
+    const block = codeBlock(m[3].trim(), body.join('\n'));
+    return [block[0], j < lines.length ? j + 1 : j, block[1]];
+  }
+  function parseQuote(lines, i, o, depth) {
+    const inner = [];
+    let fence = null, j = i;
+    for (; j < lines.length; j++) {
+      const l = lines[j], q = RE_QUOTE.exec(norm(l));
+      if (q) { inner.push(q[1]); fence = fenceStep(fence, q[1]); continue; }
+      const last = inner[inner.length - 1];
+      if (isBlank(l) || fence || isBlank(last) || RE_HR.test(norm(last)) || (RE_ATX.exec(norm(last)) || [])[2] || interrupts(l, lines[j + 1], depth)) break;
+      inner.push(l.trim());
+    }
+    const kids = [];
+    parseBlocks(inner, o, depth + 1, kids, null);
+    return ['<blockquote>' + kids.map(b => b.html).join('') + '</blockquote>', j];
+  }
+  function parseList(lines, i, o, depth) {
+    const first = matchItem(lines[i]), n = lines.length, items = [];
+    let j = i;
+    while (j < n) {
+      const it = matchItem(lines[j]);
+      if (!it || it.ordered !== first.ordered || it.indent >= first.indent + 2 || RE_HR.test(norm(lines[j]))) break;
+      const thr = it.indent + 2, cin = it.indent + it.mark + it.gap;   // child threshold, content column
+      const body = [it.text];
+      let fence = fenceStep(null, it.text), k = j + 1;
+      while (k < n) {
+        const l = lines[k];
+        if (isBlank(l)) {
+          let p = k;
+          while (p < n && isBlank(lines[p])) p++;
+          if (p < n && indentOf(lines[p]) >= thr) { for (; k < p; k++) body.push(''); continue; }
+          break;
+        }
+        const ind = indentOf(l);
+        if (ind >= thr) { const t = stripIndent(l, Math.min(ind, cin)); body.push(t); fence = fenceStep(fence, t); k++; continue; }
+        if (!fence && !isBlank(body[body.length - 1]) && !matchItem(l) && !interrupts(l, lines[k + 1], depth)) { body.push(l.trim()); k++; continue; }
+        break;
+      }
+      const task = /^\[([ xX])\][ \t]+(?=\S)/.exec(body[0]);
+      if (task) body[0] = body[0].slice(task[0].length);
+      const kids = [];
+      parseBlocks(body, o, depth + 1, kids, null);
+      items.push('<li' + (task ? ' class="md-task-item"' : '') + '>' +
+        (task ? `<span class="md-task${task[1] === ' ' ? '' : ' done'}" role="img" aria-label="${task[1] === ' ' ? 'Not done' : 'Done'}"></span>` : '') +
+        kids.map(b => b.html).join('') + '</li>');
+      j = k;
+      let p = j;
+      while (p < n && isBlank(lines[p])) p++;
+      if (p < n && p > j) {
+        const nx = matchItem(lines[p]);
+        if (nx && nx.ordered === first.ordered && nx.indent < first.indent + 2 && !RE_HR.test(norm(lines[p]))) j = p; else break;
+      }
+    }
+    const tag = first.ordered ? 'ol' : 'ul';
+    return [`<${tag}${first.ordered && first.num !== 1 ? ` start="${first.num}"` : ''}>` + items.join('') + `</${tag}>`, j];
+  }
+  function parseParagraph(lines, i, o, depth) {
+    const part = l => o.pre ? l : l.trim();
+    const parts = [part(lines[i])];
+    let j = i + 1;
+    for (; j < lines.length; j++) {
+      if (isBlank(lines[j]) || interrupts(lines[j], lines[j + 1], depth)) break;
+      parts.push(part(lines[j]));
+    }
+    let html = inline(parts.join('\n'), false);
+    if (!o.pre) html = html.replace(/\n/g, '<br>');
+    return ['<p>' + html + '</p>', j];
+  }
+  // offs: character offset of each line, kept for the top level only.
+  function parseBlocks(lines, o, depth, out, offs) {
+    const n = lines.length;
+    let i = 0;
+    while (i < n) {
+      const line = lines[i];
+      if (isBlank(line)) { i++; continue; }
+      const nl = norm(line);
+      let m, r = null;
+      if ((m = fenceOpen(line))) r = parseFence(lines, i, m);
+      else if (RE_MATH_OPEN.test(nl) && (r = parseMathBlock(lines, i))) {}
+      else if ((m = RE_ATX.exec(nl)) && m[2]) { const lv = m[1].length; r = [`<div class="md-h md-h${lv}" role="heading" aria-level="${Math.min(6, lv + 2)}">${inline(m[2], false)}</div>`, i + 1]; }
+      else if (RE_HR.test(nl)) r = ['<hr>', i + 1];
+      else if (depth < MAX_DEPTH && RE_QUOTE.test(nl)) r = parseQuote(lines, i, o, depth);
+      else if (depth < MAX_DEPTH && matchItem(line)) r = parseList(lines, i, o, depth);
+      else if (line.indexOf('|') >= 0) r = parseTable(lines, i);
+      if (!r) r = parseParagraph(lines, i, o, depth);
+      out.push({html: r[0], at: offs ? offs[i] : 0, code: r[2]});
+      i = r[1];
+    }
+  }
+  function blocks(text, o) {
+    const src = normalize(text), out = [];
+    if (!src.trim()) return out;
+    const lines = src.split('\n'), offs = new Array(lines.length);
+    let at = 0;
+    for (let i = 0; i < lines.length; i++) {
+      offs[i] = at;
+      at += lines[i].length + 1;
+    }
+    parseBlocks(lines, o || {}, 0, out, offs);
+    return out;
+  }
+
+  // ---- inline -------------------------------------------------------------------
+  function linkHtml(url, innerHtml) {
+    const web = url[0] === 'h' || url[0] === 'H';
+    return `<a href="${esc(url)}"${web ? ' target="_blank"' : ''} rel="noopener noreferrer" title="${esc(url)}">${innerHtml}</a>`;
+  }
+  // [text](destination "title"): the link, or null when it is not a link to a safe address.
+  function parseLink(src, open, ctx) {
+    const limit = Math.min(src.length, open + 1 + MAX_LINK_TEXT);
+    let depth = 0, p = open + 1;
+    for (; p < limit; p++) {
+      const c = src.charCodeAt(p);
+      if (c === 92) { p++; continue; }
+      if (c === 96) {
+        let k = 1;
+        while (src.charCodeAt(p + k) === 96) k++;
+        const cl = ctx.tick(k, p + k);
+        p = (cl >= 0 && cl < limit ? cl + k : p + k) - 1;
+        continue;
+      }
+      if (c === 91) depth++;
+      else if (c === 93) { if (depth === 0) break; depth--; }
+    }
+    ctx.budget -= p - open;
+    if (p >= limit || ctx.budget < 0 || src[p] !== ']' || src[p + 1] !== '(') return null;
+    let q = p + 2;
+    while (q < src.length && /[ \t\n]/.test(src[q])) q++;
+    let url;
+    if (src[q] === '<') {
+      const e = src.indexOf('>', q);
+      if (e < 0 || e - q > MAX_URL) return null;
+      url = src.slice(q + 1, e); q = e + 1;
+    } else {
+      const s = q;
+      let d = 0;
+      for (; q < src.length && q - s <= MAX_URL; q++) {
+        const c = src[q];
+        if (c === '\\' && q + 1 < src.length) { q++; continue; }
+        if (c === '(') d++;
+        else if (c === ')') { if (d === 0) break; d--; }
+        else if (/\s/.test(c)) break;
+      }
+      url = src.slice(s, q);
+    }
+    url = url.replace(/\\([!-\/:-@\[-`{-~])/g, '$1');
+    while (q < src.length && /[ \t\n]/.test(src[q])) q++;
+    const quote = src[q];
+    if (quote === '"' || quote === "'" || quote === '(') {
+      const end = quote === '(' ? ')' : quote;
+      let e = q + 1;
+      while (e < src.length && e - q < 300 && src[e] !== end) e += src[e] === '\\' ? 2 : 1;
+      if (src[e] !== end) return null;
+      q = e + 1;
+      while (q < src.length && /[ \t\n]/.test(src[q])) q++;
+    }
+    if (src[q] !== ')' || !RE_SAFE_URL.test(url)) return null;
+    return {text: src.slice(open + 1, p), url, end: q + 1};
+  }
+  // Delimiter runs of * _ ~ that can open or close emphasis: the CommonMark flanking rules,
+  // plus two chat-friendly exceptions so arithmetic (2*3*4) and file globs (src/*.js) stay literal.
+  function runFlags(src, i, k, ch) {
+    const prev = i > 0 ? src[i - 1] : ' ', next = i + k < src.length ? src[i + k] : ' ';
+    const pw = RE_SPACE.test(prev), nw = RE_SPACE.test(next), pp = RE_PUNCT.test(prev), np = RE_PUNCT.test(next);
+    const left = !nw && (!np || pw || pp), right = !pw && (!pp || nw || np);
+    let open = left, close = right;
+    if (ch === '_') { open = left && (!right || pp); close = right && (!left || np); }
+    if (ch === '*' && k === 1) {
+      if (RE_ALNUM.test(prev) && RE_ALNUM.test(next)) open = close = false;
+      else if (!pw && /^[.\/\\]\w/.test(src.slice(i + 1, i + 3))) open = close = false;
+    }
+    return {open, close};
+  }
+  // Pairs delimiter runs into <em>, <strong> and <del> (CommonMark's process-emphasis, with the
+  // search for an opener capped so a long run of unmatched markers stays linear).
+  function emphasis(nodes) {
+    const out = [], stack = [];
+    for (const nd of nodes) {
+      if (nd.t !== 'd') { out.push(nd); continue; }
+      let n = nd.n;
+      if (nd.close) {
+        while (n > 0) {
+          let f = -1;
+          for (let s = stack.length - 1, steps = 0; s >= 0 && steps < 50; s--, steps++) {
+            const o = stack[s];
+            if (o.ch !== nd.ch || !o.count) continue;
+            if ((o.close || nd.open) && (o.orig + nd.n) % 3 === 0 && !(o.orig % 3 === 0 && nd.n % 3 === 0)) continue;
+            f = s; break;
+          }
+          if (f < 0) break;
+          const o = stack[f];
+          const use = nd.ch === '~' ? 2 : (o.count >= 2 && n >= 2 ? 2 : 1);
+          const children = out.splice(o.pos + 1);
+          o.count -= use; n -= use;
+          out[o.pos].s = o.ch.repeat(o.count);
+          out.push({t: 'e', tag: nd.ch === '~' ? 'del' : use === 2 ? 'strong' : 'em', c: children});
+          stack.length = f + 1;
+          if (!o.count) stack.pop();
+        }
+      }
+      if (n > 0) {
+        out.push({t: 't', s: nd.ch.repeat(n)});
+        if (nd.open && stack.length < MAX_OPEN) stack.push({ch: nd.ch, count: n, orig: nd.n, close: nd.close, pos: out.length - 1});
+      }
+    }
+    return out;
+  }
+  const nodesHtml = list => {
+    let s = '';
+    for (const nd of list) s += nd.t === 't' ? esc(nd.s) : nd.t === 'h' ? nd.s : '<' + nd.tag + '>' + nodesHtml(nd.c) + '</' + nd.tag + '>';
+    return s;
+  };
+  // A bare address ends before trailing punctuation and an unbalanced closing bracket.
+  function trimUrl(u) {
+    for (;;) {
+      const last = u[u.length - 1];
+      if (/[.,;:!?*_~'"’”]/.test(last)) u = u.slice(0, -1);
+      else if (last === ')' || last === ']') {
+        const open = last === ')' ? '(' : '[';
+        if (u.split(last).length > u.split(open).length) u = u.slice(0, -1); else return u;
+      } else return u;
+    }
+  }
+  // A $ formula starting at i: {text, display, end}, or null. $$ ... $$ is display math; a single $
+  // needs text right inside both dollars and no digit after the closing one ($5 and $10 stay text).
+  function mathDollar(src, i, ctx) {
+    if (src[i + 1] === '$') {
+      const end = src.indexOf('$$', i + 2);
+      ctx.budget -= end < 0 ? src.length - i : end - i;
+      return end > i + 2 && end - i < 6000 && src.slice(i + 2, end).trim() ? {text: src.slice(i + 2, end), display: true, end: end + 2} : null;
+    }
+    if (!src[i + 1] || RE_SPACE.test(src[i + 1])) return null;
+    const limit = Math.min(src.length, i + 2000);
+    for (let j = i + 1; j < limit; j++) {
+      const c = src[j];
+      if (c === '\\') { j++; continue; }
+      if (c === '\n' && src[j + 1] === '\n') break;
+      if (c !== '$') continue;
+      ctx.budget -= j - i;
+      if (src[j + 1] === '$') return null;
+      if (RE_SPACE.test(src[j - 1]) || /[0-9]/.test(src[j + 1] || '')) continue;
+      return {text: src.slice(i + 1, j), display: false, end: j + 1};
+    }
+    ctx.budget -= limit - i;
+    return null;
+  }
+  function inline(src, nolink) {
+    const nodes = [], runs = {};
+    let buf = '', i = 0;
+    const flush = () => { if (buf) { nodes.push({t: 't', s: buf}); buf = ''; } };
+    if (src.indexOf('`') >= 0) {
+      const re = /`+/g;
+      let m;
+      while ((m = re.exec(src))) (runs[m[0].length] || (runs[m[0].length] = [])).push(m.index);
+    }
+    // First backtick run of exactly this length that starts at or after `from`.
+    const tick = (k, from) => {
+      const a = runs[k];
+      if (!a) return -1;
+      let lo = 0, hi = a.length;
+      while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < from) lo = mid + 1; else hi = mid; }
+      return lo < a.length ? a[lo] : -1;
+    };
+    const ctx = {tick, budget: 4096 + 8 * src.length};
+    while (i < src.length) {
+      RE_SPECIAL.lastIndex = i;
+      const m = RE_SPECIAL.exec(src);
+      if (!m) { buf += src.slice(i); break; }
+      if (m.index > i) buf += src.slice(i, m.index);
+      i = m.index;
+      const c = src[i];
+      if (c === '\\' && (src[i + 1] === '(' || src[i + 1] === '[')) {
+        const display = src[i + 1] === '[', end = src.indexOf(display ? '\\]' : '\\)', i + 2);
+        ctx.budget -= end < 0 ? src.length - i : end - i;
+        if (end > i + 2 && end - i < 6000 && src.slice(i + 2, end).trim()) {
+          flush(); nodes.push({t: 'h', s: mathHtml(src.slice(i + 2, end), display)});
+          i = end + 2;
+        } else { buf += c + src[i + 1]; i += 2; }
+      } else if (c === '$') {
+        const k = mathDollar(src, i, ctx);
+        if (k) { flush(); nodes.push({t: 'h', s: mathHtml(k.text, k.display)}); i = k.end; }
+        else { const run = src[i + 1] === '$' ? 2 : 1; buf += '$'.repeat(run); i += run; }
+      } else if (c === '\\') {
+        const nx = src[i + 1];
+        // Brackets and braces keep their backslash (TeX outside math is shown as typed).
+        if (nx !== undefined && /[!-\/:-@\\^-`|~]/.test(nx) && !/[()\[\]{}]/.test(nx)) { buf += nx; i += 2; }
+        else { if (nx !== '\n') buf += '\\'; i += 1; }
+      } else if (c === '`') {
+        let k = 1;
+        while (src[i + k] === '`') k++;
+        const close = tick(k, i + k);
+        if (close >= 0) {
+          let code = src.slice(i + k, close).replace(/\n/g, ' ');
+          if (code.length > 2 && code[0] === ' ' && code[code.length - 1] === ' ' && code.trim()) code = code.slice(1, -1);
+          flush(); nodes.push({t: 'h', s: '<code>' + esc(code) + '</code>'});
+          i = close + k;
+        } else { buf += '`'.repeat(k); i += k; }
+      } else if (c === '[' || (c === '!' && src[i + 1] === '[')) {
+        const image = c === '!', open = image ? i + 1 : i;
+        const lk = nolink || ctx.budget < 0 ? null : parseLink(src, open, ctx);
+        if (lk) {
+          flush();
+          nodes.push({t: 'h', s: linkHtml(lk.url, image ? esc('Image: ' + (lk.text.trim() || lk.url)) : inline(lk.text, true))});
+          i = lk.end;
+        } else { buf += c; i += 1; }
+      } else if (c === '<') {
+        RE_BR.lastIndex = i; RE_AUTOLINK.lastIndex = i;
+        let a;
+        if (RE_BR.exec(src)) { flush(); nodes.push({t: 'h', s: '<br>'}); i = RE_BR.lastIndex; }
+        else if (!nolink && (a = RE_AUTOLINK.exec(src))) { flush(); nodes.push({t: 'h', s: linkHtml(a[1], esc(a[1].replace(/^mailto:/i, '')))}); i = RE_AUTOLINK.lastIndex; }
+        else { buf += '<'; i += 1; }
+      } else if (c === '*' || c === '_' || c === '~') {
+        let k = 1;
+        while (src[i + k] === c) k++;
+        const f = c === '~' && k !== 2 ? {open: false, close: false} : runFlags(src, i, k, c);
+        if (f.open || f.close) { flush(); nodes.push({t: 'd', ch: c, n: k, open: f.open, close: f.close}); }
+        else buf += src.slice(i, i + k);
+        i += k;
+      } else if (c === '!') { buf += '!'; i += 1; }
+      else {   // http:// or https://
+        let u = null;
+        if (!nolink && !(i > 0 && RE_ALNUM.test(src[i - 1]))) {
+          RE_URL.lastIndex = i;
+          const mm = RE_URL.exec(src);
+          if (mm) { u = trimUrl(mm[0]); if (!/^https?:\/\/[^:\/]/i.test(u)) u = null; }
+        }
+        if (u) { flush(); nodes.push({t: 'h', s: linkHtml(u, esc(u))}); i += u.length; }
+        else { buf += m[0]; i += m[0].length; }
+      }
+    }
+    flush();
+    return nodesHtml(emphasis(nodes));
+  }
+
+  // ---- public -------------------------------------------------------------------
+  function render(text, o) { return blocks(text, o).map(b => b.html).join(''); }
+  // A growing reply inside `container`: only the blocks at its end are parsed and replaced.
+  function live(container, o) {
+    let text = '', list = [], nodes = [];
+    return {
+      update(raw) {
+        const t = normalize(raw);
+        if (t === text) return;
+        const keep = t.startsWith(text) ? Math.max(0, list.length - 2) : 0;
+        const off = keep ? list[keep].at : 0;
+        const fresh = blocks(off ? t.slice(off) : t, o).map(b => ({html: b.html, at: b.at + off, code: b.code}));
+        const next = list.slice(0, keep).concat(fresh);
+        let i = keep;
+        while (i < next.length && i < list.length) {
+          const a = list[i], b = next[i];
+          if (a.html !== b.html) {
+            // A code block that is still filling in keeps its node, so its Copy key keeps its
+            // feedback and the block keeps its scroll position.
+            if (!(a.code && b.code && a.code.lang === b.code.lang && nodes[i])) break;
+            nodes[i].querySelector('code').innerHTML = highlight(b.code.lang, b.code.text);
+          }
+          i++;
+        }
+        for (let k = nodes.length - 1; k >= i; k--) nodes[k].remove();
+        nodes.length = Math.min(nodes.length, i);
+        if (i < next.length) {
+          const tpl = document.createElement('template');
+          tpl.innerHTML = next.slice(i).map(b => b.html).join('');
+          const added = [...tpl.content.children];
+          if (added.length === next.length - i) { container.append(...added); nodes.push(...added); }
+          else { container.innerHTML = next.map(b => b.html).join(''); nodes = [...container.children]; }
+        }
+        list = next; text = t;
+      }
+    };
+  }
+  return {blocks, render, live, math: TEX.toMathML};
 })();
 </script>
 <script>(function() {
@@ -4494,494 +5545,26 @@ window.NInferCapacity = (() => {
   // generation rate, exact reused prefix and speculative drafts.
   // ---------------------------------------------------------------------
   const chatLog = $('chat-log'), chatInput = $('chat-input');
-  let chatReady = false, chatAbort = null, chatVision = false, chatCtx = 0;
+  let chatReady = false, chatAbort = null, chatVision = false, chatCtx = 0, chatLeaving = false;
   let chat = {messages: [], think: 'default', system: '', thinkUsed: null, selectedReply: null};
   try { const saved = JSON.parse(sessionStorage.getItem('ninfer:chat') || 'null'); if (saved && Array.isArray(saved.messages)) chat = Object.assign(chat, saved, {selectedReply: null}); } catch (_) {}
+  // A reply that was still arriving when the page went away keeps what had arrived.
+  chat.messages.forEach(m => {
+    if (m.role === 'assistant' && ['waiting', 'reading', 'thinking', 'generating', 'whole'].includes(m.state)) {
+      m.state = 'stopped';
+      m.note = 'The page was reloaded while this answer was arriving; what arrived is kept.';
+    }
+  });
   let chatPending = [];
   function chatSave() {
     // Images and token probabilities stay out of storage; the message keeps how many images
-    // it carried and its confidence summary.
-    const slim = Object.assign({}, chat, {selectedReply: undefined, messages: chat.messages.map(m => Object.assign({}, m, {images: undefined, tokens: undefined, tokenView: undefined, imageCount: (m.images || []).length || m.imageCount || 0}))});
+    // it carried and its confidence summary. Saved when a turn starts, while it streams and when
+    // it ends, so a reload keeps the question and the text that had arrived.
+    const slim = Object.assign({}, chat, {selectedReply: undefined, messages: chat.messages.map(m => Object.assign({}, m, {images: undefined, tokens: undefined, tokenView: undefined, editing: undefined, imageCount: (m.images || []).length || m.imageCount || 0}))});
     try { sessionStorage.setItem('ninfer:chat', JSON.stringify(slim)); } catch (_) {}
   }
-  // <markdown>
-  // Chat markdown: a small, dependency-free subset of CommonMark and GFM. Model text is never
-  // passed through as HTML: every character of it is escaped, and the only tags in the output
-  // are the ones generated here. Links are made only for http, https and mailto addresses;
-  // images are never fetched (an image becomes a link to its address). Blocks are paragraphs,
-  // ATX headings, lists (nested, ordered with a start number, task items), block quotes, fenced
-  // code, thematic breaks and GFM tables. Inline: code spans, strong, emphasis, strike, links,
-  // bare addresses, escapes and <br>. Parsing is one left-to-right pass per block; nesting,
-  // delimiter and link scans are bounded, so no input costs more than a few times its length.
-  // blocks() returns one HTML string per top-level block with the character offset where it
-  // starts, and live() uses that to re-parse only the end of a growing reply: all but the last
-  // two blocks are final once more text has arrived after them.
-  const MD = (() => {
-    const MAX_DEPTH = 8, MAX_OPEN = 32, MAX_LINK_TEXT = 1000, MAX_URL = 2000;
-    const RE_FENCE = /^( {0,3})(`{3,}|~{3,})[ \t]*(.*)$/;
-    const RE_ATX = /^ {0,3}(#{1,6})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$/;
-    const RE_HR = /^ {0,3}([-*_])(?:[ \t]*\1){2,}[ \t]*$/;
-    const RE_QUOTE = /^ {0,3}>[ \t]?(.*)$/;
-    const RE_BULLET = /^( *)([-*+])([ \t]+)(\S.*)$/;
-    const RE_ORDERED = /^( *)(\d{1,9})([.)])([ \t]+)(\S.*)$/;
-    const RE_CELL_SEP = /^:?-+:?$/;
-    const RE_PUNCT = /[\p{P}\p{S}]/u, RE_SPACE = /\s/, RE_ALNUM = /[\p{L}\p{N}]/u;
-    const RE_SPECIAL = /[\\`\[<*_~!]|https?:\/\//gi;
-    const RE_BR = /<br[ \t]*\/?>/iy, RE_AUTOLINK = /<((?:https?:\/\/|mailto:)[^\s<>]+)>/iy;
-    const RE_URL = new RegExp('https?:\\/\\/[^\\s<>`]{1,' + MAX_URL + '}', 'iy');
-    const RE_SAFE_URL = /^(?:https?:\/\/[^\s\u0000-\u001f\u007f]+|mailto:[^\s\u0000-\u001f\u007f]+)$/i;
-
-    const isBlank = l => l.trim() === '';
-    // Lines keep their own tabs (code is shown and copied as written). Structure is read from
-    // norm(line), which has the leading whitespace expanded to spaces at tab stops of four.
-    const indentOf = l => {
-      let n = 0;
-      for (let i = 0; i < l.length; i++) { const c = l.charCodeAt(i); if (c === 32) n++; else if (c === 9) n += 4 - n % 4; else break; }
-      return n;
-    };
-    const norm = l => { const c = l.charCodeAt(0); return c === 9 || (c === 32 && /^ +\t/.test(l)) ? ' '.repeat(indentOf(l)) + l.replace(/^[ \t]+/, '') : l; };
-    // Removes up to `cols` columns of leading whitespace; a tab that straddles the cut leaves its remainder as spaces.
-    function stripIndent(l, cols) {
-      let col = 0, i = 0;
-      while (i < l.length && col < cols) {
-        const c = l.charCodeAt(i);
-        if (c === 32) { col++; i++; }
-        else if (c === 9) { const w = 4 - col % 4; if (col + w > cols) return ' '.repeat(col + w - cols) + l.slice(i + 1); col += w; i++; }
-        else break;
-      }
-      return l.slice(i);
-    }
-    const normalize = t => String(t == null ? '' : t).replace(/\r\n?/g, '\n');
-    const gapOf = ws => ws.indexOf('\t') >= 0 || ws.length > 4 ? 1 : ws.length;
-
-    function fenceOpen(line) {
-      const m = RE_FENCE.exec(norm(line));
-      return m && !(m[2][0] === '`' && m[3].indexOf('`') >= 0) ? m : null;
-    }
-    // Tracks whether a line sits inside an open fence (no lazy continuation there).
-    function fenceStep(fence, line) {
-      if (!fence) { const m = fenceOpen(line); return m ? {ch: m[2][0], len: m[2].length} : null; }
-      const m = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(norm(line));
-      return m && m[1][0] === fence.ch && m[1].length >= fence.len ? null : fence;
-    }
-    function matchItem(line) {
-      line = norm(line);
-      let m = RE_BULLET.exec(line);
-      if (m) return {ordered: false, indent: m[1].length, mark: 1, gap: gapOf(m[3]), text: m[4], num: 1};
-      m = RE_ORDERED.exec(line);
-      return m ? {ordered: true, indent: m[1].length, mark: m[2].length + 1, gap: gapOf(m[4]), text: m[5], num: +m[2]} : null;
-    }
-
-    // ---- tables -------------------------------------------------------------------
-    function splitRow(line) {
-      let s = line.trim();
-      if (s[0] === '|') s = s.slice(1);
-      if (s.length && s[s.length - 1] === '|' && s[s.length - 2] !== '\\') s = s.slice(0, -1);
-      const cells = [];
-      let cur = '';
-      for (let i = 0; i < s.length; i++) {
-        const c = s[i];
-        if (c === '\\' && s[i + 1] === '|') { cur += '|'; i++; }
-        else if (c === '\\' && s[i + 1] === '\\') { cur += '\\\\'; i++; }
-        else if (c === '|') { cells.push(cur.trim()); cur = ''; }
-        else cur += c;
-      }
-      cells.push(cur.trim());
-      return cells;
-    }
-    function tableAligns(line, columns) {
-      if (line == null || line.indexOf('|') < 0) return null;
-      const cells = splitRow(line);
-      if (cells.length !== columns || !cells.every(c => RE_CELL_SEP.test(c))) return null;
-      return cells.map(c => c[0] === ':' ? (c[c.length - 1] === ':' ? 'c' : 'l') : c[c.length - 1] === ':' ? 'r' : '');
-    }
-    function parseTable(lines, i) {
-      const head = splitRow(lines[i]);
-      const aligns = tableAligns(lines[i + 1], head.length);
-      if (!aligns) return null;
-      const cell = (tag, text, k) => `<${tag}${aligns[k] ? ` class="md-al-${aligns[k]}"` : ''}>${inline(text, false)}</${tag}>`;
-      let html = '<div class="md-table"><table><thead><tr>' + head.map((c, k) => cell('th', c, k)).join('') + '</tr></thead><tbody>';
-      let j = i + 2;
-      for (; j < lines.length; j++) {
-        const l = lines[j];
-        if (isBlank(l) || l.indexOf('|') < 0 || /^ {0,3}(?:>|#{1,6}[ \t]|`{3}|~{3})/.test(l)) break;
-        const row = splitRow(l);
-        html += '<tr>' + head.map((_, k) => cell('td', row[k] || '', k)).join('') + '</tr>';
-      }
-      return [html + '</tbody></table></div>', j];
-    }
-
-    // ---- blocks -------------------------------------------------------------------
-    // Would this line end the paragraph above it?
-    function interrupts(line, next, depth) {
-      if (fenceOpen(line)) return true;
-      line = norm(line);
-      if (RE_HR.test(line)) return true;
-      const h = RE_ATX.exec(line);
-      if (h && h[2]) return true;
-      if (depth >= MAX_DEPTH) return false;
-      if (RE_QUOTE.test(line)) return true;
-      const it = matchItem(line);
-      if (it && it.indent <= 3 && (!it.ordered || it.num === 1)) return true;
-      return line.indexOf('|') >= 0 && next != null && tableAligns(next, splitRow(line).length) != null;
-    }
-    // A code block: a header row (language legend, Copy key) over the code. The Copy key reads the
-    // text of its own <code> element, which is the block's source exactly as it is displayed.
-    // `code` is returned with the HTML so a block that is still filling in can be updated in place.
-    function codeBlock(info, code) {
-      const lang = (info.split(/\s+/)[0] || '').replace(/^\{\.?/, '').replace(/[^\w.+#-]/g, '').slice(0, 24);
-      const html = '<div class="md-code"><div class="md-code-head">' + (lang ? `<span class="md-code-lang">${esc(lang)}</span>` : '') +
-        `<button type="button" class="md-copy" aria-label="Copy ${lang ? esc(lang) + ' ' : ''}code">Copy</button></div><pre><code>${esc(code)}</code></pre></div>`;
-      return [html, {lang, text: code}];
-    }
-    function parseFence(lines, i, m) {
-      const indent = m[1].length, ch = m[2][0], len = m[2].length;
-      const close = new RegExp('^ {0,3}' + (ch === '`' ? '`' : '~') + '{' + len + ',}[ \\t]*$');
-      const body = [];
-      let j = i + 1;
-      for (; j < lines.length && !close.test(norm(lines[j])); j++) body.push(indent ? stripIndent(lines[j], indent) : lines[j]);
-      while (body.length && isBlank(body[body.length - 1])) body.pop();
-      const block = codeBlock(m[3].trim(), body.join('\n'));
-      return [block[0], j < lines.length ? j + 1 : j, block[1]];
-    }
-    function parseQuote(lines, i, o, depth) {
-      const inner = [];
-      let fence = null, j = i;
-      for (; j < lines.length; j++) {
-        const l = lines[j], q = RE_QUOTE.exec(norm(l));
-        if (q) { inner.push(q[1]); fence = fenceStep(fence, q[1]); continue; }
-        const last = inner[inner.length - 1];
-        if (isBlank(l) || fence || isBlank(last) || RE_HR.test(norm(last)) || (RE_ATX.exec(norm(last)) || [])[2] || interrupts(l, lines[j + 1], depth)) break;
-        inner.push(l.trim());
-      }
-      const kids = [];
-      parseBlocks(inner, o, depth + 1, kids, null);
-      return ['<blockquote>' + kids.map(b => b.html).join('') + '</blockquote>', j];
-    }
-    function parseList(lines, i, o, depth) {
-      const first = matchItem(lines[i]), n = lines.length, items = [];
-      let j = i;
-      while (j < n) {
-        const it = matchItem(lines[j]);
-        if (!it || it.ordered !== first.ordered || it.indent >= first.indent + 2 || RE_HR.test(norm(lines[j]))) break;
-        const thr = it.indent + 2, cin = it.indent + it.mark + it.gap;   // child threshold, content column
-        const body = [it.text];
-        let fence = fenceStep(null, it.text), k = j + 1;
-        while (k < n) {
-          const l = lines[k];
-          if (isBlank(l)) {
-            let p = k;
-            while (p < n && isBlank(lines[p])) p++;
-            if (p < n && indentOf(lines[p]) >= thr) { for (; k < p; k++) body.push(''); continue; }
-            break;
-          }
-          const ind = indentOf(l);
-          if (ind >= thr) { const t = stripIndent(l, Math.min(ind, cin)); body.push(t); fence = fenceStep(fence, t); k++; continue; }
-          if (!fence && !isBlank(body[body.length - 1]) && !matchItem(l) && !interrupts(l, lines[k + 1], depth)) { body.push(l.trim()); k++; continue; }
-          break;
-        }
-        const task = /^\[([ xX])\][ \t]+(?=\S)/.exec(body[0]);
-        if (task) body[0] = body[0].slice(task[0].length);
-        const kids = [];
-        parseBlocks(body, o, depth + 1, kids, null);
-        items.push('<li' + (task ? ' class="md-task-item"' : '') + '>' +
-          (task ? `<span class="md-task${task[1] === ' ' ? '' : ' done'}" role="img" aria-label="${task[1] === ' ' ? 'Not done' : 'Done'}"></span>` : '') +
-          kids.map(b => b.html).join('') + '</li>');
-        j = k;
-        let p = j;
-        while (p < n && isBlank(lines[p])) p++;
-        if (p < n && p > j) {
-          const nx = matchItem(lines[p]);
-          if (nx && nx.ordered === first.ordered && nx.indent < first.indent + 2 && !RE_HR.test(norm(lines[p]))) j = p; else break;
-        }
-      }
-      const tag = first.ordered ? 'ol' : 'ul';
-      return [`<${tag}${first.ordered && first.num !== 1 ? ` start="${first.num}"` : ''}>` + items.join('') + `</${tag}>`, j];
-    }
-    function parseParagraph(lines, i, o, depth) {
-      const part = l => o.pre ? l : l.trim();
-      const parts = [part(lines[i])];
-      let j = i + 1;
-      for (; j < lines.length; j++) {
-        if (isBlank(lines[j]) || interrupts(lines[j], lines[j + 1], depth)) break;
-        parts.push(part(lines[j]));
-      }
-      let html = inline(parts.join('\n'), false);
-      if (!o.pre) html = html.replace(/\n/g, '<br>');
-      return ['<p>' + html + '</p>', j];
-    }
-    // offs: character offset of each line, kept for the top level only.
-    function parseBlocks(lines, o, depth, out, offs) {
-      const n = lines.length;
-      let i = 0;
-      while (i < n) {
-        const line = lines[i];
-        if (isBlank(line)) { i++; continue; }
-        const nl = norm(line);
-        let m, r = null;
-        if ((m = fenceOpen(line))) r = parseFence(lines, i, m);
-        else if ((m = RE_ATX.exec(nl)) && m[2]) { const lv = m[1].length; r = [`<div class="md-h md-h${lv}" role="heading" aria-level="${Math.min(6, lv + 2)}">${inline(m[2], false)}</div>`, i + 1]; }
-        else if (RE_HR.test(nl)) r = ['<hr>', i + 1];
-        else if (depth < MAX_DEPTH && RE_QUOTE.test(nl)) r = parseQuote(lines, i, o, depth);
-        else if (depth < MAX_DEPTH && matchItem(line)) r = parseList(lines, i, o, depth);
-        else if (line.indexOf('|') >= 0) r = parseTable(lines, i);
-        if (!r) r = parseParagraph(lines, i, o, depth);
-        out.push({html: r[0], at: offs ? offs[i] : 0, code: r[2]});
-        i = r[1];
-      }
-    }
-    function blocks(text, o) {
-      const src = normalize(text), out = [];
-      if (!src.trim()) return out;
-      const lines = src.split('\n'), offs = new Array(lines.length);
-      let at = 0;
-      for (let i = 0; i < lines.length; i++) {
-        offs[i] = at;
-        at += lines[i].length + 1;
-      }
-      parseBlocks(lines, o || {}, 0, out, offs);
-      return out;
-    }
-
-    // ---- inline -------------------------------------------------------------------
-    function linkHtml(url, innerHtml) {
-      const web = url[0] === 'h' || url[0] === 'H';
-      return `<a href="${esc(url)}"${web ? ' target="_blank"' : ''} rel="noopener noreferrer" title="${esc(url)}">${innerHtml}</a>`;
-    }
-    // [text](destination "title"): the link, or null when it is not a link to a safe address.
-    function parseLink(src, open, ctx) {
-      const limit = Math.min(src.length, open + 1 + MAX_LINK_TEXT);
-      let depth = 0, p = open + 1;
-      for (; p < limit; p++) {
-        const c = src.charCodeAt(p);
-        if (c === 92) { p++; continue; }
-        if (c === 96) {
-          let k = 1;
-          while (src.charCodeAt(p + k) === 96) k++;
-          const cl = ctx.tick(k, p + k);
-          p = (cl >= 0 && cl < limit ? cl + k : p + k) - 1;
-          continue;
-        }
-        if (c === 91) depth++;
-        else if (c === 93) { if (depth === 0) break; depth--; }
-      }
-      ctx.budget -= p - open;
-      if (p >= limit || ctx.budget < 0 || src[p] !== ']' || src[p + 1] !== '(') return null;
-      let q = p + 2;
-      while (q < src.length && /[ \t\n]/.test(src[q])) q++;
-      let url;
-      if (src[q] === '<') {
-        const e = src.indexOf('>', q);
-        if (e < 0 || e - q > MAX_URL) return null;
-        url = src.slice(q + 1, e); q = e + 1;
-      } else {
-        const s = q;
-        let d = 0;
-        for (; q < src.length && q - s <= MAX_URL; q++) {
-          const c = src[q];
-          if (c === '\\' && q + 1 < src.length) { q++; continue; }
-          if (c === '(') d++;
-          else if (c === ')') { if (d === 0) break; d--; }
-          else if (/\s/.test(c)) break;
-        }
-        url = src.slice(s, q);
-      }
-      url = url.replace(/\\([!-\/:-@\[-`{-~])/g, '$1');
-      while (q < src.length && /[ \t\n]/.test(src[q])) q++;
-      const quote = src[q];
-      if (quote === '"' || quote === "'" || quote === '(') {
-        const end = quote === '(' ? ')' : quote;
-        let e = q + 1;
-        while (e < src.length && e - q < 300 && src[e] !== end) e += src[e] === '\\' ? 2 : 1;
-        if (src[e] !== end) return null;
-        q = e + 1;
-        while (q < src.length && /[ \t\n]/.test(src[q])) q++;
-      }
-      if (src[q] !== ')' || !RE_SAFE_URL.test(url)) return null;
-      return {text: src.slice(open + 1, p), url, end: q + 1};
-    }
-    // Delimiter runs of * _ ~ that can open or close emphasis: the CommonMark flanking rules,
-    // plus two chat-friendly exceptions so arithmetic (2*3*4) and file globs (src/*.js) stay literal.
-    function runFlags(src, i, k, ch) {
-      const prev = i > 0 ? src[i - 1] : ' ', next = i + k < src.length ? src[i + k] : ' ';
-      const pw = RE_SPACE.test(prev), nw = RE_SPACE.test(next), pp = RE_PUNCT.test(prev), np = RE_PUNCT.test(next);
-      const left = !nw && (!np || pw || pp), right = !pw && (!pp || nw || np);
-      let open = left, close = right;
-      if (ch === '_') { open = left && (!right || pp); close = right && (!left || np); }
-      if (ch === '*' && k === 1) {
-        if (RE_ALNUM.test(prev) && RE_ALNUM.test(next)) open = close = false;
-        else if (!pw && /^[.\/\\]\w/.test(src.slice(i + 1, i + 3))) open = close = false;
-      }
-      return {open, close};
-    }
-    // Pairs delimiter runs into <em>, <strong> and <del> (CommonMark's process-emphasis, with the
-    // search for an opener capped so a long run of unmatched markers stays linear).
-    function emphasis(nodes) {
-      const out = [], stack = [];
-      for (const nd of nodes) {
-        if (nd.t !== 'd') { out.push(nd); continue; }
-        let n = nd.n;
-        if (nd.close) {
-          while (n > 0) {
-            let f = -1;
-            for (let s = stack.length - 1, steps = 0; s >= 0 && steps < 50; s--, steps++) {
-              const o = stack[s];
-              if (o.ch !== nd.ch || !o.count) continue;
-              if ((o.close || nd.open) && (o.orig + nd.n) % 3 === 0 && !(o.orig % 3 === 0 && nd.n % 3 === 0)) continue;
-              f = s; break;
-            }
-            if (f < 0) break;
-            const o = stack[f];
-            const use = nd.ch === '~' ? 2 : (o.count >= 2 && n >= 2 ? 2 : 1);
-            const children = out.splice(o.pos + 1);
-            o.count -= use; n -= use;
-            out[o.pos].s = o.ch.repeat(o.count);
-            out.push({t: 'e', tag: nd.ch === '~' ? 'del' : use === 2 ? 'strong' : 'em', c: children});
-            stack.length = f + 1;
-            if (!o.count) stack.pop();
-          }
-        }
-        if (n > 0) {
-          out.push({t: 't', s: nd.ch.repeat(n)});
-          if (nd.open && stack.length < MAX_OPEN) stack.push({ch: nd.ch, count: n, orig: nd.n, close: nd.close, pos: out.length - 1});
-        }
-      }
-      return out;
-    }
-    const nodesHtml = list => {
-      let s = '';
-      for (const nd of list) s += nd.t === 't' ? esc(nd.s) : nd.t === 'h' ? nd.s : '<' + nd.tag + '>' + nodesHtml(nd.c) + '</' + nd.tag + '>';
-      return s;
-    };
-    // A bare address ends before trailing punctuation and an unbalanced closing bracket.
-    function trimUrl(u) {
-      for (;;) {
-        const last = u[u.length - 1];
-        if (/[.,;:!?*_~'"’”]/.test(last)) u = u.slice(0, -1);
-        else if (last === ')' || last === ']') {
-          const open = last === ')' ? '(' : '[';
-          if (u.split(last).length > u.split(open).length) u = u.slice(0, -1); else return u;
-        } else return u;
-      }
-    }
-    function inline(src, nolink) {
-      const nodes = [], runs = {};
-      let buf = '', i = 0;
-      const flush = () => { if (buf) { nodes.push({t: 't', s: buf}); buf = ''; } };
-      if (src.indexOf('`') >= 0) {
-        const re = /`+/g;
-        let m;
-        while ((m = re.exec(src))) (runs[m[0].length] || (runs[m[0].length] = [])).push(m.index);
-      }
-      // First backtick run of exactly this length that starts at or after `from`.
-      const tick = (k, from) => {
-        const a = runs[k];
-        if (!a) return -1;
-        let lo = 0, hi = a.length;
-        while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] < from) lo = mid + 1; else hi = mid; }
-        return lo < a.length ? a[lo] : -1;
-      };
-      const ctx = {tick, budget: 4096 + 8 * src.length};
-      while (i < src.length) {
-        RE_SPECIAL.lastIndex = i;
-        const m = RE_SPECIAL.exec(src);
-        if (!m) { buf += src.slice(i); break; }
-        if (m.index > i) buf += src.slice(i, m.index);
-        i = m.index;
-        const c = src[i];
-        if (c === '\\') {
-          const nx = src[i + 1];
-          // Brackets and braces keep their backslash: \( x \) and \[ x \] are LaTeX, shown as typed.
-          if (nx !== undefined && /[!-\/:-@\\^-`|~]/.test(nx) && !/[()\[\]{}]/.test(nx)) { buf += nx; i += 2; }
-          else { if (nx !== '\n') buf += '\\'; i += 1; }
-        } else if (c === '`') {
-          let k = 1;
-          while (src[i + k] === '`') k++;
-          const close = tick(k, i + k);
-          if (close >= 0) {
-            let code = src.slice(i + k, close).replace(/\n/g, ' ');
-            if (code.length > 2 && code[0] === ' ' && code[code.length - 1] === ' ' && code.trim()) code = code.slice(1, -1);
-            flush(); nodes.push({t: 'h', s: '<code>' + esc(code) + '</code>'});
-            i = close + k;
-          } else { buf += '`'.repeat(k); i += k; }
-        } else if (c === '[' || (c === '!' && src[i + 1] === '[')) {
-          const image = c === '!', open = image ? i + 1 : i;
-          const lk = nolink || ctx.budget < 0 ? null : parseLink(src, open, ctx);
-          if (lk) {
-            flush();
-            nodes.push({t: 'h', s: linkHtml(lk.url, image ? esc('Image: ' + (lk.text.trim() || lk.url)) : inline(lk.text, true))});
-            i = lk.end;
-          } else { buf += c; i += 1; }
-        } else if (c === '<') {
-          RE_BR.lastIndex = i; RE_AUTOLINK.lastIndex = i;
-          let a;
-          if (RE_BR.exec(src)) { flush(); nodes.push({t: 'h', s: '<br>'}); i = RE_BR.lastIndex; }
-          else if (!nolink && (a = RE_AUTOLINK.exec(src))) { flush(); nodes.push({t: 'h', s: linkHtml(a[1], esc(a[1]))}); i = RE_AUTOLINK.lastIndex; }
-          else { buf += '<'; i += 1; }
-        } else if (c === '*' || c === '_' || c === '~') {
-          let k = 1;
-          while (src[i + k] === c) k++;
-          const f = c === '~' && k !== 2 ? {open: false, close: false} : runFlags(src, i, k, c);
-          if (f.open || f.close) { flush(); nodes.push({t: 'd', ch: c, n: k, open: f.open, close: f.close}); }
-          else buf += src.slice(i, i + k);
-          i += k;
-        } else if (c === '!') { buf += '!'; i += 1; }
-        else {   // http:// or https://
-          let u = null;
-          if (!nolink && !(i > 0 && RE_ALNUM.test(src[i - 1]))) {
-            RE_URL.lastIndex = i;
-            const mm = RE_URL.exec(src);
-            if (mm) { u = trimUrl(mm[0]); if (!/^https?:\/\/[^:\/]/i.test(u)) u = null; }
-          }
-          if (u) { flush(); nodes.push({t: 'h', s: linkHtml(u, esc(u))}); i += u.length; }
-          else { buf += m[0]; i += m[0].length; }
-        }
-      }
-      flush();
-      return nodesHtml(emphasis(nodes));
-    }
-
-    // ---- public -------------------------------------------------------------------
-    function render(text, o) { return blocks(text, o).map(b => b.html).join(''); }
-    // A growing reply inside `container`: only the blocks at its end are parsed and replaced.
-    function live(container, o) {
-      let text = '', list = [], nodes = [];
-      return {
-        update(raw) {
-          const t = normalize(raw);
-          if (t === text) return;
-          const keep = t.startsWith(text) ? Math.max(0, list.length - 2) : 0;
-          const off = keep ? list[keep].at : 0;
-          const fresh = blocks(off ? t.slice(off) : t, o).map(b => ({html: b.html, at: b.at + off, code: b.code}));
-          const next = list.slice(0, keep).concat(fresh);
-          let i = keep;
-          while (i < next.length && i < list.length) {
-            const a = list[i], b = next[i];
-            if (a.html !== b.html) {
-              // A code block that is still filling in keeps its node, so its Copy key keeps its
-              // feedback and the block keeps its scroll position.
-              if (!(a.code && b.code && a.code.lang === b.code.lang && nodes[i])) break;
-              nodes[i].querySelector('code').textContent = b.code.text;
-            }
-            i++;
-          }
-          for (let k = nodes.length - 1; k >= i; k--) nodes[k].remove();
-          nodes.length = Math.min(nodes.length, i);
-          if (i < next.length) {
-            const tpl = document.createElement('template');
-            tpl.innerHTML = next.slice(i).map(b => b.html).join('');
-            const added = [...tpl.content.children];
-            if (added.length === next.length - i) { container.append(...added); nodes.push(...added); }
-            else { container.innerHTML = next.map(b => b.html).join(''); nodes = [...container.children]; }
-          }
-          list = next; text = t;
-        }
-      };
-    }
-    return {blocks, render, live};
-  })();
+  const MD = window.NInferMarkdown;
   function chatMarkdown(text, opts) { return MD.render(text, opts); }
-  // </markdown>
   // The Copy key of a code block. One listener on the log serves every block, so it keeps
   // working when a block is re-rendered while the reply streams. It copies the text of the
   // block's own <code> element, which is the code exactly as displayed (never HTML).
@@ -5121,14 +5704,32 @@ window.NInferCapacity = (() => {
   // answer costs only its new text per paint, stays selectable, and the reasoning box keeps
   // its scroll position.
   function chatLiveMessage(m, el) {
-    el.innerHTML = `${chatHead(m)}<span class="msg-state"></span><span class="msg-live"></span></header><div class="msg-progress" hidden><span class="msg-bar"><span></span></span><span></span></div><details class="msg-reasoning" hidden${m.reasoningOpen ? ' open' : ''}><summary>Reasoning</summary><div class="msg-reasoning-body md"></div></details><div class="msg-body md"></div>`;
+    el.innerHTML = `${chatHead(m)}<span class="msg-state"></span><span class="msg-live"></span></header><div class="msg-progress" hidden><span class="msg-bar"><span></span></span><span></span></div><details class="msg-reasoning" hidden${m.reasoningOpen ? ' open' : ''}><summary>Reasoning<span class="msg-reasoning-peek"></span></summary><div class="msg-reasoning-body md"></div></details><div class="msg-body md"></div><div class="msg-tools"></div>`;
     const det = el.querySelector('.msg-reasoning');
-    det.addEventListener('toggle', () => { m.reasoningOpen = det.open; });
+    det.addEventListener('toggle', () => { m.reasoningOpen = det.open; chatLiveUpdate(m, el); });
     const prog = el.querySelector('.msg-progress'), rbody = det.lastChild;
     el._live = {state: el.querySelector('.msg-state'), rate: el.querySelector('.msg-live'), prog, bar: prog.firstChild.firstChild, ptext: prog.lastChild, det, rbody,
+      peek: el.querySelector('.msg-reasoning-peek'), tools: el.querySelector('.msg-tools'), toolsText: '',
       rview: MD.live(rbody), cview: MD.live(el.querySelector('.msg-body')), rLen: 0, cLen: 0};
     chatLiveUpdate(m, el);
     return el;
+  }
+  // Seconds as the page shows a wait: "8 s", "2 min 5 s".
+  function chatSeconds(ms) {
+    const s = Math.max(0, Math.floor(ms / 1000));
+    return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${s % 60} s`;
+  }
+  // Tool calls the model made: the function's name over its arguments, formatted when they are JSON.
+  function chatToolsHtml(calls) {
+    if (!Array.isArray(calls) || !calls.length) return '';
+    return calls.filter(Boolean).map(c => {
+      const f = c.function || {};
+      let args = f.arguments == null ? '' : String(f.arguments);
+      try { if (args.trim()) args = JSON.stringify(JSON.parse(args), null, 2); } catch (_) { /* still arriving, or not JSON */ }
+      const run = Math.max(2, ...(args.match(/`+/g) || []).map(r => r.length));
+      const fence = '`'.repeat(run + 1);
+      return `<div class="msg-tool"><div class="msg-tool-head"><span class="cdu-label">Tool call</span> <code>${esc(f.name || 'unnamed')}</code>${c.id ? `<span class="msg-tool-id">${esc(c.id)}</span>` : ''}</div>${args ? chatMarkdown(`${fence}json\n${args}\n${fence}`) : ''}</div>`;
+    }).join('');
   }
   function chatActiveReplyIndex() {
     if (Number.isInteger(chat.selectedReply) && chat.messages[chat.selectedReply] && chat.messages[chat.selectedReply].role === 'assistant') {
@@ -5175,8 +5776,27 @@ window.NInferCapacity = (() => {
   }
   function chatLiveUpdate(m, el) {
     const v = el._live, st = m.stats || {};
-    v.state.textContent = CHAT_STATES[m.state] || '';
+    // Before the answer starts, the state carries how long it has waited, and thinking carries
+    // its time and token count, so a slow start is visibly alive.
+    let label = CHAT_STATES[m.state] || '';
+    if (m.state === 'waiting' || m.state === 'reading' || m.state === 'whole') {
+      const waited = Date.now() - m.time;
+      if (waited >= 1000) label += ' ' + chatSeconds(waited);
+    } else if (m.state === 'thinking') {
+      const n = st.timings && st.timings.predicted_n;
+      label = `Thinking · ${chatSeconds(Date.now() - (st.thinkStart || m.time))}${n ? ` · ${Number(n).toLocaleString()} tokens` : ''}`;
+    }
+    v.state.textContent = label;
     v.rate.textContent = m.state === 'generating' && Number.isFinite(st.liveRate) ? rate(st.liveRate) + ' tok/s' : '';
+    // A closed reasoning box shows the line the model is on while it thinks.
+    let peek = '';
+    if (m.state === 'thinking' && !v.det.open) {
+      const tail = m.reasoning.slice(-600).split('\n').map(l => l.trim()).filter(Boolean).pop() || '';
+      peek = tail.length > 120 ? '…' + tail.slice(-119) : tail;
+    }
+    if (v.peek.textContent !== peek) v.peek.textContent = peek;
+    const toolsText = JSON.stringify(m.toolCalls || []);
+    if (toolsText !== v.toolsText) { v.toolsText = toolsText; v.tools.innerHTML = chatToolsHtml(m.toolCalls); }
     const pr = m.state === 'reading' ? st.progress : null;
     v.prog.hidden = !pr;
     if (pr) {
@@ -5196,13 +5816,38 @@ window.NInferCapacity = (() => {
     const el = document.createElement('article');
     el.className = 'msg ' + (m.role === 'user' ? 'msg-user' : 'msg-model') + (m.error ? ' msg-error' : '');
     el.dataset.index = i;
+    el._msg = m;
     if (m.role === 'user') {
       const imgs = (m.images || []).map(src => `<img src="${esc(src)}" alt="Attached image">`).join('');
       const lost = !m.images && m.imageCount ? `<span class="cdu-small">${m.imageCount} image${m.imageCount === 1 ? '' : 's'} attached (not kept after reload)</span>` : '';
-      const copyBtn = m.content ? '<span class="msg-actions"><button type="button" class="client-evidence" data-act="copy">Copy</button></span>' : '';
-      el.innerHTML = `${chatHead(m)}${copyBtn}</header>${imgs || lost ? `<div class="msg-images">${imgs}${lost}</div>` : ''}<div class="msg-body md md-user">${chatMarkdown(m.content, {pre: true})}</div>`;
+      const images = imgs || lost ? `<div class="msg-images">${imgs}${lost}</div>` : '';
+      if (m.editing && !chatAbort) {
+        // Editing in place: sending replaces this message and every turn after it.
+        const later = chat.messages.length - i - 1;
+        el.classList.add('msg-editing');
+        el.innerHTML = `${chatHead(m)}</header>${images}<label class="sr-only" for="chat-edit-${i}">Edit your message</label><textarea id="chat-edit-${i}" class="chat-input chat-edit" rows="2">${esc(m.content)}</textarea>` +
+          `<div class="chat-edit-keys"><span class="cfg-status">${later ? `Sending replaces the ${later === 1 ? 'reply' : later + ' messages'} after it` : 'Enter sends · Esc cancels'}</span><button type="button" class="key key-small" data-act="cancel">Cancel</button><button type="button" class="key key-small key-insert" data-act="resend">Send</button></div>`;
+        const area = el.querySelector('textarea');
+        const cancel = () => { m.editing = false; chatRender(i); chatInput.focus(); };
+        const resend = () => { const t = area.value.trim(); if (t || (m.images && m.images.length)) chatResendEdited(i, t); };
+        area.addEventListener('input', () => chatGrow(area));
+        area.addEventListener('keydown', e => {
+          if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); resend(); }
+          else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); cancel(); }
+        });
+        el.querySelector('[data-act="cancel"]').onclick = cancel;
+        el.querySelector('[data-act="resend"]').onclick = resend;
+        requestAnimationFrame(() => { chatGrow(area); area.focus(); area.setSelectionRange(area.value.length, area.value.length); });
+        return el;
+      }
+      // Edit is hidden while a reply arrives (.chat.busy), without redrawing the messages.
+      const keys = (m.content ? '<button type="button" class="client-evidence" data-act="copy">Copy</button>' : '') +
+        '<button type="button" class="client-evidence" data-act="edit" title="Change this message and send it again (↑ in an empty composer edits the last one)">Edit</button>';
+      el.innerHTML = `${chatHead(m)}${keys ? `<span class="msg-actions">${keys}</span>` : ''}</header>${images}<div class="msg-body md md-user">${chatMarkdown(m.content, {pre: true})}</div>`;
       const b = el.querySelector('[data-act="copy"]');
       if (b) b.onclick = () => copyText(b, m.content || '', b.firstChild);
+      const ed = el.querySelector('[data-act="edit"]');
+      if (ed) ed.onclick = () => chatEdit(i);
       return el;
     }
     if (CHAT_LIVE.has(m.state)) return chatLiveMessage(m, el);
@@ -5211,15 +5856,25 @@ window.NInferCapacity = (() => {
     const state = CHAT_STATES[m.state] || '';
     const split = m.tokenView && m.tokens ? chatSplitTokens(m.tokens) : null;
     const reasoningBody = split && split.think.length ? `<div class="msg-tokens">${chatTokenView(split.think, 0)}</div>` : chatMarkdown(m.reasoning);
-    const reasoning = m.reasoning || (split && split.think.length) ? `<details class="msg-reasoning"${m.reasoningOpen ? ' open' : ''}><summary>Reasoning${st.usage && st.usage.completion_tokens_details && st.usage.completion_tokens_details.reasoning_tokens ? ' · ' + st.usage.completion_tokens_details.reasoning_tokens.toLocaleString() + ' tokens' : ''}</summary><div class="msg-reasoning-body md">${reasoningBody}</div></details>` : '';
+    const thinkTokens = st.usage && st.usage.completion_tokens_details && st.usage.completion_tokens_details.reasoning_tokens;
+    const thinkTime = Number.isFinite(st.thinkMs) ? (st.thinkMs >= 1000 ? (st.thinkMs / 1000).toFixed(1) + ' s' : Math.round(st.thinkMs) + ' ms') : '';
+    const reasoning = m.reasoning || (split && split.think.length) ? `<details class="msg-reasoning"${m.reasoningOpen ? ' open' : ''}><summary>Reasoning${thinkTokens ? ' · ' + thinkTokens.toLocaleString() + ' tokens' : ''}${thinkTime ? ' · ' + thinkTime : ''}</summary><div class="msg-reasoning-body md">${reasoningBody}</div></details>` : '';
     const ended = m.state === 'done' || m.state === 'stopped' || m.state === 'error';
     const tokenKey = m.tokens && m.tokens.length ? `<button type="button" class="client-evidence" data-act="tokens" aria-pressed="${m.tokenView ? 'true' : 'false'}">${m.tokenView ? 'Text view' : 'Token view'}</button>` : '';
-    const actions = ended ? `<div class="msg-actions"><button type="button" class="client-evidence" data-act="copy">Copy</button>${tokenKey}${i === chat.messages.length - 1 ? '<button type="button" class="client-evidence" data-act="regen">Regenerate</button>' : ''}</div>` : '';
+    const copyKey = m.content ? '<button type="button" class="client-evidence" data-act="copy">Copy</button>' : '';
+    const actions = ended ? `<div class="msg-actions">${copyKey}${tokenKey}${i === chat.messages.length - 1 ? '<button type="button" class="client-evidence" data-act="regen">Regenerate</button>' : ''}</div>` : '';
     const answerTokens = split ? (split.answer.length ? split.answer : m.tokens) : null;
     const answerOffset = split && split.answer.length ? split.think.length : 0;
-    const body = m.error ? `<span class="red">${esc(m.error)}</span>`
+    const tools = chatToolsHtml(m.toolCalls);
+    // A failed reply keeps the text that arrived before the failure.
+    const body = m.error ? `${m.content ? chatMarkdown(m.content) : ''}<p class="red">${esc(m.error)}</p>`
       : m.tokenView && m.tokens ? `<div class="msg-tokens">${chatTokenView(answerTokens, answerOffset)}</div><div class="msg-token-bar"><div class="msg-token-readout">${chatTokenReadoutHtml(null)}</div><span class="msg-token-key"><span class="tok tok-mid">under 50%</span> <span class="tok tok-low">under 20%</span></span></div>`
       : chatMarkdown(m.content);
+    // Say why a finished reply has no answer text, instead of showing an empty message.
+    const empty = !m.content && !tools && !m.error && !m.note ? (m.state === 'stopped' ? 'Stopped before the answer began.'
+      : st.finish === 'length' ? 'The output budget ran out before the answer began.'
+      : m.reasoning ? 'The model finished its reasoning without an answer.' : 'The model returned no text.') : '';
+    const note = m.note || (m.state === 'done' || m.state === 'stopped' ? empty : '');
     const vitals = m.state === 'done' || m.state === 'stopped' ? chatVitals(st, m) : '';
     const telemetry = m.state === 'done' || m.state === 'stopped' ? chatTelemetry(st, m) : '';
     const sentLine = ended ? chatSentLine(m) : '';
@@ -5228,7 +5883,7 @@ window.NInferCapacity = (() => {
     const isInspected = i === chatActiveReplyIndex();
     const detailsBtn = hasDetails ? `<button type="button" class="client-evidence msg-more" data-act="details" aria-pressed="${isInspected ? 'true' : 'false'}" aria-expanded="${m.detailsOpen ? 'true' : 'false'}" title="Inspect full telemetry and sent parameters">Inspect${sentCount ? `<span class="msg-sent-tag"> · ${sentCount} sent</span>` : ''}</button>` : '';
     const foot = ended ? `<div class="msg-foot">${vitals}${detailsBtn}${actions}</div>${hasDetails ? `<div class="msg-details"${m.detailsOpen ? '' : ' hidden'}>${telemetry}${sentLine}</div>` : ''}` : '';
-    el.innerHTML = `${chatHead(m)}${state ? `<span class="msg-state${m.state === 'error' ? ' red' : m.state === 'stopped' ? ' amber' : ''}">${esc(state)}</span>` : ''}</header>${reasoning}<div class="msg-body md">${body}</div>${m.note ? `<p class="msg-note">${esc(m.note)}</p>` : ''}${foot}`;
+    el.innerHTML = `${chatHead(m)}${state ? `<span class="msg-state${m.state === 'error' ? ' red' : m.state === 'stopped' ? ' amber' : ''}">${esc(state)}</span>` : ''}</header>${reasoning}<div class="msg-body md">${body}</div>${tools ? `<div class="msg-tools">${tools}</div>` : ''}${note ? `<p class="msg-note">${esc(note)}</p>` : ''}${foot}`;
     const det = el.querySelector('.msg-reasoning');
     if (det) det.addEventListener('toggle', () => { m.reasoningOpen = det.open; });
     const readout = el.querySelector('.msg-token-readout');
@@ -5262,18 +5917,38 @@ window.NInferCapacity = (() => {
     });
     return el;
   }
-  function chatRender(only) {
+  // The log follows a reply only while the reader is at its end; a reader who scrolled up stays
+  // put, and the Jump key brings them back.
+  const chatAtEnd = () => chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 24;
+  function chatJumpUi() {
+    const jump = $('chat-jump');
+    const show = chat.messages.length > 0 && !chatAtEnd();
+    if (jump.hidden === show) jump.hidden = !show;
+    if (show) jump.textContent = chatAbort ? 'New text below' : 'Jump to latest';
+  }
+  // chatRender(i) redraws one message. chatRender() keeps the messages that are still the same
+  // objects and redraws from the first one that changed (plus the reply before it, whose
+  // Regenerate key moves), so a send in a long conversation costs its own turn, not the whole log.
+  // chatRender(null, toEnd, true) redraws everything.
+  function chatRender(only, toEnd, all) {
     $('chat-empty').hidden = chat.messages.length > 0;
-    const stick = chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 24;
+    const stick = chatAtEnd();
+    const top = chatLog.scrollTop;
     if (only != null) {
       const old = chatLog.querySelector(`.msg[data-index="${only}"]`);
       const next = chatRenderMessage(chat.messages[only], only);
       if (old) old.replaceWith(next); else chatLog.append(next);
     } else {
-      chatLog.querySelectorAll('.msg').forEach(n => n.remove());
-      chat.messages.forEach((m, i) => chatLog.append(chatRenderMessage(m, i)));
+      const nodes = [...chatLog.querySelectorAll('.msg')];
+      let k = 0;
+      if (!all) while (k < nodes.length && k < chat.messages.length && nodes[k]._msg === chat.messages[k]) k++;
+      nodes.slice(k).forEach(n => n.remove());
+      if (k > 0 && k < chat.messages.length && chat.messages[k - 1].role === 'assistant') nodes[k - 1].replaceWith(chatRenderMessage(chat.messages[k - 1], k - 1));
+      for (let j = k; j < chat.messages.length; j++) chatLog.append(chatRenderMessage(chat.messages[j], j));
+      chatLog.scrollTop = top;
     }
-    if (stick || only == null) chatLog.scrollTop = chatLog.scrollHeight;
+    if (stick || toEnd) chatLog.scrollTop = chatLog.scrollHeight;
+    chatJumpUi();
     const last = [...chat.messages].reverse().find(m => m.stats && m.stats.usage);
     const used = last ? (last.stats.usage.prompt_tokens || 0) + (last.stats.usage.completion_tokens || 0) : 0;
     $('chat-context-text').textContent = (chatCtx ? `${used.toLocaleString()} / ${chatCtx.toLocaleString()}` : used ? used.toLocaleString() : '—') + (chatCtx && used / chatCtx > .9 ? ' · nearly full' : '');
@@ -5382,10 +6057,16 @@ window.NInferCapacity = (() => {
     // A turn whose reply failed or came back empty stays out of the history, question and all,
     // so the next request never carries two questions in a row. Replies carry their reasoning;
     // the template decides whether to keep it (preserve_thinking).
-    const dropped = m => m && m.role === 'assistant' && (m.error || (!m.content && !CHAT_LIVE.has(m.state)));
+    // A reply that called tools carries the calls, as the model made them.
+    const calls = m => (m.toolCalls || []).filter(c => c && c.function && c.function.name)
+      .map((c, k) => ({id: c.id || `call_${k}`, type: 'function', function: {name: c.function.name, arguments: c.function.arguments || ''}}));
+    const dropped = m => m && m.role === 'assistant' && (m.error || (!m.content && !calls(m).length && !CHAT_LIVE.has(m.state)));
     chat.messages.forEach((m, i) => {
       if (m.role === 'assistant') {
-        if (m.content && !m.error) msgs.push(Object.assign({role: 'assistant', content: m.content}, m.reasoning ? {reasoning_content: m.reasoning} : {}));
+        const made = calls(m);
+        if ((m.content || made.length) && !m.error) {
+          msgs.push(Object.assign({role: 'assistant', content: m.content || ''}, m.reasoning ? {reasoning_content: m.reasoning} : {}, made.length ? {tool_calls: made} : {}));
+        }
         return;
       }
       if (dropped(chat.messages[i + 1])) return;
@@ -5447,8 +6128,10 @@ window.NInferCapacity = (() => {
     if (text == null) {
       chat.messages.push({role: 'user', content, images: chatPending.slice(), time: Date.now()});
       chatPending = []; renderChatAttachments();
-      chatInput.value = '';
+      chatInput.value = ''; chatGrow(chatInput); chatSaveDraft();
     }
+    const closed = [];
+    chat.messages.forEach((m, k) => { if (m.editing) { m.editing = false; closed.push(k); } });
     const reply = {role: 'assistant', content: '', reasoning: '', model: benchServedModel, time: Date.now(), state: 'waiting', stats: {}, reasoningOpen: $('chat-show-reasoning').checked};
     chat.messages.push(reply);
     chat.selectedReply = null;
@@ -5456,12 +6139,15 @@ window.NInferCapacity = (() => {
     const body = chatRequestBody();
     reply.sent = chatSentParams(body);
     chat.thinkUsed = chat.thinkUsed == null ? chat.think : chat.thinkUsed;
-    chatRender();
     const ctl = new AbortController();
     chatAbort = ctl;
-    $('chat-send').hidden = true; $('chat-stop').hidden = false;
+    $('view-chat').querySelector('.chat').classList.add('busy');
+    chatRender(null, true);
+    closed.forEach(k => { if (k < index) chatRender(k); });   // an edit box left open elsewhere
+    chatSave();
+    $('chat-send').hidden = true; $('chat-stop').hidden = false; $('chat-hint').textContent = '';
     const t0 = performance.now();
-    let last = 0;
+    let last = 0, saved = 0;
     const paint = force => {
       const now = performance.now();
       if (!force && now - last <= 60) return;
@@ -5469,10 +6155,15 @@ window.NInferCapacity = (() => {
       if (chat.messages[index] !== reply) return;
       const el = chatLog.querySelector(`.msg[data-index="${index}"]`);
       if (!el || !el._live) { chatRender(index); return; }
-      const stick = chatLog.scrollTop + chatLog.clientHeight >= chatLog.scrollHeight - 24;
+      const stick = chatAtEnd();
       chatLiveUpdate(reply, el);
       if (stick) chatLog.scrollTop = chatLog.scrollHeight;
+      chatJumpUi();
+      // Keep what has arrived across a reload.
+      if (now - saved > 2000) { saved = now; chatSave(); }
     };
+    // Ticks the waiting and thinking clocks between events.
+    const ticker = setInterval(() => paint(true), 500);
     try {
       const res = await fetch('/api/engine/v1/chat/completions', {method: 'POST', signal: ctl.signal, headers: {'Content-Type': 'application/json', 'X-NInfer-Supervisor': '1'}, body: JSON.stringify(body)});
       const streamed = (res.headers.get('content-type') || '').includes('text/event-stream');
@@ -5489,7 +6180,7 @@ window.NInferCapacity = (() => {
         reply.stats.ttft = performance.now() - t0;
         reply.content = msg.content || '';
         reply.reasoning = msg.reasoning_content || msg.reasoning || '';
-        if (msg.tool_calls) reply.content += (reply.content ? '\n\n' : '') + '```json\n' + JSON.stringify(msg.tool_calls, null, 2) + '\n```';
+        if (Array.isArray(msg.tool_calls) && msg.tool_calls.length) reply.toolCalls = msg.tool_calls;
         reply.stats.finish = ch.finish_reason; reply.stats.usage = j.usage; reply.stats.timings = j.timings;
         reply.stats.whole = true;
         if (ch.logprobs && Array.isArray(ch.logprobs.content)) reply.tokens = ch.logprobs.content;
@@ -5501,10 +6192,27 @@ window.NInferCapacity = (() => {
         if (d.prompt_progress) { reply.state = 'reading'; reply.stats.progress = d.prompt_progress; paint(); }
         const ch = d.choices && d.choices[0];
         const delta = ch && ch.delta;
-        if (delta && (delta.content || delta.reasoning_content)) {
+        const thought = delta && (delta.reasoning_content || delta.reasoning);
+        if (delta && (delta.content || thought || Array.isArray(delta.tool_calls))) {
           if (!Number.isFinite(reply.stats.ttft)) reply.stats.ttft = performance.now() - t0;
-          if (delta.reasoning_content) { reply.reasoning += delta.reasoning_content; reply.state = 'thinking'; }
-          if (delta.content) { reply.content += delta.content; reply.state = 'generating'; }
+          if (thought) {
+            if (!reply.stats.thinkStart) reply.stats.thinkStart = Date.now();
+            reply.reasoning += thought; reply.state = 'thinking';
+          }
+          if (delta.content || Array.isArray(delta.tool_calls)) {
+            if (reply.stats.thinkStart && reply.stats.thinkMs == null) reply.stats.thinkMs = Date.now() - reply.stats.thinkStart;
+            if (delta.content) reply.content += delta.content;
+            reply.state = 'generating';
+          }
+          // Tool calls arrive as fragments keyed by index: the name, then the arguments in pieces.
+          (Array.isArray(delta.tool_calls) ? delta.tool_calls : []).forEach(tc => {
+            const calls = reply.toolCalls || (reply.toolCalls = []);
+            const k = Number.isInteger(tc.index) && tc.index >= 0 && tc.index < 64 ? tc.index : calls.length;
+            const cur = calls[k] || (calls[k] = {id: '', type: 'function', function: {name: '', arguments: ''}});
+            if (tc.id) cur.id = String(tc.id);
+            if (tc.function && tc.function.name) cur.function.name += tc.function.name;
+            if (tc.function && tc.function.arguments) cur.function.arguments += typeof tc.function.arguments === 'string' ? tc.function.arguments : JSON.stringify(tc.function.arguments);
+          });
         }
         if (ch && ch.logprobs && Array.isArray(ch.logprobs.content) && ch.logprobs.content.length) {
           reply.tokens = (reply.tokens || []).concat(ch.logprobs.content);
@@ -5517,19 +6225,49 @@ window.NInferCapacity = (() => {
       if (reply.stats.finish) reply.state = 'done';
       else { reply.state = 'stopped'; reply.note = 'The answer ended without a finish reason, so it may be incomplete.'; }
     } catch (err) {
-      if (err.name === 'AbortError') reply.state = 'stopped';
+      // Leaving the page ends the stream too: the reply keeps what arrived, with a note instead
+      // of being called a failure (and so it stays in the conversation).
+      if (chatLeaving) { reply.state = 'stopped'; reply.note = 'The page was reloaded while this answer was arriving; what arrived is kept.'; }
+      else if (err.name === 'AbortError') reply.state = 'stopped';
       else {
         ctl.abort();
         reply.state = 'error';
-        reply.error = 'The model did not answer: ' + err.message;
+        reply.error = (reply.content ? 'The answer broke off: ' : 'The model did not answer: ') + err.message;
         reply.note = 'This turn stays out of the conversation; Regenerate sends it again.';
       }
     } finally {
+      clearInterval(ticker);
+      if (reply.stats.thinkStart && reply.stats.thinkMs == null) reply.stats.thinkMs = Date.now() - reply.stats.thinkStart;
       chatAbort = null;
+      $('view-chat').querySelector('.chat').classList.remove('busy');
       $('chat-send').hidden = false; $('chat-stop').hidden = true;
-      chatRender(); chatSave();
-      chatInput.focus();
+      if (chat.messages[index] === reply) chatRender(index); else chatRender();
+      chatSave();
+      // Back to the composer, unless the reader moved to another field meanwhile.
+      const a = document.activeElement;
+      if (!(a && a !== chatInput && a.matches && a.matches('input, textarea, select'))) chatInput.focus({preventScroll: true});
     }
+  }
+  // The composer grows with its text up to 40% of the window, then scrolls.
+  function chatGrow(area) {
+    area.style.height = 'auto';
+    area.style.height = Math.min(area.scrollHeight + 2, Math.max(120, Math.round(window.innerHeight * 0.4))) + 'px';
+  }
+  // The unsent draft lasts as long as the tab, like the conversation.
+  function chatSaveDraft() { try { sessionStorage.setItem('ninfer:chat-draft', chatInput.value); } catch (_) {} }
+  function chatEdit(i) {
+    if (chatAbort || !chat.messages[i] || chat.messages[i].role !== 'user') return;
+    chat.messages.forEach((m, k) => { if (!!m.editing !== (k === i)) { m.editing = k === i; chatRender(k); } });
+    const el = chatLog.querySelector(`.msg[data-index="${i}"]`);
+    if (el) el.scrollIntoView({block: 'nearest'});
+  }
+  // Sends an edited message in place of the original: the turns after it are discarded.
+  function chatResendEdited(i, text) {
+    if (chatAbort) return;
+    const old = chat.messages[i];
+    chat.messages = chat.messages.slice(0, i);
+    chat.messages.push({role: 'user', content: text, images: old.images, imageCount: old.imageCount, time: Date.now()});
+    chatSend('');
   }
   // Server-sent events from a fetch response, one callback per event.
   async function readSse(res, onEvent) {
@@ -5560,12 +6298,44 @@ window.NInferCapacity = (() => {
     chatSend('');
   }
   $('chat-form').onsubmit = e => { e.preventDefault(); chatSend(); };
-  chatInput.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); chatSend(); } });
+  chatInput.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (chatAbort) { $('chat-hint').textContent = 'The model is still answering · Stop or Esc ends it, and your message stays here'; return; }
+      chatSend();
+    } else if (e.key === 'ArrowUp' && !chatInput.value && !chatAbort && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      // Up in an empty composer edits the last message you sent.
+      let k = chat.messages.length - 1;
+      while (k >= 0 && chat.messages[k].role !== 'user') k--;
+      if (k >= 0) { e.preventDefault(); chatEdit(k); }
+    }
+  });
+  chatInput.addEventListener('input', () => { chatGrow(chatInput); chatSaveDraft(); if (!chatAbort && !chatPending.length) $('chat-hint').textContent = ''; });
+  // Esc stops the answer from anywhere on the Chat page (an edit box takes Esc for itself first).
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !e.defaultPrevented && chatAbort && activeView === 'chat') { e.preventDefault(); chatAbort.abort(); }
+  });
   $('chat-stop').onclick = () => { if (chatAbort) chatAbort.abort(); };
+  chatLog.addEventListener('scroll', chatJumpUi, {passive: true});
+  $('chat-jump').onclick = () => {
+    // A short way glides; a long one (or reduced motion) jumps.
+    const far = chatLog.scrollHeight - chatLog.scrollTop - chatLog.clientHeight > 3 * chatLog.clientHeight;
+    chatLog.scrollTo({top: chatLog.scrollHeight, behavior: far || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'});
+    chatInput.focus({preventScroll: true});
+  };
+  // The stream breaks as soon as a reload starts, before pagehide. If the leave is cancelled
+  // (Settings asks first when it has unsaved changes), the flag clears again.
+  const chatLeave = () => {
+    if (!chatAbort) return;
+    chatLeaving = true; chatSave();
+    setTimeout(() => { chatLeaving = false; }, 3000);
+  };
+  window.addEventListener('beforeunload', chatLeave);
+  window.addEventListener('pagehide', chatLeave);
   $('chat-new').onclick = () => {
     if (chatAbort) chatAbort.abort();
     chat.messages = []; chat.thinkUsed = null; chat.selectedReply = null; chatPending = []; renderChatAttachments();
-    chatSave(); chatRender(); chatInput.focus();
+    chatSave(); chatRender(null, true); chatInput.focus();
   };
   function chatShowParams(open) {
     $('chat-settings-toggle').setAttribute('aria-expanded', String(open));
@@ -5654,9 +6424,11 @@ window.NInferCapacity = (() => {
     if (!chatReady) {
       chatReady = true;
       $('chat-system').value = chat.system || '';
+      try { if (!chatInput.value) chatInput.value = sessionStorage.getItem('ninfer:chat-draft') || ''; } catch (_) {}
       chatLoadParams();
-      chatRender();
+      chatRender(null, true, true);
     } else chatParamsUi();
+    chatGrow(chatInput);
     chatInput.focus();
     // Asked again on each visit until the engine answers: it may start after the page.
     if (benchServedModel && chatCtx) return;
@@ -5673,7 +6445,7 @@ window.NInferCapacity = (() => {
     }
     $('chat-attach').hidden = !chatVision;
     $('chat-model').textContent = benchServedModel ? benchServedModel + (chatVision ? ' · text and images' : '') : 'Model not reachable';
-    chatRender();
+    chatRender(null, false, true);   // message heads name the model only when it differs from this one
   }
 
   // ---------------------------------------------------------------------

@@ -305,8 +305,11 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
     std::array<q4::ExecutionUnit, batch> units;
     for (std::size_t b = 0; b < batch; ++b)
         units[b] = {members[b], q4::ExecutionUnitKind::Prefill, grants[b].max_tokens};
-    require(session.prefill_budget_policy().max_sequences_per_step == batch &&
-                session.reserve_units(units) && session.start_prefill(members, grants),
+    // The fork schedules one request per prefill step; the Session still executes the packed
+    // membership it is handed, which the rest of this case drives directly.
+    require(session.prefill_budget_policy().max_sequences_per_step == 1,
+            "the prefill policy admits more than one request per step");
+    require(session.reserve_units(units) && session.start_prefill(members, grants),
             "mixed prefill could not start all members");
     auto progress = next<q4::PrefillProgress>(session);
     require(progress.pending && progress.rows.size() == batch, "mixed prefill omitted its result");

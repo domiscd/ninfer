@@ -265,7 +265,9 @@ rows of every PLE layer planar by layer for the round's token count, so each lay
 decode operand; every state image holds each PLE layer's convolution history.
 
 MTP verification records GDN updates and snapshots QSA/PLE state for each physical column. Only
-the accepted prefix is folded into the continuation. At target frontier E, the MTP KV frontier
+the accepted prefix is folded into the continuation. The fold and the verification readout agree
+with ordinary decode mathematically, not bit for bit, so a speculative request may part from the
+same request decoded without speculation; its result does not depend on the batch it runs in. At target frontier E, the MTP KV frontier
 is E-1: its key at p combines target streams at p with the token embedding at p+1. Teacher
 extension rebuilds the MTP forming-block state from target hidden rows; speculative proposal
 state never becomes a resident checkpoint. Saved continuation positions preserve all three
@@ -273,15 +275,24 @@ MRoPE axes for media continuations.
 
 Prefill chunking is a scheduling choice and does not change results. A token's logits and
 continuation state are bit-identical however the prompt is chunked, as long as every chunk stays
-above the small-chunk routes: the A16 MoE below 256 tokens and the small-T projection tiles
-through 288 tokens. A short final chunk may still take those routes.
+above the small-chunk routes: the A16 MoE and the cost-model sparse-attention plans below 256
+tokens, and the small-T projection tiles through 288 tokens. A short final chunk may still take
+those routes.
 
 Flash-Next's registered routes therefore keep each column's reduction order independent of the
 launch's token count:
 - the GDN control projection uses one split for every column count;
-- its FP8 projections do not split an underfilled final wave.
+- its FP8 projections do not split an underfilled final wave;
+- sparse attention takes one plan for every launch of 256 queries or more, and the one-query plan
+  through 48 queries (decode and verification windows).
 
-The real-artifact Engine case `prefill chunk invariance` checks this property end to end.
+The small-chunk routes follow the launch's token count, so one request prefills per step:
+several prompts packed into one launch would give each a result that depends on which requests
+arrived with it. Decode and verification rounds still batch every active row.
+
+The real-artifact Engine cases `prefill chunk invariance` and `batched matches single` check
+these properties end to end; the sparse-attention Op suite checks the wide-launch plan directly
+(`prefill_windows`).
 
 Vision uses the common 27-layer encoder with explicit Vision weights/configuration and a
 2560-wide merger. Its handoff and transient workspace are bounded at startup, and media

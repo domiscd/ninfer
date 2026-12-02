@@ -1131,7 +1131,7 @@ bool mtp_batch_target_parity() {
     options.context_cache.enabled = false;
     std::vector<ninfer::GenerationResult> reference;
     bool ok = true;
-    // The oracle here is the ordinary target route, not MTP with zero accepted drafts.
+    // Ordinary decode: each request alone is the oracle for the same request in a batch.
     // Keep only one resident model; each Engine is destroyed before the next is loaded.
     if (!with_engine(options, [&](ninfer::Engine& engine) {
             for (const auto& text : prompts()) {
@@ -1164,12 +1164,25 @@ bool mtp_batch_target_parity() {
             return true;
         }))
         return false;
+    // Speculation: a round commits its accepted prefix through the closed-form replay fold, whose
+    // state agrees with ordinary decode mathematically but not bit for bit, so speculative and
+    // ordinary tokens may part (upstream's rule, accepted for the fork). Batching must still not
+    // change the speculative result: each request alone is the oracle for the same request in a
+    // batch, and the first token, sampled before any round commits, is the ordinary one.
     for (const auto drafts : {1U, 3U, 5U}) {
         options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = drafts;
         ok                               = with_engine(
                  options,
                  [&](ninfer::Engine& engine) {
+                     std::vector<ninfer::GenerationResult> alone;
+                     for (const auto& text : prompts()) {
+                         auto request                       = greedy(96, false);
+                         request.execution.logprobs.enabled = true;
+                         request.execution.logprobs.top     = 2;
+                         alone.push_back(
+                             engine.generate(engine.prepare(user_prompt(text)), request));
+                     }
                      std::vector<ninfer::PreparedPrompt> prepared;
                      for (const auto& text : prompts())
                          prepared.push_back(engine.prepare(user_prompt(text)));
@@ -1180,25 +1193,32 @@ bool mtp_batch_target_parity() {
                      for (std::size_t row = 0; row < handles.size(); ++row) {
                          const auto result = handles[row].wait();
                          if (result.stats.speculative.rounds == 0 ||
-                             result.generated_token_ids.size() != 96) {
+                             result.generated_token_ids.size() != 96 ||
+                             alone[row].generated_token_ids.size() != 96 ||
+                             alone[row].stats.speculative.rounds == 0) {
                              matched =
                                  fail("MTP batch target comparison did not execute speculation") &&
                                  matched;
                              continue;
                          }
+                         if (result.generated_token_ids.front() !=
+                             reference[row].generated_token_ids.front())
+                             matched =
+                                 fail("MTP changes the first token, which no round precedes") &&
+                                 matched;
                          for (std::size_t i = 0; i < result.generated_token_ids.size(); ++i) {
-                             if (result.generated_token_ids[i] ==
-                                 reference[row].generated_token_ids[i])
+                             if (result.generated_token_ids[i] == alone[row].generated_token_ids[i])
                                  continue;
-                             const auto& top = reference[row].token_logprobs[i].top;
+                             const auto& top = alone[row].token_logprobs[i].top;
                              const auto gap  = top[0].raw_logprob - top[1].raw_logprob;
                              std::cout << "MTP K=" << drafts << " target row=" << row
                                        << " first divergence=" << i << " reference gap=" << gap
                                        << '\n';
                              if (gap > 0.05F)
-                                 matched = fail("MTP verification changes a target decision away "
-                                                                                                            "from a tie") &&
-                                           matched;
+                                 matched =
+                                     fail("MTP batch changes a speculative decision away from "
+                                                                                                      "a tie") &&
+                                     matched;
                              break;
                          }
                      }

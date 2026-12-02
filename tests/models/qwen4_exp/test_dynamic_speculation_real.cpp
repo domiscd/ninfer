@@ -132,6 +132,13 @@ int main(int argc, char** argv) {
             CUDA_CHECK(result);
         }
         artifact::Reader reader(path);
+        // Fork: the published Flash-Next artifact has no optimized proposal head. The rounds under
+        // test do not depend on which head scores the drafts, so use the one the artifact carries.
+        if (const auto& proposal = reader.directory().component("text").proposal;
+            !proposal || proposal->indexed) {
+            o.speculative.proposal_head = ProposalHead::Full;
+            std::cout << "proposal head: full (the artifact has no optimized head)" << std::endl;
+        }
         for (bool graph : graphs)
             for (const auto k : windows) {
                 o.use_cuda_graph           = graph;

@@ -910,6 +910,61 @@ int decode_column_invariance(DeviceContext& device, KvCacheStorage storage, int 
     return failures;
 }
 
+int prefill_window_invariance(DeviceContext& device, KvCacheStorage storage, int history,
+                              int kv_heads) {
+    // Chunking a prompt must not change its columns: compare one wide launch with the same
+    // queries launched as two chunk-sized windows. Cache pages, support and bucket stay fixed.
+    constexpr int width = 768, first = 256;
+    Fixture f(width, 1, history, false, storage, false, 24, kv_heads);
+    f.reset();
+    const int channels   = 256 * f.q_heads;
+    const auto execution = device.execution_view();
+    std::size_t capacity = 256;
+    for (int tokens : {width, first, width - first})
+        capacity = std::max(capacity, ops::qsa_sparse_gqa_workspace_capacity_bytes(
+                                          storage, f.q_heads, f.kv_heads, f.bucket, 1, tokens,
+                                          tokens, execution.multiprocessor_count()));
+    GuardedDeviceBuffer scratch(capacity);
+    MemoryArena arena(scratch.span());
+    f.launch(arena, execution);
+    device.synchronize();
+    const auto together = from_device<std::uint16_t>(f.out.data(), f.qhost.size());
+    std::vector<std::uint16_t> chunked(together.size());
+    const auto label = "QSA prefill windows storage=" + std::to_string(int(storage)) +
+                       " history=" + std::to_string(history) +
+                       " kv_heads=" + std::to_string(kv_heads);
+    int failures = 0;
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    for (const int begin : {0, first}) {
+        const int tokens = begin ? width - first : first;
+        GuardedDeviceBuffer part(std::size_t(channels) * tokens * 2);
+        const std::vector<std::int32_t> valid{tokens};
+        auto live = to_device(valid);
+        const Tensor live_tensor(live.span(), DType::I32, {1});
+        Tensor result(part.span(), DType::BF16, {256, f.q_heads, tokens, 1});
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        const auto window = [&](const Tensor& source) {
+            return source.view({channels, width})
+                .slice(1, begin, tokens)
+                .view({256, f.q_heads, tokens, 1});
+        };
+        const ops::QsaBatchView metadata{
+            f.batch.positions.view({width}).slice(0, begin, tokens).view({tokens, 1}), live_tensor,
+            f.batch.table_rows};
+        const ops::QsaBlockSelection selected{
+            f.selected.block_ids.view({512, width}).slice(1, begin, tokens).view({512, tokens, 1}),
+            f.selected.block_counts.view({width}).slice(0, begin, tokens).view({tokens, 1})};
+        ops::qsa_sparse_gqa(window(f.query), window(f.output_gate), f.cache, metadata, selected,
+                            f.bucket, arena, result, execution);
+        device.synchronize();
+        const auto words = from_device<std::uint16_t>(part.data(), std::size_t(channels) * tokens);
+        std::copy(words.begin(), words.end(), chunked.begin() + std::size_t(begin) * channels);
+        failures += part.verify_guards(label);
+    }
+    failures += verify_exact(label.c_str(), together, chunked);
+    return failures + scratch.verify_guards(label);
+}
+
 int quantized_validation(DeviceContext& device, KvCacheStorage storage) {
     Fixture invalid(1, 1, 4, false, storage);
     ninfer::DeviceBuffer workspace_storage(ninfer::test::cuda_environment().context.device(),
@@ -981,6 +1036,10 @@ void add_cases(OpSuite& suite, KvCacheStorage storage) {
     for (int history : {512, 2053})
         special("decode_columns/l" + std::to_string(history),
                 [=](auto& device) { return decode_column_invariance(device, storage, history); });
+    for (int history : {2048, 8192})
+        special("prefill_windows/l" + std::to_string(history), [=](auto& device) {
+            return prefill_window_invariance(device, storage, history, 2);
+        });
     for (auto [t, b] : {std::pair{8, 3}, {33, 8}})
         special(
             "update/t" + std::to_string(t) + "/b" + std::to_string(b),
@@ -1232,6 +1291,10 @@ void add_four_head_storage_cases(OpSuite& suite, KvCacheStorage storage) {
     if (storage != KvCacheStorage::BFloat16)
         special("scale_layout",
                 [=] { return scale_layout(cuda_environment().context, storage, 9, 8192, 24, 4); });
+    for (int history : {2048, 8192})
+        special("prefill_windows/l" + std::to_string(history), [=] {
+            return prefill_window_invariance(cuda_environment().context, storage, history, 4);
+        });
 }
 
 #endif

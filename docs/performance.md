@@ -2063,3 +2063,37 @@ vocabulary routes) move decode by −0.5% to +0.9% and prefill by 0.0% to +0.5%:
 waves resolve, so neither a gain nor a regression is established. Every request ended normally.
 Their RTX 5090 effect is not measured. With `--yarn-factor 4` and a 1,048,576-token context the
 same artifact answered a needle at 400,036 prompt tokens.
+
+## Flash-Next prefill with the invariance fixes on Colab G4 (2026-12-02)
+
+Linux Colab G4: RTX PRO 6000 Blackwell Server Edition, driver 580.82.07, CUDA 13.3.73, Release,
+`NINFER_TARGET=rtx5090`. `ninfer_bench` on the published mixed Flash-Next artifact (reframed),
+one output token per request, thinking off, BF16 KV, CUDA Graphs on, prefix reuse off (the
+prefill-only default), one warmup and three to five measured repetitions per run. Prompts are
+seeded synthetic English sentences, distinct per lane. Two runs per build, interleaved, on an
+otherwise idle machine; clocks are not locked. Nothing here ran on an RTX 5090.
+
+- **Before**: `workstation` at `8dab6dcbe` plus the startup batch-plan fix (prefill is the tip's:
+  multi-request packed prefill, cost-model sparse-attention plans at every width).
+- **After**: the same tree with one request per prefill step and the fixed sparse-attention plan
+  for launches of 256 queries or more.
+
+| Requests x prompt tokens | Before (tok/s, two runs) | After (tok/s, two runs) | Change |
+|---|---|---|---:|
+| 1 x 257 | 5,082, 5,037 | 5,012, 5,011 | -1.0% |
+| 1 x 684 | 8,970, 8,984 | 8,863, 8,881 | -1.2% |
+| 1 x 2,448 | 13,934, 13,949 | 13,858, 13,883 | -0.5% |
+| 1 x 9,684 | 14,868, 14,892 | 14,856, 14,840 | -0.2% |
+| 1 x 35,412 | 15,234, 15,247 | 15,254, 15,208 | -0.1% |
+| 8 x 85-104 (723 in all) | 9,500, 9,496 | 2,519, 2,519 | -73.5% |
+| 8 x 257-277 (2,126) | 14,920, 14,915 | 5,093, 5,082 | -65.9% |
+| 8 x 2,418-2,471 (19,561) | 15,528, 15,524 | 13,922, 13,919 | -10.3% |
+| 8 x 9,653-9,722 (77,476) | 14,959, 14,944 | 14,343, 14,337 | -4.1% |
+
+A single request loses at most 1.2% (the 257-token difference is the size of the baseline's own
+run-to-run spread), and 0.1% at 35K tokens. Requests that arrive together lose upstream's
+packed batch: eight short prompts prefill one after another at the single-request rate, which
+is 3.8 times slower at about 90 tokens each and 2.9 times slower at about 265 (0.21 s and 0.28 s
+more for the whole group), 10% slower at 2.4K and 4% at 9.7K. That is the fork's pre-sync scheduling; the
+batch was not available before the sync, and no pre-sync build was timed here. Decode, TTFT under
+mixed load, the RTX 5090 and Windows are not measured.

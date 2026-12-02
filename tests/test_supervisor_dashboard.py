@@ -1,5 +1,6 @@
-"""Parse the JavaScript shipped in the Supervisor's executable HTML resource, and check the
-capacity arithmetic the Settings page shows against a plan the engine reported."""
+"""Parse the JavaScript shipped in the Supervisor's executable HTML resource, check the capacity
+arithmetic the Settings page shows against a plan the engine reported, and check the chat's
+Markdown, code and math rendering."""
 
 import argparse
 from html.parser import HTMLParser
@@ -118,6 +119,66 @@ assert.strictEqual(other.tokens, null, 'token figures wait for a restart when th
 console.log('capacity arithmetic ok');
 """
 
+# The chat's Markdown renderer: model text never becomes markup, code keeps its exact text (what
+# Copy takes), TeX becomes MathML, and hostile input stays bounded.
+MARKDOWN_CHECKS = r"""
+const assert = require('assert');
+const MD = window.NInferMarkdown;
+const html = s => MD.render(s);
+const decode = s => s.replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+const codeOf = s => { const m = /<code>([\s\S]*)<\/code><\/pre>/.exec(html(s)); return m && decode(m[1]); };
+
+// Model text is shown, never run or fetched.
+const hostile = html('<script>x()</script> <img src=x onerror="y()"> [a](javascript:z()) [b](data:text/html,x) ![c](https://example.com/t.png) <a href="javascript:w()">d</a>');
+assert.ok(!/<script|<img|<a href="(?:javascript|data):|<[^>]+\son\w+=/i.test(hostile), 'no live markup from model text: ' + hostile);
+assert.ok(/<a href="https:\/\/example\.com\/t\.png"/.test(hostile), 'an image becomes a link to its address');
+assert.ok(html('<mailto:a@example.com>').includes('>a@example.com</a>'), 'a mail link shows the address');
+
+// Code keeps its exact source text in every highlighted language, including unclosed strings.
+const sources = {
+  python: 'def f(x):  # c\n    return f"hi {x}" + 0x1F\n\'\'\'doc',
+  rust: "fn main<'a>(s: &'a str) -> char { let x = '\\n'; 'c' }",
+  js: 'const a = `t ${b}`; // c\nlet s = "unterminated',
+  sql: "SELECT a FROM t WHERE b = 'it''s' -- c",
+  bash: 'echo "$HOME" # c\nls -la',
+  json: '{"a": [1, true, null], "b": "<x>"}',
+  html: '<a href="x">&amp;</a><!-- c -->',
+  cpp: '#include <x>\nint main() { return 0; } /* open',
+  text: 'plain <b>&</b>',
+};
+for (const [lang, src] of Object.entries(sources)) {
+  assert.strictEqual(codeOf('```' + lang + '\n' + src + '\n```'), src, lang + ' code text is the source');
+}
+assert.ok(/<span class="tk-k">def<\/span>/.test(html('```python\ndef f(): pass\n```')), 'keywords are marked');
+
+// Math: TeX becomes MathML; prices, escaped dollars and unreadable formulas stay text.
+const inline = html('Rate \\(\\sum_{k=1}^{m}\\alpha^k\\) and $\\frac{a}{b} \\le \\sqrt{x}$.');
+assert.ok(/<math>[\s\S]*<msubsup><mo[^>]*>∑<\/mo>/.test(inline), 'an inline sum takes its limits as scripts: ' + inline);
+assert.ok(/<mfrac>[\s\S]*<mo>≤<\/mo><msqrt>/.test(inline), 'fractions, relations and roots');
+const display = html('$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$');
+assert.ok(/^<div class="md-math md-math-block"[^>]*><math display="block">[\s\S]*<munderover>/.test(display), 'display sums take limits above and below');
+assert.ok(/<mo form="prefix" stretchy="false">\(<\/mo>/.test(display), 'a plain bracket is an unstretched opening fence');
+assert.ok(/<mtable>[\s\S]*class="md-al-r"[\s\S]*class="md-al-l"/.test(html('\\begin{align}\nf(x) &= x^2 \\\\\n&= x x\n\\end{align}')), 'align rows alternate right and left columns');
+assert.ok(/<mo stretchy="true" fence="true">\(<\/mo><mtable>/.test(html('$\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$')), 'a pmatrix is a table in stretched parentheses');
+assert.ok(html('$\\mathbb{R}^n$').includes('ℝ'), 'math alphabets use their Unicode letters');
+assert.strictEqual(html('Prices $5 and $10, and \\$20.'), '<p>Prices $5 and $10, and $20.</p>');
+assert.ok(html('$\\frac{a}{$').includes('<code class="md-math-raw">'), 'a formula the converter cannot read is shown as its source');
+const proto = html('$\\constructor \\toString \\left\\valueOf x\\right)$');
+assert.ok(!/function|native code/.test(proto), 'command names never resolve through Object.prototype: ' + proto);
+assert.ok(MD.math('\\alpha', false) && MD.math('\\begin{nosuchenv}x\\end{nosuchenv}', true) === null);
+
+// Hostile input stays bounded: no stack overflow, and roughly linear time.
+const t0 = Date.now();
+html('$' + '{'.repeat(20000) + 'x' + '}'.repeat(20000) + '$');
+html('$5 '.repeat(20000));
+html('\\('.repeat(20000));
+html('```js\n' + '"a'.repeat(50000) + '\n```');
+html('*a _b '.repeat(20000));
+const spent = Date.now() - t0;
+assert.ok(spent < 4000, 'pathological inputs took ' + spent + ' ms');
+console.log('chat markdown ok');
+"""
+
 
 def main():
     parser = argparse.ArgumentParser()
@@ -146,6 +207,15 @@ def main():
                             env={**os.environ, "STATE": json.dumps(STATE)})
     if result.returncode:
         raise AssertionError(f"Capacity arithmetic failed:\n{result.stderr}")
+    print(result.stdout.strip())
+
+    markdown = next((script for script, _, name in html.scripts if name == "chat-markdown"), None)
+    if markdown is None:
+        raise AssertionError("Supervisor resource has no chat-markdown script")
+    result = subprocess.run([args.node, "-"], input="const window = {};\n" + markdown + MARKDOWN_CHECKS, text=True,
+                            encoding="utf-8", capture_output=True, check=False)
+    if result.returncode:
+        raise AssertionError(f"Chat markdown failed:\n{result.stderr}")
     print(result.stdout.strip())
 
 

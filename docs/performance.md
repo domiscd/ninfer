@@ -2061,7 +2061,9 @@ five seeds per point.
 On the RTX PRO 6000 the sync's 27B route changes (`dc2a56fb6`, `bc72f8533`, the GDN tiles, the
 vocabulary routes) move decode by −0.5% to +0.9% and prefill by 0.0% to +0.5%: within what single
 waves resolve, so neither a gain nor a regression is established. Every request ended normally.
-Their RTX 5090 effect is not measured. With `--yarn-factor 4` and a 1,048,576-token context the
+Their RTX 5090 effect is not measured here; a release-level
+[RTX 5090 upgrade check](#release-20261203-v3port27-on-an-rtx-5090-upgrade-check-2026-12-03)
+has a baseline whose commit is not pinned. With `--yarn-factor 4` and a 1,048,576-token context the
 same artifact answered a needle at 400,036 prompt tokens.
 
 ## Flash-Next prefill with the invariance fixes on Colab G4 (2026-12-02)
@@ -2097,3 +2099,31 @@ is 3.8 times slower at about 90 tokens each and 2.9 times slower at about 265 (0
 more for the whole group), 10% slower at 2.4K and 4% at 9.7K. That is the fork's pre-sync scheduling; the
 batch was not available before the sync, and no pre-sync build was timed here. Decode, TTFT under
 mixed load, the RTX 5090 and Windows are not measured.
+
+## Release 2026.12.03-v3port.27 on an RTX 5090: upgrade check (2026-12-03)
+
+Windows 11, NVIDIA GeForce RTX 5090 (32,607 MiB). The release installer (`32bed6387`, MSVC 19.51,
+CUDA 13.3.33, `sm_120a`) was applied over the machine's previous install, keeping its
+configuration byte for byte: Qwen3.8-27B NVFP4 (`nvfp4full`) with DFlash2, a 65,536-token context
+and its other existing settings. The previous engine was a `workstation` build at or after
+`ddbff32e5` (it accepted compressed request bodies and System One Box questions). Its exact commit
+was not recorded, so it may or may not already have contained the `22c225b60` sync.
+
+Measured through the HTTP API from the response `timings`, temperature 0, thinking off, three runs
+per figure, median, with no other requests during the runs; clocks are not locked:
+
+- prefill: about 6,000 tokens of plain text with a distinct leading tag per run, one output token;
+- decode: a 400-word prose answer, at most 600 output tokens.
+
+| | Before | After | Change |
+|---|---:|---:|---:|
+| Prefill (tok/s) | 12,934 | 13,870 | +7.2% |
+| Decode (tok/s) | 185.1 | 184.6 | −0.3% |
+| Device memory in use (MiB) | 25,744 | 25,782 | +38 |
+
+The run-to-run spread was not recorded, so three-run medians do not establish the prefill
+difference. Because the baseline commit is not pinned, the result is not attributed to the sync's
+RTX 5090 routes (`dc2a56fb6`, `bc72f8533`, the GDN tiles, the vocabulary routes). Decode is
+unchanged within this measurement. Nine API checks passed before and after: chat, a tool call,
+JSON mode, vision, System One including Box, rerank, a gzip-compressed request and the
+Supervisor's Chat. No Op suite or real-model suite ran on the RTX 5090.

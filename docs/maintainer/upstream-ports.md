@@ -267,6 +267,18 @@ a single request's prefill is within 1.2% of the tip at every length from 257 to
 Eight requests arriving together no longer share a launch: their prefill throughput falls by 74%
 at about 90 tokens each, 66% at about 265, 10% at 2.4K and 4% at 9.7K.
 
+#### Physical RTX 5090 upgrade check (December 3, 2026)
+
+The release built from `32bed6387` (`v2026.12.03-v3port.27`) was installed over an existing
+install on an RTX 5090 under Windows 11, with Qwen3.8-27B NVFP4 (`nvfp4full`) and DFlash2 and the
+configuration unchanged. Nine API checks passed before and after: chat, a tool call, JSON mode,
+vision, System One including Box, rerank, a gzip-compressed request and the Supervisor's Chat.
+Prefill moved +7.2% and decode −0.3% (three-run medians), and device memory in use rose 38 MiB
+([performance](../performance.md#release-20261203-v3port27-on-an-rtx-5090-upgrade-check-2026-12-03)).
+The previous build's commit is not pinned, so the speed change is not attributed to this sync's
+RTX 5090 routes. This is an upgrade check, not hardware qualification: no Op suite or real-model
+suite has run on an RTX 5090, and that qualification remains outstanding.
+
 ### Sync through `13ebb92f6` (November 11, 2026)
 
 This sync starts at fork merge `8bcb72c85` and reviews all 33 upstream commits

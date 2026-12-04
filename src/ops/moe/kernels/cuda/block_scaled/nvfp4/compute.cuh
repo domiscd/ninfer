@@ -29,8 +29,9 @@ using common::nvfp4_activation_scale;
 using common::quantize_nvfp4_activation_pair;
 using common::nvfp4_dequant_f16x16;
 
-template <int Columns, bool Gate, int Stages = 2, int KStep = 128, int Eviction = 0>
+template <class G, int Columns, bool Gate, int Stages = 2, int KStep = 128, int Eviction = 0>
 struct Schedule {
+    using Geometry = G;
     static constexpr int columns      = Columns;
     static constexpr int stages       = Stages;
     static constexpr int k_step       = KStep;
@@ -39,8 +40,10 @@ struct Schedule {
     static constexpr int warp_columns = Columns >= 64 ? Columns / 2 : Columns;
     static constexpr int mma_columns  = warp_columns / 8;
     static constexpr int rows         = Gate ? 64 : 128;
-    static constexpr int k            = Gate ? kHidden : kIntermediate;
+    static constexpr int k            = Gate ? G::hidden : G::intermediate;
     static constexpr int min_blocks   = Columns == 128 ? 2 : Columns == 64 ? 3 : 1;
+    // Row tiles, K steps and 16-element scale groups divide both reductions exactly.
+    static_assert(G::hidden % 128 == 0 && G::intermediate % 128 == 0);
 };
 
 template <class S>
@@ -74,6 +77,7 @@ __device__ __forceinline__ void stage_inputs(TileStorage<S>& tile, int stage, in
                                              Matrix weight, const std::uint8_t* x,
                                              const std::uint8_t* scales, int cache_policy,
                                              std::uint64_t stream, std::uint64_t retained) {
+    constexpr int kIntermediate = S::Geometry::intermediate;
     for (int task = threadIdx.x; task < 128 * (S::k_step / 32); task += S::threads) {
         const int row = task / (S::k_step / 32), segment = task % (S::k_step / 32);
         const int wr     = row0 + (Gate ? (row < 64 ? row : row - 64 + kIntermediate) : row);
@@ -162,9 +166,11 @@ __device__ __forceinline__ void stage_inputs(TileStorage<S>& tile, int stage, in
     cp_commit();
 }
 
+template <class G>
 __device__ __forceinline__ void store_product(float lo, float hi, float divisor,
                                               std::uint8_t* codes, std::uint8_t* scales,
                                               int assignment, int feature) {
+    constexpr int kIntermediate = G::intermediate;
     const int lane = threadIdx.x & 31, r = lane >> 2;
     float maximum = fmaxf(fabsf(lo), fabsf(hi));
 #pragma unroll
@@ -186,11 +192,11 @@ __device__ __forceinline__ void store_product(float lo, float hi, float divisor,
     }
 }
 
-template <int Columns, bool Gate, bool Atomic = false, int Stages = 2, int KStep = 128,
+template <class G, int Columns, bool Gate, bool Atomic = false, int Stages = 2, int KStep = 128,
           int Eviction = 0, bool CachedExpertMajor = true>
 __global__ __launch_bounds__(
-    Schedule<Columns, Gate, Stages, KStep, Eviction>::threads,
-    Schedule<Columns, Gate, Stages, KStep,
+    Schedule<G, Columns, Gate, Stages, KStep, Eviction>::threads,
+    Schedule<G, Columns, Gate, Stages, KStep,
              Eviction>::min_blocks) void grouped_mma(const std::uint8_t* input,
                                                      const std::uint8_t* input_scales,
                                                      ExpertMatrixDeviceView bank,
@@ -204,7 +210,8 @@ __global__ __launch_bounds__(
                                                      int cache_policy         = 0,
                                                      int minimum_expert_count = 0,
                                                      int maximum_expert_count = 0x7fffffff) {
-    using S = Schedule<Columns, Gate, Stages, KStep, Eviction>;
+    using S = Schedule<G, Columns, Gate, Stages, KStep, Eviction>;
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     static_assert(!CachedExpertMajor || (Stages == 2 && KStep == 128 && Eviction == 0));
     static_assert(S::stages <= (S::k + S::k_step - 1) / S::k_step);
     if (groups.load_range && (groups.load_range[1] <= minimum_expert_count ||
@@ -317,7 +324,7 @@ __global__ __launch_bounds__(
                     const float g0 = acc[0][n][t] * factor, g1 = acc[0][n][t + 2] * factor;
                     const float h0 = silu(g0) * (acc[1][n][t] * factor);
                     const float h1 = silu(g1) * (acc[1][n][t + 2] * factor);
-                    store_product(h0, h1, product_divisor, product, product_scales,
+                    store_product<G>(h0, h1, product_divisor, product, product_scales,
                                   column + t < end ? column + t : -1, row0 + warp_m * 16);
                 }
             } else {
@@ -362,8 +369,10 @@ __device__ __forceinline__ void expand_group(Matrix weight, int row, int group, 
     }
 }
 
+template <class G>
 __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
                             ExpertSubsetKind kind, const int* mask, float* activation) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     const int assignment = blockIdx.y, expert = ids[assignment];
     if (!expert_in_subset(kind, mask, expert)) { return; }
     const auto weight = resolve(bank, expert);
@@ -392,14 +401,15 @@ __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank,
     if (!lane) { activation[std::int64_t(assignment) * kIntermediate + row] = silu(gate) * up; }
 }
 
-template <class Output>
-__global__ __launch_bounds__((kTopK + 1) * 32, 4)
+template <class G, class Output>
+__global__ __launch_bounds__((G::top_k + 1) * 32, 4)
 void vector_down_shared_row(const float* activation, ExpertMatrixDeviceView bank,
                                        const int* ids, const float* coefficients,
                                        ExpertSubsetKind kind, const int* mask,
                                        const float* shared_activation,
                                        const __nv_bfloat16* shared_down, const float* beta,
                                        Output output) {
+    constexpr int kIntermediate = G::intermediate, kTopK = G::top_k;
     // One row per CTA keeps all eleven paths in flight. Vector loads and the
     // independent expert accumulators hide the short reduction's load latency.
     __shared__ float values[kTopK + 1];
@@ -426,7 +436,7 @@ void vector_down_shared_row(const float* activation, ExpertMatrixDeviceView bank
             sum = warp_reduce_sum(even + odd) * (coefficients[route] / weight.divisor);
         }
     } else {
-        sum = shared_down_dot(shared_activation, shared_down, row, lane);
+        sum = shared_down_dot<G>(shared_activation, shared_down, row, lane);
     }
     if (!lane) values[route] = sum;
     __syncthreads();
@@ -440,10 +450,11 @@ void vector_down_shared_row(const float* activation, ExpertMatrixDeviceView bank
 }
 
 #if NINFER_TARGET_RTX5090
-template <int Rows, int Warps = kTopK, class Output>
+template <class G, int Rows, int Warps = G::top_k, class Output>
 __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank, const int* ids,
                             const float* coefficients, ExpertSubsetKind kind, const int* mask,
                             Output output) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     static_assert(Warps == kTopK);
     __shared__ float values[kTopK][Rows];
     const int token = blockIdx.y, route = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -489,10 +500,11 @@ __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank
     }
 }
 #else
-template <int Rows, int Warps = kTopK, class Output>
+template <class G, int Rows, int Warps = G::top_k, class Output>
 __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank, const int* ids,
                             const float* coefficients, ExpertSubsetKind kind, const int* mask,
                             Output output) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     __shared__ float values[Warps][Rows];
     const int token = blockIdx.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     float total[Rows] = {};

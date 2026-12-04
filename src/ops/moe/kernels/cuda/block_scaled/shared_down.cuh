@@ -7,9 +7,12 @@
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled {
 
+template <class G>
 __device__ __forceinline__ float shared_down_dot(const float* activation,
                                                  const __nv_bfloat16* weights, int row,
                                                  int lane) {
+    constexpr int kIntermediate = G::intermediate;
+    static_assert(kIntermediate % 8 == 0);
     float sum = 0;
     for (int k = lane * 8; k < kIntermediate; k += 32 * 8) {
         const float4 x0 = common::load_vec<float4>(activation + k);

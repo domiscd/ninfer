@@ -8,6 +8,11 @@
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled::fp8 {
 namespace {
+// The Spark kernels remain registered only for the H2560 routed geometry.
+using Geometry = SwiGLUH2560I640E512K10;
+constexpr int kHidden = Geometry::hidden, kIntermediate = Geometry::intermediate;
+constexpr int kExperts = Geometry::experts, kTopK = Geometry::top_k;
+
 __global__ void quantize_input(const __nv_bfloat16* input, std::uint8_t* codes, float* scales,
                                int tokens, int* counts, float* routed_sum, bool clear_counts) {
     const int tid  = blockIdx.x * blockDim.x + threadIdx.x;
@@ -34,7 +39,7 @@ void launch_mma(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertR
                 const Storage& s, const Plan& plan, CudaExecutionView execution) {
     constexpr int stages     = !Gate && Columns == 128 ? 1 : 2;
     constexpr int min_blocks = !Gate && Columns >= 64 ? 2 : 1;
-    using S                  = Schedule<Columns, Gate, stages, Atomic>;
+    using S                  = Schedule<Geometry, Columns, Gate, stages, Atomic>;
     constexpr int rows       = Gate ? kIntermediate : kHidden;
     const int job_columns    = plan.job_columns();
     const int subtiles       = (std::min(job_columns, int(x.ne[1])) + Columns - 1) / Columns;
@@ -43,8 +48,9 @@ void launch_mma(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertR
                                         execution.multiprocessor_count() * plan.queued_ctas_per_sm);
     const int shared_bytes =
         common::prepare_shared<sizeof(TileStorage<S>),
-                               grouped_mma<Columns, Gate, Atomic, stages, min_blocks>, true>();
-    grouped_mma<Columns, Gate, Atomic, stages, min_blocks>
+                               grouped_mma<Geometry, Columns, Gate, Atomic, stages, min_blocks>,
+                               true>();
+    grouped_mma<Geometry, Columns, Gate, Atomic, stages, min_blocks>
         <<<blocks, S::threads, shared_bytes, execution.stream()>>>(
             Gate ? s.input_codes : s.product_codes,
             static_cast<const float*>(Gate ? s.input_scales : s.product_scales),
@@ -78,7 +84,7 @@ void with_columns(int columns, Function&& function) {
 }
 } // namespace
 
-void launch_input(const Tensor& x, const CudaSwiGLUExperts&, const Storage& s,
+void launch_input(const Tensor& x, const CudaSwiGLUExperts&, const Plan&, const Storage& s,
                   CudaExecutionView execution, bool clear_counts) {
     quantize_input<<<(std::max(x.ne[1] * (kHidden / 4), kExperts) + 255) / 256, 256, 0,
                      execution.stream()>>>(static_cast<const __nv_bfloat16*>(x.data), s.input_codes,
@@ -98,8 +104,7 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
         launch_mma<true, C>(x, experts, routes, s, plan, execution);
     });
     if (plan.column_major_down) {
-        launch_column_jobs(s.groups, x.ne[1], plan.job_columns(), plan.preserve_balanced_down,
-                           execution);
+        launch_column_jobs(s.groups, x.ne[1], plan, execution);
     }
     with_columns<false>(plan.down_columns, [&]<int C>() {
         if (plan.atomic_output) {
@@ -123,22 +128,22 @@ void launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const Expe
     const auto* mask         = static_cast<const int*>(subset.mask.data);
     const auto* coefficients = static_cast<const float*>(routes.coefficients.data);
     if (x.ne[1] == 2) {
-        pair_gate<<<dim3(kIntermediate / 4, 2 * kTopK), 128, 0, stream>>>(
+        pair_gate<Geometry><<<dim3(kIntermediate / 4, 2 * kTopK), 128, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, ids, subset.kind, mask,
             s.vector_activation);
     } else {
-        vector_gate<<<dim3(kIntermediate / 4, x.ne[1] * kTopK), 128, 0, stream>>>(
+        vector_gate<Geometry><<<dim3(kIntermediate / 4, x.ne[1] * kTopK), 128, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, ids, subset.kind, mask,
             s.vector_activation);
     }
     CUDA_CHECK(cudaGetLastError());
     const auto down = [&](auto output) {
         if (x.ne[1] == 2) {
-            pair_down<4><<<kHidden / 4, kTopK * 32, 0, stream>>>(
+            pair_down<Geometry, 4><<<kHidden / 4, kTopK * 32, 0, stream>>>(
                 s.vector_activation, experts.bank.down, ids, coefficients, subset.kind, mask,
                 output);
         } else {
-            vector_down<4><<<dim3(kHidden / 4, x.ne[1]), kTopK * 32, 0, stream>>>(
+            vector_down<Geometry, 4><<<dim3(kHidden / 4, x.ne[1]), kTopK * 32, 0, stream>>>(
                 s.vector_activation, experts.bank.down, ids, coefficients, subset.kind, mask,
                 output);
         }

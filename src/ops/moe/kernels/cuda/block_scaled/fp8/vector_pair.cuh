@@ -6,8 +6,10 @@ namespace ninfer::ops::detail::moe_cuda::block_scaled::fp8 {
 
 // Two-token FP32 accumulation. Match logical experts on the device, retaining
 // each token's original route rank and its unquantized FP32 activation.
+template <class G>
 __global__ void pair_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
                           ExpertSubsetKind kind, const int* mask, float* activation) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     __shared__ int experts[2 * kTopK];
     if (threadIdx.x < 2 * kTopK) { experts[threadIdx.x] = ids[threadIdx.x]; }
     // Every thread reaches this barrier before any masked/duplicate CTA returns.
@@ -60,10 +62,11 @@ __global__ void pair_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, c
     }
 }
 
-template <int Rows, class Output>
+template <class G, int Rows, class Output>
 __global__ void pair_down(const float* activation, ExpertMatrixDeviceView bank, const int* ids,
                           const float* coefficients, ExpertSubsetKind kind, const int* mask,
                           Output output) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     __shared__ int experts[2 * kTopK];
     __shared__ float values[2][kTopK][Rows];
     const int route = threadIdx.x >> 5, lane = threadIdx.x & 31;

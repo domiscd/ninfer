@@ -8,6 +8,10 @@
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4 {
 namespace {
+// The Spark kernels remain registered only for the H2560 routed geometry.
+using Geometry = SwiGLUH2560I640E512K10;
+constexpr int kHidden = Geometry::hidden, kIntermediate = Geometry::intermediate;
+constexpr int kExperts = Geometry::experts, kTopK = Geometry::top_k;
 
 __global__ void quantize_input(const __nv_bfloat16* x, std::uint8_t* codes, std::uint8_t* scales,
                                float divisor, int tokens, int* counts, float* routed_sum,
@@ -111,8 +115,8 @@ void with_columns(int columns, Function&& function) {
 }
 } // namespace
 
-void launch_input(const Tensor& x, const CudaSwiGLUExperts& experts, const Storage& s,
-                  CudaExecutionView execution, bool clear_counts) {
+void launch_input(const Tensor& x, const CudaSwiGLUExperts& experts, const Plan&,
+                  const Storage& s, CudaExecutionView execution, bool clear_counts) {
     const auto stream = execution.stream();
     quantize_input<<<(std::max(x.ne[1] * (kHidden / 16), kExperts) + 255) / 256, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), s.input_codes,
@@ -162,8 +166,7 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
     };
     phase.template operator()<true>();
     if (plan.column_major_down) {
-        launch_column_jobs(s.groups, x.ne[1], plan.job_columns(), plan.preserve_balanced_down,
-                           execution);
+        launch_column_jobs(s.groups, x.ne[1], plan, execution);
     }
     if (plan.pool_expert_limit) {
         const auto run = [&]<int C>() {
@@ -188,18 +191,18 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
 
 bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                    ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
-                   Tensor& destination, const Storage& s, CudaExecutionView execution,
-                   bool /*shared_prepared*/) {
+                   Tensor& destination, const Storage& s, const Plan&,
+                   CudaExecutionView execution, bool /*shared_prepared*/) {
     const auto stream        = execution.stream();
     const auto* ids          = static_cast<const int*>(routes.ids.data);
     const auto* mask         = static_cast<const int*>(subset.mask.data);
     const auto* coefficients = static_cast<const float*>(routes.coefficients.data);
-    vector_gate<<<dim3(kIntermediate / 4, x.ne[1] * kTopK), 128, 0, stream>>>(
+    vector_gate<Geometry><<<dim3(kIntermediate / 4, x.ne[1] * kTopK), 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, ids, subset.kind, mask,
         s.vector_activation);
     CUDA_CHECK(cudaGetLastError());
     const auto down = [&](auto output) {
-        vector_down<8, 2><<<dim3(kHidden / 8, x.ne[1]), 2 * 32, 0, stream>>>(
+        vector_down<Geometry, 8, 2><<<dim3(kHidden / 8, x.ne[1]), 2 * 32, 0, stream>>>(
             s.vector_activation, experts.bank.down, ids, coefficients, subset.kind, mask, output);
         CUDA_CHECK(cudaGetLastError());
     };

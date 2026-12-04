@@ -9,15 +9,19 @@
 #    include "ops/moe/kernels/cuda/block_scaled/dgx_spark/shared.cuh"
 #endif
 
+#include <type_traits>
+
 namespace ninfer::ops::detail::moe_cuda::block_scaled {
 namespace {
 using namespace common;
 
-template <bool Gate, int Intermediate, class Output>
+template <class G, bool Gate, int Intermediate, class Output>
 __global__ void shared_vector(const __nv_bfloat16* x, const __nv_bfloat16* weights, Storage storage,
                               const float* coefficients, const float* beta, Output output,
                               const __nv_bfloat16* control = nullptr, float* scores = nullptr,
                               float* shared_gate = nullptr) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kExperts = G::experts;
+    constexpr int kScoreRows = G::score_rows;
     const bool shared_only = control && !scores;
     const int route_blocks = Gate && control ? (shared_only ? 1 : (kExperts + 4) / 4) : 0;
     const bool route       = blockIdx.x < route_blocks;
@@ -69,7 +73,7 @@ __global__ void shared_vector(const __nv_bfloat16* x, const __nv_bfloat16* weigh
         }
     } else {
         if constexpr (Intermediate == kIntermediate) {
-            sum = shared_down_dot(h + token * kIntermediate, weights, row, lane);
+            sum = shared_down_dot<G>(h + token * kIntermediate, weights, row, lane);
         } else {
             for (int k = lane; k < Intermediate; k += 32)
                 sum = fmaf(h[token * Intermediate + k],
@@ -80,18 +84,19 @@ __global__ void shared_vector(const __nv_bfloat16* x, const __nv_bfloat16* weigh
             const int i     = token * kHidden + row;
             const bool live = output.is_live(token);
             output.store(i,
-                         output.initial(i, live) + routed_value(token, row, storage, coefficients) +
+                         output.initial(i, live) + routed_value<G>(token, row, storage, coefficients) +
                              beta[token] * sum,
                          live);
         }
     }
 }
 
-template <bool Gate, int Columns, int Intermediate, bool SplitActivation, class Output>
+template <class G, bool Gate, int Columns, int Intermediate, bool SplitActivation, class Output>
 __global__ __launch_bounds__(128) void shared_mma(
     const __nv_bfloat16* x, const __nv_bfloat16* weights, Storage storage,
     const float* coefficients, const float* beta, Output output, int tokens,
     const __nv_bfloat16* control = nullptr, float* scores = nullptr, float* shared_gate = nullptr) {
+    constexpr int kHidden = G::hidden, kExperts = G::experts, kScoreRows = G::score_rows;
     constexpr int BK = 64, BN = Columns, Rows = Gate ? 32 : 64, K = Gate ? kHidden : Intermediate;
     constexpr int WarpColumns = BN / 2, NT = WarpColumns / 8;
     constexpr int Planes = Gate || !SplitActivation ? 1 : 2;
@@ -214,7 +219,7 @@ __global__ __launch_bounds__(128) void shared_mma(
                         const int i   = token * kHidden + row;
                         output.store(i,
                                      output.initial(i, live) +
-                                         routed_value(token, row, storage, coefficients) +
+                                         routed_value<G>(token, row, storage, coefficients) +
                                          beta[token] * acc[m][n][v],
                                      live);
                     }
@@ -224,10 +229,11 @@ __global__ __launch_bounds__(128) void shared_mma(
     }
 }
 
-template <bool Count, bool FixedIndices = false>
+template <class G, bool Count, bool FixedIndices = false>
 __global__ void route_selection(const float* scores, int* ids, float* alpha, float* beta,
                                 int* counts, int tokens, ExpertSubsetKind subset, const int* mask,
                                 TokenValidity validity) {
+    constexpr int kExperts = G::experts, kTopK = G::top_k, kScoreRows = G::score_rows;
     constexpr int Warps = Count ? 8 : 1;
     __shared__ float logits[Warps][kTopK];
     __shared__ int local[Count ? kExperts : 1];
@@ -238,7 +244,7 @@ __global__ void route_selection(const float* scores, int* ids, float* alpha, flo
         __syncthreads();
     }
     if (token < tokens) {
-        routing::select_experts<SwiGLUH2560I640E512K10, FixedIndices>(
+        routing::select_experts<G, FixedIndices>(
             scores + token * kScoreRows, ids + token * kTopK, alpha + token * kTopK, beta + token,
             logits[warp], validity.contains(token));
         if constexpr (Count) {
@@ -257,10 +263,11 @@ __global__ void route_selection(const float* scores, int* ids, float* alpha, flo
     }
 }
 
-template <int Intermediate, bool SplitActivation>
+template <class G, int Intermediate, bool SplitActivation>
 void launch_shared_impl(const Tensor& x, const ScaledSwiGLUTerm& shared, const ExpertRoutes& routes,
                         MoeEpilogue mode, Tensor& destination, const Storage& storage,
                         const Plan& plan, CudaExecutionView execution, bool prepared) {
+    constexpr int kHidden = G::hidden;
     const auto stream = execution.stream();
     const auto* input = static_cast<const __nv_bfloat16*>(x.data);
     const auto* gu    = static_cast<const __nv_bfloat16*>(shared.weights.gate_up.weight.qdata);
@@ -272,48 +279,55 @@ void launch_shared_impl(const Tensor& x, const ScaledSwiGLUTerm& shared, const E
         destination, mode,
         [&](auto output) {
 #if NINFER_TARGET_SPARK
-            if (plan.shared_algorithm == SharedAlgorithm::SplitK) {
-                if (!prepared)
-                    spark_shared::launch_split_k<Intermediate, SplitActivation>(
-                        input, gu, nullptr, storage, nullptr, nullptr, tokens, plan.shared_columns,
+            // Spark's shared kernels are registered only for the H2560 geometry.
+            if constexpr (!std::is_same_v<G, spark_shared::Geometry>) {
+                if (plan.shared_algorithm == SharedAlgorithm::SplitK ||
+                    plan.shared_algorithm == SharedAlgorithm::Tma)
+                    throw std::logic_error("Spark shared MoE kernels require the H2560 geometry");
+            } else {
+                if (plan.shared_algorithm == SharedAlgorithm::SplitK) {
+                    if (!prepared)
+                        spark_shared::launch_split_k<Intermediate, SplitActivation>(
+                            input, gu, nullptr, storage, nullptr, nullptr, tokens,
+                            plan.shared_columns, execution);
+                    shared_mma<G, false, 32, Intermediate, SplitActivation>
+                        <<<dim3(kHidden / 64, (tokens + 31) / 32), 128, 0, stream>>>(
+                            input, down, storage, coefficients, beta, output, tokens);
+                    CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
+                if (plan.shared_algorithm == SharedAlgorithm::Tma) {
+                    if (!prepared)
+                        spark_shared::launch_gate<Intermediate, SplitActivation>(
+                            input, gu, nullptr, storage, nullptr, nullptr, tokens,
+                            plan.shared_columns, execution);
+                    spark_shared::launch_down<Intermediate, SplitActivation>(
+                        down, storage, coefficients, beta, output, tokens, plan.shared_columns,
                         execution);
-                shared_mma<false, 32, Intermediate, SplitActivation>
-                    <<<dim3(kHidden / 64, (tokens + 31) / 32), 128, 0, stream>>>(
-                        input, down, storage, coefficients, beta, output, tokens);
-                CUDA_CHECK(cudaGetLastError());
-                return;
-            }
-            if (plan.shared_algorithm == SharedAlgorithm::Tma) {
-                if (!prepared)
-                    spark_shared::launch_gate<Intermediate, SplitActivation>(
-                        input, gu, nullptr, storage, nullptr, nullptr, tokens, plan.shared_columns,
-                        execution);
-                spark_shared::launch_down<Intermediate, SplitActivation>(
-                    down, storage, coefficients, beta, output, tokens, plan.shared_columns,
-                    execution);
-                return;
+                    return;
+                }
             }
 #endif
             // Complete already produced the shared activation alongside control.
             // The final shared down still combines routed and shared terms once.
             if (plan.shared_algorithm == SharedAlgorithm::Vector) {
                 if (!prepared) {
-                    shared_vector<true, Intermediate>
+                    shared_vector<G, true, Intermediate>
                         <<<dim3(Intermediate / 4, tokens), 128, 0, stream>>>(
                             input, gu, storage, coefficients, beta, output);
                 }
                 CUDA_CHECK(cudaGetLastError());
-                shared_vector<false, Intermediate><<<dim3(kHidden / 4, tokens), 128, 0, stream>>>(
+                shared_vector<G, false, Intermediate><<<dim3(kHidden / 4, tokens), 128, 0, stream>>>(
                     input, down, storage, coefficients, beta, output);
             } else {
                 const auto launch = [&]<int Columns>() {
                     if (!prepared) {
-                        shared_mma<true, Columns, Intermediate, SplitActivation>
+                        shared_mma<G, true, Columns, Intermediate, SplitActivation>
                             <<<dim3(Intermediate / 32, (tokens + Columns - 1) / Columns), 128, 0,
                                stream>>>(input, gu, storage, coefficients, beta, output, tokens);
                     }
                     CUDA_CHECK(cudaGetLastError());
-                    shared_mma<false, Columns, Intermediate, SplitActivation>
+                    shared_mma<G, false, Columns, Intermediate, SplitActivation>
                         <<<dim3(kHidden / 64, (tokens + Columns - 1) / Columns), 128, 0, stream>>>(
                             input, down, storage, coefficients, beta, output, tokens);
                 };
@@ -328,12 +342,13 @@ void launch_shared_impl(const Tensor& x, const ScaledSwiGLUTerm& shared, const E
         storage.token_validity);
 }
 
-template <int Intermediate, bool SplitActivation>
+template <class G, int Intermediate, bool SplitActivation>
 void launch_control_shared_impl(const Tensor& x, const MoeWeights& weights,
                                 const ExpertRoutes& routes, ExpertSubset subset,
                                 const Tensor& shared, float* scores, const Storage& storage,
                                 const Plan& plan, TokenValidity validity,
                                 CudaExecutionView execution) {
+    constexpr int kExperts = G::experts;
     const auto stream   = execution.stream();
     const auto* input   = static_cast<const __nv_bfloat16*>(x.data);
     const auto* gu      = static_cast<const __nv_bfloat16*>(weights.shared.gate_up.weight.qdata);
@@ -342,27 +357,34 @@ void launch_control_shared_impl(const Tensor& x, const MoeWeights& weights,
     auto* shared_gate   = static_cast<float*>(shared.data);
     const auto project  = [&] {
 #if NINFER_TARGET_SPARK
-        if (plan.shared_algorithm == SharedAlgorithm::SplitK) {
-            spark_shared::launch_split_k<Intermediate, SplitActivation>(
-                input, gu, control, storage, scores, shared_gate, x.ne[1], plan.shared_columns,
-                execution);
-            return;
-        }
-        if (plan.shared_algorithm == SharedAlgorithm::Tma) {
-            spark_shared::launch_gate<Intermediate, SplitActivation>(
-                input, gu, control, storage, scores, shared_gate, x.ne[1], plan.shared_columns,
-                execution);
-            return;
+        // Spark's shared kernels are registered only for the H2560 geometry.
+        if constexpr (!std::is_same_v<G, spark_shared::Geometry>) {
+            if (plan.shared_algorithm == SharedAlgorithm::SplitK ||
+                plan.shared_algorithm == SharedAlgorithm::Tma)
+                throw std::logic_error("Spark shared MoE kernels require the H2560 geometry");
+        } else {
+            if (plan.shared_algorithm == SharedAlgorithm::SplitK) {
+                spark_shared::launch_split_k<Intermediate, SplitActivation>(
+                    input, gu, control, storage, scores, shared_gate, x.ne[1],
+                    plan.shared_columns, execution);
+                return;
+            }
+            if (plan.shared_algorithm == SharedAlgorithm::Tma) {
+                spark_shared::launch_gate<Intermediate, SplitActivation>(
+                    input, gu, control, storage, scores, shared_gate, x.ne[1],
+                    plan.shared_columns, execution);
+                return;
+            }
         }
 #endif
         if (plan.shared_algorithm == SharedAlgorithm::Vector) {
-            shared_vector<true, Intermediate>
+            shared_vector<G, true, Intermediate>
                 <<<dim3(Intermediate / 4 + (routed ? (kExperts + 4) / 4 : 1), x.ne[1]), 128, 0,
                    stream>>>(input, gu, storage, nullptr, nullptr, FloatContribution{}, control,
                              scores, shared_gate);
         } else {
             const auto launch = [&]<int Columns>() {
-                shared_mma<true, Columns, Intermediate, SplitActivation>
+                shared_mma<G, true, Columns, Intermediate, SplitActivation>
                     <<<dim3(Intermediate / 32 + (routed ? (kExperts + 64) / 64 : 1),
                             (x.ne[1] + Columns - 1) / Columns),
                        128, 0, stream>>>(input, gu, storage, nullptr, nullptr, FloatContribution{},
@@ -381,12 +403,12 @@ void launch_control_shared_impl(const Tensor& x, const MoeWeights& weights,
     const auto* mask  = static_cast<const int*>(subset.mask.data);
     const auto select = [&]<bool FixedIndices>() {
         if (storage.groups.counts) {
-            route_selection<true, FixedIndices><<<(x.ne[1] + 7) / 8, 256, 0, stream>>>(
+            route_selection<G, true, FixedIndices><<<(x.ne[1] + 7) / 8, 256, 0, stream>>>(
                 scores, static_cast<int*>(routes.ids.data),
                 static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared.data),
                 storage.groups.counts, x.ne[1], subset.kind, mask, validity);
         } else {
-            route_selection<false, FixedIndices><<<x.ne[1], 32, 0, stream>>>(
+            route_selection<G, false, FixedIndices><<<x.ne[1], 32, 0, stream>>>(
                 scores, static_cast<int*>(routes.ids.data),
                 static_cast<float*>(routes.coefficients.data), static_cast<float*>(shared.data),
                 nullptr, x.ne[1], subset.kind, mask, validity);
@@ -398,40 +420,52 @@ void launch_control_shared_impl(const Tensor& x, const MoeWeights& weights,
         select.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }
+
+// Shared-expert widths registered per routed geometry: H2560 keeps its 320 and 640
+// variants; H2048 has a shared expert as wide as its routed experts.
+template <class G, class Function>
+void with_shared_intermediate(int k, Function&& function) {
+    if constexpr (std::is_same_v<G, SwiGLUH2560I640E512K10>) {
+        if (k == 320)
+            function.template operator()<320>();
+        else
+            function.template operator()<640>();
+    } else {
+        if (k != G::intermediate)
+            throw std::logic_error("block-scaled MoE: unregistered shared expert width");
+        function.template operator()<G::intermediate>();
+    }
+}
 } // namespace
 
 void launch_shared(const Tensor& x, const ScaledSwiGLUTerm& shared, const ExpertRoutes& routes,
                    MoeEpilogue mode, Tensor& destination, const Storage& storage, const Plan& plan,
                    CudaExecutionView execution, bool prepared) {
-    const auto launch = [&]<int Intermediate>() {
-        if (plan.shared_split_activation)
-            launch_shared_impl<Intermediate, true>(x, shared, routes, mode, destination, storage,
-                                                   plan, execution, prepared);
-        else
-            launch_shared_impl<Intermediate, false>(x, shared, routes, mode, destination, storage,
-                                                    plan, execution, prepared);
-    };
-    if (shared.weights.down.weight.k == 320)
-        launch.template operator()<320>();
-    else
-        launch.template operator()<640>();
+    with_geometry(plan, [&]<class G>() {
+        with_shared_intermediate<G>(shared.weights.down.weight.k, [&]<int Intermediate>() {
+            if (plan.shared_split_activation)
+                launch_shared_impl<G, Intermediate, true>(x, shared, routes, mode, destination,
+                                                          storage, plan, execution, prepared);
+            else
+                launch_shared_impl<G, Intermediate, false>(x, shared, routes, mode, destination,
+                                                           storage, plan, execution, prepared);
+        });
+    });
 }
 
 void launch_control_shared(const Tensor& x, const MoeWeights& weights, const ExpertRoutes& routes,
                            ExpertSubset subset, const Tensor& shared, float* scores,
                            const Storage& storage, const Plan& plan, TokenValidity validity,
                            CudaExecutionView execution) {
-    const auto launch = [&]<int Intermediate>() {
-        if (plan.shared_split_activation)
-            launch_control_shared_impl<Intermediate, true>(
-                x, weights, routes, subset, shared, scores, storage, plan, validity, execution);
-        else
-            launch_control_shared_impl<Intermediate, false>(
-                x, weights, routes, subset, shared, scores, storage, plan, validity, execution);
-    };
-    if (weights.shared.down.weight.k == 320)
-        launch.template operator()<320>();
-    else
-        launch.template operator()<640>();
+    with_geometry(plan, [&]<class G>() {
+        with_shared_intermediate<G>(weights.shared.down.weight.k, [&]<int Intermediate>() {
+            if (plan.shared_split_activation)
+                launch_control_shared_impl<G, Intermediate, true>(
+                    x, weights, routes, subset, shared, scores, storage, plan, validity, execution);
+            else
+                launch_control_shared_impl<G, Intermediate, false>(
+                    x, weights, routes, subset, shared, scores, storage, plan, validity, execution);
+        });
+    });
 }
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled

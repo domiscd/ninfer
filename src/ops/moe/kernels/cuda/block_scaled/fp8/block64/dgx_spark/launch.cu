@@ -95,8 +95,7 @@ void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const Exp
     };
     phase.template operator()<true>();
     if (plan.column_major_down)
-        launch_column_jobs(storage.groups, x.ne[1], plan.job_columns(), plan.preserve_balanced_down,
-                           execution);
+        launch_column_jobs(storage.groups, x.ne[1], plan, execution);
     if (plan.pool_expert_limit) {
         if (plan.pool_columns != 64)
             throw std::logic_error("invalid block64 expert pool column tile");

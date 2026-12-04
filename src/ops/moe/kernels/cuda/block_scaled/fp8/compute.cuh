@@ -7,6 +7,7 @@ template <class S, bool Gate>
 __device__ __forceinline__ void stage_inputs(TileStorage<S>& tile, int stage, int kt, int row0,
                                              Matrix weight, const std::uint8_t* input,
                                              const float* input_scales) {
+    constexpr int kIntermediate = S::Geometry::intermediate;
     for (int task = threadIdx.x; task < S::weight_rows * (S::bk / 16); task += S::threads) {
         const int row = task / (S::bk / 16), col = task % (S::bk / 16) * 16;
         const int wr = row0 + (Gate && row >= 128 ? row - 128 + kIntermediate : row);
@@ -33,15 +34,16 @@ __device__ __forceinline__ void stage_inputs(TileStorage<S>& tile, int stage, in
     cp_commit();
 }
 
-template <int Columns, bool Gate, bool Atomic = false, int Stages = 2, int MinBlocks = 1>
+template <class G, int Columns, bool Gate, bool Atomic = false, int Stages = 2, int MinBlocks = 1>
 __global__
-__launch_bounds__(Schedule<Columns, Gate, Stages, Atomic>::threads,
+__launch_bounds__(Schedule<G, Columns, Gate, Stages, Atomic>::threads,
                   MinBlocks) void grouped_mma(const std::uint8_t* input, const float* input_scales,
                                               ExpertMatrixDeviceView bank, Groups groups,
                                               std::uint8_t* product, float* product_scales,
                                               float* contributions, const float* coefficients,
                                               float* routed_sum, int subtiles) {
-    using S = Schedule<Columns, Gate, Stages, Atomic>;
+    using S = Schedule<G, Columns, Gate, Stages, Atomic>;
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     extern __shared__ __align__(16) unsigned char shared_bytes[];
     auto& tile              = *reinterpret_cast<TileStorage<S>*>(shared_bytes);
     constexpr int row_tiles = (Gate ? kIntermediate : kHidden) / 128;
@@ -185,8 +187,10 @@ __launch_bounds__(Schedule<Columns, Gate, Stages, Atomic>::threads,
     }
 }
 
+template <class G>
 __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
                             ExpertSubsetKind kind, const int* mask, float* activation) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     const int assignment = blockIdx.y, expert = ids[assignment];
     if (!expert_in_subset(kind, mask, expert)) { return; }
     const auto weight = resolve(bank, expert);
@@ -212,10 +216,11 @@ __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank,
     if (!lane) { activation[std::int64_t(assignment) * kIntermediate + row] = silu(gate) * up; }
 }
 
-template <int Rows, class Output>
+template <class G, int Rows, class Output>
 __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank, const int* ids,
                             const float* coefficients, ExpertSubsetKind kind, const int* mask,
                             Output output) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     __shared__ float values[kTopK][Rows];
     const int token = blockIdx.y, route = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int assignment = token * kTopK + route, expert = ids[assignment];

@@ -3,10 +3,15 @@
 #include "ops/moe/kernels/cuda/block_scaled/fp8/common.cuh"
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled::fp8::block64 {
+// Block64 FP8 is registered only for Spark's H2560 routed geometry.
+using Geometry                          = SwiGLUH2560I640E512K10;
+inline constexpr int kHidden            = Geometry::hidden;
+inline constexpr int kExperts           = Geometry::experts;
+inline constexpr int kTopK              = Geometry::top_k;
 inline constexpr int kLocalIntermediate = 320;
 
 template <int Columns, bool Gate, int Stages = 2, bool Atomic = false>
-struct Schedule : fp8::Schedule<Columns, Gate, Stages, Atomic> {
+struct Schedule : fp8::Schedule<Geometry, Columns, Gate, Stages, Atomic> {
     static constexpr int k      = Gate ? kHidden : kLocalIntermediate;
     static constexpr int groups = (k + 127) / 128;
 };

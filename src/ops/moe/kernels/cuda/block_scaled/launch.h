@@ -1,13 +1,13 @@
 #pragma once
 
+#include "core/platform.h"
 #include "ninfer/ops/moe.h"
 #include "ops/moe/kernels/cuda/launch.h"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/schedule.h"
 
-namespace ninfer::ops::detail::moe_cuda::block_scaled {
+#include <stdexcept>
 
-inline constexpr int kHidden = 2560, kIntermediate = 640, kExperts = 512, kTopK = 10;
-inline constexpr int kScoreRows = (kExperts + 4) / 4 * 4;
+namespace ninfer::ops::detail::moe_cuda::block_scaled {
 
 enum class SharedAlgorithm { Vector, Mma, SplitK, Tma };
 
@@ -21,8 +21,10 @@ struct Fp8LoadTuning {
 struct Plan {
     // Policies select these widths from slice M, but each tile covers assignments
     // belonging to one expert. The entry policy owns the maximum slice size.
-    QType format     = QType::NVFP4;
-    int intermediate = kIntermediate;
+    QType format = QType::NVFP4;
+    // Routed geometry selected by the shape policy. Kernels are instantiated per
+    // SwiGLUShape and dispatched from these values by with_geometry().
+    int hidden = 0, intermediate = 0, experts = 0, top_k = 0;
     int gate_columns = 0, down_columns = 0;
     bool vector                = false;
     bool atomic_output         = false;
@@ -103,7 +105,20 @@ void launch_control_shared(const Tensor& x, const MoeWeights& weights, const Exp
 
 // Overwrites job_experts/job_columns after GU has finished on the same stream.
 // Counts, offsets, packed assignments and all quantized payloads remain unchanged.
-void launch_column_jobs(Groups groups, int tokens, int columns, bool preserve_balanced,
-                        CudaExecutionView execution);
+// Uses the plan's job columns and preserve_balanced_down choice.
+void launch_column_jobs(Groups groups, int tokens, const Plan& plan, CudaExecutionView execution);
+
+// Invokes function.template operator()<G>() with the SwiGLUShape registered for the
+// plan's routed geometry. The H2560 shape also carries Spark's 320-wide routed
+// variant, whose kernels select their intermediate width separately.
+template <class Function>
+decltype(auto) with_geometry(const Plan& plan, Function&& function) {
+    if (plan.hidden == 2560 && plan.experts == 512 && plan.top_k == 10 &&
+        (plan.intermediate == 640 || (NINFER_TARGET_SPARK && plan.intermediate == 320)))
+        return function.template operator()<SwiGLUH2560I640E512K10>();
+    if (plan.hidden == 2048 && plan.intermediate == 512 && plan.experts == 256 && plan.top_k == 8)
+        return function.template operator()<SwiGLUH2048I512E256K8>();
+    throw std::logic_error("block-scaled MoE: unregistered routed geometry");
+}
 
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled

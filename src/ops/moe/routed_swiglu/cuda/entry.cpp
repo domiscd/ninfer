@@ -72,7 +72,7 @@ std::size_t capacity(const RoutedSwiGLUProfile& profile, const SwiGLUProfile* sh
         throw std::invalid_argument("routed_swiglu: this geometry has no scaled shared term");
     if (mode != MoeEpilogue::Write && !shape.accumulate)
         throw std::invalid_argument("routed_swiglu: this geometry requires Write");
-    if (shared) { detail::validate_shared_profile(*shared, profile.ffn.hidden); }
+    if (shared) { detail::validate_shared_profile(*shared, profile.ffn); }
     const int shared_intermediate = shared ? shared->intermediate : 0;
     const auto bytes              = [&](int tokens) {
         WorkspaceLayoutBuilder layout;

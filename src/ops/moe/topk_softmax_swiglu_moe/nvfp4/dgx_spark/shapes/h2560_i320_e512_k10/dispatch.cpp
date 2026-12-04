@@ -7,7 +7,10 @@ Plan select_plan(int t, int shared_intermediate, ExpertSubsetKind) {
     plan.implementation = kernel::ExpertImplementation::BlockScaled;
     auto& p             = plan.block_scaled;
     p                   = {.format                  = QType::NVFP4,
+                           .hidden                  = 2560,
                            .intermediate            = 320,
+                           .experts                 = 512,
+                           .top_k                   = 10,
                            .gate_columns            = 64,
                            .down_columns            = 64,
                            .vector                  = t <= 3,

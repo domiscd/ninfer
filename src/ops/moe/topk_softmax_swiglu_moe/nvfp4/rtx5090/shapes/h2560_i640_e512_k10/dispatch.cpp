@@ -7,6 +7,10 @@ Plan select_plan(int tokens, int, ExpertSubsetKind) {
     plan.implementation = kernel::ExpertImplementation::BlockScaled;
     const int columns   = tokens <= 16 ? 8 : tokens <= 128 ? 32 : 64;
     plan.block_scaled   = {.format                = QType::NVFP4,
+                           .hidden                = 2560,
+                           .intermediate          = 640,
+                           .experts               = 512,
+                           .top_k                 = 10,
                            .gate_columns          = tokens >= 3584 ? 128 : columns,
                            .down_columns          = columns,
                            .vector                = tokens <= 48,

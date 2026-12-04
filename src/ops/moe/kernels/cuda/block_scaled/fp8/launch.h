@@ -4,8 +4,8 @@
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled::fp8 {
 
-void launch_input(const Tensor& x, const CudaSwiGLUExperts& experts, const Storage& storage,
-                  CudaExecutionView execution, bool clear_counts);
+void launch_input(const Tensor& x, const CudaSwiGLUExperts& experts, const Plan& plan,
+                  const Storage& storage, CudaExecutionView execution, bool clear_counts);
 void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                     const Plan& plan, const Storage& storage, CudaExecutionView execution);
 void launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,

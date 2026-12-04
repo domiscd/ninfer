@@ -10,6 +10,10 @@ Plan select_plan(const SwiGLUProfile&, int tokens, int shared_intermediate) {
     Plan plan;
     plan.implementation = Implementation::BlockScaled;
     plan.block_scaled   = {.format                 = QType::NVFP4,
+                           .hidden                 = 2560,
+                           .intermediate           = 640,
+                           .experts                = 512,
+                           .top_k                  = 10,
                            .gate_columns           = 8,
                            .down_columns           = 8,
                            .vector                 = tokens == 1,

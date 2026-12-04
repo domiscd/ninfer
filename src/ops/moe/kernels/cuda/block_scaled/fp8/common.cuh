@@ -39,8 +39,9 @@ __device__ __forceinline__ Matrix resolve(const ExpertMatrixDeviceView& matrix, 
                 matrix.scales + (matrix.offsets ? offset : expert * matrix.scale_stride))};
 }
 
-template <int Columns, bool Gate, int Stages = 2, bool Atomic = false>
+template <class G, int Columns, bool Gate, int Stages = 2, bool Atomic = false>
 struct Schedule {
+    using Geometry                     = G;
     static constexpr int stages        = Stages;
     static constexpr bool stage_scales = Gate || Stages == 1;
     static constexpr bool stage_routes = !Gate && Atomic;
@@ -50,8 +51,10 @@ struct Schedule {
     static constexpr int threads      = warp_rows * warp_groups * 32;
     static constexpr int warp_columns = Columns / warp_groups;
     static constexpr int mma_columns  = warp_columns / 8;
-    static constexpr int k            = Gate ? kHidden : kIntermediate;
+    static constexpr int k            = Gate ? G::hidden : G::intermediate;
     static constexpr int weight_rows  = Gate ? 256 : 128;
+    // 128x128 weight blocks, 128-wide activation groups and 128-row tiles.
+    static_assert(G::hidden % 128 == 0 && G::intermediate % 128 == 0);
 };
 
 template <class S>

@@ -119,15 +119,27 @@ void RankProgramImpl::draft_forward(std::uint32_t step, std::int32_t batch, std:
         run.feed_forward();
         run.finish({sample, next});
     }
-    auto logits =
-        packed_tensor(*buffers.logits, {dimension(parameters.profile->local.vocabulary), batch});
+    const bool indexed_proposal = parameters.mtp->proposal_token_ids.has_value();
+    const auto logit_rows =
+        dimension(indexed_proposal ? parameters.mtp->proposal_rows
+                                   : parameters.profile->local.vocabulary);
+    auto logits = packed_tensor(*buffers.logits, {logit_rows, batch});
     execution::project_head(sample, parameters.mtp->head, logits, resources.workspace, cuda);
     if (route_trace) route_trace->download_proposal(step, batch, cuda.stream());
     auto ids         = draft_output_ids(step, batch);
     auto confidences = device_tensor(*buffers.draft_confidences).slice(1, step, 1).view({batch});
-    vocabulary().propose_greedy(logits.view({logits.ne[0], 1, batch}),
-                                device_tensor(frame.draft_steps[step].valid_columns), ids,
-                                confidences);
+    if (indexed_proposal) {
+        Vocabulary{0, parameters.mtp->proposal_rows, resources.workspace, cuda}.propose_greedy(
+            logits.view({logits.ne[0], 1, batch}),
+            device_tensor(frame.draft_steps[step].valid_columns), ids, confidences);
+        ops::remap_ids_inplace(
+            ids, static_cast<const std::int32_t*>(parameters.mtp->proposal_token_ids->data),
+            logit_rows, cuda);
+    } else {
+        vocabulary().propose_greedy(logits.view({logits.ne[0], 1, batch}),
+                                    device_tensor(frame.draft_steps[step].valid_columns), ids,
+                                    confidences);
+    }
 }
 
 Tensor RankProgramImpl::draft_proposals(std::int32_t batch) {

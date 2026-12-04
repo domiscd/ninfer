@@ -47,10 +47,10 @@ __device__ __forceinline__ void prepare_raw(const PrepareArguments& a, int t, in
     for (int j = 0; j < 4; ++j) out[lane + 32 * j] = __float2bfloat16_rn(pooled[j]);
 }
 
-template <int KvHeads, bool Queries>
+template <int QueryHeads, int KvHeads, bool Queries>
 struct PrepareGeometry {
     static constexpr int warps       = 4;
-    static constexpr int query_heads = Queries ? HeadGeometry<KvHeads>::query_heads : 0;
+    static constexpr int query_heads = Queries ? HeadGeometry<QueryHeads, KvHeads>::query_heads : 0;
     static constexpr int key_task    = Queries ? query_heads + 4 : 0;
     static constexpr int raw_task    = key_task + KvHeads;
     static constexpr int groups      = (raw_task + 1 + warps - 1) / warps;
@@ -60,9 +60,10 @@ struct PrepareGeometry {
 // Compression reads immutable projections/tail, never records.
 // A carried block retains its first token's three axes even when current coordinates use A=1.
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, bool TokenMajor,
-          int KvHeads, bool Queries, bool VectorKv = KvHeads == 4, bool StridedRope = false>
+          int QueryHeads, int KvHeads, bool Queries, bool VectorKv = KvHeads == 4,
+          bool StridedRope = false>
 __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ PrepareArguments a) {
-    using Geometry = PrepareGeometry<KvHeads, Queries>;
+    using Geometry = PrepareGeometry<QueryHeads, KvHeads, Queries>;
     const int t    = a.token_begin + (TokenMajor ? blockIdx.x / Geometry::groups : blockIdx.x);
     const int b = a.row_begin + blockIdx.y, lane = threadIdx.x % 32;
     const int group = TokenMajor ? blockIdx.x % Geometry::groups : blockIdx.z;
@@ -140,10 +141,10 @@ __device__ __forceinline__ void prepare_ragged_pool(const RaggedPrepareArguments
 }
 
 template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, bool TokenMajor,
-          int KvHeads, bool Queries, bool VectorKv, bool SingleSegment>
+          int QueryHeads, int KvHeads, bool Queries, bool VectorKv, bool SingleSegment>
 __global__ __launch_bounds__(128) void prepare_ragged_kernel(
     const __grid_constant__ RaggedPrepareArguments a) {
-    using Geometry  = PrepareGeometry<KvHeads, Queries>;
+    using Geometry  = PrepareGeometry<QueryHeads, KvHeads, Queries>;
     const int t     = a.token_begin + (TokenMajor ? blockIdx.x / Geometry::groups : blockIdx.x);
     const int lane  = threadIdx.x % 32;
     const int group = TokenMajor ? blockIdx.x % Geometry::groups : blockIdx.z;

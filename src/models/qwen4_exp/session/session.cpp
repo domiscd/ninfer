@@ -574,9 +574,10 @@ std::span<const TokenId> Session::prompt_token_ids(std::uint32_t) const { return
 std::optional<ExpertRouteGeometry> Session::expert_route_geometry() const noexcept {
     if (!impl_->plan.route_trace) return {};
     const auto layers = static_cast<std::uint16_t>(impl_->definition->config().text.layers.size());
-    return ExpertRouteGeometry{layers,
-        impl_->definition->config().mtp ? std::optional{layers} : std::nullopt,
-        static_cast<std::uint16_t>(impl_->definition->config().text.moe.experts), 10};
+    return ExpertRouteGeometry{
+        layers, impl_->definition->config().mtp ? std::optional{layers} : std::nullopt,
+        static_cast<std::uint16_t>(impl_->definition->config().text.moe.experts),
+        static_cast<std::uint16_t>(impl_->definition->config().text.moe.top_k)};
 }
 std::vector<execution::RouteTraceRecord> Session::take_route_trace() noexcept {
     return std::exchange(impl_->route_records, {});

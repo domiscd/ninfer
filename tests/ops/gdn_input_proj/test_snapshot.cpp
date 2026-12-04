@@ -1275,11 +1275,10 @@ int run_nvfp4() {
 int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPolicy policy,
                  std::int32_t initial_slot, bool convenience = false,
                  bool shared_state_selectors = false) {
-    const std::int32_t kHidden = parent.view().k;
-    constexpr std::int32_t kValueRows            = 6144;
-    constexpr std::int32_t kZRows                = 6144;
-    constexpr std::int32_t kChannels             = 10240;
-    constexpr std::int32_t kRows                 = kChannels + kZRows;
+    const std::int32_t kHidden                   = parent.view().k;
+    const std::int32_t kValueRows                = kHidden == 2048 ? 4096 : 6144;
+    const std::int32_t kZRows                    = kValueRows;
+    const std::int32_t kChannels                 = kQueryRows + kKeyRows + kValueRows;
     constexpr std::int32_t kSeparateSnapshotBase = 1;
     const std::int32_t snapshot_base_slot        = kSeparateSnapshotBase;
     const std::int32_t slots = std::max(tokens + snapshot_base_slot + 1, initial_slot + 1);
@@ -1382,10 +1381,10 @@ int run_fp8_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearPol
 }
 
 int run_fp8(QType format, std::int32_t kHidden) {
-    constexpr std::int32_t kValueRows = 6144;
-    constexpr std::int32_t kZRows     = 6144;
-    constexpr std::int32_t kChannels  = 10240;
-    constexpr std::int32_t kRows      = kChannels + kZRows;
+    const std::int32_t kValueRows = kHidden == 2048 ? 4096 : 6144;
+    const std::int32_t kZRows     = kValueRows;
+    const std::int32_t kChannels  = kQueryRows + kKeyRows + kValueRows;
+    const std::int32_t kRows      = kChannels + kZRows;
     DevicePackedWeight parent(
         quantized_weight::make_patterned_weight(format, kRows, kHidden, 929U));
 
@@ -1408,7 +1407,8 @@ int run_fp8(QType format, std::int32_t kHidden) {
     const auto run_batched = [&](std::int32_t width, std::int32_t batch,
                                  std::vector<std::int32_t> valid_columns, std::uint32_t seed) {
         const std::vector<float> conv_weight = make_conv_weight(kChannels, seed);
-        const bool uses_a8 = width * batch >= 17 && !(kHidden == 2560 && width <= 6);
+        const bool uses_a8 =
+            width * batch >= 17 && !((kHidden == 2560 || kHidden == 2048) && width <= 6);
         const std::size_t workspace_bytes =
             ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                 ops::SingleProjectionWeight{parent.view(), ops::LinearPolicy::AllowA8}, batch,
@@ -1447,7 +1447,8 @@ int run_fp8(QType format, std::int32_t kHidden) {
     failures += run_inactive_batch_cases(
         "FP8 AllowA8", kHidden, kValueRows, fp8_a8,
         [&](std::int32_t width, std::int32_t batch) -> const ReductionCriterion& {
-            const bool uses_a8 = width * batch >= 17 && !(kHidden == 2560 && width <= 6);
+            const bool uses_a8 =
+            width * batch >= 17 && !((kHidden == 2560 || kHidden == 2048) && width <= 6);
             return uses_a8 ? kFp8GdnInputProjConvSnapshotA8Tolerance
                            : kFp8GdnInputProjConvSnapshotA16Tolerance;
         },
@@ -1589,8 +1590,28 @@ int main() {
     failures += run_q8();
     failures += run_q8(2560);
     failures += run_nvfp4();
+    const auto fp8_k2048_capacity = [](ops::LinearPolicy policy, std::int32_t batch,
+                                       std::int32_t min_width, std::int32_t max_width) {
+        return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
+            ops::SingleProjectionWeight{capacity_weight(QType::FP8_E4M3FN_ROW_FP32, 12288, 2048),
+                                        policy},
+            batch, min_width, max_width);
+    };
+    for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
+        for (int batch : {1, 2, 8, 9, 17}) {
+            std::size_t peak = 0;
+            for (int width = 1; width <= 16; ++width) {
+                peak = std::max(peak, fp8_k2048_capacity(policy, batch, width, width));
+                if (fp8_k2048_capacity(policy, batch, 1, width) != peak) {
+                    std::cerr << "FP8 K2048 snapshot interval misses an execution capacity\n";
+                    ++failures;
+                }
+            }
+        }
+    }
     failures += run_fp8(QType::FP8_E4M3FN_ROW_BF16, 5120);
     failures += run_fp8(QType::FP8_E4M3FN_ROW_FP32, 2560);
+    failures += run_fp8(QType::FP8_E4M3FN_ROW_FP32, 2048);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_snapshot\n";
     return failures == 0 ? 0 : 1;
 }

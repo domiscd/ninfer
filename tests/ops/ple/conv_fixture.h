@@ -13,7 +13,7 @@ inline constexpr PointwiseCriterion conv_criterion{2e-6, 4e-3};
 inline constexpr ReductionCriterion norm_criterion{4e-3, 2e-6, 4e-3};
 
 struct ConvFixture {
-    int tokens, batch, capacity, slots;
+    int h, d, tokens, batch, capacity, slots;
     Words residual, gated, kernel, norm, history, records, updated, normalized;
     std::vector<int> valid, source, offset;
     DeviceBuffer d_valid;
@@ -22,12 +22,13 @@ struct ConvFixture {
     Tensor y;
     bool inplace;
 
-    ConvFixture(int t, int b, int layout = 0, bool in_place = false)
-        : tokens(t), batch(b), capacity(t + 5), slots(b + 3), residual({H, C, t, b}),
-          gated({H, C, t, b}), kernel({D, 4}, layout == 1), norm({H, C}, layout == 1),
-          history({D, 9, slots}, layout == 1, history_strides(slots, layout)),
-          records({D, capacity, b}, layout == 1, column_strides(capacity, b, layout)),
-          updated({H, C, t, b}), normalized({H, C, t, b}), valid(b), source(b), offset(b),
+    ConvFixture(int t, int b, int layout = 0, bool in_place = false, int features = H)
+        : h(features), d(features * C), tokens(t), batch(b), capacity(t + 5), slots(b + 3),
+          residual({h, C, t, b}), gated({h, C, t, b}), kernel({d, 4}, layout == 1),
+          norm({h, C}, layout == 1),
+          history({d, 9, slots}, layout == 1, history_strides(slots, layout, d)),
+          records({d, capacity, b}, layout == 1, column_strides(capacity, b, layout, d)),
+          updated({h, C, t, b}), normalized({h, C, t, b}), valid(b), source(b), offset(b),
           d_valid(ninfer::test::cuda_environment().context.device(), b * 4),
           d_source(ninfer::test::cuda_environment().context.device(), b * 8),
           d_offset(ninfer::test::cuda_environment().context.device(), b * 4),
@@ -37,7 +38,7 @@ struct ConvFixture {
 
     ops::PleConvStateView state_view() {
         return {history_field(history.tensor, history.device->span(),
-                              Tensor(d_source.span(), DType::I64, {batch}))};
+                              Tensor(d_source.span(), DType::I64, {batch}), d)};
     }
 
     ops::PleConvRecordWindowView record_view() {
@@ -63,17 +64,17 @@ struct ConvFixture {
             offset[b] = (b * 2 + phase) % 5;
             for (int t = 0; t < capacity; ++t)
                 if (t < offset[b] || t >= offset[b] + valid[b])
-                    for (int c = 0; c < D; ++c) records.host[records.index(c, t, b)] = 0x7fc1;
+                    for (int c = 0; c < d; ++c) records.host[records.index(c, t, b)] = 0x7fc1;
             for (int t = valid[b]; t < tokens; ++t)
                 for (int s = 0; s < C; ++s)
-                    for (int d = 0; d < H; ++d) {
-                        residual.host[residual.index(d, s, t, b)] = 0x7fc2;
-                        gated.host[gated.index(d, s, t, b)]       = 0x7fc3;
+                    for (int i = 0; i < h; ++i) {
+                        residual.host[residual.index(i, s, t, b)] = 0x7fc2;
+                        gated.host[gated.index(i, s, t, b)]       = 0x7fc3;
                     }
         }
         // A short prefix history also exercises initialized leading zeros.
         for (int j = 0; j < 4; ++j)
-            for (int c = 0; c < D; ++c) history.host[history.index(c, j, 1)] = 0;
+            for (int c = 0; c < d; ++c) history.host[history.index(c, j, 1)] = 0;
         for (Words* w :
              {&residual, &gated, &kernel, &norm, &history, &records, &updated, &normalized})
             w->upload();
@@ -99,13 +100,13 @@ struct ConvFixture {
                const std::vector<std::uint16_t>* observed_norm = nullptr) const {
         const auto words =
             observed ? *observed
-                     : from_device<std::uint16_t>(y.data, std::size_t(D) * tokens * batch);
+                     : from_device<std::uint16_t>(y.data, std::size_t(d) * tokens * batch);
         std::vector<double> got(words.size()), reference(words.size());
         int failures = 0;
         for (int b = 0; b < batch; ++b)
             for (int t = 0; t < tokens; ++t)
-                for (int c = 0; c < D; ++c) {
-                    const auto i = (std::size_t(b) * tokens + t) * D + c;
+                for (int c = 0; c < d; ++c) {
+                    const auto i = (std::size_t(b) * tokens + t) * d + c;
                     got[i]       = bf16_to_f32(words[i]);
                     if (t >= valid[b]) {
                         if (words[i] != 0) ++failures;
@@ -118,28 +119,28 @@ struct ConvFixture {
                                                  : value(records, c, offset[b] + pos, b);
                         sum += value(kernel, c, j) * n;
                     }
-                    reference[i] = value(residual, c % H, c / H, t, b) +
-                                   value(gated, c % H, c / H, t, b) + sum / (1. + std::exp(-sum));
+                    reference[i] = value(residual, c % h, c / h, t, b) +
+                                   value(gated, c % h, c / h, t, b) + sum / (1. + std::exp(-sum));
                 }
         failures += verify_pointwise(label + " Y", got, reference, conv_criterion);
         if (with_norm) {
             for (int b = 0; b < batch; ++b)
                 for (int t = 0; t < tokens; ++t)
                     for (int s = 0; s < C; ++s) {
-                        const auto base = ((std::size_t(b) * tokens + t) * C + s) * H;
+                        const auto base = ((std::size_t(b) * tokens + t) * C + s) * h;
                         double sum      = 0;
-                        for (int d = 0; d < H; ++d) sum += got[base + d] * got[base + d];
-                        const double inv = 1. / std::sqrt(sum / H + epsilon);
-                        for (int d = 0; d < H; ++d)
-                            reference[base + d] =
-                                t < valid[b] ? got[base + d] * inv * (1. + value(norm, d, s)) : 0.;
+                        for (int k = 0; k < h; ++k) sum += got[base + k] * got[base + k];
+                        const double inv = 1. / std::sqrt(sum / h + epsilon);
+                        for (int k = 0; k < h; ++k)
+                            reference[base + k] =
+                                t < valid[b] ? got[base + k] * inv * (1. + value(norm, k, s)) : 0.;
                     }
             const auto z = observed_norm
                                ? *observed_norm
                                : from_device<std::uint16_t>(normalized.tensor.data, words.size());
             for (std::size_t i = 0; i < z.size(); ++i) {
                 got[i]      = bf16_to_f32(z[i]);
-                const int b = i / (std::size_t(tokens) * D), t = i / D % tokens;
+                const int b = i / (std::size_t(tokens) * d), t = i / d % tokens;
                 if (t >= valid[b] && z[i] != 0) ++failures;
             }
             failures += verify_reduction(label + " norm(actual Y)", got, reference, norm_criterion);

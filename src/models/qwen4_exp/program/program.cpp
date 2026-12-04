@@ -38,8 +38,10 @@ RankProgramImpl::RankProgramImpl(const execution::Parameters& p, ExecutionPlan p
     if (const auto& trace = resources.plan.persistent.buffers.route_trace) {
         route_host.emplace(resources.plan.pinned_trace_bytes);
         route_trace.emplace(resources.tensor(*trace), static_cast<std::int32_t*>(route_host->data()),
-            static_cast<std::uint32_t>(p.text.layers.size()), p.mtp.has_value(),
-            shape.draft_tokens, shape.max_concurrency);
+                            static_cast<std::uint32_t>(p.text.layers.size()), p.mtp.has_value(),
+                            shape.draft_tokens, shape.max_concurrency,
+                            static_cast<std::int32_t>(p.profile->config.text.moe.top_k),
+                            static_cast<std::int32_t>(p.profile->config.text.moe.experts));
     }
 }
 

@@ -5,7 +5,21 @@
 #include <cuda_bf16.h>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
-inline constexpr int kWidth = 5120, kRank = 640, kStreams = 4, kTotal = kWidth * kStreams;
+inline constexpr int kStreams = 4;
+
+struct Geometry {
+    int width;
+    int rank;
+
+    constexpr int total() const noexcept { return width * kStreams; }
+
+    constexpr bool operator==(Geometry other) const noexcept {
+        return width == other.width && rank == other.rank;
+    }
+};
+
+inline constexpr Geometry kH5120{5120, 640};
+inline constexpr Geometry kH2048{2048, 256};
 
 struct Weights {
     const SingleProjectionWeight& down;
@@ -46,7 +60,7 @@ struct Layout {
 };
 
 Plan plan(LinearPolicy down, LinearPolicy up, int columns);
-Layout layout(int columns, Plan plan, bool injection);
-void launch(Weights weights, const Tensor& z, Tensor& output, Tensor* injection, Scratch scratch,
-            Plan plan, CudaExecutionView execution);
+Layout layout(Geometry geometry, int columns, Plan plan, bool injection);
+void launch(Geometry geometry, Weights weights, const Tensor& z, Tensor& output, Tensor* injection,
+            Scratch scratch, Plan plan, CudaExecutionView execution);
 } // namespace ninfer::ops::detail::hc::mix::fp8

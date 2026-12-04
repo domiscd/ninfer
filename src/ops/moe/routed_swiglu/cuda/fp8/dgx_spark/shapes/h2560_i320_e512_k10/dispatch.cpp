@@ -7,7 +7,10 @@ Plan select_plan(const SwiGLUProfile&, int t, int shared_intermediate) {
     plan.implementation = Implementation::BlockScaled;
     auto& p             = plan.block_scaled;
     p                   = {.format                  = QType::FP8_E4M3FN_BLOCK64X64_BF16,
+                           .hidden                  = 2560,
                            .intermediate            = 320,
+                           .experts                 = 512,
+                           .top_k                   = 10,
                            .gate_columns            = 16,
                            .down_columns            = 16,
                            .vector                  = t <= 2,

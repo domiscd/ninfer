@@ -106,6 +106,12 @@ int validate(Form form, CudaExecutionView e, int width) {
         cuda_synchronize(e.stream());
         failed += verify(f, "shared read-only input/weight", false);
     }
+    if (width == kWidth) {
+        for (int unsupported_width : {1024, 3072}) {
+            Fixture unsupported(form, 2, false, unsupported_width);
+            failed += rejects("unsupported width", [&] { unsupported.invoke(e); });
+        }
+    }
     return failed;
 }
 } // namespace ninfer::test::hc

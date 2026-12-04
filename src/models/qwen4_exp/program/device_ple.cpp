@@ -52,9 +52,13 @@ void RankProgramImpl::prepare_device_ple(const execution::BatchView& batch, bool
             draft_copied.record(producer.stream());
         }
     }
-    ops::ngram_embedding_lookup(batch.ids, batch.valid_columns, {tail_field}, hash,
-                                parameters.profile->config.text.ple.eos, table.shards, embedding,
-                                producer);
+    std::visit(
+        [&](const auto& shards) {
+            ops::ngram_embedding_lookup(batch.ids, batch.valid_columns, {tail_field}, hash,
+                                        parameters.profile->config.text.ple.eos, shards, embedding,
+                                        producer);
+        },
+        table.shards);
     if (parallel) parallel->merge_unique(embedding, producer);
     ple_ready.record(producer.stream());
 }
@@ -70,9 +74,13 @@ void RankProgramImpl::prepare_packed_device_ple(const PackedInputLayout& io) {
     const auto producer = resources.ple_transfer();
     ple_inputs.record(cuda.stream());
     ple_inputs.wait(producer.stream());
-    ops::ngram_embedding_lookup(f.batch.ids, f.packed->ragged, {tail}, hash,
-                                parameters.profile->config.text.ple.eos, table.shards, embedding,
-                                producer);
+    std::visit(
+        [&](const auto& shards) {
+            ops::ngram_embedding_lookup(f.batch.ids, f.packed->ragged, {tail}, hash,
+                                        parameters.profile->config.text.ple.eos, shards, embedding,
+                                        producer);
+        },
+        table.shards);
     if (parallel) parallel->merge_unique(embedding, producer);
     ple_ready.record(producer.stream());
 }

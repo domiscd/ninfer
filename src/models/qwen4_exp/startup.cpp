@@ -1,9 +1,34 @@
 #include "models/qwen4_exp/startup.h"
 #include "models/common/frontend/digest.h"
+#include "core/nf4.h"
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
+#include <system_error>
 
 namespace ninfer::models::qwen4_exp {
+namespace {
+
+bool supports_device_ple(const ple::LookupParameters& ple) noexcept {
+    if (ple.shards.empty()) return false;
+    const auto format = ple.shards.front().geometry.format;
+    return std::all_of(ple.shards.begin(), ple.shards.end(), [&](const ple::TableShard& shard) {
+        const bool nf4 = shard.geometry.format == QType::NF4_G16_E4M3FN &&
+                         shard.geometry.layout == QuantLayout::RowPagedG16_4K;
+        const bool u4z8 = shard.geometry.format == QType::U4Z8_G16_FP16 &&
+                          shard.geometry.layout == QuantLayout::PackedU4G16;
+        return (nf4 || u4z8) && shard.geometry.format == format;
+    });
+}
+
+std::size_t device_ple_lut_bytes(const ple::LookupParameters& ple) noexcept {
+    if (ple.shards.empty() || ple.shards.front().geometry.format != QType::NF4_G16_E4M3FN)
+        return 0;
+    return ple.shards.size() * sizeof(Nf4Bf16Lut);
+}
+
+} // namespace
+
 Startup::Startup(const artifact::Reader& definition_source, const artifact::Reader& rank_source,
                  const EngineOptions& options, Device device)
     : reader_(rank_source), definition_(read_definition(definition_source, load_options(options))) {
@@ -12,21 +37,49 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         if (parallel.ranks.size() != 1)
             throw std::invalid_argument("Qwen4Exp distributed generation is not implemented");
     }
+    const bool can_device_ple = supports_device_ple(definition_->ple_parameters());
+    if (options.ple_placement == PlePlacement::Device && !can_device_ple)
+        throw std::invalid_argument(
+            "Device PLE placement requires homogeneous paged NF4 or split-plane U4Z8 PLE shards");
     batches_      = std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
-    profile       = execution::describe_model(*definition_);
-    auto resident = resolve_load(reader_, definition_, device);
-    table_        = resident.ple_table_owner();
-    placements_.push_back({WeightPlacement::Resident,
-                           resident.materialization().device_capacity_bytes,
-                           resident.materialization().host_capacity_bytes});
-    offload_ = describe_moe_plan(*profile, options.moe);
-    if (offload_) {
-        const auto host = resolve_load(reader_, definition_, device, Device::cpu(), table_);
-        placements_.push_back({WeightPlacement::HostExperts,
-                               host.materialization().device_capacity_bytes,
-                               host.materialization().host_capacity_bytes});
+    profile_disk_ = execution::describe_model(*definition_, ple::Placement::Disk);
+    profile       = profile_disk_;
+    if (options.ple_placement != PlePlacement::Disk && can_device_ple) {
+        profile_device_ = execution::describe_model(*definition_, ple::Placement::Device);
+        const auto resident_device_ple =
+            resolve_load(reader_, definition_, device, {}, {}, ple::Placement::Device);
+        const std::size_t lut_bytes = device_ple_lut_bytes(definition_->ple_parameters());
+        placements_.push_back(
+            {WeightPlacement::ResidentDevicePle,
+             resident_device_ple.materialization().device_capacity_bytes + lut_bytes,
+             resident_device_ple.materialization().host_capacity_bytes});
+    }
+    if (options.ple_placement != PlePlacement::Device) {
+        try {
+            auto resident = resolve_load(reader_, definition_, device, {}, {}, ple::Placement::Disk);
+            table_        = resident.ple_table_owner();
+            placements_.push_back({WeightPlacement::Resident,
+                                   resident.materialization().device_capacity_bytes,
+                                   resident.materialization().host_capacity_bytes});
+            offload_ = describe_moe_plan(*profile_disk_, options.moe);
+            if (offload_) {
+                const auto host = resolve_load(reader_, definition_, device, Device::cpu(), table_,
+                                               ple::Placement::Disk);
+                placements_.push_back({WeightPlacement::HostExperts,
+                                       host.materialization().device_capacity_bytes,
+                                       host.materialization().host_capacity_bytes});
+            }
+        } catch (const std::system_error&) {
+            // Filesystems that reject O_DIRECT cannot serve Disk PLE; keep Auto viable when
+            // ResidentDevicePle is already offered.
+            if (placements_.empty()) throw;
+            table_.reset();
+            offload_.reset();
+        }
+    } else {
+        profile = profile_device_;
     }
 }
 
@@ -43,9 +96,13 @@ std::shared_ptr<const BatchExecutionPlan> Startup::batches(const EngineOptions& 
 std::optional<Startup::ExecutionPlan>
 Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlacement placement,
               std::size_t available, std::size_t available_host_bytes) const {
-    const bool host = placement == WeightPlacement::HostExperts;
+    const bool device_ple = placement == WeightPlacement::ResidentDevicePle;
+    const bool host       = placement == WeightPlacement::HostExperts;
+    if (device_ple && !profile_device_) return {};
     if (host && !offload_) return {};
-    auto planned = plan_execution(profile, table_->geometry(), options, batches(options), device,
+    const auto& selected_profile = device_ple ? profile_device_ : profile_disk_;
+    const auto geometry          = device_ple ? ple::disk::TableGeometry{} : table_->geometry();
+    auto planned = plan_execution(selected_profile, geometry, options, batches(options), device,
                                   available, host ? offload_ : nullptr, true, available_host_bytes);
     if (!planned) return {};
     const auto capacity = planned->capacity;
@@ -56,9 +113,14 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
 
 std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, WeightPlacement placement,
                                                  const StartupObserver& observer) {
-    auto resolved = resolve_load(
+    const bool device_ple = placement == WeightPlacement::ResidentDevicePle;
+    if (device_ple) table_.reset();
+    profile               = device_ple ? profile_device_ : profile_disk_;
+    auto resolved         = resolve_load(
         reader_, definition_, device.device(),
-        placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(), table_);
+        placement == WeightPlacement::HostExperts ? Device::cpu() : device.device(),
+        device_ple ? std::shared_ptr<const ple::disk::Table>{} : table_,
+        device_ple ? ple::Placement::Device : ple::Placement::Disk);
     return materialize_model(std::move(resolved), device, &observer);
 }
 
@@ -74,15 +136,17 @@ qwen::Frontend create_frontend(const ModelDefinition& definition, const EngineOp
     preset.top_k       = generation.value("top_k", 20);
     preset.top_p       = generation.value("top_p", 0.95F);
     preset.min_p       = generation.value("min_p", 0.0F);
-    return qwen::make_frontend(definition.resources(),
-                               {.chat_template_path       = o.chat_template_path,
-                                .grammar_cache_bytes      = o.grammar_cache_bytes,
-                                .vision_enabled           = o.enable_vision,
-                                .max_context              = o.max_context,
-                                .media_cache_bytes        = o.media_cache_bytes,
-                                .media_live_bytes         = o.media_live_bytes,
-                                .media_preprocess_threads = o.media_preprocess_threads},
-                               {preset, preset});
+    return qwen::make_frontend(
+        definition.resources(),
+        {.chat_template_path       = o.chat_template_path,
+         .grammar_cache_bytes      = o.grammar_cache_bytes,
+         .vision_enabled           = o.enable_vision,
+         .max_context              = o.max_context,
+         .media_cache_bytes        = o.media_cache_bytes,
+         .media_live_bytes         = o.media_live_bytes,
+         .media_preprocess_threads = o.media_preprocess_threads,
+         .tight_reasoning_close    = definition.config().text.tight_reasoning_close()},
+        {preset, preset});
 }
 
 std::unique_ptr<RankProgram> create_rank_program(const execution::Parameters& p,

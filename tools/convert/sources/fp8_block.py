@@ -1,4 +1,4 @@
-"""Import published E4M3FN matrices with BF16 128-by-128 block multipliers."""
+"""Import published E4M3FN matrices with BF16 or FP32 128-by-128 block multipliers."""
 
 from __future__ import annotations
 
@@ -9,18 +9,27 @@ from .safetensors import SafetensorsSource
 
 
 def fp8_block_source(
-    store: SafetensorsSource, prefix: str, shape: tuple[int, int]
+    store: SafetensorsSource,
+    prefix: str,
+    shape: tuple[int, int],
+    *,
+    format: str = "fp8_e4m3fn_block128x128_bf16",
 ) -> LogicalSource:
+    if format not in (
+        "fp8_e4m3fn_block128x128_bf16",
+        "fp8_e4m3fn_block128x128_fp32",
+    ):
+        raise ValueError(f"unsupported FP8 block format {format!r}")
     n, k = shape
     if n % 128 or k % 128:
         raise ValueError("FP8 block import requires N and K divisible by 128")
-    for suffix, dims, dtype in (
-        ("weight", shape, "F8_E4M3"),
-        ("weight_scale_inv", (n // 128, k // 128), "BF16"),
-    ):
-        info = store.describe(prefix + "." + suffix)
-        if info.shape != dims or info.dtype != dtype:
-            raise ValueError(f"{prefix}.{suffix}: unexpected encoded geometry/type")
+    weight_info = store.describe(prefix + ".weight")
+    if weight_info.shape != shape or weight_info.dtype != "F8_E4M3":
+        raise ValueError(f"{prefix}.weight: unexpected encoded geometry/type")
+    scale_info = store.describe(prefix + ".weight_scale_inv")
+    allowed_scale_dtypes = ("BF16", "F32") if format == "fp8_e4m3fn_block128x128_bf16" else ("F32",)
+    if scale_info.shape != (n // 128, k // 128) or scale_info.dtype not in allowed_scale_dtypes:
+        raise ValueError(f"{prefix}.weight_scale_inv: unexpected encoded geometry/type")
 
     def encoded(first: int, last: int) -> EncodedRows:
         if not 0 <= first < last <= n or first % 128 or last % 128:
@@ -31,8 +40,10 @@ def fp8_block_source(
             first // 128 * (k // 128),
             last // 128 * (k // 128),
         )
+        if format == "fp8_e4m3fn_block128x128_bf16" and scales.dtype != torch.bfloat16:
+            scales = scales.to(torch.bfloat16)
         return EncodedRows(
-            "fp8_e4m3fn_block128x128_bf16",
+            format,
             codes.view(torch.uint8).reshape(last - first, k),
             scales.reshape((last - first) // 128, k // 128),
         )
@@ -54,5 +65,5 @@ def fp8_block_source(
         f"{store.path}:{prefix} (block FP8)",
         values,
         encoded,
-        encoded_format="fp8_e4m3fn_block128x128_bf16",
+        encoded_format=format,
     )

@@ -297,6 +297,23 @@ void feed_token_bytes(DecoderState& state, std::string_view bytes, const StopPol
     feed_decoded_text(state, text, policy, emitted, committed_tokens, best_match);
 }
 
+std::string_view visible_token_bytes(const DecoderState& state, bool preserve_special,
+                                     std::span<const TokenId> allowed_specials, TokenId token,
+                                     const ninfer::text::DecodedTokenView& decoded) noexcept {
+    if (!preserve_special && decoded.special) {
+        if (state.in_reasoning && !state.reasoning_close.empty() && !decoded.bytes.empty() &&
+            state.reasoning_close.find(decoded.bytes) != std::string_view::npos) {
+            return decoded.bytes;
+        }
+        if (std::find(allowed_specials.begin(), allowed_specials.end(), token) !=
+            allowed_specials.end()) {
+            return decoded.bytes;
+        }
+        return {};
+    }
+    return decoded.bytes;
+}
+
 void terminalize(DecoderState& state, const StopPolicy& policy, DecodedOutput& emitted,
                  std::uint32_t committed_tokens) {
     if (!state.utf8_pending.empty()) {
@@ -422,6 +439,7 @@ public:
           thinking_control_tokens(reasoning ? reasoning->control_tokens : nullptr),
           preserve_special(options.presentation.raw ||
                            options.presentation.preserve_special_tokens),
+          allowed_special_tokens(std::move(options.allowed_special_tokens)),
           split_reasoning(options.starts_in_reasoning && !options.presentation.raw),
           body(std::move(body_)), structured(std::move(structured_)), grammar(std::move(grammar_)) {
         if (!tokenizer) throw std::invalid_argument("output session requires a tokenizer");
@@ -462,6 +480,7 @@ public:
     StopPolicy policy;
     std::shared_ptr<const std::vector<TokenId>> thinking_control_tokens;
     bool preserve_special = false;
+    std::vector<TokenId> allowed_special_tokens;
     bool split_reasoning  = false;
     DecoderState state;
     DecoderState preview_state;
@@ -698,8 +717,9 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
 
         StopMatch match;
-        const std::string_view bytes =
-            !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+        const std::string_view bytes = visible_token_bytes(
+            impl_->preview_state, impl_->preserve_special, impl_->allowed_special_tokens, token,
+            decoded);
         feed_token_bytes(impl_->preview_state, bytes, impl_->policy, impl_->preview_output, count,
                          &match);
 
@@ -809,8 +829,9 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
         const ninfer::text::DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
         feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
-        const std::string_view presentation_bytes =
-            !impl_->preserve_special && decoded.special ? std::string_view{} : decoded.bytes;
+        const std::string_view presentation_bytes = visible_token_bytes(
+            impl_->preview_state, impl_->preserve_special, impl_->allowed_special_tokens, token,
+            decoded);
         feed_token_bytes(impl_->preview_state, presentation_bytes, impl_->policy,
                          impl_->preview_output, static_cast<std::uint32_t>(index + 1), nullptr);
     }

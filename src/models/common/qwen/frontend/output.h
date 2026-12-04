@@ -7,6 +7,7 @@
 namespace ninfer::models::qwen::frontend {
 
 inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
+inline constexpr std::string_view kTightReasoningCloseSerialization     = "</think>";
 
 struct PreparedOutput {
     std::shared_ptr<const ToolCallOutputContract> tools;
@@ -19,8 +20,10 @@ struct PreparedOutput {
 class OutputResources {
 public:
     OutputResources(const models::frontend::TextResources& resources,
-                    std::size_t grammar_cache_bytes);
+                    std::size_t grammar_cache_bytes, bool tight_reasoning_close = false);
     models::frontend::OutputResources text;
+    std::string_view close_serialization = kCanonicalReasoningCloseSerialization;
+    std::vector<TokenId> tool_framing_specials;
     std::shared_ptr<const models::frontend::ReasoningFormat> normal;
     std::shared_ptr<const models::frontend::ReasoningFormat> constrained;
 };

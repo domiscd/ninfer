@@ -53,18 +53,18 @@ int verify(const Fixture& f, const std::string& label, bool exact_residual) {
 }
 
 namespace {
-int prefill_prefix(Form form, bool alias, CudaExecutionView e) {
+int prefill_prefix(Form form, bool alias, CudaExecutionView e, int width = kWidth) {
     std::vector<std::uint16_t> expected;
     int failed = 0;
     for (int m : {1024, 1536, 3599}) {
-        Fixture f(form, m, alias);
+        Fixture f(form, m, alias, width);
         f.set(Pattern::Random);
         f.upload(e.stream());
         f.invoke(e);
         cuda_synchronize(e.stream());
         const auto& output = form == Form::Combine ? f.tr : f.tz;
-        const auto words = from_device<std::uint16_t>(output.data,
-                                                      std::size_t(kWidth) * kStreams * 64);
+        const auto words =
+            from_device<std::uint16_t>(output.data, std::size_t(width) * kStreams * 64);
         if (expected.empty()) expected = words;
         else failed += verify_exact("HC normalized prefix across window sizes", words, expected);
         failed += f.check("HC normalized prefix");
@@ -103,6 +103,38 @@ int run(Form form, int m, Pattern pattern, bool alias, bool captured, CudaExecut
             (form == Form::Combine || form == Form::CombineNorm || form == Form::AddNorm);
         failed += verify(f, label, exact_residual) + f.check(label);
     }
+    return failed;
+}
+
+int run_h2048(Form form, CudaExecutionView e) {
+    constexpr int width = 2048;
+    int failed          = 0;
+    failed += prefill_prefix(form, false, e, width);
+    for (int m : {1, 2, 3, 4, 8, 16, 31, 32, 33, 127, 128, 129, 512, 2048})
+        failed += run(form, m, Pattern::Random, false, false, e, width);
+    for (auto pattern : {Pattern::Affine, Pattern::Zero, Pattern::Constant, Pattern::Cancellation,
+                         Pattern::Midpoint, Pattern::Small})
+        failed += run(form, 3, pattern, false, false, e, width);
+    for (int m : {1, 8, 7 * 8}) failed += run(form, m, Pattern::Random, false, true, e, width);
+    if (form != Form::Combine) failed += run(form, 1, Pattern::Gain, false, false, e, width);
+    const bool combine =
+        form == Form::Combine || form == Form::CombineNorm || form == Form::AddNorm;
+    if (combine) {
+        failed += prefill_prefix(form, true, e, width);
+        failed += run(form, 1, Pattern::Affine, true, false, e, width);
+        failed += run(form, 8, Pattern::Random, true, true, e, width);
+        failed += run(form, 129, Pattern::Random, true, false, e, width);
+        failed += run(form, 7 * 8, Pattern::Midpoint, true, true, e, width);
+    }
+    if (form == Form::CombineNorm || form == Form::AddNorm) {
+        for (int m : {2303, 2304, 2305, 3840, 3841})
+            failed += run(form, m, Pattern::Random, false, false, e, width);
+        failed += run(form, 2560, Pattern::Midpoint, false, true, e, width);
+        for (int m : {2279, 2280, 2281, 4608, 4609})
+            failed += run(form, m, Pattern::Random, true, false, e, width);
+        failed += run(form, 2560, Pattern::Midpoint, true, true, e, width);
+    }
+    failed += validate(form, e, width);
     return failed;
 }
 
@@ -176,6 +208,7 @@ int run_suite(Form form) {
         failed += run(form, 4096, Pattern::Random, true, false, e);
     }
     failed += validate(form, e);
+    failed += run_h2048(form, e);
 #if NINFER_TARGET_RTX5090
     failed += run_h5120(form, e);
 #endif

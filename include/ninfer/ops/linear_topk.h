@@ -26,13 +26,13 @@ namespace ninfer::ops {
  * @brief Projects independent matrix columns through a full vocabulary head and returns
  * the stable top sixteen scores and global token ids per column.
  *
- * @details For any positive column count `U`, `hidden` is contiguous BF16 `[5120,U]`, `head` is
- * Q8_G32_FP16, FP8_E4M3FN_ROW_BF16, or contiguous BF16 `[248320,5120]`, and `valid_rows` is
- * 248077. For every
- * `t in [0,U)` and valid vocabulary row `v`, the ideal score is
+ * @details For any positive column count `U`, `hidden` is contiguous BF16 `[H,U]`.
+ * Q8_G32_FP16 and FP8_E4M3FN_ROW_BF16 heads are `[248320,5120]`. A contiguous BF16 head is
+ * `[248320,5120]` or `[248320,2048]`. `valid_rows` is 248077. For every `t in [0,U)` and valid
+ * vocabulary row `v`, the ideal score is
  *
  * @f[
- *   s_{v,t}=\sum_{k=0}^{5119}\mathrm{FP32Dequant}(head)_{v,k}
+ *   s_{v,t}=\sum_{k=0}^{H-1}\mathrm{FP32Dequant}(head)_{v,k}
  *                              \mathrm{FP32}(hidden_{k,t}).
  * @f]
  *

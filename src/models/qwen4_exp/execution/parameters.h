@@ -72,6 +72,8 @@ struct MtpParameters {
     Weight embedding;
     LinearParameters head, fc_embedding, fc_hidden;
     Tensor embedding_norm, hidden_norm;
+    std::optional<Tensor> proposal_token_ids;
+    std::uint32_t proposal_rows = 0;
     BlockParameters layer;
     FinalHcParameters final_hc;
     MtpHistoryParameters history;

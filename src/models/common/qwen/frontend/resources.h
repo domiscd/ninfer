@@ -60,9 +60,9 @@ struct MediaGeometry {
 frontend::ProcessorOptions parse_processor_options(std::string_view image_json,
                                                    std::string_view video_json);
 
-void prepare_control_tokens(models::frontend::TextResources&);
+void prepare_control_tokens(models::frontend::TextResources&, bool tight_reasoning_close = false);
 
 void parse_resources(FrontendResources& resources, std::uint32_t embedding_rows,
-                     std::optional<MediaGeometry> vision);
+                     std::optional<MediaGeometry> vision, bool tight_reasoning_close = false);
 
 } // namespace ninfer::models::qwen

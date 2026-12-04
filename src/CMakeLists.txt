@@ -15,3 +15,7 @@ if(NINFER_BUILD_PRODUCT_SUPPORT)
   add_subdirectory(product)
   add_subdirectory(serve)
 endif()
+
+if(NINFER_BUILD_ENGINE AND NINFER_BUILD_CAPI_DLL)
+  add_subdirectory(capi)
+endif()

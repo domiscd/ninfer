@@ -5,9 +5,11 @@
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4 {
 namespace {
+template <class G>
 __global__ void quantize_input(const __nv_bfloat16* x, std::uint8_t* codes, std::uint8_t* scales,
                                float divisor, int tokens, int* counts, float* routed_sum,
                                bool clear_counts) {
+    constexpr int kHidden = G::hidden, kExperts = G::experts;
     const int group = blockIdx.x * blockDim.x + threadIdx.x;
     if (routed_sum) {
         for (int i = group; i < tokens * kHidden; i += gridDim.x * blockDim.x) {
@@ -23,17 +25,19 @@ __global__ void quantize_input(const __nv_bfloat16* x, std::uint8_t* codes, std:
     }
 }
 
-template <bool Gate, int Columns, bool Atomic = false>
+template <class G, bool Gate, int Columns, bool Atomic = false>
 void launch_mma(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
                 const Storage& s, const Plan& plan, CudaExecutionView execution) {
-    using S               = Schedule<Columns, Gate>;
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate;
+    constexpr int kExperts = G::experts, kTopK = G::top_k;
+    using S               = Schedule<G, Columns, Gate>;
     constexpr int rows    = Gate ? kIntermediate : kHidden;
     const int job_columns = plan.job_columns();
     const int subtiles    = job_columns / Columns;
     const int max_jobs    = (kTopK * x.ne[1] / job_columns + kExperts) * subtiles;
     const int blocks      = std::min(max_jobs * (rows / S::rows),
                                      execution.multiprocessor_count() * plan.queued_ctas_per_sm);
-    grouped_mma<Columns, Gate, Atomic><<<blocks, S::threads, 0, execution.stream()>>>(
+    grouped_mma<G, Columns, Gate, Atomic><<<blocks, S::threads, 0, execution.stream()>>>(
         Gate ? s.input_codes : s.product_codes,
         static_cast<const std::uint8_t*>(Gate ? s.input_scales : s.product_scales),
         Gate ? experts.bank.gate_up : experts.bank.down,
@@ -67,12 +71,13 @@ void with_columns(int columns, Function&& function) {
         throw std::logic_error("invalid NVFP4 MoE column tile");
     }
 }
-} // namespace
 
-void launch_input(const Tensor& x, const CudaSwiGLUExperts& experts, const Storage& s,
-                  CudaExecutionView execution, bool clear_counts) {
+template <class G>
+void launch_input_shape(const Tensor& x, const CudaSwiGLUExperts& experts, const Storage& s,
+                        CudaExecutionView execution, bool clear_counts) {
+    constexpr int kHidden = G::hidden, kExperts = G::experts;
     const auto stream = execution.stream();
-    quantize_input<<<(std::max(x.ne[1] * (kHidden / 16), kExperts) + 255) / 256, 256, 0, stream>>>(
+    quantize_input<G><<<(std::max(x.ne[1] * (kHidden / 16), kExperts) + 255) / 256, 256, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), s.input_codes,
         static_cast<std::uint8_t*>(s.input_scales),
         experts.activation_calibration.gate_up.scalar_divisor(), x.ne[1], s.groups.counts,
@@ -80,29 +85,33 @@ void launch_input(const Tensor& x, const CudaSwiGLUExperts& experts, const Stora
     CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
-                    const Plan& plan, const Storage& s, CudaExecutionView execution) {
+template <class G>
+void launch_experts_shape(const Tensor& x, const CudaSwiGLUExperts& experts,
+                          const ExpertRoutes& routes, const Plan& plan, const Storage& s,
+                          CudaExecutionView execution) {
     with_columns<true>(plan.gate_columns, [&]<int C>() {
-        launch_mma<true, C>(x, experts, routes, s, plan, execution);
+        launch_mma<G, true, C>(x, experts, routes, s, plan, execution);
     });
     with_columns<false>(plan.down_columns, [&]<int C>() {
         if (plan.atomic_output) {
-            launch_mma<false, C, true>(x, experts, routes, s, plan, execution);
+            launch_mma<G, false, C, true>(x, experts, routes, s, plan, execution);
         } else {
-            launch_mma<false, C>(x, experts, routes, s, plan, execution);
+            launch_mma<G, false, C>(x, experts, routes, s, plan, execution);
         }
     });
 }
 
-bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
-                   ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
-                   Tensor& destination, const Storage& s, CudaExecutionView execution,
-                   bool shared_prepared) {
+template <class G>
+bool launch_vector_shape(const Tensor& x, const CudaSwiGLUExperts& experts,
+                         const ExpertRoutes& routes, ExpertSubset subset,
+                         const ScaledSwiGLUTerm* shared, MoeEpilogue mode, Tensor& destination,
+                         const Storage& s, CudaExecutionView execution, bool shared_prepared) {
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     const auto stream        = execution.stream();
     const auto* ids          = static_cast<const int*>(routes.ids.data);
     const auto* mask         = static_cast<const int*>(subset.mask.data);
     const auto* coefficients = static_cast<const float*>(routes.coefficients.data);
-    vector_gate<<<dim3(kIntermediate / 4, x.ne[1] * kTopK), 128, 0, stream>>>(
+    vector_gate<G><<<dim3(kIntermediate / 4, x.ne[1] * kTopK), 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data), experts.bank.gate_up, ids, subset.kind, mask,
         s.vector_activation);
     CUDA_CHECK(cudaGetLastError());
@@ -111,7 +120,7 @@ bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const Expe
         shared->weights.down.weight.n == kHidden &&
         shared->weights.down.weight.k == kIntermediate) {
         with_output(destination, mode, [&](auto output) {
-            vector_down_shared_row<<<kHidden, (kTopK + 1) * 32, 0, stream>>>(
+            vector_down_shared_row<G><<<kHidden, (kTopK + 1) * 32, 0, stream>>>(
                 s.vector_activation, experts.bank.down, ids, coefficients, subset.kind, mask,
                 static_cast<const float*>(s.shared_activation),
                 static_cast<const __nv_bfloat16*>(shared->weights.down.weight.qdata),
@@ -121,7 +130,7 @@ bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const Expe
         return true;
     }
     const auto down = [&](auto output) {
-        vector_down<4><<<dim3(kHidden / 4, x.ne[1]), kTopK * 32, 0, stream>>>(
+        vector_down<G, 4><<<dim3(kHidden / 4, x.ne[1]), kTopK * 32, 0, stream>>>(
             s.vector_activation, experts.bank.down, ids, coefficients, subset.kind, mask, output);
         CUDA_CHECK(cudaGetLastError());
     };
@@ -131,5 +140,30 @@ bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const Expe
         with_output(destination, mode, down);
     }
     return shared == nullptr;
+}
+} // namespace
+
+void launch_input(const Tensor& x, const CudaSwiGLUExperts& experts, const Plan& plan,
+                  const Storage& s, CudaExecutionView execution, bool clear_counts) {
+    with_geometry(plan, [&]<class G>() {
+        launch_input_shape<G>(x, experts, s, execution, clear_counts);
+    });
+}
+
+void launch_experts(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
+                    const Plan& plan, const Storage& s, CudaExecutionView execution) {
+    with_geometry(plan, [&]<class G>() {
+        launch_experts_shape<G>(x, experts, routes, plan, s, execution);
+    });
+}
+
+bool launch_vector(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
+                   ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
+                   Tensor& destination, const Storage& s, const Plan& plan,
+                   CudaExecutionView execution, bool shared_prepared) {
+    return with_geometry(plan, [&]<class G>() {
+        return launch_vector_shape<G>(x, experts, routes, subset, shared, mode, destination, s,
+                                      execution, shared_prepared);
+    });
 }
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled::nvfp4

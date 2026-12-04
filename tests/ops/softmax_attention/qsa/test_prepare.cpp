@@ -300,12 +300,13 @@ void seed_carried_axes(Fixture& f, int phase) {
     }
 }
 
-int ragged_prepare(bool kv_only, KvCacheStorage storage, int kv_heads, bool prefix_arena) {
+int ragged_prepare(bool kv_only, KvCacheStorage storage, int kv_heads, bool prefix_arena,
+                   int query_heads = 0) {
     RaggedFixture ragged(prefix_arena ? std::vector{1, 2, 3, 5, 7, 9, 15, 17, 33, 65, 127, 129}
                                       : std::vector{1, 2, 3, 5, 7});
     const int width = *std::max_element(ragged.lengths.begin(), ragged.lengths.end());
     const int n = ragged.tokens(), s = ragged.segments(), axes = kv_only ? 1 : 3;
-    Fixture f(width, s, axes, 0, 0, 0, storage, kv_heads);
+    Fixture f(width, s, axes, 0, 0, 0, storage, kv_heads, query_heads);
     f.kv_only = kv_only;
     f.reset(1, true);
     seed_carried_axes(f, 1);
@@ -584,8 +585,8 @@ int ragged_prepare_graph() {
 
 int run(DeviceContext& device, int t, int b, int axes, int alias, int layout, int capacity = 0,
         KvCacheStorage storage = KvCacheStorage::BFloat16, int kv_heads = 2, bool kv_only = false,
-        bool empty_replay = false) {
-    Fixture f(t, b, axes, alias, layout, capacity, storage, kv_heads);
+        bool empty_replay = false, int query_heads = 0) {
+    Fixture f(t, b, axes, alias, layout, capacity, storage, kv_heads, query_heads);
     f.kv_only = kv_only;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
@@ -627,8 +628,8 @@ int run(DeviceContext& device, int t, int b, int axes, int alias, int layout, in
 }
 
 int continuation(DeviceContext& device, KvCacheStorage storage = KvCacheStorage::BFloat16,
-                 int kv_heads = 2, bool kv_only = false) {
-    Fixture f(4, 1, 3, 0, 2, 0, storage, kv_heads);
+                 int kv_heads = 2, bool kv_only = false, int query_heads = 0) {
+    Fixture f(4, 1, 3, 0, 2, 0, storage, kv_heads, query_heads);
     f.kv_only     = kv_only;
     f.base_origin = 6;
     f.reset(0, true);
@@ -667,8 +668,8 @@ int continuation(DeviceContext& device, KvCacheStorage storage = KvCacheStorage:
 }
 
 int chunking(DeviceContext& device, KvCacheStorage storage = KvCacheStorage::BFloat16,
-             int kv_heads = 2, bool kv_only = false) {
-    Fixture f(9, 1, 3, 3, 2, 0, storage, kv_heads);
+             int kv_heads = 2, bool kv_only = false, int query_heads = 0) {
+    Fixture f(9, 1, 3, 3, 2, 0, storage, kv_heads, query_heads);
     f.kv_only     = kv_only;
     f.base_origin = 63;
     f.reset(0, true);
@@ -773,10 +774,11 @@ int coordinate_handoff(DeviceContext& device) {
 }
 
 int norm_alignment_and_phase(DeviceContext& device,
-                             KvCacheStorage storage = KvCacheStorage::BFloat16, int kv_heads = 2) {
+                             KvCacheStorage storage = KvCacheStorage::BFloat16, int kv_heads = 2,
+                             int query_heads = 0) {
     int failures = 0;
     for (int tokens : {129, 321}) {
-        Fixture f(tokens, 1, 1, 3, 1, 0, storage, kv_heads);
+        Fixture f(tokens, 1, 1, 3, 1, 0, storage, kv_heads, query_heads);
         Buffer<std::uint16_t> wq(DType::BF16, {257}), wiq(DType::BF16, {129}),
             wk(DType::BF16, {257});
         std::copy(f.wq.host.begin(), f.wq.host.end(), wq.host.begin() + 1);
@@ -853,7 +855,9 @@ int validation(DeviceContext& device) {
     f.cache                 = saved;
     const auto projected    = f.projected;
     f.projected.query.ne[1] = 12;
-    failures += rejects("query/key head ratio", [&] { f.launch(device.execution_view()); });
+    failures += rejects("query/key head ratio 12/2", [&] { f.launch(device.execution_view()); });
+    f.projected.query.ne[1] = 8;
+    failures += rejects("query/key head ratio 8/2", [&] { f.launch(device.execution_view()); });
     f.projected          = projected;
     f.cache.main.storage = KvCacheStorage::Int8Group64;
     failures += rejects("storage/plane mismatch", [&] { f.launch(device.execution_view()); });
@@ -874,8 +878,8 @@ int validation(DeviceContext& device) {
 }
 
 int exact_key_encoding(DeviceContext& device, KvCacheStorage storage, bool kv_only = false,
-                       int kv_heads = 2) {
-    Fixture f(16, 1, 1, 3, 1, 0, storage, kv_heads);
+                       int kv_heads = 2, int query_heads = 0) {
+    Fixture f(16, 1, 1, 3, 1, 0, storage, kv_heads, query_heads);
     f.kv_only     = kv_only;
     f.base_origin = 64;
     f.reset(0, true);
@@ -919,8 +923,8 @@ int exact_key_encoding(DeviceContext& device, KvCacheStorage storage, bool kv_on
 }
 
 int scale_edges(DeviceContext& device, KvCacheStorage storage, bool kv_only = false,
-                int kv_heads = 2) {
-    Fixture f(8, 1, 1, 0, 1, 0, storage, kv_heads);
+                int kv_heads = 2, int query_heads = 0) {
+    Fixture f(8, 1, 1, 0, 1, 0, storage, kv_heads, query_heads);
     f.kv_only = kv_only;
     constexpr float amplitudes[]{0, 0x1p-30F, 0x1p-18F, 0x1p-10F, 1.0625F, 6.375F, 3072, 65536};
     constexpr float values[]{0, 0.25F, 0.75F, 1.25F, 1.75F, 2.5F, 3.5F, 6};
@@ -1087,6 +1091,61 @@ int main(int argc, char** argv) {
               [] {
                   return norm_alignment_and_phase(cuda_environment().context,
                                                   KvCacheStorage::BFloat16, 1);
+              },
+              {{"format", "bf16"}});
+
+    // 16Q / 2KV (ratio=8) geometry across BF16, FP8, K8V4, INT8, and NVFP4.
+    for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4m3fnGroup128Ue8m0,
+                         KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Int8Group64,
+                         KvCacheStorage::Nvfp4Group16}) {
+        const std::string format = kv_cache_storage_name(storage);
+        const std::string prefix = "qsa_prepare/" + format + "/h16_2";
+        for (auto [t, b] : {std::pair{1, 1}, {6, 4}, {17, 8}, {255, 1}, {256, 1}, {257, 1},
+                            {321, 1}, {1024, 1}})
+            suite.add(prefix + "/t" + std::to_string(t) + "/b" + std::to_string(b),
+                      [=] {
+                          return run(cuda_environment().context, t, b, b == 1 ? 1 : 3, t % 4, t % 3,
+                                     0, storage, 2, false, t == 1 && b == 1, 16);
+                      },
+                      {{"format", format}, {"execution", "graph"}});
+        suite.add(prefix + "/ragged",
+                  [=] {
+                      return ragged_prepare(false, storage, 2, storage == KvCacheStorage::BFloat16,
+                                            16);
+                  },
+                  {{"format", format}});
+        suite.add(prefix + "/continuation",
+                  [=] { return continuation(cuda_environment().context, storage, 2, false, 16); },
+                  {{"format", format}});
+        suite.add(prefix + "/chunking",
+                  [=] { return chunking(cuda_environment().context, storage, 2, false, 16); },
+                  {{"format", format}});
+        suite.add(prefix + "/norm_alignment",
+                  [=] {
+                      return norm_alignment_and_phase(cuda_environment().context, storage, 2, 16);
+                  },
+                  {{"format", format}});
+        if (storage != KvCacheStorage::BFloat16) {
+            suite.add(prefix + "/key_encoding",
+                      [=] {
+                          return exact_key_encoding(cuda_environment().context, storage, false, 2,
+                                                    16);
+                      },
+                      {{"format", format}});
+            suite.add(prefix + "/scale_edges",
+                      [=] { return scale_edges(cuda_environment().context, storage, false, 2, 16); },
+                      {{"format", format}});
+        }
+    }
+    suite.add("qsa_prepare/bf16/h16_2/contract",
+              [] {
+                  Fixture f(1, 1, 1, 0, 0, 0, KvCacheStorage::BFloat16, 1, 12);
+                  auto e         = cuda_environment().context.execution_view();
+                  const auto q   = f.projected.query;
+                  f.projected.query.ne[1] = 16;
+                  int failures = rejects("invalid 16/1 geometry", [&] { f.launch(e); });
+                  f.projected.query = q;
+                  return failures;
               },
               {{"format", "bf16"}});
 

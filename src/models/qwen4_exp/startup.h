@@ -49,6 +49,8 @@ private:
 
     std::shared_ptr<const BatchExecutionPlan> batches_;
     std::vector<WeightCandidate> placements_;
+    std::shared_ptr<const execution::ModelProfile> profile_disk_;
+    std::shared_ptr<const execution::ModelProfile> profile_device_;
     std::shared_ptr<const moe::Plan> offload_;
     const artifact::Reader& reader_;
     std::shared_ptr<const ModelDefinition> definition_;

@@ -11,6 +11,11 @@ option(NINFER_BUILD_APPS "Build the NInfer CLI, server and perplexity evaluator"
 option(BUILD_TESTING "Build NInfer tests" OFF)
 option(NINFER_BUILD_BENCHMARKS "Build NInfer benchmarks" OFF)
 option(NINFER_ENABLE_DISTRIBUTED "Build distributed execution and NCCL communication" OFF)
+option(NINFER_ENABLE_INKLING2 "Build Inkling-2-Mini model family and exclusive ops" ON)
+option(NINFER_ENABLE_GLM5NEXT_OPS "Build GLM5Next exclusive ops" ON)
+option(NINFER_ENABLE_Q5_Q6 "Build Q5/Q6 groupwise quantization kernels" ON)
+option(NINFER_ENABLE_QWEN3_5 "Build Qwen3.5 model family and exclusive ops" ON)
+option(NINFER_BUILD_CAPI_DLL "Build the C ABI shared library" OFF)
 
 if(NINFER_BUILD_APPS AND NOT NINFER_BUILD_ENGINE)
   message(FATAL_ERROR "NINFER_BUILD_APPS requires NINFER_BUILD_ENGINE")
@@ -52,6 +57,10 @@ if(WIN32)
   set(NINFER_LIBRARY_TYPE STATIC)
 else()
   set(NINFER_LIBRARY_TYPE SHARED)
+endif()
+
+if(NINFER_BUILD_CAPI_DLL AND NOT WIN32)
+  set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
 include(cmake/Dependencies.cmake)

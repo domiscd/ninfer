@@ -36,7 +36,14 @@ bool overlaps(const Tensor& lhs, const Tensor& rhs) {
     return overlaps(lhs.data, lhs.bytes(), rhs.data, rhs.bytes());
 }
 
+bool full_hidden(std::int32_t rows) {
+    return rows == detail::kLinearTopKHidden || rows == detail::kLinearTopKHidden2048;
+}
+
 HeadProfile resolve_profile(QType qtype, std::int32_t head_rows, std::int32_t input_rows) {
+    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::BF16 && full_hidden(input_rows)) {
+        return HeadProfile::Bf16Full;
+    }
     if (input_rows != detail::kLinearTopKHidden) {
         throw std::invalid_argument("linear_topk: unsupported head profile");
     }
@@ -45,9 +52,6 @@ HeadProfile resolve_profile(QType qtype, std::int32_t head_rows, std::int32_t in
     }
     if (head_rows == detail::kLinearTopKFullRows && qtype == QType::FP8_E4M3FN_ROW_BF16) {
         return HeadProfile::Fp8Full;
-    }
-    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::BF16) {
-        return HeadProfile::Bf16Full;
     }
     if (head_rows == detail::kLinearTopKOptimizedRows && qtype == QType::Q4_G64_FP16) {
         return HeadProfile::Q4Optimized;
@@ -97,7 +101,7 @@ void require_matrix(const Tensor& tensor, DType dtype, std::int32_t rows, std::i
 
 void validate_io(const Tensor& hidden, const Tensor& candidate_ids,
                  const Tensor& candidate_scores) {
-    if (hidden.dtype != DType::BF16 || hidden.ne[0] != detail::kLinearTopKHidden ||
+    if (hidden.dtype != DType::BF16 || !full_hidden(hidden.ne[0]) ||
         hidden.ne[1] <= 0 || hidden.ne[2] != 1 || hidden.ne[3] != 1 || !hidden.is_contiguous() ||
         !aligned_to(hidden.data, 16)) {
         throw std::invalid_argument("linear_topk: invalid hidden");
@@ -193,6 +197,9 @@ Tensor column_slice(const Tensor& tensor, int first, int columns) {
 
 void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Tensor& ids,
              Tensor& scores, MemoryArena& workspace, cudaStream_t stream) {
+    if (hidden.ne[0] != head.k) {
+        throw std::invalid_argument("linear_topk: hidden rows do not match the head");
+    }
     const auto profile = resolve_profile(head.qtype, head.n, head.k);
     for (int first = 0; first < hidden.ne[1];) {
         const int columns  = std::min(detail::kLinearTopKMaxChunkColumns, hidden.ne[1] - first);

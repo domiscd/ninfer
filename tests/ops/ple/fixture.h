@@ -64,26 +64,27 @@ struct Words {
     }
 };
 
-inline std::array<std::int64_t, 4> column_strides(int columns, int outer, int layout) {
-    if (layout == 0) return {1, D, std::int64_t(D) * columns, std::int64_t(D) * columns * outer};
-    if (layout == 1) return {1, D + 3, std::int64_t(D + 3) * columns + 5, 1};
+inline std::array<std::int64_t, 4> column_strides(int columns, int outer, int layout, int d = D) {
+    if (layout == 0) return {1, d, std::int64_t(d) * columns, std::int64_t(d) * columns * outer};
+    if (layout == 1) return {1, d + 3, std::int64_t(d + 3) * columns + 5, 1};
     // Slot/batch interleaving is also a legal positive-stride view.
-    return {1, std::int64_t(D + 8) * outer + 16, D + 8, 1};
+    return {1, std::int64_t(d + 8) * outer + 16, d + 8, 1};
 }
 
-inline std::array<std::int64_t, 4> history_strides(int records, int layout) {
-    const auto stride = std::int64_t(D) * 9 + (layout ? 23 : 0);
-    return {1, D, stride, stride * records};
+inline std::array<std::int64_t, 4> history_strides(int records, int layout, int d = D) {
+    const auto stride = std::int64_t(d) * 9 + (layout ? 23 : 0);
+    return {1, d, stride, stride * records};
 }
 
-inline StateFieldView history_field(const Tensor& values, MemorySpan storage, Tensor offsets) {
-    const auto bytes = std::size_t(D) * 9 * 2;
+inline StateFieldView history_field(const Tensor& values, MemorySpan storage, Tensor offsets,
+                                    int d = D) {
+    const auto bytes = std::size_t(d) * 9 * 2;
     const auto offset =
         static_cast<std::byte*>(values.data) - static_cast<std::byte*>(storage.data);
     const std::size_t alignment =
         (reinterpret_cast<std::uintptr_t>(values.data) % 4 == 0 && values.nb[2] % 4 == 0) ? 4 : 2;
     return {{storage, offsets},
-            {{{std::size_t(offset), bytes, alignment}, DType::BF16, {D, 9, 1, 1}}, 1, bytes}};
+            {{{std::size_t(offset), bytes, alignment}, DType::BF16, {d, 9, 1, 1}}, 1, bytes}};
 }
 
 inline std::vector<std::int64_t> history_offsets(const Tensor& values,

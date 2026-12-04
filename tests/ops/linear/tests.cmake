@@ -48,6 +48,10 @@ ninfer_add_op_test(ninfer_linear_bf16_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_a16.cpp"
   LIBRARIES ninfer_linear_test_support)
 
+ninfer_add_op_test(ninfer_linear_indexed_gather_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/gather/test.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_split_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_split.cpp"
   LIBRARIES ninfer_linear_test_support)

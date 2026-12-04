@@ -14,6 +14,12 @@
 namespace ninfer::ops::detail::moe_cuda::block_scaled::spark_shared {
 using namespace common;
 
+// Spark's shared kernels are registered only for the H2560 routed geometry.
+using Geometry                  = SwiGLUH2560I640E512K10;
+inline constexpr int kHidden    = Geometry::hidden;
+inline constexpr int kExperts   = Geometry::experts;
+inline constexpr int kScoreRows = Geometry::score_rows;
+
 template <int Rows, int Columns, int Threads, class Output>
 __device__ void finish_output(float* tile, int row0, int token0, int tokens, const Storage& storage,
                               const float* coefficients, const float* beta, Output output) {
@@ -28,10 +34,10 @@ __device__ void finish_output(float* tile, int row0, int token0, int tokens, con
         if (storage.routed_sum)
             routed = common::load_vec<float4>(storage.routed_sum + index);
         else {
-            routed.x = routed_value(token, row0 + row, storage, coefficients);
-            routed.y = routed_value(token, row0 + row + 1, storage, coefficients);
-            routed.z = routed_value(token, row0 + row + 2, storage, coefficients);
-            routed.w = routed_value(token, row0 + row + 3, storage, coefficients);
+            routed.x = routed_value<Geometry>(token, row0 + row, storage, coefficients);
+            routed.y = routed_value<Geometry>(token, row0 + row + 1, storage, coefficients);
+            routed.z = routed_value<Geometry>(token, row0 + row + 2, storage, coefficients);
+            routed.w = routed_value<Geometry>(token, row0 + row + 3, storage, coefficients);
         }
         const float b = beta[token];
         if constexpr (std::is_same_v<Output, BfloatResult>) {

@@ -46,5 +46,5 @@ constexpr int split_factor(Down down) {
     }
 }
 
-Plan select_plan(Kind kind, std::int32_t columns);
+Plan select_plan(Geometry geometry, Kind kind, std::int32_t columns);
 } // namespace ninfer::ops::detail::hc::mix::bf16

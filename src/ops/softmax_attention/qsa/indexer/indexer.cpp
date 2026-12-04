@@ -12,7 +12,7 @@ constexpr detail::qsa::ViewValidation v{"qsa_indexer"};
 std::size_t qsa_indexer_workspace_capacity_bytes(ContextBucketRange buckets,
                                                  std::int32_t batch_size, std::int32_t min_tokens,
                                                  std::int32_t max_tokens) {
-    buckets.validate(ContextBucket::K256, "qsa_indexer");
+    buckets.validate(ContextBucket::M1, "qsa_indexer");
     v.require(batch_size >= 1 && min_tokens >= 1 && max_tokens >= min_tokens, "T/B interval");
     WorkspaceLayoutBuilder layout;
     // Scratch rows grow with T until the first full window, then repeat across windows.
@@ -26,7 +26,7 @@ std::size_t qsa_indexer_workspace_capacity_bytes(ContextBucketRange buckets,
 
 OpGraphProfile qsa_indexer_graph_profile(ContextBucket bucket, std::int32_t batch_size,
                                          std::int32_t tokens, std::int32_t sm_count) {
-    ContextBucketRange{bucket}.validate(ContextBucket::K256, "qsa_indexer");
+    ContextBucketRange{bucket}.validate(ContextBucket::M1, "qsa_indexer");
     v.require(batch_size >= 1 && tokens >= 1 && sm_count >= 1, "T/B/SM count");
     const auto plan = detail::qsa::select_indexer_plan(tokens, batch_size, bucket);
     WorkspaceLayoutBuilder layout;
@@ -73,7 +73,7 @@ namespace {
 void indexer(const Tensor& query, const ConstQsaIndexCacheView& cache, const QsaBatchView& batch,
              ContextBucket bucket, MemoryArena& workspace, QsaBlockSelection& out,
              CudaExecutionView execution, const RaggedSequenceView* ragged = nullptr) {
-    ContextBucketRange{bucket}.validate(ContextBucket::K256, "qsa_indexer");
+    ContextBucketRange{bucket}.validate(ContextBucket::M1, "qsa_indexer");
     if (workspace.device() != execution.device()) {
         throw std::invalid_argument("QSA workspace belongs to another device");
     }

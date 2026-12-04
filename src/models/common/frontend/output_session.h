@@ -94,6 +94,9 @@ struct OutputSessionOptions {
     bool starts_in_reasoning = false;
     bool has_content_prefix  = false;
     ThinkingControlOptions thinking;
+    // Specific special-token IDs (e.g. Qwen4 <tool_call>/</tool_call>) allowed through to the
+    // body decoder even when presentation.preserve_special_tokens is false.
+    std::vector<TokenId> allowed_special_tokens;
 };
 
 class OutputSession {

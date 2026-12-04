@@ -14,6 +14,7 @@ struct Geometry {
     std::int32_t key_rows   = 2048;
 
     [[nodiscard]] std::int32_t channels() const { return query_rows + key_rows + value_rows; }
+    [[nodiscard]] std::int32_t parent_rows() const { return channels() + value_rows; }
 };
 
 struct WeightProfile {

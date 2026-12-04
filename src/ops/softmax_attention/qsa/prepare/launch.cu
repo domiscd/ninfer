@@ -71,6 +71,7 @@ PrepareArguments prepare_arguments(const QsaKvProjectionView& p,
         p.key.ne[3],
         rope.ne[1],
         p.key.ne[1],
+        0,
         params.rms_epsilon,
         {}};
     if constexpr (Ragged) {
@@ -108,10 +109,10 @@ PreparePlan select_prepare_plan(const PrepareArguments& args, float theta, bool 
                 common::operand::aligned(args.wiq, 8)};
 }
 
-template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int KvHeads, bool Queries,
-          bool Ragged>
+template <KvCacheStorage Storage, bool BoundedPhase, bool VectorWeights, int QueryHeads,
+          int KvHeads, bool Queries, bool Ragged>
 void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t stream) {
-    constexpr int groups = PrepareGeometry<KvHeads, Queries>::groups;
+    constexpr int groups = PrepareGeometry<QueryHeads, KvHeads, Queries>::groups;
     const auto launch    = [&]<bool TokenMajor>() {
         constexpr bool vector_kv  = KvHeads == 4 || (NINFER_TARGET_RTX5090 && KvHeads == 2);
         constexpr int token_limit = TokenMajor ? INT_MAX / groups : INT_MAX;
@@ -127,15 +128,16 @@ void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t str
                 if constexpr (Ragged) {
                     if (plan.single_segment)
                         prepare_ragged_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor,
-                                              KvHeads, Queries, vector_kv, true>
+                                              QueryHeads, KvHeads, Queries, vector_kv, true>
                             <<<grid, 128, 0, stream>>>(window);
                     else
                         prepare_ragged_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor,
-                                              KvHeads, Queries, vector_kv, false>
+                                              QueryHeads, KvHeads, Queries, vector_kv, false>
                             <<<grid, 128, 0, stream>>>(window);
                 } else
-                    prepare_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor, KvHeads,
-                                   Queries, vector_kv, false><<<grid, 128, 0, stream>>>(window);
+                    prepare_kernel<Storage, BoundedPhase, VectorWeights, TokenMajor, QueryHeads,
+                                   KvHeads, Queries, vector_kv, false><<<grid, 128, 0, stream>>>(
+                        window);
             }
         }
     };
@@ -147,37 +149,50 @@ void submit(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t str
         launch.template operator()<false>();
 }
 
-template <KvCacheStorage Storage, int KvHeads, bool Queries, bool Ragged>
+template <KvCacheStorage Storage, int QueryHeads, int KvHeads, bool Queries, bool Ragged>
 void dispatch_geometry(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t stream) {
     // For theta>=1 every phase is bounded by the nonnegative-I32 coordinate domain.
     if constexpr (!Queries) {
         if (plan.bounded_phase)
-            submit<Storage, true, false, KvHeads, false, Ragged>(args, plan, stream);
+            submit<Storage, true, false, QueryHeads, KvHeads, false, Ragged>(args, plan, stream);
         else
-            submit<Storage, false, false, KvHeads, false, Ragged>(args, plan, stream);
+            submit<Storage, false, false, QueryHeads, KvHeads, false, Ragged>(args, plan, stream);
     } else if (plan.bounded_phase) {
         if (plan.vector_weights)
-            submit<Storage, true, true, KvHeads, true, Ragged>(args, plan, stream);
+            submit<Storage, true, true, QueryHeads, KvHeads, true, Ragged>(args, plan, stream);
         else
-            submit<Storage, true, false, KvHeads, true, Ragged>(args, plan, stream);
+            submit<Storage, true, false, QueryHeads, KvHeads, true, Ragged>(args, plan, stream);
     } else {
         if (plan.vector_weights)
-            submit<Storage, false, true, KvHeads, true, Ragged>(args, plan, stream);
+            submit<Storage, false, true, QueryHeads, KvHeads, true, Ragged>(args, plan, stream);
         else
-            submit<Storage, false, false, KvHeads, true, Ragged>(args, plan, stream);
+            submit<Storage, false, false, QueryHeads, KvHeads, true, Ragged>(args, plan, stream);
     }
 }
 
 template <KvCacheStorage Storage, bool Queries, bool Ragged>
 void dispatch(const PrepareInput<Ragged>& args, PreparePlan plan, cudaStream_t stream) {
-    if (args.kv_heads == 1) dispatch_geometry<Storage, 1, Queries, Ragged>(args, plan, stream);
-
+    if constexpr (!Queries) {
+        if (args.kv_heads == 1)
+            dispatch_geometry<Storage, 12, 1, false, Ragged>(args, plan, stream);
 #if NINFER_TARGET_RTX5090
-    else if (args.kv_heads == 4)
-        dispatch_geometry<Storage, 4, Queries, Ragged>(args, plan, stream);
+        else if (args.kv_heads == 4)
+            dispatch_geometry<Storage, 24, 4, false, Ragged>(args, plan, stream);
 #endif
-    else
-        dispatch_geometry<Storage, 2, Queries, Ragged>(args, plan, stream);
+        else
+            dispatch_geometry<Storage, 24, 2, false, Ragged>(args, plan, stream);
+    } else {
+        if (args.kv_heads == 1)
+            dispatch_geometry<Storage, 12, 1, true, Ragged>(args, plan, stream);
+#if NINFER_TARGET_RTX5090
+        else if (args.kv_heads == 4)
+            dispatch_geometry<Storage, 24, 4, true, Ragged>(args, plan, stream);
+#endif
+        else if (args.query_heads == 16)
+            dispatch_geometry<Storage, 16, 2, true, Ragged>(args, plan, stream);
+        else
+            dispatch_geometry<Storage, 24, 2, true, Ragged>(args, plan, stream);
+    }
 }
 
 template <bool Queries, bool Ragged>
@@ -216,12 +231,13 @@ void launch_prepare(const QsaProjectionView& projected, const QsaPrepareParamete
     auto args =
         prepare_arguments<false>({projected.key, projected.value, projected.index_key},
                                  parameters.kv, batch, rope_positions, before, cache, records);
-    args.q      = static_cast<const __nv_bfloat16*>(projected.query.data);
-    args.iq     = static_cast<const __nv_bfloat16*>(projected.index_query.data);
-    args.wq     = static_cast<const __nv_bfloat16*>(parameters.query_norm.data);
-    args.wiq    = static_cast<const __nv_bfloat16*>(parameters.index_query_norm.data);
-    args.out_q  = static_cast<__nv_bfloat16*>(query.data);
-    args.out_iq = static_cast<__nv_bfloat16*>(index_query.data);
+    args.q           = static_cast<const __nv_bfloat16*>(projected.query.data);
+    args.iq          = static_cast<const __nv_bfloat16*>(projected.index_query.data);
+    args.wq          = static_cast<const __nv_bfloat16*>(parameters.query_norm.data);
+    args.wiq         = static_cast<const __nv_bfloat16*>(parameters.index_query_norm.data);
+    args.out_q       = static_cast<__nv_bfloat16*>(query.data);
+    args.out_iq      = static_cast<__nv_bfloat16*>(index_query.data);
+    args.query_heads = projected.query.ne[1];
     launch<true, false>(args, select_prepare_plan(args, parameters.kv.rope_theta, true),
                         cache.main.storage, execution);
 }
@@ -346,6 +362,7 @@ void launch_prepare_update(const QsaProjectionView& p, const QsaPrepareParameter
     args.wiq            = static_cast<const __nv_bfloat16*>(params.index_query_norm.data);
     args.out_q          = static_cast<__nv_bfloat16*>(query.data);
     args.out_iq         = static_cast<__nv_bfloat16*>(index_query.data);
+    args.query_heads    = p.query.ne[1];
     auto plan           = select_prepare_plan(args, params.kv.rope_theta, true);
     plan.single_segment = batch.ragged.num_seqs() == 1;
     launch<true, true>(args, plan, cache.main.storage, execution);

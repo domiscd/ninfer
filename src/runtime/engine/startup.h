@@ -2,9 +2,13 @@
 
 #include "runtime/engine/instance.h"
 #include "runtime/engine/context_cache/context_cost.h"
-#include "models/qwen3_5/runtime_types.h"
+#if NINFER_ENABLE_QWEN3_5
+#    include "models/qwen3_5/runtime_types.h"
+#endif
 #include "models/qwen4_exp/runtime_types.h"
-#include "models/inkling2/runtime_types.h"
+#if NINFER_ENABLE_INKLING2
+#    include "models/inkling2/runtime_types.h"
+#endif
 
 #include <variant>
 
@@ -15,10 +19,14 @@ namespace ninfer::runtime {
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
 
 // Finite architecture dispatch ends at Engine startup; inner execution remains statically typed.
-using ActiveModel =
-    std::variant<std::unique_ptr<InferenceInstance<models::qwen3_5::RuntimeTypes>>,
-                 std::unique_ptr<InferenceInstance<models::qwen4_exp::RuntimeTypes>>,
-                 std::unique_ptr<InferenceInstance<models::inkling2::RuntimeTypes>>>;
+using ActiveModel = std::variant<
+#if NINFER_ENABLE_QWEN3_5
+    std::unique_ptr<InferenceInstance<models::qwen3_5::RuntimeTypes>>,
+#endif
+#if NINFER_ENABLE_INKLING2
+    std::unique_ptr<InferenceInstance<models::inkling2::RuntimeTypes>>,
+#endif
+    std::unique_ptr<InferenceInstance<models::qwen4_exp::RuntimeTypes>>>;
 
 struct ConstructedModel {
     ActiveModel instance;

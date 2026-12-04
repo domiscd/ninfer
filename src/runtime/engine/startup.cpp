@@ -1,10 +1,14 @@
 #include "runtime/engine/startup.h"
 #include "runtime/engine/startup.inl"
-#include "models/qwen3_5/startup.h"
-#include "models/qwen3_5/measurement.h"
+#if NINFER_ENABLE_QWEN3_5
+#    include "models/qwen3_5/startup.h"
+#    include "models/qwen3_5/measurement.h"
+#endif
 #include "models/qwen4_exp/startup.h"
-#include "models/inkling2/startup.h"
-#include "runtime/engine/prepared_startup.inl"
+#if NINFER_ENABLE_INKLING2
+#    include "models/inkling2/startup.h"
+#    include "runtime/engine/prepared_startup.inl"
+#endif
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "runtime/engine/distributed_startup.inl"
 #    include "models/qwen4_exp/parallel/startup.h"
@@ -86,9 +90,14 @@ ConstructedModel construct_model(EngineOptions& options) {
     inspect.complete();
     switch (models::resolve_architecture(reader.directory())) {
     case models::Architecture::Inkling2: {
+#if NINFER_ENABLE_INKLING2
         auto built =
             detail::build_prepared_local_model<models::inkling2::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+#else
+        throw std::invalid_argument(
+            "Inkling2ForCausalLM is disabled in this build (NINFER_ENABLE_INKLING2=OFF)");
+#endif
     }
     case models::Architecture::Qwen4Exp: {
 #if NINFER_ENABLE_DISTRIBUTED
@@ -104,8 +113,13 @@ ConstructedModel construct_model(EngineOptions& options) {
     }
     case models::Architecture::Qwen3_5:
     case models::Architecture::Qwen3_5Moe: {
+#if NINFER_ENABLE_QWEN3_5
         auto built = detail::build_local_model<models::qwen3_5::Startup>(reader, options, start);
         return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+#else
+        throw std::invalid_argument(
+            "Qwen3_5 architecture is disabled in this build (NINFER_ENABLE_QWEN3_5=OFF)");
+#endif
     }
     }
     throw std::logic_error("architecture has no Engine construction route");

@@ -6,7 +6,7 @@
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 #if !NINFER_TARGET_RTX5090
-void launch(Weights, const Tensor&, Tensor&, Tensor*, Scratch, Plan, CudaExecutionView) {
+void launch(Geometry, Weights, const Tensor&, Tensor&, Tensor*, Scratch, Plan, CudaExecutionView) {
     throw std::invalid_argument("hc_mix FP8: unsupported backend");
 }
 
@@ -14,7 +14,7 @@ Plan plan(LinearPolicy, LinearPolicy, int) { return {}; }
 
 int up_token_tile(UpSchedule) { return 0; }
 
-Layout layout(int, Plan, bool) { return {}; }
+Layout layout(Geometry, int, Plan, bool) { return {}; }
 #endif
 namespace {
 constexpr const char* kOp = "hc_mix FP8";
@@ -23,45 +23,55 @@ void require(bool x, const char* why) {
     if (!x) throw std::invalid_argument(std::string(kOp) + ": " + why);
 }
 
-void profile(LinearProfile d, LinearProfile u, const LinearProfile* j, int first, int last) {
+Geometry profile(LinearProfile d, LinearProfile u, const LinearProfile* j, int first, int last) {
     require(NINFER_TARGET_RTX5090, "unsupported backend");
     require(first > 0 && last >= first, "invalid column interval");
+    Geometry g{};
+    if (d.n == kH5120.rank && d.k == kH5120.total())
+        g = kH5120;
+    else if (d.n == kH2048.rank && d.k == kH2048.total())
+        g = kH2048;
+    else
+        throw std::invalid_argument(std::string(kOp) + ": unsupported geometry, format or policy");
     const auto fp = [](LinearProfile p, int n, int k) {
         return p.qtype == QType::FP8_E4M3FN_ROW_BF16 && p.layout == QuantLayout::RowScale &&
                p.n == n && p.k == k &&
                (p.policy == LinearPolicy::A16Only || p.policy == LinearPolicy::AllowA8);
     };
-    require(fp(d, kRank, kTotal) && fp(u, kTotal, kRank), "unsupported geometry, format or policy");
+    require(fp(d, g.rank, g.total()) && fp(u, g.total(), g.rank),
+            "unsupported geometry, format or policy");
     if (j)
         require(j->qtype == QType::BF16 && j->layout == QuantLayout::Contiguous &&
-                    j->n == kStreams && j->k == kTotal && j->policy == LinearPolicy::A16Only,
+                    j->n == kStreams && j->k == g.total() && j->policy == LinearPolicy::A16Only,
                 "invalid injection profile");
+    return g;
 }
 
 LinearProfile injection_profile(const Weight& j) {
     return {j.qtype, j.n, j.k, LinearPolicy::A16Only, j.layout};
 }
 
-std::array<common::operand::Range, 7> inputs(Weights w, const Tensor& z) {
+std::array<common::operand::Range, 7> inputs(Geometry g, Weights w, const Tensor& z) {
+    const int total = g.total();
     std::array<common::operand::Range, 7> a{};
     a[0]  = common::operand::range(z.data, z.bytes(), kOp);
     int i = 1;
     for (const auto* p : {&w.down, &w.up}) {
-        const auto g = common::validate_fp8_weight(p->weight, kOp);
-        a[i++]       = common::operand::range(p->weight.qdata, g.code_plane_bytes, kOp);
-        a[i++]       = common::operand::range(p->weight.scales, g.scale_plane_bytes, kOp);
+        const auto m = common::validate_fp8_weight(p->weight, kOp);
+        a[i++]       = common::operand::range(p->weight.qdata, m.code_plane_bytes, kOp);
+        a[i++]       = common::operand::range(p->weight.scales, m.scale_plane_bytes, kOp);
     }
     if (w.injection) {
         const auto& j = *w.injection;
-        require(j.ndim == 2 && j.shape[0] == kStreams && j.shape[1] == kTotal && j.shape[2] == 1 &&
+        require(j.ndim == 2 && j.shape[0] == kStreams && j.shape[1] == total && j.shape[2] == 1 &&
                     j.shape[3] == 1 && j.padded_shape[0] == kStreams &&
-                    j.padded_shape[1] == kTotal && j.padded_shape[2] == 1 &&
+                    j.padded_shape[1] == total && j.padded_shape[2] == 1 &&
                     j.padded_shape[3] == 1 && !j.qhigh && !j.scales && !j.high_plane_bytes &&
                     !j.group_size && !j.group &&
-                    j.payload_bytes >= std::uint64_t(kStreams) * kTotal * 2,
+                    j.payload_bytes >= std::uint64_t(kStreams) * total * 2,
                 "invalid compact BF16 injection");
         require(common::operand::aligned(j.qdata, 16), "injection alignment");
-        a[i] = common::operand::range(j.qdata, std::uint64_t(kStreams) * kTotal * 2, kOp);
+        a[i] = common::operand::range(j.qdata, std::uint64_t(kStreams) * total * 2, kOp);
     }
     return a;
 }
@@ -76,12 +86,12 @@ common::operand::Range tensor(const Tensor& t, DType type, int n, int s, int m, 
 
 std::size_t capacity(LinearProfile d, LinearProfile u, const LinearProfile* j, int first,
                      int last) {
-    profile(d, u, j, first, last);
-    auto bytes = layout(last, plan(d.policy, u.policy, last), j != nullptr).bytes;
+    const auto g = profile(d, u, j, first, last);
+    auto bytes   = layout(g, last, plan(d.policy, u.policy, last), j != nullptr).bytes;
     for (const int boundary : {kDownVectorColumns, kSmallColumns})
         if (first <= boundary && last > boundary)
             bytes = std::max(
-                bytes, layout(boundary, plan(d.policy, u.policy, boundary), j != nullptr).bytes);
+                bytes, layout(g, boundary, plan(d.policy, u.policy, boundary), j != nullptr).bytes);
     return bytes;
 }
 
@@ -89,13 +99,14 @@ void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor
              CudaExecutionView e) {
     const auto jp = w.injection ? injection_profile(*w.injection) : LinearProfile{};
     const int m   = z.ne[2];
-    profile(linear_profile(w.down), linear_profile(w.up), w.injection ? &jp : nullptr, m, m);
+    const auto g =
+        profile(linear_profile(w.down), linear_profile(w.up), w.injection ? &jp : nullptr, m, m);
     common::operand::device(arena.device(), e.device(), kOp, "workspace");
     for (const auto* p : {&w.down.weight, &w.up.weight, w.injection})
         if (p) common::operand::device(p->device, e.device(), kOp, "weight");
-    (void)tensor(z, DType::BF16, kWidth, kStreams, m, e.device());
-    const auto x   = tensor(out, DType::BF16, kWidth, m, 1, e.device());
-    const auto ins = inputs(w, z);
+    (void)tensor(z, DType::BF16, g.width, kStreams, m, e.device());
+    const auto x   = tensor(out, DType::BF16, g.width, m, 1, e.device());
+    const auto ins = inputs(g, w, z);
     for (auto r : ins) common::operand::disjoint(x, r, kOp);
     common::operand::Range jr{};
     if (j) {
@@ -104,7 +115,7 @@ void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor
         for (auto r : ins) common::operand::disjoint(jr, r, kOp);
     }
     const auto p    = plan(w.down.policy, w.up.policy, m);
-    const auto l    = layout(m, p, w.injection != nullptr);
+    const auto l    = layout(g, m, p, w.injection != nullptr);
     auto scope      = arena.scope();
     auto mem        = arena.alloc_bytes(l.bytes, 256);
     const auto work = common::operand::range(mem.data, mem.bytes, kOp);
@@ -117,7 +128,7 @@ void execute(Weights w, const Tensor& z, MemoryArena& arena, Tensor& out, Tensor
         s.encoded.scales = static_cast<float*>(l.scales.bind(mem).data);
     }
     if (l.partials.bytes) s.encoded.partials = static_cast<float*>(l.partials.bind(mem).data);
-    launch(w, z, out, j, s, p, e);
+    launch(g, w, z, out, j, s, p, e);
 }
 } // namespace
 } // namespace ninfer::ops::detail::hc::mix::fp8

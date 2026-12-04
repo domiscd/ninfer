@@ -10,6 +10,16 @@ add_library(ninfer_ops_non_rdc STATIC)
 ninfer_internal_includes(ninfer_ops_non_rdc)
 ninfer_cuda_non_rdc_archive(ninfer_ops_non_rdc)
 target_link_libraries(ninfer_ops_non_rdc PRIVATE ninfer_core CUDA::cudart CUDA::cuda_driver)
+target_compile_definitions(ninfer_ops PUBLIC
+  NINFER_ENABLE_INKLING2=$<BOOL:${NINFER_ENABLE_INKLING2}>
+  NINFER_ENABLE_GLM5NEXT_OPS=$<BOOL:${NINFER_ENABLE_GLM5NEXT_OPS}>
+  NINFER_ENABLE_Q5_Q6=$<BOOL:${NINFER_ENABLE_Q5_Q6}>
+  NINFER_ENABLE_QWEN3_5=$<BOOL:${NINFER_ENABLE_QWEN3_5}>)
+target_compile_definitions(ninfer_ops_non_rdc PRIVATE
+  NINFER_ENABLE_INKLING2=$<BOOL:${NINFER_ENABLE_INKLING2}>
+  NINFER_ENABLE_GLM5NEXT_OPS=$<BOOL:${NINFER_ENABLE_GLM5NEXT_OPS}>
+  NINFER_ENABLE_Q5_Q6=$<BOOL:${NINFER_ENABLE_Q5_Q6}>
+  NINFER_ENABLE_QWEN3_5=$<BOOL:${NINFER_ENABLE_QWEN3_5}>)
 
 target_sources(ninfer_ops PRIVATE weight_input.cpp)
 include("${CMAKE_CURRENT_LIST_DIR}/collective/sources.cmake")
@@ -20,13 +30,19 @@ include("${CMAKE_CURRENT_LIST_DIR}/embedding/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/reduction/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/sampling/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/sequence/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/dynamic_grouped_conv/sources.cmake")
+if(NINFER_ENABLE_QWEN3_5 OR NINFER_ENABLE_GLM5NEXT_OPS)
+  include("${CMAKE_CURRENT_LIST_DIR}/dynamic_grouped_conv/sources.cmake")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/gated_residual/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/hyper_connection/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/loop_message/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/mhc/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/block_attn_res/sources.cmake")
-include("${CMAKE_CURRENT_LIST_DIR}/short_conv/sources.cmake")
+if(NINFER_ENABLE_GLM5NEXT_OPS)
+  include("${CMAKE_CURRENT_LIST_DIR}/hyper_connection/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/mhc/sources.cmake")
+endif()
+if(NINFER_ENABLE_INKLING2)
+  include("${CMAKE_CURRENT_LIST_DIR}/loop_message/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/block_attn_res/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/short_conv/sources.cmake")
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/kv_cache/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/sources.cmake")

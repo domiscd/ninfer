@@ -21,9 +21,11 @@ Scratch allocate_workspace(Allocator& allocator, const WeightProfile& weights, P
     if (materialized_snapshot)
         out.projected = allocator.alloc(DType::BF16, {weights.geometry.channels(), columns}, 256);
     if (plan.compute == Compute::A8)
-        out.fp8 = allocate_fp8_a8_workspace(allocator, columns, weights.geometry.input_rows,
-                                            find_fp8_gdn_input_profile(weights.qtype, 16384,
-                                                                      weights.geometry.input_rows)->a8_partial_bytes(columns));
+        out.fp8 = allocate_fp8_a8_workspace(
+            allocator, columns, weights.geometry.input_rows,
+            find_fp8_gdn_input_profile(weights.qtype, weights.geometry.parent_rows(),
+                                       weights.geometry.input_rows)
+                ->a8_partial_bytes(columns));
     if (plan.compute == Compute::A4)
         out.nvfp4 = allocate_nvfp4_a4_workspace(allocator, columns, weights.geometry.input_rows);
     return out;

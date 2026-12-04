@@ -29,6 +29,29 @@ void add_multi_output_cases(Suite& suite) {
     }
 #endif
 #if NINFER_TARGET_RTX5090
+    {
+        Profile profile{2048,
+                        {{QType::FP8_E4M3FN_ROW_FP32, 9216, 463U}},
+                        {4096, 4096, 512, 512},
+                        {{0, 4096, 256}, {4096, 4096, 256}, {8192, 512, 128}, {8704, 512, 128}},
+                        fp8_a16};
+        std::vector<Invocation> calls{{.t = 0, .validate_operands = true}};
+        for (int t : {1, 16, 48, 49, 64, 65, 96, 97, 128, 129, 192, 193, 512, 513})
+            calls.push_back({.t          = t,
+                             .policy     = t > 48 ? Policy::AllowA8 : Policy::A16Only,
+                             .input_seed  = 467U,
+                             .sample_rows = 31,
+                             .full_rows   = t == 1});
+        for (int t : {1, 49, 129})
+            calls.push_back({.t            = t,
+                             .policy       = t > 48 ? Policy::AllowA8 : Policy::A16Only,
+                             .graph        = true,
+                             .input_seed   = 467U,
+                             .changed_seed = 469U,
+                             .sample_rows  = 31});
+        calls.push_back({.t = 0, .policy = Policy::AllowA8, .workspace_intervals = true});
+        add_profile(suite, profile, std::move(calls));
+    }
     for (bool history : {false, true}) {
         Profile profile{5120,
                         {{QType::FP8_E4M3FN_ROW_BF16, 14976, 457U}},
@@ -170,6 +193,17 @@ void add_multi_output_cases(Suite& suite) {
         std::vector<Invocation> calls;
         for (int t : {1, 2, 17, 48, 64, 65, 129})
             calls.push_back({.t = t, .input_seed = 201U, .convenience = true});
+        add_profile(suite, profile, std::move(calls));
+    }
+    {
+        Profile profile{2048,
+                        {{QType::Q8_G32_FP16, 9216, 263U}},
+                        {4096, 4096, 512, 512},
+                        {{0, 4096}, {4096, 4096}, {8192, 512}, {8704, 512}},
+                        a16};
+        std::vector<Invocation> calls;
+        for (int t : {1, 2, 17, 48, 64, 65, 129})
+            calls.push_back({.t = t, .input_seed = 211U, .convenience = true});
         add_profile(suite, profile, std::move(calls));
     }
     for (int k : {2048, 5120}) {

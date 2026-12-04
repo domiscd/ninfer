@@ -16,8 +16,9 @@ int rejects(const char* label, Call&& call) {
 } // namespace
 
 int validate(Weights& w, std::span<const Column> ref, CudaExecutionView e) {
+    const int total    = w.geometry.total();
     Fixture f(w, 2);
-    const auto catalog = input_catalog(w.pattern);
+    const auto catalog = input_catalog(w.pattern, 0, w.geometry);
     f.upload(catalog, e.stream());
     int failed = 0;
     std::vector<Tensor*> tensors{&f.z, &f.x};
@@ -167,6 +168,53 @@ int validate(Weights& w, std::span<const Column> ref, CudaExecutionView e) {
         ++failed;
     }
 
+    // Address-free profile queries must cover bound capacity and reject unsupported/mismatched shapes.
+    const ops::LinearProfile dp{QType::BF16, w.geometry.rank, total, ops::LinearPolicy::A16Only,
+                                QuantLayout::Contiguous};
+    const ops::LinearProfile jp{QType::BF16, kStreams, total, ops::LinearPolicy::A16Only,
+                                QuantLayout::Contiguous};
+    const ops::LinearProfile up{QType::BF16, total, w.geometry.rank, ops::LinearPolicy::A16Only,
+                                QuantLayout::Contiguous};
+    if (w.kind == Kind::Block) {
+        const auto profile_bytes =
+            ops::hc_mix_workspace_capacity_bytes(ops::HcBf16MixProfile{dp, jp, up}, 1, 2048);
+        if (profile_bytes < f.query(1, 2048)) {
+            std::cerr << "Mix profile capacity smaller than bound capacity\n";
+            ++failed;
+        }
+        const ops::LinearProfile bad_down{QType::BF16, 128, 4096, ops::LinearPolicy::A16Only,
+                                          QuantLayout::Contiguous};
+        const ops::LinearProfile bad_inj{QType::BF16, kStreams, 4096, ops::LinearPolicy::A16Only,
+                                         QuantLayout::Contiguous};
+        const ops::LinearProfile bad_up{QType::BF16, 4096, 128, ops::LinearPolicy::A16Only,
+                                        QuantLayout::Contiguous};
+        failed += rejects("unsupported profile geometry", [&] {
+            (void)ops::hc_mix_workspace_capacity_bytes(
+                ops::HcBf16MixProfile{bad_down, bad_inj, bad_up}, 1, 8);
+        });
+        const auto other = w.geometry.width == kH2560.width ? kH2048 : kH2560;
+        const ops::LinearProfile other_up{QType::BF16, other.total(), other.rank,
+                                          ops::LinearPolicy::A16Only, QuantLayout::Contiguous};
+        failed += rejects("mismatched geometry profile", [&] {
+            (void)ops::hc_mix_workspace_capacity_bytes(ops::HcBf16MixProfile{dp, jp, other_up}, 1,
+                                                       8);
+        });
+    } else {
+        const auto profile_bytes =
+            ops::hc_mix_workspace_capacity_bytes(ops::HcBf16FinalMixProfile{dp, up}, 1, 2048);
+        if (profile_bytes != f.query(1, 2048)) {
+            std::cerr << "Mix final profile capacity mismatch\n";
+            ++failed;
+        }
+        const auto other = w.geometry.width == kH2560.width ? kH2048 : kH2560;
+        const ops::LinearProfile other_up{QType::BF16, other.total(), other.rank,
+                                          ops::LinearPolicy::A16Only, QuantLayout::Contiguous};
+        failed += rejects("mismatched final geometry profile", [&] {
+            (void)ops::hc_mix_workspace_capacity_bytes(ops::HcBf16FinalMixProfile{dp, other_up}, 1,
+                                                       8);
+        });
+    }
+
     // Read-only sharing is legal. Qualify the real computation with z bound to a weight row.
     Fixture shared(w, 1);
     // This case skips upload(), which normally completes default-stream initialization.
@@ -174,7 +222,7 @@ int validate(Weights& w, std::span<const Column> ref, CudaExecutionView e) {
     shared.z.data = const_cast<void*>(w.down.qdata);
     shared.invoke(e);
     cuda_synchronize(e.stream());
-    const auto expected = reference_column(w, std::span{w.down_values}.first(kTotal));
+    const auto expected = reference_column(w, std::span{w.down_values}.first(total));
     const std::array<Column, 1> shared_ref{expected};
     failed += verify(shared, shared_ref, "Mix shared read-only input/weight");
     failed += shared.scratch.verify_guards("Mix shared scratch");

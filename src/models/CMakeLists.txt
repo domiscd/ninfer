@@ -2,8 +2,6 @@
 add_library(ninfer_model_loading STATIC
   registry.cpp
   common/frontend/resources.cpp
-  inkling2/frontend/resources.cpp
-  inkling2/frontend/processor_config.cpp
   common/bindings.cpp
   common/dflash/config.cpp
   common/dflash/weights.cpp
@@ -16,6 +14,14 @@ add_library(ninfer_model_loading STATIC
   qwen4_exp/ple/disk/table.cpp)
 ninfer_internal_includes(ninfer_model_loading)
 target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_deployment)
+target_compile_definitions(ninfer_model_loading PUBLIC
+  NINFER_ENABLE_INKLING2=$<BOOL:${NINFER_ENABLE_INKLING2}>
+  NINFER_ENABLE_QWEN3_5=$<BOOL:${NINFER_ENABLE_QWEN3_5}>)
+if(NINFER_ENABLE_INKLING2)
+  target_sources(ninfer_model_loading PRIVATE
+    inkling2/frontend/resources.cpp
+    inkling2/frontend/processor_config.cpp)
+endif()
 
 # Coordinator-owned sessions, context directories and frontend policy.
 add_library(ninfer_model_control STATIC
@@ -23,15 +29,6 @@ add_library(ninfer_model_control STATIC
   common/token_input.cpp
   common/frontend/chat_template.cpp
   common/frontend/prompt.cpp
-  inkling2/frontend/chat_template.cpp
-  inkling2/frontend/prompt_layout.cpp
-  inkling2/frontend/frontend.cpp
-  inkling2/frontend/output.cpp
-  inkling2/frontend/tool_contract.cpp
-  inkling2/frontend/block_decoder.cpp
-  inkling2/frontend/tool_grammar.cpp
-  inkling2/frontend/processor.cpp
-  inkling2/prefix_identity.cpp
   common/frontend/output_resources.cpp
   common/frontend/output_session.cpp
   common/frontend/tools.cpp
@@ -53,6 +50,18 @@ add_library(ninfer_model_control STATIC
   common/speculative/growth.cpp
   common/speculative/lookup.cpp
   common/speculative/round_plan.cpp)
+if(NINFER_ENABLE_INKLING2)
+  target_sources(ninfer_model_control PRIVATE
+    inkling2/frontend/chat_template.cpp
+    inkling2/frontend/prompt_layout.cpp
+    inkling2/frontend/frontend.cpp
+    inkling2/frontend/output.cpp
+    inkling2/frontend/tool_contract.cpp
+    inkling2/frontend/block_decoder.cpp
+    inkling2/frontend/tool_grammar.cpp
+    inkling2/frontend/processor.cpp
+    inkling2/prefix_identity.cpp)
+endif()
 ninfer_internal_includes(ninfer_model_control)
 target_link_libraries(ninfer_model_control
   PUBLIC ninfer_model_loading ninfer_runtime_support
@@ -100,15 +109,18 @@ if(NINFER_TARGET STREQUAL "rtx5090")
     common/moe/offload/schedule.cpp)
 endif()
 
-include(qwen3_5/loading_sources.cmake)
-include(qwen4_exp/loading_sources.cmake)
-include(inkling2/loading_sources.cmake)
 include(common/qwen/sources.cmake)
-include(qwen3_5/execution_sources.cmake)
+include(qwen4_exp/loading_sources.cmake)
 include(qwen4_exp/execution_sources.cmake)
-include(inkling2/execution_sources.cmake)
-include(qwen3_5/program_sources.cmake)
-include(qwen3_5/session_sources.cmake)
 include(qwen4_exp/session_sources.cmake)
-
-include(inkling2/session_sources.cmake)
+if(NINFER_ENABLE_QWEN3_5)
+  include(qwen3_5/loading_sources.cmake)
+  include(qwen3_5/execution_sources.cmake)
+  include(qwen3_5/program_sources.cmake)
+  include(qwen3_5/session_sources.cmake)
+endif()
+if(NINFER_ENABLE_INKLING2)
+  include(inkling2/loading_sources.cmake)
+  include(inkling2/execution_sources.cmake)
+  include(inkling2/session_sources.cmake)
+endif()

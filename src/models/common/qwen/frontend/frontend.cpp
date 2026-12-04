@@ -261,7 +261,8 @@ public:
                 "Frontend requires the parsed model tokenizer and public token domain");
         }
         sampling = sampling_defaults;
-        output = std::make_shared<fi::OutputResources>(resources.text, options.grammar_cache_bytes);
+        output = std::make_shared<fi::OutputResources>(resources.text, options.grammar_cache_bytes,
+                                                       options.tight_reasoning_close);
     }
 
     fi::CompiledChatTemplate chat_template;

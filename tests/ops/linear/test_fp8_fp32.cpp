@@ -10,6 +10,7 @@
 #include "ops/op_tester.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iostream>
@@ -121,7 +122,8 @@ int prepared_native_weight() {
 // prefix also covers the previous launch's final-wave tiles.
 int a8_column_invariance() {
     int failures = 0;
-    for (const auto& [n, k] : {std::pair{13312, 2560}, std::pair{16384, 2560}, std::pair{2560, 6144}}) {
+    for (const auto& [n, k] : {std::pair{13312, 2560}, std::pair{16384, 2560}, std::pair{2560, 6144},
+                                std::pair{2048, 4096}}) {
         const auto packed = make_fp8_fp32_weight(n, k, 941U);
         DeviceBuffer payload(ninfer::test::cuda_environment().context.device(), packed.payload.size());
         payload.copy_from_host(packed.payload.data(), payload.size());
@@ -158,14 +160,15 @@ int a8_column_invariance() {
     return failures;
 }
 
-int run_fp8_fp32() {
+int run_fp8_fp32(int selected_n = 0, int selected_k = 0) {
     int failures = 0;
     struct Problem {
         std::int32_t n, k;
         std::uint32_t seed;
     };
     for (const Problem p : {Problem{13312, 2560, 911U}, Problem{16384, 2560, 919U},
-                            Problem{2560, 6144, 929U}}) {
+                            Problem{2560, 6144, 929U}, Problem{2048, 4096, 937U}}) {
+        if (selected_n != 0 && (p.n != selected_n || p.k != selected_k)) continue;
         const auto a16 = a16_calls();
         failures += run_shape("FP8_FP32_A16", ActivationCompute::A16, make_fp8_fp32_weight,
                               {p.n, p.k, p.seed, Comparison::Sampled, true, a16});
@@ -183,6 +186,7 @@ int run_fp8_fp32() {
             ++failures;
         }
     }
+    if (selected_n != 0) return failures;
 
     // A BF16-scale weight never resolves an FP32-scale problem and vice versa.
     for (const auto qtype : {QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_FP32}) {
@@ -252,13 +256,15 @@ int run_fp8_fp32() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (ninfer::test::cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
     try {
-        const int failures = run_fp8_fp32();
+        const int selected_n = argc == 3 ? std::atoi(argv[1]) : 0;
+        const int selected_k = argc == 3 ? std::atoi(argv[2]) : 0;
+        const int failures = run_fp8_fp32(selected_n, selected_k);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " FP8 FP32-scale Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

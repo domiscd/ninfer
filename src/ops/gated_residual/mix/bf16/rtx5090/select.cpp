@@ -59,7 +59,7 @@ std::span<const Route> routes(Kind kind) {
 }
 } // namespace
 
-Plan select_plan(Kind kind, std::int32_t columns) {
+Plan select_plan(Geometry, Kind kind, std::int32_t columns) {
     validate_interval(columns, columns);
     for (const auto& route : routes(kind))
         if (columns >= route.first && columns <= route.last) return route.plan;
@@ -67,15 +67,15 @@ Plan select_plan(Kind kind, std::int32_t columns) {
 }
 
 std::size_t capacity(Weights weights, std::int32_t first, std::int32_t last) {
-    describe_weights(weights);
+    const auto g = describe_weights(weights);
     validate_interval(first, last);
     std::size_t peak = 0;
     // Each route's allocation grows monotonically; the complete interval need not.
     for (const auto& route : routes(weights.kind)) {
         if (route.last < first || route.first > last) continue;
         peak = std::max(
-            peak,
-            layout(weights.kind, std::min(last, route.last), split_factor(route.plan.down)).bytes);
+            peak, layout(g, weights.kind, std::min(last, route.last), split_factor(route.plan.down))
+                      .bytes);
     }
     return peak;
 }

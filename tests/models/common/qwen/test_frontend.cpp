@@ -59,7 +59,7 @@ Frontend make_frontend(const FrontendResources& source,
     if (options.vision_enabled)
         parsed.processor = ninfer::models::qwen::parse_processor_options(
             source.preprocessor_config_json, source.video_preprocessor_config_json);
-    ninfer::models::qwen::prepare_control_tokens(parsed.text);
+    ninfer::models::qwen::prepare_control_tokens(parsed.text, options.tight_reasoning_close);
     return ninfer::models::qwen::make_frontend(
         parsed, options,
         {.thinking     = {.temperature = 1.0F, .top_k = 20, .top_p = 0.95F},
@@ -2949,6 +2949,158 @@ int test_assistant_content_cache_boundary() {
     return failures;
 }
 
+int test_qwen4_special_framing_and_tight_think() {
+    auto res = resources();
+    auto tok_json = nlohmann::json::parse(res.tokenizer_json);
+    auto tok_cfg  = nlohmann::json::parse(res.tokenizer_config_json);
+    // Add Qwen4-35B-A3B <tool_call>/<\/tool_call> tokens and mark all 4 framing tokens special.
+    tok_json["added_tokens"].push_back(added(248058, "<tool_call>", true));
+    tok_json["added_tokens"].push_back(added(248059, "</tool_call>", true));
+    tok_cfg["added_tokens_decoder"]["248058"] = decoder_added("<tool_call>", true);
+    tok_cfg["added_tokens_decoder"]["248059"] = decoder_added("</tool_call>", true);
+    auto mark_special = [&](const std::string& content) {
+        for (auto& token : tok_json["added_tokens"]) {
+            if (token["content"] == content) token["special"] = true;
+        }
+        for (auto& [id, token] : tok_cfg["added_tokens_decoder"].items()) {
+            if (token["content"] == content) token["special"] = true;
+        }
+    };
+    for (const char* tag : {"<think>", "</think>", "<tool_call>", "</tool_call>"}) {
+        mark_special(tag);
+    }
+    res.tokenizer_json         = tok_json.dump();
+    res.tokenizer_config_json  = tok_cfg.dump();
+    res.generation_config_json = R"({"eos_token_id":[248046,6]})";
+
+    ninfer::models::frontend::FrontendOptions opts;
+    opts.vision_enabled        = false;
+    opts.max_context           = 4096;
+    opts.tight_reasoning_close = true;
+    const Frontend qwen4 = make_frontend(res, opts);
+    const auto prompt    = thinking_prompt(qwen4);
+    const auto think_end = qwen4.tokenize_text("</think>");
+    const auto tool_open = qwen4.tokenize_text("<tool_call>");
+    const auto tool_end  = qwen4.tokenize_text("</tool_call>");
+    const auto im_start  = qwen4.tokenize_text("<|im_start|>");
+    const auto im_end    = qwen4.tokenize_text("<|im_end|>");
+    int failures         = check(think_end.size() == 1 && tool_open.size() == 1 &&
+                                     tool_end.size() == 1 && im_start.size() == 1 &&
+                                     im_end.size() == 1,
+                                 "Qwen4 framing tokens did not encode as single tokens");
+    if (failures) return failures;
+    const std::size_t mask_words =
+        (ninfer::text::Tokenizer({res.tokenizer_json, res.tokenizer_config_json}).vocab_size() +
+         31U) /
+        32U;
+    const auto mask_allows = [&](ninfer::models::frontend::OutputSession& session,
+                                 ninfer::TokenId id) {
+        if (!session.constrained()) return false;
+        std::vector<std::uint32_t> bits(mask_words, 0);
+        const std::uint32_t dead = session.grammar_masks({}, std::span<std::uint32_t>(bits));
+        if (dead != 0) return false;
+        return ((bits[static_cast<std::size_t>(id) / 32U] >> (static_cast<std::uint32_t>(id) % 32U)) &
+                1U) != 0U;
+    };
+
+    // 1) Unconstrained tight </think>: preserves leading whitespace, hides unrelated special tokens.
+    {
+        auto session = qwen4.make_output_session(prompt, {});
+        std::vector<ninfer::TokenId> seq = qwen4.tokenize_text("thought");
+        seq.push_back(think_end.front());
+        for (auto id : qwen4.tokenize_text("  \nhello")) seq.push_back(id);
+        seq.push_back(im_start.front());
+        seq.push_back(im_end.front());
+        const auto dec = session.preview_model(seq, 128, ninfer::FinishReason::OutputLimit);
+        const auto out = session.commit_preview();
+        failures += check(dec.finish_reason == ninfer::FinishReason::StopToken &&
+                              channel_text(out, ninfer::OutputChannel::Reasoning) == "thought" &&
+                              channel_text(out, ninfer::OutputChannel::Content) == "  \nhello",
+                          "tight </think> stripped leading whitespace or failed on special close");
+    }
+
+    // 2) Forced thinking-budget control injection closes special-token </think> cleanly.
+    {
+        const auto thought = qwen4.tokenize_text("a");
+        auto session = qwen4.make_output_session(
+            prompt, {}, {}, {.budget = static_cast<std::uint32_t>(thought.size())});
+        const auto dec = session.preview_model(thought, 128, ninfer::FinishReason::OutputLimit);
+        failures += check(dec.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                          "Qwen4 thinking budget did not trigger control injection");
+        (void)session.commit_preview();
+        const auto control = session.pending_control_tokens();
+        failures += check(!control.empty() && control.back() == think_end.front(),
+                          "Qwen4 tight thinking control did not end with </think>");
+        (void)session.preview_control(control, 128);
+        const auto closed = session.commit_preview();
+        failures += check(channel_text(closed, ninfer::OutputChannel::Content).empty(),
+                          "Qwen4 control suffix leaked into content");
+    }
+
+    // 3) Constrained JSON + special </think>: grammar allows </think> (forbids <|im_start|>) and transitions cleanly.
+    {
+        auto session = qwen4.make_output_session(
+            prompt, {}, {}, {},
+            ninfer::OutputConstraint{.kind = ninfer::OutputConstraintKind::JsonObject});
+        failures += check(mask_allows(session, think_end.front()) &&
+                              !mask_allows(session, im_start.front()),
+                          "XGrammar mask rejected special </think> or allowed <|im_start|>");
+        std::vector<ninfer::TokenId> seq = qwen4.tokenize_text("plan");
+        seq.push_back(think_end.front());
+        for (auto id : qwen4.tokenize_text("{\"ok\":1}")) seq.push_back(id);
+        seq.push_back(im_end.front());
+        const auto dec = session.preview_model(seq, 128, ninfer::FinishReason::OutputLimit);
+        const auto out = session.commit_preview();
+        failures += check(dec.finish_reason == ninfer::FinishReason::StopToken &&
+                              channel_text(out, ninfer::OutputChannel::Reasoning) == "plan" &&
+                              channel_text(out, ninfer::OutputChannel::Content) == "{\"ok\":1}",
+                          "XGrammar rejected special </think> in constrained JSON");
+    }
+
+    // 4) Constrained tool call: special </think>, <tool_call>, </tool_call> parse cleanly with zero content leak.
+    {
+        ninfer::ChatMessage msg;
+        msg.role = ninfer::ChatRole::User;
+        msg.parts.push_back(
+            ninfer::MessagePart{.kind = ninfer::MessagePartKind::Text, .text = "weather", .media = {}});
+        ninfer::PromptInput input;
+        input.messages.push_back(std::move(msg));
+        input.options.continuation    = ninfer::PromptContinuationMode::NewAssistantTurn;
+        input.options.enable_thinking = true;
+        input.options.tool_jsons      = {
+            R"({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}})"};
+        const auto tool_prompt = qwen4.prepare(std::move(input));
+        ninfer::ToolChoice required;
+        required.mode = ninfer::ToolChoiceMode::Required;
+        auto session = qwen4.make_output_session(tool_prompt, {}, {}, {}, std::nullopt, required);
+        failures += check(mask_allows(session, think_end.front()) &&
+                              !mask_allows(session, im_start.front()),
+                          "XGrammar tool mask rejected special </think> or allowed <|im_start|>");
+        std::vector<ninfer::TokenId> pre = qwen4.tokenize_text("check");
+        pre.push_back(think_end.front());
+        (void)session.preview_model(pre, 128, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        failures += check(mask_allows(session, tool_open.front()),
+                          "XGrammar tool mask rejected special <tool_call> after </think>");
+        std::vector<ninfer::TokenId> post;
+        post.push_back(tool_open.front());
+        for (auto id : qwen4.tokenize_text(
+                 "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n"))
+            post.push_back(id);
+        post.push_back(tool_end.front());
+        post.push_back(im_end.front());
+        const auto dec   = session.preview_model(post, 128, ninfer::FinishReason::OutputLimit);
+        const auto out   = session.commit_preview();
+        const auto calls = session.take_tool_calls();
+        failures += check(dec.finish_reason == ninfer::FinishReason::StopToken &&
+                              channel_text(out, ninfer::OutputChannel::Content).empty() &&
+                              calls.size() == 1 && calls[0].name == "get_weather" &&
+                              calls[0].arguments_json.find("Paris") != std::string::npos,
+                          "constrained tool call dropped special <tool_call>/</tool_call> or leaked content");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -2999,6 +3151,7 @@ int main() {
     failures += test_thinking_accounting(frontend);
     failures += test_thinking_budget_control(frontend);
     failures += test_constrained_thinking_control(frontend);
+    failures += test_qwen4_special_framing_and_tight_think();
     failures += test_utf8_and_hidden_eos(frontend);
     failures += test_media_cache_reuses_immutable_payload();
     failures += test_media_payload_outlives_frontend_cache();

@@ -7,34 +7,37 @@
 
 namespace ninfer::ops::detail::qsa {
 namespace {
-template <KvCacheStorage Storage, bool VectorCache, int KvHeads, bool Ragged>
+template <KvCacheStorage Storage, bool VectorCache, int QueryHeads, int KvHeads, bool Ragged>
 void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
             SparseGqaLaunchPlan launch_plan, int queries, CudaExecutionView execution) {
-    SparseGqaKernelArguments<KvHeads, Ragged> a{arguments};
-    a.splits             = launch_plan.splits;
-    const auto grid      = [&](int groups) {
+    SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged> a{arguments};
+    a.splits        = launch_plan.splits;
+    const auto grid = [&](int groups) {
         if constexpr (Ragged) {
             if (a.adjacent_splits) return dim3(groups * a.kv_heads * a.splits);
         }
         return dim3(groups * a.kv_heads, a.splits);
     };
-    constexpr bool Async = kSparseQuantized<Storage> && VectorCache;
+    constexpr bool Async        = kSparseQuantized<Storage> && VectorCache;
+    constexpr int Ratio         = HeadGeometry<QueryHeads, KvHeads>::ratio;
+    constexpr int HeadPackets   = kCompactHeadPackets<Ratio>;
+    constexpr bool SinglePacket = KvHeads == 4 || (KvHeads == 2 && QueryHeads == 16);
     const auto compact = [&]<int N, int Warps, SparseGqaLoad Load, bool Prefix, bool Delay = false,
                              bool WarpAddresses = false>() {
-        constexpr int resident = compact_launch_min_blocks(Storage, KvHeads, N, Prefix,
-                                                           Load == SparseGqaLoad::Reused, Delay);
+        constexpr int resident = compact_launch_min_blocks(
+            Storage, QueryHeads, KvHeads, N, Prefix, Load == SparseGqaLoad::Reused, Delay);
         constexpr auto kernel =
-            sparse_gqa_compact_kernel<Storage, N, Warps, VectorCache, Load, Prefix, Delay, KvHeads,
-                                        resident, WarpAddresses, Ragged>;
+            sparse_gqa_compact_kernel<Storage, N, Warps, VectorCache, Load, Prefix, Delay,
+                                      QueryHeads, KvHeads, resident, WarpAddresses, Ragged>;
         constexpr int bytes =
             sizeof(SparseGqaStorage<Storage, N, Warps, Load, SparseGqaWarpSplit::Sequence, 8>);
         const int shared     = common::prepare_shared<bytes, kernel, true>();
-        constexpr int packet = Warps / (HeadGeometry<KvHeads>::ratio / 6);
+        constexpr int packet = Warps / HeadPackets;
         const int groups     = Prefix ? (queries + packet - 1) / packet : queries;
         kernel<<<grid(groups), Warps * 32, shared, execution.stream()>>>(a, queries);
     };
     const auto submit = [&]<int N, int Warps, bool Prefix, bool Delay = false>() {
-        if constexpr (KvHeads == 4 && Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
+        if constexpr (SinglePacket && Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 &&
                       VectorCache && N == 16 && Warps == 1 && !Prefix) {
             if (queries >= 16 && queries <= 128 && launch_plan.load == SparseGqaLoad::Aliased) {
                 compact.template operator()<N, Warps, SparseGqaLoad::Aliased, false, Delay, true>();
@@ -53,16 +56,23 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
                 compact.template operator()<N, Warps, SparseGqaLoad::Aliased, Prefix, Delay>();
         }
     };
-    if constexpr (KvHeads == 4) {
+    if constexpr (SinglePacket) {
         if (plan.instance == SparseGqaInstance::FullPrefix) {
             submit.template operator()<64, 4, true>();
         } else if constexpr (Storage == KvCacheStorage::BFloat16) {
-            if (plan.key_rows == 32)
+            if constexpr (KvHeads == 4) {
+                if (plan.key_rows == 32)
+                    submit.template operator()<32, 2, false>();
+                else
+                    submit.template operator()<64, 4, false>();
+            } else {
                 submit.template operator()<32, 2, false>();
-            else
+            }
+        } else if constexpr (KvHeads == 4) {
+            if (plan.key_rows == 64)
                 submit.template operator()<64, 4, false>();
-        } else if (plan.key_rows == 64) {
-            submit.template operator()<64, 4, false>();
+            else
+                submit.template operator()<16, 1, false>();
         } else {
             submit.template operator()<16, 1, false>();
         }
@@ -79,9 +89,9 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
         else
             submit.template operator()<32, 2, false>();
     } else if (plan.instance == SparseGqaInstance::FullPrefix) {
-        constexpr auto load = Async ? SparseGqaLoad::InPlace : SparseGqaLoad::Direct;
-        constexpr auto kernel =
-            sparse_gqa_all_select_kernel<Storage, 64, 4, VectorCache, load, KvHeads, Ragged>;
+        constexpr auto load   = Async ? SparseGqaLoad::InPlace : SparseGqaLoad::Direct;
+        constexpr auto kernel = sparse_gqa_all_select_kernel<Storage, 64, 4, VectorCache, load,
+                                                             QueryHeads, KvHeads, Ragged>;
         constexpr int bytes =
             (sizeof(SparseGqaStorage<Storage, 64, 4, load>) + 15) / 16 * 16 + 4 * 16 * 256 * 2;
         const int shared = common::prepare_shared<bytes, kernel, true>();
@@ -121,24 +131,28 @@ void launch(const SparseGqaInput<Ragged>& arguments, SparseGqaPlan plan,
 } // namespace
 
 template <class Arguments>
-void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, int kv_heads,
+void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, int query_heads, int kv_heads,
                                 SparseGqaPlan plan, SparseGqaLaunchPlan launch_plan, int queries,
                                 CudaExecutionView execution) {
     constexpr bool Ragged = std::is_same_v<Arguments, RaggedSparseGqaArguments>;
     if constexpr (Ragged) plan.merge_node = plan.partial;
     const auto dispatch = [&]<KvCacheStorage Storage>() {
-        const auto geometry = [&]<int KvHeads>() {
+        const auto geometry = [&]<int QueryHeads, int KvHeads>() {
             if (launch_plan.vector_cache)
-                launch<Storage, true, KvHeads, Ragged>(a, plan, launch_plan, queries, execution);
+                launch<Storage, true, QueryHeads, KvHeads, Ragged>(a, plan, launch_plan, queries,
+                                                                   execution);
             else
-                launch<Storage, false, KvHeads, Ragged>(a, plan, launch_plan, queries, execution);
+                launch<Storage, false, QueryHeads, KvHeads, Ragged>(a, plan, launch_plan, queries,
+                                                                    execution);
         };
         if (kv_heads == 1)
-            geometry.template operator()<1>();
+            geometry.template operator()<12, 1>();
         else if (kv_heads == 4)
-            geometry.template operator()<4>();
+            geometry.template operator()<24, 4>();
+        else if (query_heads == 16)
+            geometry.template operator()<16, 2>();
         else
-            geometry.template operator()<2>();
+            geometry.template operator()<24, 2>();
     };
     switch (storage) {
     case KvCacheStorage::BFloat16:
@@ -161,9 +175,10 @@ void launch_sparse_gqa_instance(Arguments a, KvCacheStorage storage, int kv_head
     }
 }
 
-template void launch_sparse_gqa_instance(SparseGqaArguments, KvCacheStorage, int, SparseGqaPlan,
-                                         SparseGqaLaunchPlan, int, CudaExecutionView);
-template void launch_sparse_gqa_instance(RaggedSparseGqaArguments, KvCacheStorage, int,
+template void launch_sparse_gqa_instance(SparseGqaArguments, KvCacheStorage, int, int,
+                                         SparseGqaPlan, SparseGqaLaunchPlan, int,
+                                         CudaExecutionView);
+template void launch_sparse_gqa_instance(RaggedSparseGqaArguments, KvCacheStorage, int, int,
                                          SparseGqaPlan, SparseGqaLaunchPlan, int,
                                          CudaExecutionView);
 

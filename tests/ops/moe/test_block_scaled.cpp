@@ -5,11 +5,30 @@
 
 #include <map>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 #include <tuple>
 
 namespace ninfer::test::moe_block_scaled {
 namespace {
-constexpr int H = 2560, I = 640, E = 512, TopK = 10;
+// Routed-expert geometry <hidden, intermediate, experts, top_k>; the shared expert uses the same
+// hidden/intermediate extents. 2560 is the established regression guard; 2048 is Qwen4-35B-A3B.
+struct Geometry {
+    int hidden, intermediate, experts, top_k;
+};
+constexpr Geometry kGeometries[]{{2560, 640, 512, 10}, {2048, 512, 256, 8}};
+
+std::string geometry_name(const Geometry& g) {
+    return "h" + std::to_string(g.hidden) + "_i" + std::to_string(g.intermediate) + "_e" +
+           std::to_string(g.experts) + "_k" + std::to_string(g.top_k);
+}
+
+// Spread: (t*13 + j*31) mod E, near-uniform per-expert load. HotMix: the first top_k/2 slots of
+// every token come from a hot pool of top_k experts (about tokens/2 rows each) and the remaining
+// slots are spread over the other experts, so one launch mixes heavily and lightly loaded groups.
+// Graph replay 1 of either pattern routes every token to experts 0..top_k-1 (maximal skew).
+enum class Routing { Spread, HotMix };
+
 // Two activation quantizations with a nonlinear product between them. The FP64 oracle
 // retains the original BF16 input and decoded weights; no private quantization is imitated.
 constexpr ReductionCriterion kA4{0.25, 1e-7, 0.35};
@@ -18,11 +37,12 @@ constexpr ReductionCriterion kA16{0.012, 1e-6, 0.008};
 // Same BF16/FP32 routing budget as the integer MoE suite; probabilities have unit scale.
 constexpr ReductionCriterion kRoute{3e-5, 5e-6, 0};
 
-ops::MoeProfile make_profile(bool fp8) {
+ops::MoeProfile make_profile(const Geometry& g, bool fp8) {
+    const int H = g.hidden, I = g.intermediate;
     const auto type   = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
     const auto layout = fp8 ? QuantLayout::BlockScaleM128K128 : QuantLayout::BlockScaleK16M128x4;
     const auto policy = fp8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::AllowA4;
-    return {{{H, I, type, type, layout, layout, policy, policy}, E, TopK},
+    return {{{H, I, type, type, layout, layout, policy, policy}, g.experts, g.top_k},
             {H, I, QType::BF16, QType::BF16, QuantLayout::Contiguous, QuantLayout::Contiguous}};
 }
 
@@ -40,7 +60,7 @@ Weight dense(const DeviceBuffer& buffer, int rows, int columns) {
 }
 
 struct Matrix {
-    int n, k;
+    int n, k, experts;
     bool fp8;
     std::size_t code_bytes, scale_bytes;
     std::vector<std::vector<std::uint8_t>> payload;
@@ -49,9 +69,14 @@ struct Matrix {
     std::vector<float> dw;
     std::size_t stride, scale_offset;
 
-    Matrix(int rows, int columns, unsigned seed, bool is_fp8)
-        : n(rows), k(columns), fp8(is_fp8), offsets(cuda_environment().context.device(), E * 8),
-          divisors(cuda_environment().context.device(), is_fp8 ? 0 : E * 4) {
+    // zero_first_scale_block stores a zero FP8 scale for the first 128-row block (gate rows).
+    Matrix(int rows, int columns, unsigned seed, bool is_fp8, int expert_count,
+           bool zero_first_scale_block)
+        : n(rows), k(columns), experts(expert_count), fp8(is_fp8),
+          offsets(cuda_environment().context.device(), std::size_t(expert_count) * 8),
+          divisors(cuda_environment().context.device(),
+                   is_fp8 ? 0 : std::size_t(expert_count) * 4) {
+        const int E = experts;
         for (int slot = 0; slot < 2; ++slot) {
             std::vector<std::uint8_t> bytes;
             std::vector<float> values(std::size_t(n) * k);
@@ -70,7 +95,7 @@ struct Matrix {
                     for (int kc = 0; kc < k / 128; ++kc) {
                         const int index = nr * (k / 128) + kc;
                         const float scale =
-                            (n == 2 * I && nr == 0)
+                            (zero_first_scale_block && nr == 0)
                                 ? 0
                                 : (1 + (nr * 3 + kc * 7 + seed + slot) % 13) * 0.0000083F;
                         quantized_weight::detail::store_u16_le(bytes, scale_offset + index * 2,
@@ -125,6 +150,7 @@ struct Matrix {
     }
 
     void publish(std::span<const int> mask, ops::ExpertSubsetKind kind, bool flip) {
+        const int E = experts;
         std::vector<std::uint64_t> indices(E, UINT64_MAX);
         for (int e = 0; e < E; ++e) {
             if (kind == ops::ExpertSubsetKind::All ||
@@ -155,8 +181,9 @@ std::vector<float> random_values(std::size_t count, unsigned seed, float limit) 
     return result;
 }
 
-std::vector<double> ffn(std::span<const float> x, const std::vector<float>& gu,
+std::vector<double> ffn(const Geometry& g, std::span<const float> x, const std::vector<float>& gu,
                         const std::vector<float>& down, float gu_divisor, float down_divisor) {
+    const int H = g.hidden, I = g.intermediate;
     std::vector<double> h(I), out(H);
     for (int row = 0; row < I; ++row) {
         double gate = 0, up = 0;
@@ -175,7 +202,9 @@ std::vector<double> ffn(std::span<const float> x, const std::vector<float>& gu,
 }
 
 struct Fixture {
+    const Geometry g;
     const bool fp8;
+    const std::string name;
     const ops::MoeProfile profile;
     Matrix gu, down;
     std::vector<std::vector<float>> x;
@@ -185,12 +214,25 @@ struct Fixture {
     std::map<std::tuple<int, int, bool>, std::vector<double>> cache;
     std::vector<std::vector<double>> shared_values;
     std::array<std::vector<double>, 3> logits;
+    // The M=1 complete-route output of token 0 for each replay; wider runs compare against it.
+    std::array<std::vector<std::uint8_t>, 4> single_token_rows;
 
-    explicit Fixture(bool is_fp8)
-        : fp8(is_fp8), profile(make_profile(is_fp8)), gu(2 * I, H, 101, is_fp8),
-          down(H, I, 211, is_fp8), control(random_values(std::size_t(E + 1) * H, 303, .0004F)),
-          shared_gu(random_values(std::size_t(2 * I) * H, 404, .012F)),
-          shared_down(random_values(std::size_t(H) * I, 505, .025F)) {
+    Fixture(const Geometry& geometry, bool is_fp8)
+        : g(geometry), fp8(is_fp8),
+          name(geometry_name(geometry) + (is_fp8 ? " fp8" : " nvfp4")),
+          profile(make_profile(geometry, is_fp8)),
+          gu(2 * geometry.intermediate, geometry.hidden, 101, is_fp8, geometry.experts, true),
+          down(geometry.hidden, geometry.intermediate, 211, is_fp8, geometry.experts, false),
+          control(random_values(std::size_t(geometry.experts + 1) * geometry.hidden, 303, .0004F)),
+          shared_gu(random_values(std::size_t(2 * geometry.intermediate) * geometry.hidden, 404,
+                                  .012F)),
+          shared_down(random_values(std::size_t(geometry.hidden) * geometry.intermediate, 505,
+                                    .025F)) {
+        const int H = g.hidden, I = g.intermediate, E = g.experts;
+        // Case-generator preconditions: one distinct control coordinate per score row, whole
+        // 128x128 FP8 scale blocks, and a duplicate-free hot pool for Routing::HotMix.
+        if (E + 33 > H || H % 128 || I % 128 || 2 * g.top_k > E)
+            throw std::invalid_argument("unsupported test geometry " + geometry_name(g));
         for (int p = 0; p < 3; ++p) {
             x.push_back(random_values(H, 1701 + p, .7F));
             if (p == 2) {
@@ -204,7 +246,7 @@ struct Fixture {
             for (int k = 0; k < (fp8 ? 128 : 32); ++k) { x.back()[k] = 0; }
             // Deliberate zero groups and a last-K coordinate expose stage/scale-tail errors.
             x.back()[H - 1] = p == 2 ? 3.5F : .875F;
-            shared_values.push_back(ffn(x.back(), shared_gu, shared_down, 1, 1));
+            shared_values.push_back(ffn(g, x.back(), shared_gu, shared_down, 1, 1));
         }
         for (int e = 0; e <= E; ++e) { control[std::size_t(e) * H + e + 32] = 2; }
         // The highest two rows are identical dense projections: lower ID must win ties.
@@ -225,7 +267,7 @@ struct Fixture {
         shared_down_d = to_device_bf16(shared_down);
         weights       = {
             dense(control_d, E + 1, H),
-            {{gu.view(), down.view(), E, control_d.device()},
+            {{gu.view(), down.view(), std::uint32_t(E), control_d.device()},
              fp8 ? ops::ExpertActivationCalibration{}
                        : ops::ExpertActivationCalibration{ops::ActivationCalibrationView::broadcast(
                                                         ops::ActivationScaleOperation::Divide,
@@ -243,7 +285,8 @@ struct Fixture {
         if (found != cache.end()) { return found->second; }
         const int slot = (e & 1) ^ int(flip);
         return cache
-            .emplace(key, ffn(x[p], gu.decoded[slot], down.decoded[slot], gu.dw[e], down.dw[e]))
+            .emplace(key,
+                     ffn(g, x[p], gu.decoded[slot], down.decoded[slot], gu.dw[e], down.dw[e]))
             .first->second;
     }
 
@@ -253,13 +296,11 @@ struct Fixture {
     }
 };
 
-// The M=1 complete-route output of token 0 for each replay; wider runs compare against it.
-std::array<std::vector<std::uint8_t>, 4> single_token_rows;
-
 int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKind kind,
         bool shared, bool complete, DType dtype, ops::MoeEpilogue mode, bool graph,
-        bool padded = false) {
+        bool padded = false, Routing routing = Routing::Spread) {
     const auto& profile = f.profile;
+    const int H = f.g.hidden, E = f.g.experts, TopK = f.g.top_k;
     std::vector<float> x(std::size_t(tokens) * H), residual = random_values(x.size(), 906, .002F);
     std::vector<int> ids(tokens * TopK), mask(E);
     std::vector<float> alpha(ids.size()), beta(tokens);
@@ -341,12 +382,14 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
         }
 
         struct TokenReference {
-            std::array<double, TopK> coefficients{};
-            std::array<const std::vector<double>*, TopK> experts{};
+            std::vector<double> coefficients;
+            std::vector<const std::vector<double>*> experts;
             double shared_coefficient = 0;
         };
 
-        std::vector<TokenReference> tokens_ref(tokens);
+        std::vector<TokenReference> tokens_ref(
+            tokens, TokenReference{std::vector<double>(TopK),
+                                   std::vector<const std::vector<double>*>(TopK, nullptr), 0});
         for (int t = 0; t < tokens; ++t) {
             const int p = (t + replay) % 3;
             if (padded && t % 2 >= columns[t / 2]) {
@@ -363,7 +406,15 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
             auto& coefficients = record.coefficients;
             double total = 0;
             for (int j = 0; j < TopK; ++j) {
-                const int e       = complete ? order[j] : (replay == 1 ? j : (t * 13 + j * 31) % E);
+                const int e = complete       ? order[j]
+                              : replay == 1  ? j
+                              : routing == Routing::HotMix
+                                  ? (j < TopK / 2 ? (t + j) % TopK
+                                                  : TopK + (t * 13 + j * 31) % (E - TopK))
+                                  : (t * 13 + j * 31) % E;
+                for (int previous = 0; previous < j; ++previous)
+                    if (ids[t * TopK + previous] == e)
+                        throw std::logic_error("duplicate generated top-k ID");
                 ids[t * TopK + j] = e;
                 alpha[t * TopK + j] = .025F + j * .007F;
                 coefficients[j] =
@@ -440,9 +491,13 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
                 }
             }
         const std::string label =
-            std::string(complete ? "complete" : "routed") + (f.fp8 ? " fp8 M=" : " nvfp4 M=") +
-            std::to_string(tokens) + " subset=" + std::to_string(int(kind)) +
-            " shared=" + std::to_string(shared) + " replay=" + std::to_string(replay);
+            f.name + (complete ? " complete" : " routed") + " M=" + std::to_string(tokens) +
+            " subset=" + std::to_string(int(kind)) + " shared=" + std::to_string(shared) +
+            " mode=" + (mode == ops::MoeEpilogue::AddResidual ? "residual" : "write") +
+            " out=" + (dtype == DType::BF16 ? "bf16" : "fp32") + " graph=" + std::to_string(graph) +
+            " padded=" + std::to_string(padded) +
+            " routing=" + (routing == Routing::HotMix ? "hotmix" : "spread") +
+            " replay=" + std::to_string(replay);
         failures += verify_reduction(label, actual, ref,
                                      kind == ops::ExpertSubsetKind::None ||
                                              ((!f.fp8 && tokens <= 48) ||
@@ -478,7 +533,7 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
         if (!f.fp8 && !padded && complete && shared && kind == ops::ExpertSubsetKind::All &&
             mode == ops::MoeEpilogue::Write && tokens <= 48) {
             const auto row = from_device<std::uint8_t>(output.data, output.bytes() / tokens);
-            auto& single   = single_token_rows[replay];
+            auto& single   = f.single_token_rows[replay];
             if (tokens == 1)
                 single = row;
             else
@@ -493,6 +548,7 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
 }
 
 int route_cases(Fixture& f, CudaExecutionView execution) {
+    const int H = f.g.hidden, E = f.g.experts, TopK = f.g.top_k;
     int failures = 0;
     for (int m : {1, 2, 4, 8, 16, 32, 33, 47, 48, 49, 4097}) {
         std::vector<float> input(std::size_t(m) * H);
@@ -539,7 +595,10 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
         const auto actual_ids   = from_device<int>(routes.ids.data, m * TopK);
         const auto actual_alpha = from_device<float>(routes.coefficients.data, m * TopK);
         const auto actual_beta  = from_device<float>(shared.data, m);
-        if (m <= 48) {
+        // The H2560 router keeps one algorithm through M=48, so each column must reproduce its
+        // M=1 bits. The H2048 router (shared with the groupwise-int formats) switches
+        // algorithms at M=2 and M=33; its columns are held to the FP64 oracle below instead.
+        if (m <= 48 && H == 2560) {
             GuardedDeviceBuffer one_ids(TopK * 4), one_alpha(TopK * 4), one_beta(4);
             ops::ExpertRoutes one_routes{Tensor(one_ids.span(), DType::I32, {TopK, 1}),
                                           Tensor(one_alpha.span(), DType::FP32, {TopK, 1})};
@@ -552,7 +611,8 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
                 const auto reference_alpha = from_device<float>(one_routes.coefficients.data, TopK);
                 const auto reference_beta = from_device<float>(one_shared.data, 1);
                 for (int t = column; t < m; t += 3) {
-                    const auto label = "route column invariance M=" + std::to_string(m);
+                    const auto label =
+                        geometry_name(f.g) + " route column invariance M=" + std::to_string(m);
                     failures += verify_exact(label.c_str(),
                         std::vector<int>(actual_ids.begin() + t * TopK,
                                          actual_ids.begin() + (t + 1) * TopK), reference_ids);
@@ -578,7 +638,8 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
             }
             for (int j = 0; j < TopK; ++j) {
                 if (actual_ids[t * TopK + j] != order[j]) {
-                    std::cerr << "route M=" << m << " token=" << t << " rank=" << j
+                    std::cerr << geometry_name(f.g) << " route M=" << m << " token=" << t
+                              << " rank=" << j
                               << ": ID mismatch\n";
                     ++failures;
                 }
@@ -587,7 +648,7 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
             }
             expected_beta[t] = 1 / (1 + std::exp(-scores[E]));
         }
-        const auto label = "route nvfp4 geometry M=" + std::to_string(m);
+        const auto label = geometry_name(f.g) + " route M=" + std::to_string(m);
         failures += verify_reduction(label + " alpha",
                                      std::vector<double>(actual_alpha.begin(), actual_alpha.end()),
                                      expected_alpha, kRoute);
@@ -601,6 +662,7 @@ int route_cases(Fixture& f, CudaExecutionView execution) {
 }
 
 int affine_cases(Fixture& f, CudaExecutionView execution) {
+    const int E = f.g.experts;
     auto gu_codes    = DeviceBuffer(execution.device(), E * f.gu.code_bytes);
     auto gu_scales   = DeviceBuffer(execution.device(), E * f.gu.scale_bytes);
     auto down_codes  = DeviceBuffer(execution.device(), E * f.down.code_bytes);
@@ -647,9 +709,26 @@ int main(int argc, char** argv) {
     using namespace ninfer;
     using namespace ninfer::test;
     using namespace ninfer::test::moe_block_scaled;
-    if (argc > 2 ||
-        (argc == 2 && std::string(argv[1]) != "fp8" && std::string(argv[1]) != "nvfp4")) {
-        std::cerr << "usage: ninfer_moe_block_scaled_test [nvfp4|fp8]\n";
+    std::string format_filter;
+    int hidden_filter = 0;
+    bool usage_error  = false;
+    for (int i = 1; i < argc && !usage_error; ++i) {
+        const std::string arg = argv[i];
+        if ((arg == "fp8" || arg == "nvfp4") && format_filter.empty()) {
+            format_filter = arg;
+        } else if (arg == "--geometry" && i + 1 < argc && !hidden_filter) {
+            const std::string value = argv[++i];
+            hidden_filter = value == "2560" ? 2560 : value == "2048" ? 2048 : 0;
+            usage_error   = !hidden_filter;
+        } else {
+            usage_error = true;
+        }
+    }
+    if (usage_error) {
+        std::cerr << "usage: ninfer_moe_block_scaled_test [nvfp4|fp8] [--geometry 2560|2048]\n"
+                     "  --geometry 2560: <hidden 2560, intermediate 640, experts 512, top_k 10>\n"
+                     "  --geometry 2048: <hidden 2048, intermediate 512, experts 256, top_k 8>\n"
+                     "  default: both formats at both geometries\n";
         return 1;
     }
     if (cuda_unavailable()) { return 77; }
@@ -657,68 +736,102 @@ int main(int argc, char** argv) {
         cudaStream_t stream;
         cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
         const auto execution = cuda_environment().context.execution_view(stream);
-        int failures         = 0;
+        int total_failures   = 0;
+        for (const auto& geometry : kGeometries)
         for (bool fp8 : {false, true}) {
-            if (argc == 2 && std::string(argv[1]) != (fp8 ? "fp8" : "nvfp4")) { continue; }
-            Fixture fixture(fp8);
-            failures += affine_cases(fixture, execution);
-            if (!fp8) { failures += route_cases(fixture, execution); }
-            using ops::ExpertSubsetKind;
-            using ops::MoeEpilogue;
-            // Width-2 token validity: dead complete tokens write zero or keep the residual bits;
-            // dead routed tokens carry -1 IDs and contribute nothing.
-            for (auto mode : {MoeEpilogue::Write, MoeEpilogue::AddResidual}) {
-                failures += run(fixture, execution, 18, ExpertSubsetKind::All, true, true,
-                                DType::BF16, mode, true, true);
-            }
-            for (int m : {2, 130}) {
-                failures += run(fixture, execution, m, ExpertSubsetKind::MaskZeros, false, false,
-                                DType::FP32, MoeEpilogue::Write, true, true);
-            }
-            for (int m : {1,   2,   3,   7,   8,   9,    15,   16,   17,   18,  31,  32,
-                          33,  34,  47,  48,  49,  63,  64,  65,  66,   127,  128,  129,  130, 255, 256,
-                          257, 258, 511, 512, 513, 1024, 3583, 3584, 3585, 4097}) {
-                failures += run(fixture, execution, m, ExpertSubsetKind::All, false, false,
-                                DType::FP32, MoeEpilogue::Write, false);
-            }
-            for (auto subset : {ExpertSubsetKind::None, ExpertSubsetKind::MaskOnes,
-                                ExpertSubsetKind::MaskZeros}) {
-                failures += run(fixture, execution, 17, subset, true, false, DType::BF16,
-                                MoeEpilogue::AddResidual, true);
-            }
-            for (auto subset : {ExpertSubsetKind::MaskOnes, ExpertSubsetKind::MaskZeros}) {
-                failures += run(fixture, execution, 129, subset, false, false, DType::FP32,
-                                MoeEpilogue::Write, true);
-                failures += run(fixture, execution, 1, subset, true, false, DType::BF16,
-                                MoeEpilogue::AddResidual, true);
-            }
-            failures += run(fixture, execution, 1, ExpertSubsetKind::None, true, false, DType::FP32,
-                            MoeEpilogue::Write, true);
-            for (int m : {1, 65}) {
-                failures += run(fixture, execution, m, ExpertSubsetKind::None, false, false,
+            if (hidden_filter && geometry.hidden != hidden_filter) { continue; }
+            if (!format_filter.empty() && format_filter != (fp8 ? "fp8" : "nvfp4")) { continue; }
+            const std::string name = geometry_name(geometry) + (fp8 ? " fp8" : " nvfp4");
+            int failures           = 0;
+            // A rejected or throwing geometry/format is counted and reported; the others still run.
+            try {
+                Fixture fixture(geometry, fp8);
+                failures += affine_cases(fixture, execution);
+                if (!fp8) { failures += route_cases(fixture, execution); }
+                using ops::ExpertSubsetKind;
+                using ops::MoeEpilogue;
+                // Width-2 token validity: dead complete tokens write zero or keep the residual
+                // bits; dead routed tokens carry -1 IDs and contribute nothing.
+                for (auto mode : {MoeEpilogue::Write, MoeEpilogue::AddResidual}) {
+                    failures += run(fixture, execution, 18, ExpertSubsetKind::All, true, true,
+                                    DType::BF16, mode, true, true);
+                }
+                for (int m : {2, 130}) {
+                    failures += run(fixture, execution, m, ExpertSubsetKind::MaskZeros, false,
+                                    false, DType::FP32, MoeEpilogue::Write, true, true);
+                }
+                for (int m : {1,   2,   3,   7,   8,   9,   15,  16,  17,   18,   31,   32,   33,
+                              34,  47,  48,  49,  63,  64,  65,  66,  127, 128,  129,  130,  255,
+                              256, 257, 258, 511, 512, 513, 1024, 3583, 3584, 3585, 4097}) {
+                    failures += run(fixture, execution, m, ExpertSubsetKind::All, false, false,
+                                    DType::FP32, MoeEpilogue::Write, false);
+                }
+                for (auto subset : {ExpertSubsetKind::None, ExpertSubsetKind::MaskOnes,
+                                    ExpertSubsetKind::MaskZeros}) {
+                    failures += run(fixture, execution, 17, subset, true, false, DType::BF16,
+                                    MoeEpilogue::AddResidual, true);
+                }
+                for (auto subset : {ExpertSubsetKind::MaskOnes, ExpertSubsetKind::MaskZeros}) {
+                    failures += run(fixture, execution, 129, subset, false, false, DType::FP32,
+                                    MoeEpilogue::Write, true);
+                    failures += run(fixture, execution, 1, subset, true, false, DType::BF16,
+                                    MoeEpilogue::AddResidual, true);
+                }
+                failures += run(fixture, execution, 1, ExpertSubsetKind::None, true, false,
                                 DType::FP32, MoeEpilogue::Write, true);
+                for (int m : {1, 65}) {
+                    failures += run(fixture, execution, m, ExpertSubsetKind::None, false, false,
+                                    DType::FP32, MoeEpilogue::Write, true);
+                }
+                failures += run(fixture, execution, 2048, ExpertSubsetKind::None, true, false,
+                                DType::FP32, MoeEpilogue::Write, false);
+                if (fp8) {
+                    failures += run(fixture, execution, 2, ExpertSubsetKind::MaskZeros, true,
+                                    false, DType::BF16, MoeEpilogue::AddResidual, true);
+                }
+                for (int m : {1, 2, 7, 8, 9, 47, 48, 49, 65, 1024, 2047, 2048, 4096}) {
+                    failures += run(fixture, execution, m, ExpertSubsetKind::All, true, true,
+                                    DType::BF16, MoeEpilogue::Write, true);
+                }
+                for (int m : {1, 8}) {
+                    failures += run(fixture, execution, m, ExpertSubsetKind::All, true, true,
+                                    DType::BF16, MoeEpilogue::AddResidual, true);
+                }
+                if (!fp8)
+                    failures += run(fixture, execution, 129, ExpertSubsetKind::All, true, true,
+                                    DType::BF16, MoeEpilogue::Write, true);
+                // Mixed hot/spread per-expert load across the routed allocation boundaries of
+                // both formats. Spread (above) is near-uniform; complete routes concentrate every
+                // token on one of three top-k sets; graph replay 1 sends every token to experts
+                // 0..top_k-1.
+                for (int m : {2, 17, 33, 49, 65, 129, 257, 1024, 3585}) {
+                    failures += run(fixture, execution, m, ExpertSubsetKind::All, false, false,
+                                    DType::FP32, MoeEpilogue::Write, false, false,
+                                    Routing::HotMix);
+                }
+                failures += run(fixture, execution, 129, ExpertSubsetKind::MaskOnes, true, false,
+                                DType::BF16, MoeEpilogue::AddResidual, false, false,
+                                Routing::HotMix);
+            } catch (const std::exception& e) {
+                std::cerr << name << ": " << e.what() << '\n';
+                ++failures;
+                // A throw inside graph capture must not leave the shared stream capturing.
+                cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream, &capture) == cudaSuccess &&
+                    capture != cudaStreamCaptureStatusNone) {
+                    cudaGraph_t abandoned = nullptr;
+                    (void)cudaStreamEndCapture(stream, &abandoned);
+                    if (abandoned) (void)cudaGraphDestroy(abandoned);
+                }
+                (void)cudaGetLastError();
             }
-            failures += run(fixture, execution, 2048, ExpertSubsetKind::None, true, false,
-                            DType::FP32, MoeEpilogue::Write, false);
-            if (fp8) {
-                failures += run(fixture, execution, 2, ExpertSubsetKind::MaskZeros, true, false,
-                                DType::BF16, MoeEpilogue::AddResidual, true);
-            }
-            for (int m : {1, 2, 7, 8, 9, 47, 48, 49, 65, 1024, 2047, 2048, 4096}) {
-                failures += run(fixture, execution, m, ExpertSubsetKind::All, true, true,
-                                DType::BF16, MoeEpilogue::Write, true);
-            }
-            for (int m : {1, 8}) {
-                failures += run(fixture, execution, m, ExpertSubsetKind::All, true, true,
-                                DType::BF16, MoeEpilogue::AddResidual, true);
-            }
-            if (!fp8)
-                failures += run(fixture, execution, 129, ExpertSubsetKind::All, true, true,
-                                DType::BF16, MoeEpilogue::Write, true);
+            std::cout << (failures ? "FAIL " : "OK ") << name << " block-scaled MoE contracts ("
+                      << failures << " failures)\n";
+            total_failures += failures;
         }
         cuda_check(cudaStreamDestroy(stream), "destroy stream");
-        std::cout << (failures ? "FAIL" : "OK") << " block-scaled MoE contracts\n";
-        return failures ? 1 : 0;
+        std::cout << (total_failures ? "FAIL" : "OK") << " block-scaled MoE contracts\n";
+        return total_failures ? 1 : 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

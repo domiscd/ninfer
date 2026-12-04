@@ -132,17 +132,68 @@ __global__ __launch_bounds__(256) void indexer_finish_kernel(const __grid_consta
     // Mask the unwritten suffix of the last partition before reading reused scratch.
     const int valid =
         count - kIndexerSelected + min(kIndexerSelected, visible - (parts - 1) * Partition);
-    const auto* input   = a.candidates + std::int64_t(slot) * a.partitions * kIndexerSelected;
-    constexpr int Items = MaxPartitions * kIndexerSelected / 256;
-    std::uint64_t keys[Items];
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        const int i = j * 256 + tid;
-        keys[j]     = i < valid ? input[i] : 0;
-    }
+    const auto* input = a.candidates + std::int64_t(slot) * a.partitions * kIndexerSelected;
     const auto column = a.column(slot);
     if (tid == 0) a.counts[column] = kIndexerSelected;
-    select_top512(keys, count, radix, Top512StoreIds{a.ids + column * kIndexerSelected});
+
+    if constexpr (MaxPartitions <= 16) {
+        constexpr int Items = MaxPartitions * kIndexerSelected / 256;
+        std::uint64_t keys[Items];
+#pragma unroll
+        for (int j = 0; j < Items; ++j) {
+            const int i = j * 256 + tid;
+            keys[j]     = i < valid ? input[i] : 0;
+        }
+        select_top512(keys, count, radix, Top512StoreIds{a.ids + column * kIndexerSelected});
+    } else {
+        // Merge 32 (K512) or 64 (M1) partitions in-CTA via 16-partition chunks (32 keys/thread),
+        // keeping the single-kernel 3-node CUDA Graph contract without spilling registers.
+        constexpr int GroupParts = 16;
+        constexpr int GroupKeys  = GroupParts * kIndexerSelected;
+        constexpr int GroupItems = GroupKeys / 256;
+        constexpr int MaxGroups  = (MaxPartitions + GroupParts - 1) / GroupParts;
+        constexpr int FinalItems = MaxGroups * kIndexerSelected / 256;
+        __shared__ std::uint64_t stage_keys[MaxGroups * kIndexerSelected];
+
+        const int num_groups = (parts + GroupParts - 1) / GroupParts;
+        if (num_groups == 1) {
+            std::uint64_t keys[GroupItems];
+#pragma unroll
+            for (int j = 0; j < GroupItems; ++j) {
+                const int i = j * 256 + tid;
+                keys[j]     = i < valid ? input[i] : 0;
+            }
+            select_top512(keys, count, radix, Top512StoreIds{a.ids + column * kIndexerSelected});
+            return;
+        }
+
+        int final_valid = 0;
+        for (int g = 0; g < num_groups; ++g) {
+            const int base    = g * GroupKeys;
+            const int g_valid = min(GroupKeys, valid - base);
+            const int g_parts = min(GroupParts, parts - g * GroupParts);
+            const int g_count =
+                g_valid <= kIndexerSelected ? g_valid : g_parts * kIndexerSelected;
+            std::uint64_t keys[GroupItems];
+#pragma unroll
+            for (int j = 0; j < GroupItems; ++j) {
+                const int i = j * 256 + tid;
+                keys[j]     = i < g_valid ? input[base + i] : 0;
+            }
+            select_top512(keys, g_count, radix, Top512StoreKeys{stage_keys + final_valid});
+            final_valid += min(kIndexerSelected, g_valid);
+            __syncthreads();
+        }
+
+        std::uint64_t merged[FinalItems];
+#pragma unroll
+        for (int j = 0; j < FinalItems; ++j) {
+            const int i = j * 256 + tid;
+            merged[j]   = i < final_valid ? stage_keys[i] : 0;
+        }
+        select_top512(merged, final_valid, radix,
+                      Top512StoreIds{a.ids + column * kIndexerSelected});
+    }
 }
 
 template <int Bits, int Copies, class Arguments>
@@ -156,7 +207,11 @@ void launch_indexer_finish(Arguments a, cudaStream_t stream) {
     const int slots = a.width * a.batch;
     if (a.partitions <= 4)
         indexer_finish_kernel<kIndexerPartition, Bits, Copies, 4><<<slots, 256, 0, stream>>>(a);
-    else
+    else if (a.partitions <= 16)
         indexer_finish_kernel<kIndexerPartition, Bits, Copies, 16><<<slots, 256, 0, stream>>>(a);
+    else if (a.partitions <= 32)
+        indexer_finish_kernel<kIndexerPartition, Bits, Copies, 32><<<slots, 256, 0, stream>>>(a);
+    else
+        indexer_finish_kernel<kIndexerPartition, Bits, Copies, 64><<<slots, 256, 0, stream>>>(a);
 }
 } // namespace ninfer::ops::detail::qsa

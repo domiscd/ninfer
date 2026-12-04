@@ -18,15 +18,22 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader,
             "PLE hash controls v1 require eight heads for each of 2-gram and 3-gram");
     if (table.parts.empty()) throw ArtifactError("PLE table has no shards");
     LookupParameters result{};
+    result.row_elements = 0;
     result.shards.reserve(table.parts.size());
     for (const auto& part : table.parts) {
         const auto& geometry = reader.geometry(part.object);
         const bool nf4 = geometry.format == QType::NF4_G16_E4M3FN && geometry.layout == QuantLayout::RowPagedG16_4K;
         const bool u4 = geometry.format == QType::U4Z8_G16_FP16 && geometry.layout == QuantLayout::PackedU4G16;
-        if ((!nf4 && !u4) || geometry.shape.size() != 2 ||
-            geometry.shape[1] != kRowElements || part.begin || part.end != geometry.elements) {
-            throw ArtifactError("PLE requires complete NF4 or U4Z8 shards with width 160");
+        const bool supported_width =
+            geometry.shape.size() == 2 && (geometry.shape[1] == 128 || geometry.shape[1] == 160);
+        if ((!nf4 && !u4) || !supported_width || part.begin || part.end != geometry.elements) {
+            throw ArtifactError("PLE requires complete NF4 or U4Z8 shards with width 128 or 160");
         }
+        const auto width = static_cast<std::uint32_t>(geometry.shape[1]);
+        if (!result.row_elements)
+            result.row_elements = width;
+        else if (result.row_elements != width)
+            throw ArtifactError("PLE shard row widths differ within table");
         result.rows = checked_add(result.rows, geometry.shape[0], "PLE rows");
         float divisor = 0.F;
         if (nf4) {
@@ -42,7 +49,7 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader,
         result.shards.push_back({part.object, geometry, result.rows, divisor});
     }
     if (result.rows > std::numeric_limits<std::uint32_t>::max() ||
-        checked_mul(result.rows, kRowElements, "PLE elements") != table.elements) {
+        checked_mul(result.rows, result.row_elements, "PLE elements") != table.elements) {
         throw ArtifactError("PLE table logical extent is inconsistent");
     }
     if (controls.size() != 280) throw ArtifactError("invalid PLE hash controls resource");

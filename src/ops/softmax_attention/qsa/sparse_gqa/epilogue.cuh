@@ -6,9 +6,10 @@
 
 namespace ninfer::ops::detail::qsa {
 
-template <int KvHeads, bool Ragged>
-__device__ __forceinline__ void sparse_gqa_store(const SparseGqaKernelArguments<KvHeads, Ragged>& a,
-                                                 std::int64_t q, int h, int d, float x, float y) {
+template <int QueryHeads, int KvHeads, bool Ragged>
+__device__ __forceinline__ void
+sparse_gqa_store(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& a, std::int64_t q,
+                 int h, int d, float x, float y) {
     const auto offset = (q * a.query_heads + h) * 256 + d;
     const float2 gate =
         __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a.gate + offset));
@@ -17,10 +18,10 @@ __device__ __forceinline__ void sparse_gqa_store(const SparseGqaKernelArguments<
     *reinterpret_cast<unsigned*>(a.out + offset) = common::pack_bf16x2(x, y);
 }
 
-template <int KvHeads, bool Ragged>
+template <int QueryHeads, int KvHeads, bool Ragged>
 __device__ __forceinline__ void
-sparse_gqa_store_vector(const SparseGqaKernelArguments<KvHeads, Ragged>& a, std::int64_t q, int h,
-                        const float (&values)[8], uint4 gates) {
+sparse_gqa_store_vector(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& a,
+                        std::int64_t q, int h, const float (&values)[8], uint4 gates) {
     const unsigned words[4]{gates.x, gates.y, gates.z, gates.w};
     unsigned output[4];
 #pragma unroll
@@ -36,28 +37,29 @@ sparse_gqa_store_vector(const SparseGqaKernelArguments<KvHeads, Ragged>& a, std:
     common::store_vec(a.out + offset, make_uint4(output[0], output[1], output[2], output[3]));
 }
 
-template <int KvHeads, bool Ragged>
+template <int QueryHeads, int KvHeads, bool Ragged>
 __device__ __forceinline__ void
-sparse_gqa_store_vector(const SparseGqaKernelArguments<KvHeads, Ragged>& a, std::int64_t q, int h,
-                        const float (&values)[8]) {
+sparse_gqa_store_vector(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& a,
+                        std::int64_t q, int h, const float (&values)[8]) {
     const auto offset = (q * a.query_heads + h) * 256 + threadIdx.x % 32 * 8;
     sparse_gqa_store_vector(a, q, h, values, common::load_vec<uint4>(a.gate + offset));
 }
 
-// One warp writes its six-head group. Fetch the following head's gates while
-// processing the current FP32 row, rather than serializing 24 narrow gate loads.
-template <bool Inverse, int KvHeads, bool Ragged>
+// One warp writes its head packet (6 or 8 heads). Fetch the following head's gates while
+// processing the current FP32 row, rather than serializing narrow gate loads.
+template <bool Inverse, int PacketHeads, int QueryHeads, int KvHeads, bool Ragged>
 __device__ __forceinline__ void
-sparse_gqa_compact_store_vector(const SparseGqaKernelArguments<KvHeads, Ragged>& a, std::int64_t q,
-                                int first_head, const float* rows) {
+sparse_gqa_compact_store_vector(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& a,
+                                std::int64_t q, int first_head, const float* rows) {
     static_assert(KvHeads == 2 || KvHeads == 4);
+    static_assert(PacketHeads == 6 || PacketHeads == 8);
     const int lane  = threadIdx.x % 32;
     const auto base = (q * a.query_heads + first_head) * 256 + lane * 8;
     uint4 gates     = common::load_vec<uint4>(a.gate + base);
 #pragma unroll 1
-    for (int h = 0; h < 6; ++h) {
+    for (int h = 0; h < PacketHeads; ++h) {
         uint4 next{};
-        if (h + 1 < 6) next = common::load_vec<uint4>(a.gate + base + (h + 1) * 256);
+        if (h + 1 < PacketHeads) next = common::load_vec<uint4>(a.gate + base + (h + 1) * 256);
         const auto low  = common::load_vec<float4>(rows + h * 256 + lane * 8);
         const auto high = common::load_vec<float4>(rows + h * 256 + lane * 8 + 4);
         float values[8]{low.x, low.y, low.z, low.w, high.x, high.y, high.z, high.w};
@@ -69,10 +71,10 @@ sparse_gqa_compact_store_vector(const SparseGqaKernelArguments<KvHeads, Ragged>&
 
 // A warp holds a complete FP32 value row. Basis inversion precedes the elementwise gate;
 // only the final public output crosses BF16 storage.
-template <int KvHeads, bool Ragged>
+template <int QueryHeads, int KvHeads, bool Ragged>
 __device__ __forceinline__ void
-sparse_gqa_inverse_gate(const SparseGqaKernelArguments<KvHeads, Ragged>& a, std::int64_t q, int h,
-                        float (&values)[8]) {
+sparse_gqa_inverse_gate(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& a,
+                        std::int64_t q, int h, float (&values)[8]) {
     const int lane = threadIdx.x % 32;
     kv::normalized_hadamard_d256_inplace(values, lane);
 #pragma unroll
@@ -84,10 +86,10 @@ sparse_gqa_inverse_gate(const SparseGqaKernelArguments<KvHeads, Ragged>& a, std:
     }
 }
 
-template <int Warps, int Queries, int KvHeads, bool Ragged>
-__device__ void sparse_gqa_inverse_rows(const SparseGqaKernelArguments<KvHeads, Ragged>& a,
-                                        std::int64_t first, std::int64_t last, int head,
-                                        const float* rows) {
+template <int Warps, int Queries, int QueryHeads, int KvHeads, bool Ragged>
+__device__ void
+sparse_gqa_inverse_rows(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& a,
+                        std::int64_t first, std::int64_t last, int head, const float* rows) {
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     for (int i = warp; i < Queries * a.ratio; i += Warps) {
         const auto q = first + i / a.ratio;

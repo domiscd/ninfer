@@ -55,7 +55,9 @@ inline constexpr Profile profiles[]{{QType::Q4_G64_FP16, 5120, "q4_q5"},
                                     {QType::NVFP4, 5120, "nvfp4"},
                                     {QType::FP8_E4M3FN_ROW_BF16, 5120, "fp8"},
                                     // Fork FP32-row FP8 [16384,2560] parent (Flash-Next).
-                                    {QType::FP8_E4M3FN_ROW_FP32, 2560, "fp8_fp32"}};
+                                    {QType::FP8_E4M3FN_ROW_FP32, 2560, "fp8_fp32"},
+                                    // Qwen4-35B-A3B FP32-row FP8 [12288,2048] parent (16QK/32V).
+                                    {QType::FP8_E4M3FN_ROW_FP32, 2048, "fp8_fp32"}};
 
 inline constexpr Profile local_profile{QType::Q8_G32_FP16, 2560, "q8_local", 1024};
 

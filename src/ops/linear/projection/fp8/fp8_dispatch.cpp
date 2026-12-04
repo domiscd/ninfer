@@ -12,7 +12,8 @@ const std::array kShapes{&kFp8N14336K5120, &kFp8N16384K5120, &kFp8N34816K5120,
                          &kFp8N14976K5120, &kFp8N5120K5120,
 #endif
                          &kFp8N5120K6144,  &kFp8N5120K17408, &kFp8N248320K5120,
-                         &kFp8F32N13312K2560, &kFp8F32N16384K2560, &kFp8F32N2560K6144};
+                         &kFp8F32N13312K2560, &kFp8F32N16384K2560, &kFp8F32N2560K6144,
+                         &kFp8F32N2048K4096};
 
 const Fp8LinearShape& resolve_shape(QType qtype, std::int32_t n, std::int32_t k,
                                     LinearPolicy policy) {

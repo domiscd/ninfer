@@ -119,7 +119,7 @@ __launch_bounds__(128) void indexer_score_tma_kernel(const __grid_constant__ Arg
                 limit[half]   = [&] {
                     if (t >= q_end) return 0;
                     if constexpr (Arguments::ragged)
-                        return jobs.tiles[group].visible(t);
+                        return jobs.tile_visible(group, t);
                     else
                         return a.visible(slot[half]);
                 }();

@@ -121,7 +121,7 @@ __global__ __launch_bounds__(Tile > 16 ? Tile * 8 : 128) void indexer_score_pipe
                 limit[half] = [&] {
                     if (t >= q_end) return 0;
                     if constexpr (Arguments::ragged)
-                        return jobs.tiles[group].visible(t);
+                        return jobs.tile_visible(group, t);
                     else
                         return a.visible(slot[half]);
                 }();

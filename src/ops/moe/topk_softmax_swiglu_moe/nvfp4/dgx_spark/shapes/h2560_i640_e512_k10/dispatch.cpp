@@ -8,6 +8,10 @@ Plan select_plan(int tokens, int shared_intermediate, ExpertSubsetKind) {
     Plan plan;
     plan.implementation = kernel::ExpertImplementation::BlockScaled;
     plan.block_scaled   = {.format                  = QType::NVFP4,
+                           .hidden                  = 2560,
+                           .intermediate            = 640,
+                           .experts                 = 512,
+                           .top_k                   = 10,
                            .gate_columns            = 8,
                            .down_columns            = 8,
                            .vector                  = tokens == 1,

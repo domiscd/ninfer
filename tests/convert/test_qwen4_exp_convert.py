@@ -666,3 +666,316 @@ def test_config_rejects_unimplemented_dense_mixed_and_invalid_ple():
     bad['text_config']['ple_layer_ids'] = [3]
     with pytest.raises(ValueError, match='PLE'):
         qwen4_exp.text_config(bad)
+
+
+def _qwen4_moe_source_config(*, nested: bool = True) -> dict:
+    text = _text(moe=True)
+    text.update(
+        model_type='qwen4_moe_text',
+        moe_intermediate_size=128,
+        shared_expert_intermediate_size=128,
+        ple_layer_ids=[2],
+        ple_conv_kernel_size=4,
+    )
+    if not nested:
+        return {'architectures': ['Qwen4MoeForCausalLM'], **text}
+    vision = dict(VISION, model_type='qwen4_moe_vision')
+    return {
+        'architectures': ['Qwen4MoeForConditionalGeneration'],
+        'model_type': 'qwen4_moe',
+        'text_config': text,
+        'vision_config': vision,
+        'tie_word_embeddings': False,
+    }
+
+
+def _checkpoint_compat(path: Path, config: dict, tensors: dict[str, torch.Tensor]) -> tuple[Path, str]:
+    """Checkpoint with tokenizer-compat/ layout matching official Qwen/Qwen4-35B-A3B."""
+    _checkpoint(path, config, tensors)
+    compat = path / 'tokenizer-compat'
+    compat.mkdir()
+    compat_template = 'qwen4-compat {{ messages }}'
+    (compat / 'tokenizer.json').write_bytes((path / 'tokenizer.json').read_bytes())
+    (compat / 'tokenizer_config.json').write_text(
+        json.dumps({'tokenizer_class': 'TokenizersBackend', 'pad_token': '<|endoftext|>'})
+    )
+    (compat / 'chat_template.jinja').write_text(compat_template)
+    # Root carries Qwen4Tokenizer config + tiktoken.model but no tokenizer.json or chat_template.jinja.
+    (path / 'tokenizer.json').unlink()
+    (path / 'chat_template.jinja').unlink()
+    (path / 'tokenizer_config.json').write_text(json.dumps({'tokenizer_class': 'Qwen4Tokenizer'}))
+    (path / 'tiktoken.model').write_text('synthetic')
+    return path, compat_template
+
+
+@pytest.mark.parametrize(
+    ('recipe_name', 'expert_format', 'expert_policy', 'ple_format', 'ple_layout'),
+    [
+        ('qwen4_35b_a3b_pro6000_fp8', 'fp8_e4m3fn_block128x128_bf16', 'AllowA8', 'nf4_g16_e4m3fn', 'row_paged_g16_4k_v1'),
+        ('qwen4_35b_a3b_pro6000_nvfp4', 'nvfp4', 'AllowA4', 'nf4_g16_e4m3fn', 'row_paged_g16_4k_v1'),
+        ('qwen4_35b_a3b_rtx5090_nvfp4', 'nvfp4', 'AllowA4', 'u4z8_g16_fp16', 'packed_u4_g16_v1'),
+    ],
+)
+def test_qwen4_moe_compat_layout_and_official_recipes(
+    tmp_path, recipe_name, expert_format, expert_policy, ple_format, ple_layout
+):
+    config = _qwen4_moe_source_config(nested=True)
+    cfg = config['text_config']
+    tensors = _official_tensors(cfg, nested=True, seed=7)
+    source, compat_template = _checkpoint_compat(tmp_path / 'source', config, tensors)
+    output = tmp_path / f'{recipe_name}.ninfer'
+    with SafetensorsSource(source) as base:
+        model = qwen4_exp.build_model(base, components=('text', 'vision', 'mtp'))
+        recipe = Recipe(model)
+        RECIPES[recipe_name](model, recipe, {'base': base})
+        report = convert(
+            model,
+            recipe,
+            output,
+            device='cpu',
+            rows_per_chunk=16,
+        )
+    assert report['formats'][expert_format] == 6
+    assert report['formats'][ple_format] == 2
+    with Artifact(output) as artifact:
+        text_cfg = artifact.directory.components['text']['config']
+        assert text_cfg['architectures'] == ['Qwen4ExpForCausalLM']
+        assert text_cfg['model_type'] == 'qwen4_exp_text'
+        assert text_cfg['chat_protocol'] == 'encoding_qwen4'
+        assert text_cfg['layer_types'] == ['linear_attention', 'indexed_attention']
+        assert text_cfg['ple_layer_ids'] == [1]
+        assert text_cfg['ple_conv_dilation'] == 3
+        assert artifact.directory.components['vision']['config']['model_type'] == 'qwen4_exp_vision'
+        resources = artifact.directory.components['text']['resources']
+        assert artifact.read_object(resources['chat_template.jinja']).decode('utf-8') == compat_template
+        tok_cfg = json.loads(artifact.read_object(resources['tokenizer_config.json']).decode('utf-8'))
+        assert tok_cfg['tokenizer_class'] == 'TokenizersBackend'
+        ple_parts = binding_parts(artifact.directory.bindings['text/layers/1/ple/table'], artifact.by_id)
+        assert len(ple_parts) == 2
+        for oid, _, _ in ple_parts:
+            obj = artifact.object(oid)
+            assert obj.format == ple_format and obj.layout == ple_layout
+        for expert_param in ('text/layers/0/moe/experts/gate', 'mtp/layers/0/moe/experts/down'):
+            parts = binding_parts(artifact.directory.bindings[expert_param], artifact.by_id)
+            assert len(parts) == cfg['num_experts']
+            for oid, _, _ in parts:
+                assert artifact.object(oid).format == expert_format
+        uses = {(u['parameter'], u['input']): u for u in artifact.directory.uses}
+        assert uses[('text/layers/0/moe/experts/gate', 'text/layers/0/moe_input')]['activation_policy'] == expert_policy
+        assert uses[('mtp/layers/0/moe/experts/down', 'mtp/layers/0/moe/experts/product')]['activation_policy'] == expert_policy
+
+
+def test_qwen4_35b_a3b_official_shape_header_maps_all_sources(tmp_path):
+    layers = ['full_attention' if l % 4 == 3 else 'linear_attention' for l in range(40)]
+    text = {
+        'model_type': 'qwen4_moe_text',
+        'hidden_act': 'silu',
+        'attention_bias': False,
+        'output_gate_type': 'sigmoid',
+        'mamba_ssm_dtype': 'float32',
+        'tie_word_embeddings': False,
+        'hidden_size': 2048,
+        'vocab_size': 248320,
+        'num_hidden_layers': 40,
+        'max_position_embeddings': 1048576,
+        'rms_norm_eps': 1e-6,
+        'layer_types': layers,
+        'num_attention_heads': 16,
+        'num_key_value_heads': 2,
+        'head_dim': 256,
+        'rope_parameters': {
+            'mrope_interleaved': True,
+            'mrope_section': [11, 11, 10],
+            'partial_rotary_factor': 0.25,
+            'rope_theta': 10000000,
+            'rope_type': 'default',
+        },
+        'linear_num_key_heads': 16,
+        'linear_key_head_dim': 128,
+        'linear_num_value_heads': 32,
+        'linear_value_head_dim': 128,
+        'linear_conv_kernel_dim': 4,
+        'hc_count': 4,
+        'hc_lowrank': 256,
+        'indexer_n_heads': 4,
+        'indexer_kv_heads': 1,
+        'indexer_head_dim': 128,
+        'indexer_compress_ratio': 4,
+        'indexer_budget': 2048,
+        'num_experts': 256,
+        'num_experts_per_tok': 8,
+        'moe_intermediate_size': 512,
+        'shared_expert_intermediate_size': 512,
+        'ple_embed_dim': 2048,
+        'ple_conv_kernel_size': 4,
+        'ngram_size': 3,
+        'heads_per_ngram': 8,
+        'split_ngram_parts': 128,
+        'ple_layer_ids': [2],
+        'eos_token_id': 248044,
+        'mtp': {
+            'num_hidden_layers': 1,
+            'layer_types': ['full_attention'],
+            'mtp_use_hidden_state_from_layer': None,
+            'hybrid': True,
+            'rope_theta': 10000000,
+        },
+        'mtp_use_dedicated_embeddings': False,
+    }
+    vision = {
+        'model_type': 'qwen4_moe_vision',
+        'depth': 27,
+        'hidden_size': 1152,
+        'intermediate_size': 4304,
+        'num_heads': 16,
+        'patch_size': 16,
+        'temporal_patch_size': 2,
+        'spatial_merge_size': 2,
+        'num_position_embeddings': 2304,
+        'out_hidden_size': 2048,
+        'in_channels': 3,
+        'hidden_act': 'gelu_pytorch_tanh',
+        'deepstack_visual_indexes': [],
+    }
+    config = {
+        'architectures': ['Qwen4MoeForConditionalGeneration'],
+        'model_type': 'qwen4_moe',
+        'text_config': text,
+        'vision_config': vision,
+        'tie_word_embeddings': False,
+    }
+    shapes: dict[str, list] = {}
+    def add(name, shape, dtype='BF16'):
+        shapes[name] = [dtype, list(shape)]
+    def add_hc(prefix, block):
+        add(prefix + 'hc_norm.weight', (8192,))
+        add(prefix + 'input_mix_weight_down.weight', (256, 8192))
+        add(prefix + 'input_mix_weight_up.weight', (8192, 256))
+        if block:
+            add(prefix + 'block_inject_weight.weight', (4, 8192))
+    def add_block(prefix, kind):
+        add_hc(prefix + 'attn_hyper_connection.', True)
+        add_hc(prefix + 'mlp_hyper_connection.', True)
+        if kind == 'full_attention':
+            a = prefix + 'self_attn.'
+            add(a + 'q_proj.weight', (8192, 2048))
+            add(a + 'k_proj.weight', (512, 2048))
+            add(a + 'v_proj.weight', (512, 2048))
+            add(a + 'o_proj.weight', (2048, 4096))
+            add(a + 'q_norm.weight', (256,))
+            add(a + 'k_norm.weight', (256,))
+            add(a + 'indexer.index_qk_proj.weight', (640, 2048))
+            add(a + 'indexer.q_layernorm.weight', (128,))
+            add(a + 'indexer.k_layernorm.weight', (128,))
+        else:
+            g = prefix + 'linear_attn.'
+            add(g + 'A_log', (32,))
+            add(g + 'dt_bias', (32,))
+            add(g + 'conv1d.weight', (8192, 1, 4))
+            add(g + 'in_proj_a.weight', (32, 2048))
+            add(g + 'in_proj_b.weight', (32, 2048))
+            add(g + 'in_proj_qkv.weight', (8192, 2048))
+            add(g + 'in_proj_z.weight', (4096, 2048))
+            add(g + 'norm.weight', (128,))
+            add(g + 'out_proj.weight', (2048, 4096))
+        m = prefix + 'mlp.'
+        add(m + 'gate.weight', (256, 2048))
+        add(m + 'shared_expert_gate.weight', (1, 2048))
+        add(m + 'shared_expert.gate_proj.weight', (512, 2048))
+        add(m + 'shared_expert.up_proj.weight', (512, 2048))
+        add(m + 'shared_expert.down_proj.weight', (2048, 512))
+        add(m + 'experts.gate_up_proj', (256, 1024, 2048))
+        add(m + 'experts.down_proj', (256, 2048, 512))
+    add('model.language_model.embed_tokens.weight', (248320, 2048))
+    add('lm_head.weight', (248320, 2048))
+    add_hc('model.language_model.hyper_connection_mixer.', False)
+    for idx, kind in enumerate(layers):
+        add_block(f'model.language_model.layers.{idx}.', kind)
+    p = 'model.language_model.layers.1.ple.'
+    add(p + 'key_proj.weight', (8192, 2048))
+    add(p + 'value_proj.weight', (2048, 2048))
+    add(p + 'norm_key.weight', (8192,))
+    add(p + 'norm_query.weight', (8192,))
+    add(p + 'norm_conv.weight', (8192,))
+    add(p + 'conv1d.weight', (8192, 1, 4))
+    e = p + 'ple_embedding.'
+    add(e + 'layer_multipliers', (3,), 'I64')
+    add(e + 'ngram_heads_vocab_sizes', (16,), 'I64')
+    add(e + 'ngram_heads_offsets', (16,), 'I64')
+    for shard in range(128):
+        add(f'{e}ngram_embedding.shard_{shard}.weight', (1250028, 128))
+    add('mtp.fc_embedding.weight', (2048, 2048))
+    add('mtp.fc_hidden.weight', (2048, 2048))
+    add('mtp.pre_fc_norm_embedding.weight', (2048,))
+    add('mtp.pre_fc_norm_hidden.weight', (8192,))
+    add_hc('mtp.hyper_connection_mixer.', False)
+    add_block('mtp.layers.0.', 'full_attention')
+    add('model.visual.patch_embed.proj.weight', (1152, 3, 2, 16, 16))
+    add('model.visual.patch_embed.proj.bias', (1152,))
+    add('model.visual.pos_embed.weight', (2304, 1152))
+    for idx in range(27):
+        b = f'model.visual.blocks.{idx}.'
+        for norm in ('norm1', 'norm2'):
+            add(b + norm + '.weight', (1152,))
+            add(b + norm + '.bias', (1152,))
+        add(b + 'attn.qkv.weight', (3456, 1152))
+        add(b + 'attn.qkv.bias', (3456,))
+        add(b + 'attn.proj.weight', (1152, 1152))
+        add(b + 'attn.proj.bias', (1152,))
+        add(b + 'mlp.linear_fc1.weight', (4304, 1152))
+        add(b + 'mlp.linear_fc1.bias', (4304,))
+        add(b + 'mlp.linear_fc2.weight', (1152, 4304))
+        add(b + 'mlp.linear_fc2.bias', (1152,))
+    add('model.visual.merger.norm.weight', (1152,))
+    add('model.visual.merger.norm.bias', (1152,))
+    add('model.visual.merger.linear_fc1.weight', (4608, 4608))
+    add('model.visual.merger.linear_fc1.bias', (4608,))
+    add('model.visual.merger.linear_fc2.weight', (2048, 4608))
+    add('model.visual.merger.linear_fc2.bias', (2048,))
+    assert len(shapes) == 1466
+    compat = tmp_path / 'tokenizer-compat'
+    compat.mkdir()
+    (compat / 'tokenizer.json').write_text(json.dumps({'model': {'vocab': {'0': 0, '1': 1}}}))
+    (compat / 'tokenizer_config.json').write_text(json.dumps({'tokenizer_class': 'TokenizersBackend'}))
+    (compat / 'chat_template.jinja').write_text('qwen4 {{ messages }}')
+    (tmp_path / 'generation_config.json').write_text(json.dumps({'eos_token_id': [1, 0]}))
+    for role in ('preprocessor_config.json', 'video_preprocessor_config.json'):
+        (tmp_path / role).write_text(json.dumps({'patch_size': 16, 'temporal_patch_size': 2, 'merge_size': 2}))
+    model = qwen4_exp.build_model(
+        _HeaderOnlySource(tmp_path, config, shapes), components=('text', 'vision', 'mtp')
+    )
+    assert model.config['chat_protocol'] == 'encoding_qwen4'
+    assert model.config['ple_shard_shape'] == [1250028, 128]
+    for recipe_name, expected_expert_fmt in (
+        ('qwen4_35b_a3b_pro6000_fp8', 'fp8_e4m3fn_block128x128_bf16'),
+        ('qwen4_35b_a3b_pro6000_nvfp4', 'nvfp4'),
+    ):
+        recipe = Recipe(model)
+        RECIPES[recipe_name](model, recipe, {})
+        prepared = recipe.prepare(device='cpu')
+        assert set(prepared.bindings) == set(model.parameters)
+        counts = Counter(j.spec.format for j in prepared.weights)
+        assert counts[expected_expert_fmt] == 82  # (40 text + 1 mtp) * (gate_up + down)
+        assert counts['nf4_g16_e4m3fn'] == 128
+
+
+def test_fp8_block_source_accepts_f32_weight_scale_inv(tmp_path):
+    from tools.convert.sources.fp8_block import fp8_block_source
+
+    codes = torch.randn(128, 256).clamp(-448, 448).to(torch.float8_e4m3fn)
+    scales_f32 = torch.tensor([[0.125, 0.5]], dtype=torch.float32)
+    path = tmp_path / 'fp8_f32'
+    path.mkdir()
+    save_file({'p.weight': codes, 'p.weight_scale_inv': scales_f32}, path / 'model.safetensors')
+    (path / 'config.json').write_text('{}')
+    with SafetensorsSource(path) as store:
+        src_bf16 = fp8_block_source(store, 'p', (128, 256))
+        enc = src_bf16.read_encoded(0, 128)
+        assert enc.format == 'fp8_e4m3fn_block128x128_bf16'
+        assert enc.scales.dtype == torch.bfloat16
+        assert torch.equal(enc.scales, scales_f32.to(torch.bfloat16))
+        src_fp32 = fp8_block_source(store, 'p', (128, 256), format='fp8_e4m3fn_block128x128_fp32')
+        enc32 = src_fp32.read_encoded(0, 128)
+        assert enc32.format == 'fp8_e4m3fn_block128x128_fp32'
+        assert enc32.scales.dtype == torch.float32
+        assert torch.equal(enc32.scales, scales_f32)

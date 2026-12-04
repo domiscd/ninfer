@@ -37,7 +37,7 @@ __device__ __forceinline__ void indexer_score_mma(const Arguments& a, int worker
         const int q_end    = indexer_score_end(jobs, group, a.width);
         const auto visible = [&](int slot) {
             if constexpr (Arguments::ragged)
-                return jobs.tiles[group].visible(slot);
+                return jobs.tile_visible(group, slot);
             else
                 return jobs.visible[slot];
         };

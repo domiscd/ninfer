@@ -162,8 +162,9 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
 
 } // namespace
 
-std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& source) {
-    return describe(source, source.weight_data(), {}, plan_single_rank(source));
+std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& source,
+                                                   ple::Placement ple_placement) {
+    return describe(source, source.weight_data(), {}, plan_single_rank(source, ple_placement));
 }
 
 std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& source,

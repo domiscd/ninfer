@@ -7,6 +7,31 @@ void add_two_output_cases(Suite& suite) {
     using Policy = ops::LinearPolicy;
     constexpr ReductionCriterion paired_a16{3.0e-3, 4.0e-3, 3.5e-3};
     constexpr ReductionCriterion a16{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
+#if NINFER_TARGET_RTX5090
+    {
+        Profile profile{2048,
+                        {{QType::FP8_E4M3FN_ROW_FP32, 12288, 471U}},
+                        {8192, 4096},
+                        {{0, 8192, 256}, {8192, 4096, 128}},
+                        a16};
+        std::vector<Invocation> calls{{.t = 0, .validate_operands = true}};
+        for (int t : {1, 16, 17, 24, 25, 32, 33, 64, 65, 96, 97, 128, 129, 192, 193, 512, 513})
+            calls.push_back({.t           = t,
+                             .policy      = t >= 17 ? Policy::AllowA8 : Policy::A16Only,
+                             .input_seed  = 473U,
+                             .sample_rows = 31,
+                             .full_rows   = t == 1});
+        for (int t : {1, 17, 65, 129})
+            calls.push_back({.t            = t,
+                             .policy       = t >= 17 ? Policy::AllowA8 : Policy::A16Only,
+                             .graph        = true,
+                             .input_seed   = 473U,
+                             .changed_seed = 479U,
+                             .sample_rows  = 31});
+        calls.push_back({.t = 0, .policy = Policy::AllowA8, .workspace_intervals = true});
+        add_profile(suite, profile, std::move(calls));
+    }
+#endif
 #if NINFER_TARGET_SPARK
     {
         Profile profile{

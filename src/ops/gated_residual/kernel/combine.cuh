@@ -1,4 +1,5 @@
 #pragma once
+#include "core/pdl.cuh"
 #include "ops/gated_residual/operands.h"
 #include "ops/common/numeric/convert.cuh"
 
@@ -30,9 +31,12 @@ __device__ __forceinline__ __nv_bfloat162 update(__nv_bfloat162 h, __nv_bfloat16
     }
 }
 
-template <int Width, Form Kind, int Block>
+template <int Width, Form Kind, int Block, bool TriggerPdl = false>
 __launch_bounds__(Block) __global__
     void combine_vector_kernel(Operands o, std::int64_t first, std::int64_t vectors) {
+    if constexpr (TriggerPdl) {
+        if (threadIdx.x == 0) pdl::trigger_dependents();
+    }
     const std::int64_t i = first + std::int64_t(blockIdx.x) * Block + threadIdx.x;
     if (i >= first + vectors) return;
     constexpr int per_row = Width / 8;

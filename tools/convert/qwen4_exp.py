@@ -14,10 +14,19 @@ from .sources.logical import LogicalSource, select_rows, transpose_source
 from .sources.safetensors import SafetensorsSource, tensor_source
 
 
+_QWEN4_EXP_ARCHITECTURES = (
+    ["Qwen4ExpForConditionalGeneration"],
+    ["Qwen4ExpForCausalLM"],
+)
+_QWEN4_MOE_ARCHITECTURES = (
+    ["Qwen4MoeForConditionalGeneration"],
+    ["Qwen4MoeForCausalLM"],
+)
+_SUPPORTED_ARCHITECTURES = _QWEN4_EXP_ARCHITECTURES + _QWEN4_MOE_ARCHITECTURES
+
+
 def accepts(config):
-    return config.get("architectures") in (
-        ["Qwen4ExpForConditionalGeneration"], ["Qwen4ExpForCausalLM"]
-    )
+    return config.get("architectures") in _SUPPORTED_ARCHITECTURES
 
 
 def _positive(raw, key):
@@ -28,11 +37,9 @@ def _positive(raw, key):
 
 
 def text_config(source):
-    if source.get("architectures") not in (
-        ["Qwen4ExpForConditionalGeneration"],
-        ["Qwen4ExpForCausalLM"],
-    ):
-        raise ValueError("expected Qwen4Exp architecture")
+    architectures = source.get("architectures")
+    if architectures not in _SUPPORTED_ARCHITECTURES:
+        raise ValueError("expected Qwen4Exp or Qwen4Moe architecture")
     raw = source.get("text_config", source)
     if raw.get("mlp_only_layers"):
         raise ValueError("qwen4_exp: mixed dense and MoE layers are unsupported")
@@ -68,6 +75,8 @@ def text_config(source):
     )
     cfg = {key: _positive(raw, key) for key in keys}
     cfg.update(architectures=["Qwen4ExpForCausalLM"], model_type="qwen4_exp_text")
+    if architectures in _QWEN4_MOE_ARCHITECTURES or raw.get("model_type") == "qwen4_moe_text":
+        cfg["chat_protocol"] = "encoding_qwen4"
     for key, expected in (
         ("hidden_act", "silu"),
         ("output_gate_type", "sigmoid"),
@@ -566,12 +575,15 @@ def build_model(
             layer_types=["indexed_attention"],
         )
         records["mtp"] = {"config": m, "target": "text"}
-    overrides = {
-        "chat_template.jinja": Path(__file__).resolve().parents[1]
-        / "chat_templates"
-        / "qwen3_8_flash_next.jinja",
-        **(resource_overrides or {}),
-    }
+    if cfg.get("chat_protocol") == "encoding_qwen4":
+        overrides = dict(resource_overrides or {})
+    else:
+        overrides = {
+            "chat_template.jinja": Path(__file__).resolve().parents[1]
+            / "chat_templates"
+            / "qwen3_8_flash_next.jinja",
+            **(resource_overrides or {}),
+        }
     refs, res, count, special = load_qwen_resources(
         base.root,
         vocab_size=cfg["vocab_size"],

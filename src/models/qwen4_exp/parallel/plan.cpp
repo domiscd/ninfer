@@ -6,14 +6,16 @@
 namespace ninfer::models::qwen4_exp {
 namespace {
 RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::uint32_t rank,
-                   std::uint32_t ep_size) {
+                   std::uint32_t ep_size,
+                   std::optional<ple::Placement> single_rank_ple = {}) {
     const auto& c = definition.config().text;
     const auto& w = definition.weights();
     RankPlan p;
     p.rank                = rank;
     p.size                = size;
     p.ep_size             = ep_size;
-    p.ple_placement       = size == 1 ? ple::Placement::Disk : ple::Placement::Device;
+    p.ple_placement =
+        size == 1 ? single_rank_ple.value_or(ple::Placement::Disk) : ple::Placement::Device;
     p.gdn_keys            = partition_range(c.gdn.key_heads, size, rank);
     p.gdn_values          = partition_range(c.gdn.value_heads, size, rank);
     p.qsa_queries         = partition_range(c.qsa.query_heads, size, rank);
@@ -107,6 +109,9 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
     for (const auto& b : w.text.layers) block(b, false);
     rows({{w.text.head, true}});
     if (w.mtp) {
+        if (w.mtp->proposal_token_ids)
+            throw std::invalid_argument(
+                "Qwen4Exp distributed execution does not support indexed proposal heads");
         block(w.mtp->layer, true);
         rows({{w.mtp->head, true}});
     }
@@ -114,8 +119,8 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
 }
 } // namespace
 
-RankPlan plan_single_rank(const ModelDefinition& definition) {
-    return rank_plan(definition, 1, 0, 1);
+RankPlan plan_single_rank(const ModelDefinition& definition, ple::Placement ple_placement) {
+    return rank_plan(definition, 1, 0, 1, ple_placement);
 }
 
 ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOptions& deployment) {

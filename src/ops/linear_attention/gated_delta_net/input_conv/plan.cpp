@@ -16,7 +16,8 @@ ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
     // The FP32-scale parent's short A8 contraction loses too much precision for
     // convolution/state publication. Keep represented BF16 activations for short windows
     // (decode and verification widths at any batch) and small aggregates.
-    if (weights.format == Format::Fp8 && weights.geometry.input_rows == 2560 &&
+    if (weights.format == Format::Fp8 &&
+        (weights.geometry.input_rows == 2560 || weights.geometry.input_rows == 2048) &&
         (batch.columns() <= 32 || batch.tokens <= 6))
         plan.projection.compute = Compute::A16;
     switch (weights.format) {
@@ -27,10 +28,11 @@ ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
     case Format::Q8:
         return select_q8_conv_plan(weights, batch);
     case Format::Fp8:
-        // The fused kernels cover B=1 (both profiles) and, for the FP32-scale 2560 profile,
+        // The fused kernels cover B=1 (all profiles) and, for the FP32-scale 2048/2560 profiles,
         // B<=8; wider batches materialize.
         if ((batch.rows == 1 && batch.tokens <= (weights.geometry.input_rows == 5120 ? 8 : 6)) ||
-            (weights.geometry.input_rows == 2560 && batch.rows <= 8 && batch.tokens <= 6))
+            ((weights.geometry.input_rows == 2560 || weights.geometry.input_rows == 2048) &&
+             batch.rows <= 8 && batch.tokens <= 6))
             plan.kernel = ConvKernel::Fp8Fused;
         break;
     case Format::Nvfp4:

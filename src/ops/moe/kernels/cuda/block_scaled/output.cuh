@@ -5,8 +5,10 @@
 
 namespace ninfer::ops::detail::moe_cuda::block_scaled {
 
+template <class G>
 __device__ __forceinline__ float routed_value(int token, int row, const Storage& storage,
                                               const float* coefficients) {
+    constexpr int kHidden = G::hidden, kTopK = G::top_k;
     if (storage.routed_sum) { return storage.routed_sum[std::int64_t(token) * kHidden + row]; }
     float value = 0;
     if (storage.contributions) {

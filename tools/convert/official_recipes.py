@@ -26,7 +26,9 @@ from .sources.safetensors import tensor_source
 from .sources.logical import LogicalSource
 
 FP8_FP32 = "fp8_e4m3fn_row_fp32"
+FP8_BLOCK128 = "fp8_e4m3fn_block128x128_bf16"
 U4Z8 = "u4z8_g16_fp16"
+NF4 = "nf4_g16_e4m3fn"
 _QWEN4_ROLES = {
     "mixer": ("text/layers/*/attention/query", "text/layers/*/attention/key", "text/layers/*/attention/output_gate", "text/layers/*/attention/value", "text/layers/*/attention/output", "text/layers/*/gdn/query", "text/layers/*/gdn/key", "text/layers/*/gdn/value", "text/layers/*/gdn/z", "text/layers/*/gdn/output"),
     "experts": ("text/layers/*/moe/experts/gate", "text/layers/*/moe/experts/up", "text/layers/*/moe/experts/down"),
@@ -532,9 +534,10 @@ def _require_qwen4(model, *, moe: bool | None = None):
 def qwen4_allocation(model, recipe, **formats):
     """Assign formats to Qwen4 parameter roles; a recipe for a new checkpoint is one call.
 
-    ``mixer`` selects Text projections, ``experts`` and ``mtp_experts`` select native
-    batched NVFP4 banks, and ``ple`` selects the U4Z8 table. NVFP4 Uses store an explicit
-    unit global activation divisor; their K16 UE4M3 scales remain dynamic.
+    ``mixer`` selects Text projections, ``experts`` and ``mtp_experts`` select batched
+    NVFP4 or block-128x128 FP8 banks, and ``ple`` selects U4Z8 or paged NF4 tables. NVFP4
+    Uses store an explicit unit global activation divisor; their K16 UE4M3 scales remain
+    dynamic.
     """
     _require_qwen4(model)
     for role, format in formats.items():
@@ -549,8 +552,14 @@ def qwen4_allocation(model, recipe, **formats):
         if format is None or not names:
             continue
         if role == "ple":
-            if format != U4Z8:
-                raise ValueError("PLE tables use u4z8_g16_fp16")
+            if format == U4Z8:
+                ple_method = u4z8_maxabs
+            elif format == NF4:
+                ple_method = stored_scale_mse
+            else:
+                raise ValueError(
+                    f"PLE tables use {U4Z8!r} or {NF4!r}, got {format!r}"
+                )
             shape = tuple(model.config["ple_shard_shape"])
             size = prod(shape)
             for name in names:
@@ -561,10 +570,12 @@ def qwen4_allocation(model, recipe, **formats):
                         lambda a, b, parent=source, origin=origin:
                             parent.values(origin + a, origin + b))
                     recipe.parent([(name, origin, origin + size, fragment)], shape=shape,
-                                  format=U4Z8, method=u4z8_maxabs, order=(4, shard))
+                                  format=format, method=ple_method, order=(4, shard))
         elif role.endswith("experts"):
-            if format != "nvfp4":
-                raise ValueError("expert banks use nvfp4")
+            if format not in ("nvfp4", FP8_BLOCK128):
+                raise ValueError(
+                    f"expert banks use 'nvfp4' or {FP8_BLOCK128!r}, got {format!r}"
+                )
             roots = sorted({name.rsplit("/", 1)[0] + "/" for name in names})
             e, h, i = (model.config[key] for key in
                        ("num_experts", "hidden_size", "moe_intermediate_size"))
@@ -583,15 +594,22 @@ def qwen4_allocation(model, recipe, **formats):
                         (down if part == "down" else gate_up).append(
                             (name, first, last, fragment))
                 for parts, shape in ((gate_up, (e, 2 * i, h)), (down, (e, h, i))):
-                    recipe.parent(parts, shape=shape, format="nvfp4",
-                                  method=nvfp4_batched_maxabs,
-                                  layout="batched_block_scale_k16_m128x4_v1")
+                    if format == "nvfp4":
+                        recipe.parent(parts, shape=shape, format="nvfp4",
+                                      method=nvfp4_batched_maxabs,
+                                      layout="batched_block_scale_k16_m128x4_v1")
+                    else:
+                        recipe.parent(parts, shape=shape, format=FP8_BLOCK128,
+                                      method=fp8_block_maxabs)
                 for part in ("gate", "up", "down"):
                     name = root + part
                     for input_name in model.parameters[name].inputs:
-                        recipe.use(name, input_name, activation_policy="AllowA4",
-                            auxiliaries={"activation_input_divisor":
-                                         AuxiliaryValue.activation_scale(1.0)})
+                        if format == "nvfp4":
+                            recipe.use(name, input_name, activation_policy="AllowA4",
+                                auxiliaries={"activation_input_divisor":
+                                             AuxiliaryValue.activation_scale(1.0)})
+                        else:
+                            recipe.use(name, input_name, activation_policy="AllowA8")
         elif format in (FP8, FP8_FP32):
             recipe.assign(names, format=format, method=fp8_row_maxabs, activation_policy="AllowA8")
             if role == "mixer":
@@ -635,6 +653,40 @@ def qwen3_8_flash_next_mixed(model, recipe, sources):
     if "mtp" in model.components:
         recipe.share("mtp/token_embedding", "text/token_embedding")
         recipe.share("mtp/output_head", "text/output_head")
+
+
+def _qwen4_35b_a3b(model, recipe, *, experts: str, ple: str):
+    _require_qwen4(model, moe=True)
+    recipe.place("text/*", (0,))
+    for component in ("vision", "mtp"):
+        if component in model.components:
+            recipe.place(component + "/*", (1 if component == "vision" else 2, 0))
+    qwen4_allocation(
+        model,
+        recipe,
+        mixer=FP8_FP32,
+        experts=experts,
+        mtp_experts=experts,
+        ple=ple,
+    )
+    if "mtp" in model.components:
+        recipe.share("mtp/token_embedding", "text/token_embedding")
+        recipe.share("mtp/output_head", "text/output_head")
+
+
+def qwen4_35b_a3b_pro6000_fp8(model, recipe, sources):
+    """Qwen4-35B-A3B for 96 GB RTX PRO 6000: block-128x128 FP8 experts, FP8 mixers, paged NF4 PLE."""
+    _qwen4_35b_a3b(model, recipe, experts=FP8_BLOCK128, ple=NF4)
+
+
+def qwen4_35b_a3b_pro6000_nvfp4(model, recipe, sources):
+    """Qwen4-35B-A3B for RTX PRO 6000 / RTX 5090: NVFP4 experts, FP8 mixers, paged NF4 PLE."""
+    _qwen4_35b_a3b(model, recipe, experts="nvfp4", ple=NF4)
+
+
+def qwen4_35b_a3b_rtx5090_nvfp4(model, recipe, sources):
+    """Qwen4-35B-A3B for 32 GB RTX 5090: NVFP4 experts, FP8 mixers, U4Z8 G16 disk PLE."""
+    _qwen4_35b_a3b(model, recipe, experts="nvfp4", ple=U4Z8)
 
 
 def _glm_dflash2(model, recipe):
@@ -1002,6 +1054,9 @@ RECIPES = {
     "qwen3_8_27b_orcarouter_nvfp4": qwen3_8_27b_orcarouter_nvfp4,
     "qwen3_8_27b_nvfp4full": qwen3_8_27b_nvfp4full,
     "qwen3_8_flash_next_mixed": qwen3_8_flash_next_mixed,
+    "qwen4_35b_a3b_pro6000_fp8": qwen4_35b_a3b_pro6000_fp8,
+    "qwen4_35b_a3b_pro6000_nvfp4": qwen4_35b_a3b_pro6000_nvfp4,
+    "qwen4_35b_a3b_rtx5090_nvfp4": qwen4_35b_a3b_rtx5090_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,

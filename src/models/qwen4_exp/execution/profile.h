@@ -97,7 +97,8 @@ struct ModelProfile {
     std::vector<BankLayout> banks;
 };
 
-[[nodiscard]] std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition&);
+[[nodiscard]] std::shared_ptr<const ModelProfile>
+describe_model(const ModelDefinition&, ple::Placement = ple::Placement::Disk);
 [[nodiscard]] std::shared_ptr<const ModelProfile>
 describe_model(const ModelDefinition&, std::span<const BoundWeight>,
                std::span<const moe::ExpertDescription>, const RankPlan&);

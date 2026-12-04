@@ -128,13 +128,20 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
     shared(b.binder.parameter("mtp/output_head", {c.vocabulary, c.hidden}), main.head);
     switch (proposal_head) {
     case ProposalHead::Full:
+        out.proposal_rows = c.vocabulary;
         out.head = b.parameter("mtp/output_head", {c.vocabulary, c.hidden}, {"mtp/final_hidden"});
         break;
     case ProposalHead::Optimized: {
         const auto& proposal = b.binder.reader().directory().component("text").proposal;
-        if (!proposal || proposal->indexed)
-            throw artifact::ArtifactError("Qwen4Exp requires a full-vocabulary proposal head");
-        out.head = b.parameter("proposal/head", {c.vocabulary, c.hidden}, {"mtp/final_hidden"});
+        if (!proposal)
+            throw artifact::ArtifactError("Qwen4Exp artifact has no optimized proposal head");
+        const auto rows = proposal->indexed ? proposal->rows : std::uint64_t(c.vocabulary);
+        if (!rows || rows > c.vocabulary)
+            throw artifact::ArtifactError("Qwen4Exp proposal rows exceed vocabulary");
+        out.proposal_rows = static_cast<std::uint32_t>(rows);
+        out.head          = b.parameter("proposal/head", {rows, c.hidden}, {"mtp/final_hidden"});
+        if (proposal->indexed)
+            out.proposal_token_ids = b.direct("proposal/token_ids", {rows}, QType::INT32);
         break;
     }
     default:
@@ -167,7 +174,7 @@ qwen::FrontendResources bind_resources(artifact::Binder& binder, const Config& c
         out.video_preprocessor_config_json = resource("vision", "video_preprocessor_config.json");
         media = {c.vision->patch_size, c.vision->temporal_patch_size, c.vision->spatial_merge_size};
     }
-    qwen::parse_resources(out, c.text.vocabulary, media);
+    qwen::parse_resources(out, c.text.vocabulary, media, c.text.tight_reasoning_close());
     return out;
 }
 } // namespace ninfer::models::qwen4_exp::loading

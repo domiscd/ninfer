@@ -66,8 +66,8 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         if (o.speculative.draft_tokens || o.speculative.proposal_head != ProposalHead::Full)
             throw std::invalid_argument("disabled MTP requires zero drafts and the full head");
     } else if (o.speculative.backend != SpeculativeBackend::Mtp || !o.speculative.draft_tokens ||
-               o.speculative.draft_tokens > 5)
-        throw std::invalid_argument("Qwen4Exp MTP draft count must be in [1,5]");
+               o.speculative.draft_tokens > 7)
+        throw std::invalid_argument("Qwen4Exp MTP draft count must be in [1,7]");
     if (o.speculative.lookup_min_match)
         throw std::invalid_argument("Qwen4Exp does not support lookup drafts");
     if (o.purpose == EnginePurpose::CausalScoring &&
@@ -102,7 +102,8 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
     out.ple.max_positions = dimension(std::max<std::uint64_t>(
         o.prefill_chunk, std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1)));
     if (out.profile->ple_placement == ple::Placement::Disk) {
-        out.ple_upload        = ple::UploadSlots::memory(out.ple.max_positions, 2);
+        out.ple_upload = ple::UploadSlots::memory(
+            out.ple.max_positions, 2, out.profile->config.text.ple.embedding);
         out.ple_prepare_bytes = ple::disk::PrepareService::memory_bytes(table, out.ple, 2);
     }
     if (out.profile->local.size > 1 && o.context_cache.host_capacity_bytes.value_or(0)) {
@@ -114,8 +115,10 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
             : context::host_context_capacity(o.context_cache.host_capacity_bytes,
                                              out.persistent.state.images.image_bytes);
     if (const auto& trace = out.persistent.buffers.route_trace)
-        out.pinned_trace_bytes = trace->region.bytes +
-            10ULL * o.speculative.draft_tokens * o.max_concurrency * sizeof(std::int32_t);
+        out.pinned_trace_bytes =
+            trace->region.bytes + std::uint64_t(out.profile->config.text.moe.top_k) *
+                                      o.speculative.draft_tokens * o.max_concurrency *
+                                      sizeof(std::int32_t);
     out.pinned_io_bytes = out.persistent.buffers.host_region.bytes;
     if (out.persistent.buffers.mtp && out.profile->ple_placement == ple::Placement::Disk)
         out.pinned_ple_handoff_bytes =

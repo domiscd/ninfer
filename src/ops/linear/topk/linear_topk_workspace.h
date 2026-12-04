@@ -16,6 +16,7 @@ inline constexpr std::int32_t kLinearTopKFullRows        = 248320;
 inline constexpr std::int32_t kLinearTopKFullValidRows   = 248077;
 inline constexpr std::int32_t kLinearTopKOptimizedRows   = 131072;
 inline constexpr std::int32_t kLinearTopKHidden          = 5120;
+inline constexpr std::int32_t kLinearTopKHidden2048      = 2048;
 
 inline bool linear_topk_chunk_reachable(int columns, int first, int last) {
     bool reachable = columns >= first && columns <= last;

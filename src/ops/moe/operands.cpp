@@ -22,6 +22,35 @@ MatrixBytes matrix_bytes(QType type, QuantLayout layout, int rows, int columns) 
         type, layout, std::array<std::uint64_t, 2>{std::uint64_t(rows), std::uint64_t(columns)});
     return {geometry.code_bytes, geometry.high_bytes, geometry.scale_bytes};
 }
+
+bool bf16_shared_profile(const SwiGLUProfile& p) {
+    return p.gate_up_type == QType::BF16 && p.down_type == QType::BF16 &&
+           p.gate_up_layout == QuantLayout::Contiguous && p.down_layout == QuantLayout::Contiguous &&
+           p.gate_up_policy == LinearPolicy::A16Only && p.down_policy == LinearPolicy::A16Only;
+}
+
+void validate_shared_format(const SwiGLUProfile& p, int hidden) {
+    require(!p.softcap, "shared SwiGLU: softcap is not registered");
+    require(!p.clamp_limit, "shared SwiGLU: clamped profile is not registered");
+    if (hidden == 2560) {
+        require(p.hidden == hidden && (p.intermediate == 320 || p.intermediate == 640) &&
+                    bf16_shared_profile(p),
+                "shared SwiGLU: unsupported BF16 profile");
+        return;
+    }
+#if NINFER_TARGET_RTX5090
+    if (hidden == 2048 && p.gate_up_type == QType::BF16) {
+        require(p.hidden == hidden && p.intermediate == 512 && bf16_shared_profile(p),
+                "shared SwiGLU: unsupported BF16 profile");
+        return;
+    }
+#endif
+    require(p.hidden == hidden && p.intermediate == 512 && p.gate_up_type == QType::Q8_G32_FP16 &&
+                p.down_type == QType::Q8_G32_FP16 && p.gate_up_layout == QuantLayout::RowSplit &&
+                p.down_layout == QuantLayout::RowSplit && valid_linear_policy(p.gate_up_policy) &&
+                valid_linear_policy(p.down_policy),
+            "shared SwiGLU: unsupported matrix geometry, format or policy");
+}
 } // namespace
 
 void validate_route_profile(const RouteProfile& p) {
@@ -79,14 +108,15 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
     }
 
     require(!p.ffn.clamp_limit, "routed SwiGLU: clamped profile is not registered");
+    // The route profile ties H2560 to 512 experts / top-10 and H2048 to 256 / top-8.
     validate_route_profile({p.ffn.hidden, p.experts, p.top_k});
+    const bool nvfp4 = f.gate_up_type == QType::NVFP4 &&
+                       f.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
+                       f.gate_up_policy == LinearPolicy::AllowA4;
+    const bool fp8_128 = f.gate_up_type == QType::FP8_E4M3FN_BLOCK128X128_BF16 &&
+                         f.gate_up_layout == QuantLayout::BlockScaleM128K128 &&
+                         f.gate_up_policy == LinearPolicy::AllowA8;
     if (f.hidden == 2560) {
-        const bool nvfp4 = f.gate_up_type == QType::NVFP4 &&
-                           f.gate_up_layout == QuantLayout::BlockScaleK16M128x4 &&
-                           f.gate_up_policy == LinearPolicy::AllowA4;
-        const bool fp8_128 = f.gate_up_type == QType::FP8_E4M3FN_BLOCK128X128_BF16 &&
-                             f.gate_up_layout == QuantLayout::BlockScaleM128K128 &&
-                             f.gate_up_policy == LinearPolicy::AllowA8;
         bool geometry = f.intermediate == 640 && (nvfp4 || fp8_128);
 #if NINFER_TARGET_SPARK
         const bool fp8_64 = f.gate_up_type == QType::FP8_E4M3FN_BLOCK64X64_BF16 &&
@@ -99,6 +129,14 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
                 "routed SwiGLU: unsupported block-scaled profile");
         return;
     }
+#if NINFER_TARGET_RTX5090
+    if (f.gate_up_type == QType::NVFP4 || f.gate_up_type == QType::FP8_E4M3FN_BLOCK128X128_BF16) {
+        require(f.intermediate == 512 && (nvfp4 || fp8_128) && f.down_type == f.gate_up_type &&
+                    f.down_layout == f.gate_up_layout && f.down_policy == f.gate_up_policy,
+                "routed SwiGLU: unsupported block-scaled profile");
+        return;
+    }
+#endif
     require(f.intermediate == 512 && f.gate_up_layout == QuantLayout::RowSplit &&
                 f.down_layout == QuantLayout::RowSplit && valid_linear_policy(f.gate_up_policy) &&
                 valid_linear_policy(f.down_policy),
@@ -109,29 +147,21 @@ void validate_expert_profile(const RoutedSwiGLUProfile& p) {
             "routed SwiGLU: unsupported weight profile");
 }
 
-void validate_shared_profile(const SwiGLUProfile& p, int hidden) {
-    require(!p.softcap, "shared SwiGLU: softcap is not registered");
-    require(!p.clamp_limit, "shared SwiGLU: clamped profile is not registered");
-    if (hidden == 2560) {
-        require(p.hidden == hidden && (p.intermediate == 320 || p.intermediate == 640) &&
-                    p.gate_up_type == QType::BF16 && p.down_type == QType::BF16 &&
-                    p.gate_up_layout == QuantLayout::Contiguous &&
-                    p.down_layout == QuantLayout::Contiguous &&
-                    p.gate_up_policy == LinearPolicy::A16Only &&
-                    p.down_policy == LinearPolicy::A16Only,
-                "shared SwiGLU: unsupported BF16 profile");
-        return;
+void validate_shared_profile(const SwiGLUProfile& p, const SwiGLUProfile& routed) {
+    validate_shared_format(p, routed.hidden);
+    // H2048 carries both expert families: the block-scaled kernels own the BF16 shared
+    // expert and the groupwise-int kernels the Q8 one.
+    if (routed.hidden == 2048) {
+        const bool block_scaled = routed.gate_up_type == QType::NVFP4 ||
+                                  routed.gate_up_type == QType::FP8_E4M3FN_BLOCK128X128_BF16;
+        require((p.gate_up_type == QType::BF16) == block_scaled,
+                "shared SwiGLU: shared format does not match the routed expert family");
     }
-    require(p.hidden == hidden && p.intermediate == 512 && p.gate_up_type == QType::Q8_G32_FP16 &&
-                p.down_type == QType::Q8_G32_FP16 && p.gate_up_layout == QuantLayout::RowSplit &&
-                p.down_layout == QuantLayout::RowSplit && valid_linear_policy(p.gate_up_policy) &&
-                valid_linear_policy(p.down_policy),
-            "shared SwiGLU: unsupported matrix geometry, format or policy");
 }
 
 void validate_moe_profile(const MoeProfile& p) {
     validate_expert_profile(p.routed);
-    validate_shared_profile(p.shared, p.routed.ffn.hidden);
+    validate_shared_profile(p.shared, p.routed.ffn);
 }
 
 void validate_interval(int first, int last) {
@@ -446,7 +476,7 @@ void MoeOperands::matrix(const Weight& w, int rows, int columns, QType type) {
 }
 
 void MoeOperands::shared(const SwiGLUWeights& weights, const SwiGLUProfile& profile) {
-    validate_shared_profile(profile, profile.hidden);
+    validate_shared_format(profile, profile.hidden);
     const auto actual = swiglu_profile(weights);
     require(actual.gate_up_policy == profile.gate_up_policy &&
                 actual.down_policy == profile.down_policy,

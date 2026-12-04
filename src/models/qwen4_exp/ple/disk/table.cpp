@@ -56,12 +56,15 @@ RowSource Table::row(std::uint32_t global_row) const {
 }
 
 std::size_t Table::row_segments(const RowSource& row, std::span<artifact::ReadSegment> output) const {
+    const auto& params = impl_->parameters;
     if (row.format == QType::NF4_G16_E4M3FN)
-        return artifact::map_file_range(row.object, row.offset, kNf4RowBytes, output);
+        return artifact::map_file_range(row.object, row.offset, params.nf4_row_bytes(), output);
     if (row.format != QType::U4Z8_G16_FP16) throw std::invalid_argument("unsupported PLE row representation");
-    const auto codes = artifact::map_file_range(row.object, row.offset, kRowElements / 2, output);
-    const auto scales = artifact::map_file_range(row.object, row.scale_offset, kRowElements / 8, output.subspan(codes));
-    for (auto& part : output.subspan(codes, scales)) part.destination_offset += kRowElements / 2;
+    const auto code_bytes  = std::size_t(params.row_elements) / 2;
+    const auto scale_bytes = std::size_t(params.row_elements) / 8;
+    const auto codes  = artifact::map_file_range(row.object, row.offset, code_bytes, output);
+    const auto scales = artifact::map_file_range(row.object, row.scale_offset, scale_bytes, output.subspan(codes));
+    for (auto& part : output.subspan(codes, scales)) part.destination_offset += code_bytes;
     return codes + scales;
 }
 

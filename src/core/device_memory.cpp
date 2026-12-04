@@ -121,10 +121,13 @@ private:
     NvmlDriverLoader() { init_library(); }
 
     ~NvmlDriverLoader() {
-        if (available_ && fn_shutdown_) { fn_shutdown_(); }
 #if defined(_WIN32)
-        if (dll_module_) { FreeLibrary(dll_module_); }
+        // Never call FreeLibrary() or nvmlShutdown() during static destruction: inside
+        // ninfer_engine.dll this destructor executes under DllMain(DLL_PROCESS_DETACH) while
+        // the OS holds the Windows Loader Lock, where unloading nvml.dll deadlocks process exit.
+        // Windows reclaims the handle atomically when the process terminates.
 #else
+        if (available_ && fn_shutdown_) { fn_shutdown_(); }
         if (so_handle_) { dlclose(so_handle_); }
 #endif
     }

@@ -108,7 +108,8 @@ void record_fused(const Tensor& x, const Weight& weight, const Tensor& conv_weig
 } // namespace
 
 const Fp8GdnInputProfile kFp8GdnInputFp32K2560{
-    QType::FP8_E4M3FN_ROW_FP32, kInputRows,     launch_a16,  launch_a8,
-    partial_capacity_bytes,     snapshot_fused, record_fused};
+    QType::FP8_E4M3FN_ROW_FP32, 16384,          kInputRows, launch_a16,
+    launch_a8,                  partial_capacity_bytes,     snapshot_fused,
+    record_fused};
 
 } // namespace ninfer::ops::detail

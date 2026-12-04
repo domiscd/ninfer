@@ -232,17 +232,25 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 
 class Engine::Impl {
 public:
+#if NINFER_ENABLE_QWEN3_5
     using Qwen35         = runtime::InferenceInstance<models::qwen3_5::RuntimeTypes>;
     using GenerationCore = runtime::EngineCore<Qwen35>;
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
-    using Qwen4          = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
-    using Inkling        = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
-    using Core =
-        std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
-                     std::unique_ptr<runtime::EngineCore<Qwen4>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
-                     std::unique_ptr<runtime::EngineCore<Inkling>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Inkling>>>;
+#endif
+    using Qwen4 = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
+#if NINFER_ENABLE_INKLING2
+    using Inkling = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
+#endif
+    using Core = std::variant<std::monostate,
+#if NINFER_ENABLE_QWEN3_5
+                              std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
+#endif
+#if NINFER_ENABLE_INKLING2
+                              std::unique_ptr<runtime::EngineCore<Inkling>>,
+                              std::unique_ptr<runtime::CausalScoreCore<Inkling>>,
+#endif
+                              std::unique_ptr<runtime::EngineCore<Qwen4>>,
+                              std::unique_ptr<runtime::CausalScoreCore<Qwen4>>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))) {

@@ -14,12 +14,12 @@ using namespace ninfer::test::ple;
 
 namespace {
 int run(DeviceContext& device, int batch, int layout, bool inplace, bool sliced,
-        bool masked = false) {
+        bool masked = false, int d = D) {
     constexpr int capacity = 19;
     const int slots        = batch + 3;
-    Words source({D, 9, slots}, layout == 1, history_strides(slots, layout));
-    Words destination({D, 9, batch + 1}, layout == 1, history_strides(batch + 1, layout));
-    Words records({D, capacity, batch}, layout == 1, column_strides(capacity, batch, layout));
+    Words source({d, 9, slots}, layout == 1, history_strides(slots, layout, d));
+    Words destination({d, 9, batch + 1}, layout == 1, history_strides(batch + 1, layout, d));
+    Words records({d, capacity, batch}, layout == 1, column_strides(capacity, batch, layout, d));
     source.fill(211, 1.f, true);
     destination.fill(223, 1.f, true);
     records.fill(227, 1.f, true);
@@ -31,10 +31,10 @@ int run(DeviceContext& device, int batch, int layout, bool inplace, bool sliced,
     Tensor before = source.tensor, after = inplace ? source.tensor : destination.tensor;
     if (sliced) after = before.slice(2, 2, slots - 2);
     ops::PleConvStateView input{
-        history_field(before, source.device->span(), Tensor(ds.span(), DType::I64, {batch}))};
+        history_field(before, source.device->span(), Tensor(ds.span(), DType::I64, {batch}), d)};
     ops::PleConvStateView output{
         history_field(after, inplace ? source.device->span() : destination.device->span(),
-                      Tensor(dd.span(), DType::I64, {batch}))};
+                      Tensor(dd.span(), DType::I64, {batch}), d)};
     ops::PleConvRecordReadView read{records.tensor, Tensor(dv.span(), DType::I32, {batch})};
     Tensor counts(da.span(), DType::I32, {batch});
     std::vector<int> active(batch, 1);
@@ -65,7 +65,7 @@ int run(DeviceContext& device, int batch, int layout, bool inplace, bool sliced,
         auto expected = inplace ? source.host : destination.host;
         for (int b = 0; b < batch; ++b)
             if (active[b])
-                for (int c = 0; c < D; ++c) {
+                for (int c = 0; c < d; ++c) {
                     std::array<std::uint16_t, capacity + 9> sequence;
                     for (int j = 0; j < 9; ++j)
                         sequence[j] = source.host[source.index(c, j, sources[b])];
@@ -131,21 +131,21 @@ int ragged_validation() {
 }
 
 int ragged_extract(int layout, std::vector<int> source, std::vector<int> destination, bool graph,
-                   std::vector<int> lengths = {1, 2, 8, 9, 10, 65}) {
+                   std::vector<int> lengths = {1, 2, 8, 9, 10, 65}, int d = D) {
     RaggedFixture ragged(std::move(lengths));
     constexpr int slots = 13;
     const int rows = ragged.segments(), n = ragged.tokens();
     const bool inplace = source == destination;
-    Words history({D, 9, slots}, layout == 1, history_strides(slots, layout == 1)),
-        values({D, n}, layout == 1, column_strides(n, 1, layout));
+    Words history({d, 9, slots}, layout == 1, history_strides(slots, layout == 1, d)),
+        values({d, n}, layout == 1, column_strides(n, 1, layout, d));
     auto& device = cuda_environment().context;
     DeviceBuffer src(device.device(), rows * sizeof(std::int64_t));
     DeviceBuffer dst(device.device(), rows * sizeof(std::int64_t));
     const auto input = history_field(history.tensor, history.device->span(),
-                                     Tensor(src.span(), DType::I64, {rows}));
+                                     Tensor(src.span(), DType::I64, {rows}), d);
     const auto output =
         history_field(history.tensor, history.device->span(),
-                      Tensor(inplace ? src.span() : dst.span(), DType::I64, {rows}));
+                      Tensor(inplace ? src.span() : dst.span(), DType::I64, {rows}), d);
     const auto launch = [&] {
         ops::ple_state_extract(ops::PleConvStateView{input}, values.tensor, ragged.view, {output},
                                device.execution_view());
@@ -175,7 +175,7 @@ int ragged_extract(int layout, std::vector<int> source, std::vector<int> destina
                 const auto* from =
                     local < 0 ? history.host.data() + history.index(0, local + 9, source[s])
                               : values.host.data() + values.index(0, ragged.prefix[s] + local);
-                std::copy_n(from, D, expected.begin() + history.index(0, h, destination[s]));
+                std::copy_n(from, d, expected.begin() + history.index(0, h, destination[s]));
             }
         cuda_synchronize();
         if (graph && phase == 0) {
@@ -318,6 +318,13 @@ int main() {
             failures += run(device, 3, layout, true, false);
             failures += run(device, 8, layout, true, true);
         }
+        // Qwen4-35B-A3B D=8192 (H=2048) coverage.
+        failures += ragged_extract(0, {3, 1, 6, 0, 7, 9}, {3, 1, 6, 0, 7, 9}, true,
+                                   {1, 2, 8, 9, 10, 65}, 8192);
+        failures += ragged_extract(1, {3, 1, 6, 0, 7, 9}, {3, 4, 6, 2, 8, 9}, true,
+                                   {1, 2, 8, 9, 10, 65}, 8192);
+        failures += run(device, 8, 0, false, false, true, 8192);
+        failures += run(device, 4, 1, true, true, false, 8192);
         if (failures) return 1;
         std::cout << "OK PLE exact state extraction for every accepted prefix, strides and Graph "
                      "metadata\n";

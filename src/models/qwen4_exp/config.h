@@ -6,6 +6,7 @@
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <optional>
 #include <vector>
 
@@ -91,6 +92,11 @@ struct TextConfig {
     PleConfig ple;
     std::vector<LayerConfig> layers;
     std::uint32_t gdn_layers = 0, qsa_layers = 0;
+    std::string chat_protocol;
+
+    [[nodiscard]] bool tight_reasoning_close() const noexcept {
+        return chat_protocol == "encoding_qwen4";
+    }
 
     [[nodiscard]] std::uint64_t residual_width() const {
         return std::uint64_t(hidden) * hc.streams;

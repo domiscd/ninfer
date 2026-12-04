@@ -11,8 +11,13 @@
 namespace ninfer::ops::detail::moe_cuda::block_scaled {
 namespace {
 
+// Single-block grouping stages every assignment rank of at most this many tokens.
+constexpr int kSmallGroupTokens = 64;
+
+template <class G>
 __global__ void count_assignments(const int* ids, ExpertSubsetKind kind, const int* mask,
                                   int* counts, int assignments) {
+    constexpr int kExperts = G::experts;
     __shared__ int histogram[kExperts];
     for (int e = threadIdx.x; e < kExperts; e += blockDim.x) { histogram[e] = 0; }
     __syncthreads();
@@ -27,7 +32,11 @@ __global__ void count_assignments(const int* ids, ExpertSubsetKind kind, const i
     }
 }
 
+// One CTA of G::experts threads, one thread per expert.
+template <class G>
 __global__ void scan_assignments(Groups g, int columns) {
+    constexpr int kExperts = G::experts;
+    static_assert(kExperts % 32 == 0 && kExperts <= 1024);
     __shared__ int scan[kExperts];
     const int e     = threadIdx.x;
     const int count = g.counts[e];
@@ -63,14 +72,18 @@ __global__ void scan_assignments(Groups g, int columns) {
     if (e == kExperts - 1) { *g.jobs = scan[e]; }
 }
 
+template <class G>
 __device__ __forceinline__ bool fully_covered_groups(Groups groups, int assignments) {
+    constexpr int kTopK = G::top_k;
     const int tokens = assignments / kTopK;
     return groups.load_range && groups.load_range[0] == tokens && groups.load_range[1] == tokens;
 }
 
+template <class G>
 __global__ void index_assignments(const int* ids, ExpertSubsetKind kind, const int* mask, Groups g,
                                   int assignments, float* output, int minimum_experts,
                                   int expert_limit, int token_threshold) {
+    constexpr int kHidden = G::hidden, kTopK = G::top_k;
     const int a = blockIdx.x * blockDim.x + threadIdx.x;
     if (output &&
         !pool_writes_output(g.load_range, minimum_experts, expert_limit, token_threshold)) {
@@ -84,15 +97,19 @@ __global__ void index_assignments(const int* ids, ExpertSubsetKind kind, const i
         if (g.inverse) { g.inverse[a] = -1; }
         return;
     }
-    const int packed      = fully_covered_groups(g, assignments) ? g.offsets[expert] + a / kTopK
-                                                                 : atomicAdd(g.cursors + expert, 1);
+    const int packed      = fully_covered_groups<G>(g, assignments) ? g.offsets[expert] + a / kTopK
+                                                                    : atomicAdd(g.cursors + expert, 1);
     g.assignments[packed] = a;
     if (g.inverse) { g.inverse[a] = packed; }
 }
 
+// One CTA of G::experts threads, one thread per expert.
+template <class G>
 __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* mask, Groups g,
                             int assignments, int columns) {
-    __shared__ int counts[kExperts], ranks[640], scan[kExperts];
+    constexpr int kExperts = G::experts, kTopK = G::top_k;
+    static_assert(kExperts % 32 == 0 && kExperts <= 1024);
+    __shared__ int counts[kExperts], ranks[kSmallGroupTokens * kTopK], scan[kExperts];
     const int tid = threadIdx.x;
     counts[tid]   = 0;
     __syncthreads();
@@ -132,7 +149,7 @@ __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* ma
         g.job_columns[first + j] = j * columns;
     }
     if (tid == kExperts - 1) { *g.jobs = scan[tid]; }
-    const bool ordered = fully_covered_groups(g, assignments);
+    const bool ordered = fully_covered_groups<G>(g, assignments);
     for (int a = tid; a < assignments; a += kExperts) {
         const int packed =
             ranks[a] >= 0 ? g.offsets[ids[a]] + (ordered ? a / kTopK : ranks[a]) : -1;
@@ -141,24 +158,27 @@ __global__ void group_small(const int* ids, ExpertSubsetKind kind, const int* ma
     }
 }
 
-template <class Output>
+template <class G, class Output>
 __global__ void reduce(Storage storage, const float* coefficients, Output output, int elements) {
+    constexpr int kHidden = G::hidden;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < elements) {
         const int token = i / kHidden;
         const bool live = output.is_live(token);
         output.store(
-            i, output.initial(i, live) + routed_value(token, i % kHidden, storage, coefficients),
+            i, output.initial(i, live) + routed_value<G>(token, i % kHidden, storage, coefficients),
             live);
     }
 }
 
-// One 512-thread CTA emits column layer j across all experts. Its first output
+// One G::experts-thread CTA emits column layer j across all experts. Its first output
 // index is sum_e min(j, jobs_e), followed by the prefix of experts with jobs_e > j.
 // Only the job metadata changes; packed assignments and GU products keep their offsets.
-template <bool PreserveBalanced>
+template <class G, bool PreserveBalanced>
 __global__ void order_jobs(Groups g, int columns) {
-    __shared__ int warp_offsets[16], warp_before[16], base;
+    constexpr int kWarps = G::experts / 32;
+    static_assert(G::experts % 32 == 0 && kWarps <= 32);
+    __shared__ int warp_offsets[kWarps], warp_before[kWarps], base;
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5;
     const int jobs = (g.counts[e] + columns - 1) / columns;
     const int j    = blockIdx.x;
@@ -170,7 +190,7 @@ __global__ void order_jobs(Groups g, int columns) {
         if (!lane) warp_before[warp] = maximum;
         __syncthreads();
         if (!warp) {
-            int total = lane < 16 ? warp_before[lane] : 0;
+            int total = lane < kWarps ? warp_before[lane] : 0;
 #pragma unroll
             for (int d = 16; d; d /= 2) total = max(total, __shfl_down_sync(0xffffffff, total, d));
             if (!lane) base = total;
@@ -194,15 +214,15 @@ __global__ void order_jobs(Groups g, int columns) {
     if (!lane) { warp_before[warp] = before; }
     __syncthreads();
     if (!warp) {
-        int total     = lane < 16 ? warp_offsets[lane] : 0;
+        int total     = lane < kWarps ? warp_offsets[lane] : 0;
         const int own = total;
 #pragma unroll
         for (int d = 1; d < 32; d *= 2) {
             const int preceding = __shfl_up_sync(0xffffffff, total, d);
             if (lane >= d) { total += preceding; }
         }
-        if (lane < 16) { warp_offsets[lane] = total - own; }
-        int sum = lane < 16 ? warp_before[lane] : 0;
+        if (lane < kWarps) { warp_offsets[lane] = total - own; }
+        int sum = lane < kWarps ? warp_before[lane] : 0;
 #pragma unroll
         for (int d = 16; d; d /= 2) { sum += __shfl_down_sync(0xffffffff, sum, d); }
         if (!lane) { base = sum; }
@@ -215,32 +235,34 @@ __global__ void order_jobs(Groups g, int columns) {
     }
 }
 
-} // namespace
-
-void launch_column_jobs(Groups groups, int tokens, int columns, bool preserve_balanced,
-                        CudaExecutionView execution) {
+template <class G>
+void launch_column_jobs_shape(Groups groups, int tokens, int columns, bool preserve_balanced,
+                              CudaExecutionView execution) {
+    constexpr int kExperts = G::experts;
     // Stream ordering is the lifetime boundary: GU must finish reading the
     // expert-major metadata before this launch overwrites it for down.
     if (tokens <= columns) { return; }
     if (!groups.counts) { throw std::logic_error("job ordering requires counted groups"); }
     if (preserve_balanced)
-        order_jobs<true><<<(tokens + columns - 1) / columns, kExperts, 0, execution.stream()>>>(
+        order_jobs<G, true><<<(tokens + columns - 1) / columns, kExperts, 0, execution.stream()>>>(
             groups, columns);
     else
-        order_jobs<false><<<(tokens + columns - 1) / columns, kExperts, 0, execution.stream()>>>(
+        order_jobs<G, false><<<(tokens + columns - 1) / columns, kExperts, 0, execution.stream()>>>(
             groups, columns);
     CUDA_CHECK(cudaGetLastError());
 }
 
-void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
-            ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
-            Tensor& destination, const Plan& plan, const Storage& s, CudaExecutionView execution,
-            Preparation prepared) {
+template <class G>
+void launch_shape(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
+                  ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
+                  Tensor& destination, const Plan& plan, const Storage& s,
+                  CudaExecutionView execution, Preparation prepared) {
+    constexpr int kHidden = G::hidden, kExperts = G::experts, kTopK = G::top_k;
     const auto stream = execution.stream();
     if (subset.kind != ExpertSubsetKind::None && plan.vector) {
         if (plan.format == QType::NVFP4) {
             if (nvfp4::launch_vector(x, experts, routes, subset, shared, mode, destination,
-                                     s, execution, prepared.shared_activation)) return;
+                                     s, plan, execution, prepared.shared_activation)) return;
         } else {
             fp8::launch_vector(x, experts, routes, subset, shared != nullptr, mode, destination, s,
                                plan, execution);
@@ -257,27 +279,29 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
         auto input_storage = s;
         if (deferred_clear) input_storage.routed_sum = nullptr;
         if (plan.format == QType::NVFP4) {
-            nvfp4::launch_input(x, experts, input_storage, execution, !prepared.route_counts);
+            nvfp4::launch_input(x, experts, plan, input_storage, execution, !prepared.route_counts);
         } else {
-            fp8::launch_input(x, experts, input_storage, execution, !prepared.route_counts);
+            fp8::launch_input(x, experts, plan, input_storage, execution, !prepared.route_counts);
         }
         if (plan.single_block_grouping) {
-            group_small<<<1, kExperts, 0, stream>>>(ids, subset.kind, mask, s.groups, assignments,
-                                                    plan.job_columns());
+            if (x.ne[1] > kSmallGroupTokens)
+                throw std::logic_error("single-block MoE grouping exceeds its token capacity");
+            group_small<G><<<1, kExperts, 0, stream>>>(ids, subset.kind, mask, s.groups,
+                                                       assignments, plan.job_columns());
             CUDA_CHECK(cudaGetLastError());
         } else {
             if (!prepared.route_counts) {
-                count_assignments<<<(assignments + 255) / 256, 256, 0, stream>>>(
+                count_assignments<G><<<(assignments + 255) / 256, 256, 0, stream>>>(
                     ids, subset.kind, mask, s.groups.counts, assignments);
                 CUDA_CHECK(cudaGetLastError());
             }
-            scan_assignments<<<1, kExperts, 0, stream>>>(s.groups, plan.job_columns());
+            scan_assignments<G><<<1, kExperts, 0, stream>>>(s.groups, plan.job_columns());
             CUDA_CHECK(cudaGetLastError());
             const int index_blocks = (assignments + 255) / 256;
             const int blocks       = deferred_clear
                                          ? std::max(index_blocks, 2 * execution.multiprocessor_count())
                                          : index_blocks;
-            index_assignments<<<blocks, 256, 0, stream>>>(
+            index_assignments<G><<<blocks, 256, 0, stream>>>(
                 ids, subset.kind, mask, s.groups, assignments,
                 deferred_clear ? s.routed_sum : nullptr, plan.pool_min_experts,
                 plan.pool_expert_limit, plan.pool_token_threshold);
@@ -295,10 +319,28 @@ void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoute
     } else {
         with_output(destination, mode, [&](auto output) {
             const int elements = x.ne[1] * kHidden;
-            reduce<<<(elements + 255) / 256, 256, 0, stream>>>(
+            reduce<G><<<(elements + 255) / 256, 256, 0, stream>>>(
                 s, static_cast<const float*>(routes.coefficients.data), output, elements);
         });
         CUDA_CHECK(cudaGetLastError());
     }
+}
+} // namespace
+
+void launch_column_jobs(Groups groups, int tokens, const Plan& plan, CudaExecutionView execution) {
+    with_geometry(plan, [&]<class G>() {
+        launch_column_jobs_shape<G>(groups, tokens, plan.job_columns(),
+                                    plan.preserve_balanced_down, execution);
+    });
+}
+
+void launch(const Tensor& x, const CudaSwiGLUExperts& experts, const ExpertRoutes& routes,
+            ExpertSubset subset, const ScaledSwiGLUTerm* shared, MoeEpilogue mode,
+            Tensor& destination, const Plan& plan, const Storage& s, CudaExecutionView execution,
+            Preparation prepared) {
+    with_geometry(plan, [&]<class G>() {
+        launch_shape<G>(x, experts, routes, subset, shared, mode, destination, plan, s, execution,
+                        prepared);
+    });
 }
 } // namespace ninfer::ops::detail::moe_cuda::block_scaled

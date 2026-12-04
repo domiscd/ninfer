@@ -26,45 +26,58 @@ struct Nf4EmbeddingShard {
     std::uint32_t row_begin = 0, rows = 0;
 };
 
+struct U4z8EmbeddingShard {
+    ConstMemorySpan codes;  // Contiguous U4 codes: rows * (width / 2) bytes.
+    ConstMemorySpan scales; // Contiguous FP16 scales: rows * (width / 16) * 2 bytes.
+    std::uint32_t row_begin = 0, rows = 0;
+};
+
 /**
- * Concatenate sixteen exact NF4 row lookups into BF16 embedding [2560,T,B].
+ * Concatenate sixteen exact NF4 or U4Z8 row lookups into BF16 embedding [H,T,B]
+ * where H in {2048, 2560} and per-head width = H/16 in {128, 160}.
  * For each live (t,b), x=token_ids[t,b], p is the preceding ID and o the ID before p;
  * IDs before t=0 come from before.token_ids[b][:]. If p==eos, replace o by eos.
  * All products/XOR use U64 wrap. Let u=x*m[0] XOR p*m[1], extended by XOR o*m[2] for heads
  * 8..15. Head h selects offsets[h] + positive_mod(signed_I64_bits(u), vocab_sizes[h]).
- * Each head contributes 160 features, in head order. A row absent from shards contributes
+ * Each head contributes width features, in head order. A row absent from shards contributes
  * exact +0 words. Shards are a Host descriptor list of up to 128 disjoint, sorted global row
  * ranges; they may cover only part of the table. Each positive vocabulary and its offset fit
  * the U32 row domain. eos and the consumed token IDs are nonnegative I32.
  *
- * Shard pages retain RowPagedG16_4K encoding: 45 rows per 4096-byte page, each row holding
- * 80 low-even NF4 code bytes followed by ten nonnegative E4M3 scale bytes (0..126).
+ * NF4 shard pages retain RowPagedG16_4K encoding: floor(4096/row_bytes) rows per 4096-byte page
+ * (45 rows of 90 bytes for width=160; 56 rows of 72 bytes for width=128), each row holding
+ * width/2 low-even NF4 code bytes followed by width/16 nonnegative E4M3 scale bytes (0..126).
  * decode supplies the exact BF16 words for that shard, as prepared by make_nf4_bf16_lut().
- * The Op indexes these supplied words without floating-point arithmetic, preserving signed
- * zero. Exclusive row ownership permits combining partial outputs as packed I32/U32 words;
+ * U4Z8 shards retain split-plane PackedU4G16 encoding: contiguous rows*(width/2) low-nibble-first
+ * U4 code bytes and contiguous rows*(width/16) nonnegative finite little-endian FP16 scales,
+ * decoded bit-identically to decode_u4z8_row() as BF16 RNE of (code - 8) * scale.
+ * Exclusive row ownership permits combining partial outputs as packed I32/U32 words;
  * the Op itself performs no communication.
  *
  * T>0, B>=1. token_ids is Device I32 [T,B] with contiguous dimension zero and a
  * non-overlapping, naturally aligned outer stride. before.token_ids selects dense I32 [2]
  * records with contiguous Device I64 [B] byte offsets. valid_columns is Device I32 [B].
  * For n=valid_columns[b], 0<=n<=T; live rows select valid, naturally aligned records. Output is
- * contiguous, 16-byte-aligned BF16 [2560,T,B]. Columns t>=n are exact +0 and read no token IDs or
- * tail. All storage belongs to execution.device(); pages cover ceil(rows/45)*4096 bytes and decode
- * is naturally aligned. Output overlaps no addressed input, page span or decode table. Inputs are
- * preserved. No state, frontier or count is changed. No workspace, hidden allocation or Host
- * readback is required. CUDA Graph replay consumes current Device IDs, tails and metadata;
- * descriptor and hash values are captured by value, and their referenced storage outlives every
- * consumer.
+ * contiguous, 16-byte-aligned BF16 [H,T,B]. Columns t>=n are exact +0 and read no token IDs or
+ * tail. All storage belongs to execution.device(). Output overlaps no addressed input, shard
+ * storage or decode table. Inputs are preserved. No state, frontier or count is changed. No
+ * workspace, hidden allocation or Host readback is required. CUDA Graph replay consumes current
+ * Device IDs, tails and metadata; descriptor and hash values are captured by value, and their
+ * referenced storage outlives every consumer.
  */
 void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
                             std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
                             Tensor& embedding, CudaExecutionView execution);
+void ngram_embedding_lookup(const Tensor& token_ids, const Tensor& valid_columns,
+                            const NgramTokenTailView& before, const NgramHashParameters& hash,
+                            std::int32_t eos, std::span<const U4z8EmbeddingShard> shards,
+                            Tensor& embedding, CudaExecutionView execution);
 
 /**
  * Shared PLE domain and view conventions:
  *
- * H=2560 features per stream, C=4 streams, D=H*C=10240 channels. Channel c=d+H*s
+ * H in {2048, 2560} features per stream, C=4 streams, D=H*C in {8192, 10240} channels. Channel c=d+H*s
  * identifies feature d of stream s. B is positive; T (physical columns per batch row), R
  * (record columns) are positive. Every positive T representable by the views and available
  * storage is supported. Matching axes agree across operands.
@@ -253,6 +266,10 @@ void ple_state_extract(const ConstPleConvStateView& before, const PleConvRecordR
 void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& ragged,
                             const NgramTokenTailView& before, const NgramHashParameters& hash,
                             std::int32_t eos, std::span<const Nf4EmbeddingShard> shards,
+                            Tensor& embedding, CudaExecutionView execution);
+void ngram_embedding_lookup(const Tensor& token_ids, const RaggedSequenceView& ragged,
+                            const NgramTokenTailView& before, const NgramHashParameters& hash,
+                            std::int32_t eos, std::span<const U4z8EmbeddingShard> shards,
                             Tensor& embedding, CudaExecutionView execution);
 void ple_conv_add(const Tensor& residual, const Tensor& gated_value, const Tensor& kernel,
                   const RaggedSequenceView& ragged, const ConstPleConvStateView& before,

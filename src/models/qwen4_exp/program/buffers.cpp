@@ -167,8 +167,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     }
     if (out.mtp) out.mtp->verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
     if (o.expert_route_observer)
-        out.route_trace = tensor(DType::I32,
-            {10 * positions, static_cast<std::int32_t>(c.text.layers.size() + (c.mtp ? 1 : 0))},
+        out.route_trace = tensor(
+            DType::I32,
+            {static_cast<std::int32_t>(c.text.moe.top_k) * positions,
+             static_cast<std::int32_t>(c.text.layers.size() + (c.mtp ? 1 : 0))},
             "observed expert selections");
     out.prefill_sample = tensor(
         DType::BF16, {hidden, sequence.partition(dimension(chunk), 0).padded}, "prefill sample");

@@ -30,6 +30,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_gdn_input_decode.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_gdn_input_matrix.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_gdn_input_plan.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_gdn_input_k2048_fp32.cu"
   "${CMAKE_CURRENT_LIST_DIR}/fp8/fp8_gdn_input_k2560_fp32.cu"
 )
 include("${CMAKE_CURRENT_LIST_DIR}/${NINFER_TARGET}/sources.cmake")

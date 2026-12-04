@@ -1,9 +1,16 @@
 #include "core/weight.h"
 #include "core/platform.h"
+#include "core/device.h"
 #include "ops/linear/linear_test_common.h"
+#include "ops/linear/kernels/fp8/fp8_a8_plan.h"
+#include "ops/op_tester.h"
+#include "ops/float_codec.h"
+
+#include <cuda_runtime.h>
 
 #include <vector>
 #include <array>
+#include <cmath>
 #include <exception>
 #include <iostream>
 
@@ -11,6 +18,75 @@ namespace {
 
 using namespace ninfer;
 using namespace ninfer::test::linear;
+
+int run_fp8_a8_quantize(std::int32_t k, int tokens) {
+    std::vector<float> values(static_cast<std::size_t>(k) * tokens);
+    for (int token = 0; token < tokens; ++token) {
+        for (int column = 0; column < k; ++column) {
+            float value = ((column * 3 + token * 5) % 17 - 8) * (1.0f / 32.0f);
+            if (column == 0) value = token == 0 ? 0.0f : 1000.0f;
+            if (column == 1) value = -value;
+            values[static_cast<std::size_t>(token) * k + column] = value;
+        }
+    }
+    const auto words = ninfer::test::bf16_words(values);
+    std::vector<float> decoded(words.size());
+    for (std::size_t i = 0; i < words.size(); ++i)
+        decoded[i] = ninfer::test::bf16_to_f32(words[i]);
+
+    void* input = nullptr;
+    std::uint8_t* codes = nullptr;
+    float* scales = nullptr;
+    CUDA_CHECK(cudaMalloc(&input, words.size() * sizeof(std::uint16_t)));
+    CUDA_CHECK(cudaMalloc(&codes, words.size()));
+    CUDA_CHECK(cudaMalloc(&scales, static_cast<std::size_t>(tokens) * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(input, words.data(), words.size() * sizeof(std::uint16_t),
+                          cudaMemcpyHostToDevice));
+
+    Tensor x;
+    x.data  = input;
+    x.ne[0] = k;
+    x.ne[1] = tokens;
+    Weight weight;
+    weight.k = k;
+    ninfer::ops::detail::launch_fp8_a8_quantize(
+        x, weight, {codes, scales, nullptr}, cudaStreamPerThread);
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+
+    std::vector<std::uint8_t> got_codes(words.size());
+    std::vector<float> got_scales(static_cast<std::size_t>(tokens));
+    CUDA_CHECK(cudaMemcpy(got_codes.data(), codes, got_codes.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_scales.data(), scales, got_scales.size() * sizeof(float),
+                          cudaMemcpyDeviceToHost));
+    cudaFree(input);
+    cudaFree(codes);
+    cudaFree(scales);
+
+    int failures = 0;
+    for (int token = 0; token < tokens; ++token) {
+        float maximum = 0.0f;
+        const auto base = static_cast<std::size_t>(token) * k;
+        for (int column = 0; column < k; ++column)
+            maximum = std::fmax(maximum, std::fabs(decoded[base + column]));
+        const float scale = maximum > 0.0f ? maximum / 448.0f : 0.0f;
+        if (got_scales[static_cast<std::size_t>(token)] != scale) {
+            std::cerr << "FP8 A8 quantize scale mismatch K=" << k << " T=" << token << '\n';
+            ++failures;
+        }
+        const float inverse = scale > 0.0f ? 1.0f / scale : 0.0f;
+        for (int column = 0; column < k; ++column) {
+            const auto expected = ninfer::test::float_codec::encode_e4m3fn_rne_satfinite(
+                decoded[base + column] * inverse);
+            if (got_codes[base + column] != expected) {
+                std::cerr << "FP8 A8 quantize code mismatch K=" << k << " column=" << column
+                          << '\n';
+                ++failures;
+                break;
+            }
+        }
+    }
+    return failures;
+}
 
 int run_fp8_a8() {
     constexpr std::array attn_decode_invocations{
@@ -260,7 +336,10 @@ int run_fp8_a8_rtx5090() {
 
 int main() {
     return ninfer::test::linear_common::run_test_main("FP8 A8 Linear", [] {
-        int failures = run_fp8_a8();
+        int failures = run_fp8_a8_quantize(2048, 2);
+        failures += run_fp8_a8_quantize(8192, 1);
+        failures += run_fp8_a8_quantize(4096, 1);
+        failures += run_fp8_a8();
 #if NINFER_TARGET_RTX5090
         failures += run_fp8_a8_rtx5090();
 #endif

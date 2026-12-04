@@ -74,69 +74,70 @@ struct RaggedIndexerSlots {
     }
 };
 
-struct RaggedScoreTile {
-    unsigned bits;
-
-    // Seven bits each for the start slot and length minus one. The remaining bits
-    // hold the last query's frontier beyond the 2048-token all-select threshold.
-    __device__ int start() const { return bits & 127; }
-
-    __device__ int end() const { return start() + ((bits >> 7) & 127) + 1; }
-
-    __device__ int visible(int slot) const {
-        return (int(bits >> 14) + 4 * kIndexerSelected - (end() - 1 - slot)) / 4;
-    }
-
-    __device__ int visible() const { return visible(end() - 1); }
-};
-
 template <int Capacity>
 struct RaggedScoreJobs {
     static_assert(Capacity <= kIndexerMaxWindowQueries);
-    RaggedScoreTile tiles[Capacity];
-    // K256 permits up to 128 * 1024 jobs. With separate high bytes the complete
-    // map fits below the 1024-byte dynamic-shared alignment on Spark.
+    // M1 permits up to 128 * 4096 = 524,288 jobs and frontiers up to 1,048,576.
+    // Packing the 20-bit frontier delta, 7-bit start, 7-bit length-1, and 20-bit job end into
+    // 7 bytes/group keeps the complete map at 900 bytes (< 1024-byte dynamic-shared alignment
+    // on Spark):
+    //   tile_low[g]:  [0..19]  = frontier - 4 * kIndexerSelected (>= 4, <= 1,046,528)
+    //                 [20..26] = start slot (0..127)
+    //                 [27..31] = low 5 bits of (len - 1)
+    //   end_low[g]:   [0..15]  = low 16 bits of cumulative job end
+    //   meta_high[g]: [0..3]   = bits [16..19] of cumulative job end (<= 524,288)
+    //                 [4..5]   = high 2 bits of (len - 1) (supports len up to 128)
+    std::uint32_t tile_low[Capacity];
     std::uint16_t end_low[Capacity];
-    std::uint8_t end_high[Capacity];
+    std::uint8_t meta_high[Capacity];
     int groups;
 
     template <int QueryTile, int KeyTile = kIndexerKeyTile>
     __device__ bool build(const RaggedIndexerArguments& a) {
-        const int tid       = threadIdx.x;
-        unsigned descriptor = 0;
+        const int tid            = threadIdx.x;
+        std::uint32_t descriptor = 0;
+        std::uint8_t len_high    = 0;
         if (tid < a.width) {
             const int col = a.begin + tid, seg = a.token_to_seq[col];
             const int start = max(a.begin, a.cu_seqlens[seg]);
             if ((col - start) % QueryTile == 0) {
                 const int len = min(QueryTile, min(a.width - tid, a.cu_seqlens[seg + 1] - col));
                 const int frontier = a.positions[col + len - 1] + 1;
-                if (frontier / 4 > kIndexerSelected)
-                    descriptor = unsigned(tid) | (unsigned(len - 1) << 7) |
-                                 (unsigned(frontier - 4 * kIndexerSelected) << 14);
+                if (frontier / 4 > kIndexerSelected) {
+                    const unsigned delta = unsigned(frontier - 4 * kIndexerSelected);
+                    const unsigned lm1   = unsigned(len - 1);
+                    descriptor           = delta | (unsigned(tid) << 20) | ((lm1 & 31u) << 27);
+                    len_high             = std::uint8_t((lm1 >> 5) << 4);
+                }
             }
         }
-        if (tid < Capacity) tiles[tid] = {descriptor};
+        if (tid < Capacity) {
+            tile_low[tid]  = descriptor;
+            meta_high[tid] = len_high;
+        }
         if (!__syncthreads_or(descriptor != 0)) return false;
 
         if (tid < 32) {
             int groups = 0, jobs = 0;
 #pragma unroll
             for (int part = 0; part < Capacity / 32; ++part) {
-                const auto tile = part == 0 ? RaggedScoreTile{descriptor} : tiles[part * 32 + tid];
-                const unsigned active = __ballot_sync(0xffffffffu, tile.bits != 0);
+                const std::uint32_t desc = part == 0 ? descriptor : tile_low[part * 32 + tid];
+                const std::uint8_t lh    = part == 0 ? len_high : meta_high[part * 32 + tid];
+                const unsigned active    = __ballot_sync(0xffffffffu, desc != 0);
                 if (!active) continue;
-                int sum = tile.bits ? (tile.visible() + KeyTile - 1) / KeyTile : 0;
+                const int vis = desc ? int((desc & 0xfffffu) + 4 * kIndexerSelected) / 4 : 0;
+                int sum       = desc ? (vis + KeyTile - 1) / KeyTile : 0;
 #pragma unroll
                 for (int shift = 1; shift < 32; shift *= 2) {
                     const int previous = __shfl_up_sync(0xffffffffu, sum, shift);
                     if (tid >= shift) sum += previous;
                 }
-                if (tile.bits) {
+                if (desc) {
                     const int g   = groups + __popc(active & ((1u << tid) - 1));
-                    tiles[g]      = tile;
+                    tile_low[g]   = desc;
                     const int end = jobs + sum;
-                    end_low[g]    = end;
-                    end_high[g]   = end >> 16;
+                    end_low[g]    = std::uint16_t(end);
+                    meta_high[g]  = std::uint8_t(((end >> 16) & 0x0fu) | (lh & 0x30u));
                 }
                 groups += __popc(active);
                 jobs += __shfl_sync(0xffffffffu, sum, 31);
@@ -147,8 +148,24 @@ struct RaggedScoreJobs {
         return true;
     }
 
+    __device__ int tile_start(int group) const { return int((tile_low[group] >> 20) & 127u); }
+
+    __device__ int tile_end(int group) const {
+        const int lm1 = int((tile_low[group] >> 27) & 31u) | int((meta_high[group] >> 4) << 5);
+        return tile_start(group) + lm1 + 1;
+    }
+
+    __device__ int tile_visible(int group, int slot) const {
+        const int frontier = int(tile_low[group] & 0xfffffu) + 4 * kIndexerSelected;
+        return (frontier - (tile_end(group) - 1 - slot)) / 4;
+    }
+
+    __device__ int tile_visible(int group) const {
+        return (int(tile_low[group] & 0xfffffu) + 4 * kIndexerSelected) / 4;
+    }
+
     __device__ int job_end(int group) const {
-        return int(end_low[group]) | (int(end_high[group]) << 16);
+        return int(end_low[group]) | (int(meta_high[group] & 0x0fu) << 16);
     }
 
     __device__ int job_count() const { return job_end(groups - 1); }
@@ -186,24 +203,24 @@ __device__ __forceinline__ int indexer_score_job_begin(const Jobs& jobs, int gro
 
 template <class Jobs>
 __device__ __forceinline__ int indexer_score_start(const Jobs& jobs, int group, int rectangular) {
-    if constexpr (requires { jobs.tiles; })
-        return jobs.tiles[group].start();
+    if constexpr (requires { jobs.tile_start(group); })
+        return jobs.tile_start(group);
     else
         return rectangular;
 }
 
 template <class Jobs>
 __device__ __forceinline__ int indexer_score_end(const Jobs& jobs, int group, int rectangular) {
-    if constexpr (requires { jobs.tiles; })
-        return jobs.tiles[group].end();
+    if constexpr (requires { jobs.tile_end(group); })
+        return jobs.tile_end(group);
     else
         return rectangular;
 }
 
 template <class Jobs>
 __device__ __forceinline__ int indexer_score_length(const Jobs& jobs, int group) {
-    if constexpr (requires { jobs.tiles; })
-        return jobs.tiles[group].visible();
+    if constexpr (requires { jobs.tile_visible(group); })
+        return jobs.tile_visible(group);
     else
         return jobs.length[group];
 }

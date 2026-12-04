@@ -4,11 +4,25 @@
 #include "ops/gated_residual/operands.h"
 
 namespace ninfer::ops::detail::hc::mix::bf16 {
-inline constexpr int kWidth = 2560, kRank = 320;
-inline constexpr int kResidualWidth = kWidth * kStreams;
 enum class Kind { Block, Final };
 
-constexpr int down_rows(Kind kind) { return kRank + (kind == Kind::Block ? kStreams : 0); }
+struct Geometry {
+    int width;
+    int rank;
+
+    constexpr int residual_width() const noexcept { return width * kStreams; }
+
+    constexpr int down_rows(Kind kind) const noexcept {
+        return rank + (kind == Kind::Block ? kStreams : 0);
+    }
+
+    constexpr bool operator==(Geometry other) const noexcept {
+        return width == other.width && rank == other.rank;
+    }
+};
+
+inline constexpr Geometry kH2560{2560, 320};
+inline constexpr Geometry kH2048{2048, 256};
 
 struct Weights {
     Kind kind;
@@ -25,9 +39,10 @@ struct Operands {
     float* injection;
     std::int32_t columns;
     const void* separate_injection = nullptr;
+    Geometry geometry              = kH2560;
 };
 
-void describe_weights(Weights weights);
+Geometry describe_weights(Weights weights);
 void validate_interval(std::int32_t first, std::int32_t last);
 Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Tensor* injection,
                   CudaExecutionView execution);

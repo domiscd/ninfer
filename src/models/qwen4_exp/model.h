@@ -11,7 +11,7 @@ class ResolvedLoadPlan;
 
 struct DevicePleTable {
     DeviceBuffer decode;
-    std::vector<ops::Nf4EmbeddingShard> shards;
+    std::variant<std::vector<ops::Nf4EmbeddingShard>, std::vector<ops::U4z8EmbeddingShard>> shards;
 };
 
 using PleTable = std::variant<std::shared_ptr<const ple::disk::Table>, DevicePleTable>;

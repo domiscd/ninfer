@@ -28,16 +28,17 @@ using Fp8GdnRecordFusedLaunch = void (*)(const Tensor& x, const Weight& weight,
                                          const Tensor& valid_columns, Tensor& conv_record, Tensor& query, Tensor& key,
                                          Tensor& value, Tensor& z, cudaStream_t stream);
 
-// One registered row-scaled FP8 [16384,K] q/k/value/z parent. K and the stored row-scale word fix
+// One registered row-scaled FP8 [N,K] q/k/value/z parent. N, K and the stored row-scale word fix
 // its kernel instances, which one translation unit per profile owns. Route frontiers shared by
 // the materialized projections (A8 from M=17) and each fused convolution domain belong to plans.
 struct Fp8GdnInputProfile {
     QType qtype;
+    std::int32_t parent_rows;
     std::int32_t input_rows;
     Fp8GdnInputA16Launch a16; // every positive T
     Fp8GdnInputA8Launch a8;   // activation quantization + A8 contraction, T >= 17
     std::size_t (*a8_partial_bytes)(std::int32_t max_tokens);
-    Fp8GdnSnapshotFusedLaunch snapshot_fused; // K5120: B=1,W<=8; K2560: B<=8,W<=6.
+    Fp8GdnSnapshotFusedLaunch snapshot_fused; // K5120: B=1,W<=8; K2048/K2560: B<=8,W<=6.
     Fp8GdnRecordFusedLaunch record_fused;     // Same bounds, W>=2 for record publication.
 };
 
@@ -45,6 +46,8 @@ struct Fp8GdnInputProfile {
 extern const Fp8GdnInputProfile kFp8GdnInputBf16K5120;
 // Qwen3.8-Flash-Next: FP8_E4M3FN_ROW_FP32 [16384,2560].
 extern const Fp8GdnInputProfile kFp8GdnInputFp32K2560;
+// Qwen4-35B-A3B: FP8_E4M3FN_ROW_FP32 [12288,2048].
+extern const Fp8GdnInputProfile kFp8GdnInputFp32K2048;
 
 // The profile registered for the exact parent, or nullptr.
 [[nodiscard]] const Fp8GdnInputProfile* find_fp8_gdn_input_profile(QType qtype,

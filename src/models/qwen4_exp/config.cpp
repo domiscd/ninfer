@@ -133,6 +133,13 @@ TextConfig text_config(const Json& c) {
         (ple.embedding % ple.row_width ||
          std::uint64_t(ple.ngram_size - 1) * ple.heads_per_ngram != ple.embedding / ple.row_width))
         throw ArtifactError("PLE head geometry differs from its embedding width");
+    if (c.contains("chat_protocol")) {
+        if (!c.at("chat_protocol").is_string())
+            throw ArtifactError("Qwen4Exp chat_protocol must be a string");
+        out.chat_protocol = c.at("chat_protocol").get<std::string>();
+        if (!out.chat_protocol.empty() && out.chat_protocol != "encoding_qwen4")
+            throw ArtifactError("Qwen4Exp chat_protocol: unsupported value");
+    }
     return out;
 }
 

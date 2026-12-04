@@ -19,7 +19,7 @@ inline constexpr int kSparseGqaWidthIndependentQueries = 48;
 // small-chunk routes that the contract already excludes.
 inline constexpr int kSparseGqaChunkIndependentQueries = 256;
 
-std::int64_t sparse_gqa_direct_queries(int kv_heads, int sms);
+std::int64_t sparse_gqa_direct_queries(int query_heads, int kv_heads, int sms);
 enum class SparseGqaInstance { Mma, FullPrefix, Grouped };
 
 struct SparseGqaPlan {
@@ -34,8 +34,8 @@ struct SparseGqaPlan {
     bool reuse_buffer   = false;
 };
 
-SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch, int kv_heads,
-                                     ContextBucket bucket, int sms);
+SparseGqaPlan select_sparse_gqa_plan(KvCacheStorage storage, int tokens, int batch, int query_heads,
+                                     int kv_heads, ContextBucket bucket, int sms);
 
 // Packed windows are selected per contiguous run of short segments.
 struct SparseGqaPackedWindows {
@@ -49,11 +49,12 @@ struct SparseGqaPackedWindows {
 };
 
 int sparse_gqa_long_direct_tokens(ContextBucket bucket);
-SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, int kv_heads,
-                                                 ContextBucket bucket, bool peeled_run = false);
+SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, int query_heads,
+                                                 int kv_heads, ContextBucket bucket,
+                                                 bool peeled_run = false);
 SparseGqaPlan select_sparse_gqa_packed_window_plan(KvCacheStorage storage, int width,
-                                                   int total_tokens, int segments, int kv_heads,
-                                                   ContextBucket bucket, int sms);
+                                                   int total_tokens, int segments, int query_heads,
+                                                   int kv_heads, ContextBucket bucket, int sms);
 
 enum class SparseGqaKernel { Sequence, Columns16, Columns32, Columns32Wide, CompactLateSoftmax };
 
@@ -64,7 +65,7 @@ struct SparseGqaLaunchPlan {
     SparseGqaKernel kernel = SparseGqaKernel::Sequence;
 };
 
-SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, int kv_heads,
+SparseGqaLaunchPlan select_sparse_gqa_launch(KvCacheStorage storage, int query_heads, int kv_heads,
                                              ContextBucket bucket, SparseGqaPlan plan, int queries,
                                              int batch, int sms, bool vector_cache);
 
@@ -73,9 +74,9 @@ struct SparseGqaWorkspace {
 };
 
 template <class Arguments>
-void launch_sparse_gqa_instance(Arguments arguments, KvCacheStorage storage, int kv_heads,
-                                SparseGqaPlan plan, SparseGqaLaunchPlan launch, int queries,
-                                CudaExecutionView execution);
+void launch_sparse_gqa_instance(Arguments arguments, KvCacheStorage storage, int query_heads,
+                                int kv_heads, SparseGqaPlan plan, SparseGqaLaunchPlan launch,
+                                int queries, CudaExecutionView execution);
 
 void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
                        const ConstPagedKVBatchLayerView& cache, const QsaBatchView& batch,

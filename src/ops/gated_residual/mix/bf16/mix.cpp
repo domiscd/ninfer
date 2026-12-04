@@ -20,9 +20,15 @@ Weight describe_weight(const LinearProfile& profile) {
 }
 
 mix::Weights block_weights(const HcBf16MixWeights& w) {
-    const bool adjacent = w.down.qdata && w.injection.qdata && w.down.payload == w.injection.payload &&
-        w.down.payload_bytes >= std::size_t(mix::kRank + detail::hc::kStreams) * mix::kResidualWidth * 2 &&
-        static_cast<const std::byte*>(w.down.qdata) + std::size_t(mix::kRank) * mix::kResidualWidth * 2 == w.injection.qdata;
+    const bool valid_dims        = w.down.n > 0 && w.down.k > 0;
+    const std::size_t rank_bytes = valid_dims ? std::size_t(w.down.n) * std::size_t(w.down.k) * 2 : 0;
+    const std::size_t total_bytes =
+        valid_dims ? std::size_t(w.down.n + detail::hc::kStreams) * std::size_t(w.down.k) * 2 : 0;
+    const bool adjacent = valid_dims && w.down.qdata && w.injection.qdata &&
+                          w.down.payload == w.injection.payload &&
+                          w.down.payload_bytes >= total_bytes &&
+                          static_cast<const std::byte*>(w.down.qdata) + rank_bytes ==
+                              w.injection.qdata;
     return {adjacent ? mix::Kind::Block : mix::Kind::Final, w.down, w.up, &w.injection};
 }
 

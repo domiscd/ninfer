@@ -70,7 +70,7 @@ enum class SpeculativeLengthPolicy : std::uint8_t {
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
-    // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
+    // Startup-fixed K: MTP 1..5 (Qwen4Exp 1..7); DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
     // Fork divergence: every entry point defaults to Fixed. Upstream defaults serve, bench and
@@ -200,6 +200,12 @@ public:
     virtual void expert_route(const ExpertRouteRecord& record) noexcept = 0;
 };
 
+enum class PlePlacement : std::uint8_t {
+    Auto,
+    Disk,
+    Device,
+};
+
 struct MoeOptions {
     // Descending cache priority: a permutation of all logical expert IDs per Main layer.
     // Dense layers have empty rows. nullopt uses the model's calibrated default when available,
@@ -250,6 +256,7 @@ struct EngineOptions {
     // Zero uses 4096 for Qwen4Exp, GLM5Next, or CPU expert offload, otherwise 1024.
     std::uint32_t prefill_chunk = 0;
     MoeOptions moe;
+    PlePlacement ple_placement          = PlePlacement::Auto;
     KvCacheStorage kv_cache             = KvCacheStorage::BFloat16;
     KvCacheStorage swa_kv_cache         = KvCacheStorage::BFloat16;
     LinearStateDType linear_state_dtype = LinearStateDType::Float32;

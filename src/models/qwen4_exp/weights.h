@@ -48,6 +48,8 @@ struct TextWeights {
 
 struct MtpWeights {
     WeightId embedding, head, embedding_norm, hidden_norm, fc_embedding, fc_hidden;
+    std::optional<WeightId> proposal_token_ids;
+    std::uint32_t proposal_rows = 0;
     BlockWeights layer;
     HcWeights final_hc;
 };

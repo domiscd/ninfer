@@ -19,6 +19,7 @@
 #include <cerrno>
 #include <system_error>
 #include <set>
+#include <string>
 
 namespace ninfer::runtime::detail {
 
@@ -397,9 +398,20 @@ BuiltModel<typename Setup::Types> build_local_model(const artifact::Reader& read
         return std::optional<typename Setup::ExecutionPlan>{};
     };
     auto candidate = choose(device_memory_snapshot(device.device()));
-    if (!candidate)
+    if (!candidate) {
+        // Name both sides: with one resident placement on a shared device this is the only
+        // statement of how far the request is from fitting.
+        std::size_t weights = 0;
+        for (const auto& choice : choices)
+            weights = weights ? std::min(weights, choice.device_bytes) : choice.device_bytes;
+        const auto offered =
+            budget.planning_available(device_memory_snapshot(device.device()));
         throw std::invalid_argument(
-            "Device budget cannot hold model weights and required execution resources");
+            "Device budget cannot hold model weights and required execution resources: the "
+            "smallest offered placement has " + std::to_string(weights >> 20) +
+            " MiB of device weights and " + std::to_string(offered >> 20) +
+            " MiB are available for planning");
+    }
     binding.complete();
     using Types = typename Setup::Types;
     std::unique_ptr<RankModelInstance<Types>> instance;

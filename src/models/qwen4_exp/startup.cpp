@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/startup.h"
+#include "models/qwen4_exp/placement_offer.h"
 #include "models/common/frontend/digest.h"
 #include "core/nf4.h"
 
@@ -37,16 +38,14 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         if (parallel.ranks.size() != 1)
             throw std::invalid_argument("Qwen4Exp distributed generation is not implemented");
     }
-    const bool can_device_ple = supports_device_ple(definition_->ple_parameters());
-    if (options.ple_placement == PlePlacement::Device && !can_device_ple)
-        throw std::invalid_argument(
-            "Device PLE placement requires homogeneous paged NF4 or split-plane U4Z8 PLE shards");
+    const auto offer =
+        offered_placements(options, supports_device_ple(definition_->ple_parameters()));
     batches_      = std::make_shared<const BatchExecutionPlan>(make_batch_execution_spec(
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
     profile_disk_ = execution::describe_model(*definition_, ple::Placement::Disk);
     profile       = profile_disk_;
-    if (options.ple_placement != PlePlacement::Disk && can_device_ple) {
+    if (offer.device_ple) {
         profile_device_ = execution::describe_model(*definition_, ple::Placement::Device);
         const auto resident_device_ple =
             resolve_load(reader_, definition_, device, {}, {}, ple::Placement::Device);
@@ -56,7 +55,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
              resident_device_ple.materialization().device_capacity_bytes + lut_bytes,
              resident_device_ple.materialization().host_capacity_bytes});
     }
-    if (options.ple_placement != PlePlacement::Device) {
+    if (offer.disk_ple) {
         try {
             auto resident = resolve_load(reader_, definition_, device, {}, {}, ple::Placement::Disk);
             table_        = resident.ple_table_owner();

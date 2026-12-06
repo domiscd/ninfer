@@ -295,6 +295,9 @@ After at least eight matching suffix tokens, the engine can verify up to
 seven following tokens in one target pass. Otherwise it runs its neural drafter at up to
 two positions. Batched requests use the longer path when every row with a draft budget has a
 match. The target applies its usual vocabulary, penalties, constraints and stop handling.
+Lookup drafts run only with device PLE, so automatic PLE placement does not fall back to disk
+PLE for such a request: when device PLE does not fit the device memory available at startup, the
+engine stops with the memory budget error, which names the weight size and the memory available.
 `--lookup-draft 0` is the default. Copying, editing and free generation have different
 acceptance rates. See the [PRO 6000 measurements](performance/rtx-pro-6000.md#qwen4-35b-a3b-prompt-copy-verification).
 

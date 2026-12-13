@@ -174,9 +174,12 @@ struct PhysicalReclaim {
             std::vector<std::vector<std::uint32_t>> holder_sets;
             std::unordered_map<std::uint64_t, std::uint32_t> merged_sets;
             std::vector<PageId> interval_pages;
+            std::vector<std::uint32_t> boundaries;
+            std::vector<std::uint32_t> holders;
             for (const auto& history : histories_by_id) {
                 if (history.holders.empty()) continue;
-                std::vector<std::uint32_t> boundaries{0};
+                boundaries.clear();
+                boundaries.push_back(0);
                 for (const auto i : history.holders)
                     boundaries.push_back(kv_pages_for_frontier(
                         checkpoints[i].value->snapshot.prefix(pool).frontier()));
@@ -185,14 +188,14 @@ struct PhysicalReclaim {
                                  boundaries.end());
                 for (std::size_t interval = 1; interval < boundaries.size(); ++interval) {
                     const auto begin = boundaries[interval - 1], end = boundaries[interval];
-                    std::vector<std::uint32_t> holders;
+                    holders.clear();
                     for (const auto i : history.holders)
                         if (kv_pages_for_frontier(
                                 checkpoints[i].value->snapshot.prefix(pool).frontier()) > begin)
                             holders.push_back(i);
                     const auto last_owner = holders.back();
                     const auto set        = static_cast<std::uint32_t>(holder_sets.size());
-                    holder_sets.push_back(std::move(holders));
+                    holder_sets.push_back(holders);
                     interval_pages.clear();
                     histories.append_page_range(history.handle, begin, end, interval_pages);
                     std::uint32_t prev_in = none, prev_out = none;
@@ -233,6 +236,7 @@ struct PhysicalReclaim {
             // Resolve each unique holder set into cohorts at most once instead of per KV page.
             std::vector<std::uint32_t> set_cohort(holder_sets.size(), none);
             std::vector<std::uint8_t> set_state(holder_sets.size(), 0); // 0=unvisited, 1=ok, 2=denied
+            std::vector<std::uint8_t> cohort_recorded;
             std::vector<std::pair<std::uint32_t, std::size_t>> pool_release_starts;
             pool_release_starts.reserve(holder_sets.size());
             for (std::uint32_t i = 0; i < owners.size(); ++i) {
@@ -246,8 +250,11 @@ struct PhysicalReclaim {
                         auto& group               = cohort_entries[cidx].second;
                         if (group.pages.size() < pools.size()) group.pages.resize(pools.size());
                         set_cohort[entry.holders] = cidx;
-                        if (group.pages[pool].empty())
+                        if (cidx >= cohort_recorded.size()) cohort_recorded.resize(cidx + 1, 0);
+                        if (!cohort_recorded[cidx]) {
+                            cohort_recorded[cidx] = 1;
                             pool_release_starts.emplace_back(cidx, group.released.pages.size());
+                        }
                     } else {
                         state = 2;
                     }
@@ -255,7 +262,8 @@ struct PhysicalReclaim {
                 if (state != 1) continue;
                 auto& group         = cohort_entries[set_cohort[entry.holders]].second;
                 const bool released = i < releasable.size() && releasable[i];
-                group.pages[pool].push_back({entry.handle, entry.position, released});
+                if (pages.device_resident(entry.handle))
+                    group.pages[pool].push_back({entry.handle, entry.position, released});
                 if (released) group.released.pages.push_back(entry.handle);
             }
             for (const auto& [cidx, start_idx] : pool_release_starts) {

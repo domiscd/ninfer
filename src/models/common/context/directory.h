@@ -186,6 +186,34 @@ struct ContextUsage {
     std::vector<std::uint64_t> kv_page_groups;
 };
 
+struct HostReleaseMeasureTable {
+    struct DomainEntry {
+        ContextDomainId domain;
+        std::uint64_t raw_bytes   = 0;
+        std::uint32_t class_begin = 0;
+        std::uint32_t class_end   = 0;
+    };
+
+    struct ClassCount {
+        std::uint32_t record_class = 0;
+        std::uint32_t count        = 0;
+    };
+
+    struct ObjectEntry {
+        std::uint32_t domain_begin     = 0;
+        std::uint32_t domain_end       = 0;
+        std::uint64_t metadata_objects = 0;
+
+        [[nodiscard]] bool has_host_records() const noexcept {
+            return domain_begin < domain_end;
+        }
+    };
+
+    std::vector<ObjectEntry> objects;
+    std::vector<DomainEntry> domains;
+    std::vector<ClassCount> classes;
+};
+
 class ContextDirectory {
 public:
     explicit ContextDirectory(ContextDirectorySpec);
@@ -225,6 +253,9 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> release_limits(const ContextAssessment&) const;
     [[nodiscard]] runtime::ContextReleaseMeasure release_measure(const ContextReleaseSet&,
                                                                  const ContextAssessment&) const;
+    void append_host_release_measure(HostReleaseMeasureTable&, const ContextReleaseSet&) const;
+    [[nodiscard]] std::vector<runtime::ContextReleaseMeasure>
+    release_measures(const HostReleaseMeasureTable&, const ContextAssessment&) const;
     [[nodiscard]] std::size_t useful_release_bytes(const ContextReleaseSet&,
                                                    const ContextAssessment&) const;
     [[nodiscard]] ContextReleaseSet state_release(StateId) const;

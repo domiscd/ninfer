@@ -125,6 +125,21 @@ public:
                 if (index_.contains(h)) groups_[component(h)].private_proof = true;
         }
         candidates_.resize(releases.size());
+        std::vector<std::uint8_t> blocked;
+        if (!excluded.empty() || !cursor.protected_points.empty()) {
+            blocked.resize(inventory_.capacity(), 0);
+            for (const auto h : excluded)
+                if (inventory_.contains(h)) blocked[h.index] = 1;
+            for (const auto h : cursor.protected_points)
+                if (inventory_.contains(h)) blocked[h.index] = 1;
+        }
+        std::vector<std::size_t> snapshot_ord;
+        if (!later_snapshots.empty()) {
+            snapshot_ord.resize(inventory_.capacity(), 0);
+            for (std::size_t i = 0; i < later_snapshots.size(); ++i)
+                if (inventory_.contains(later_snapshots[i]))
+                    snapshot_ord[later_snapshots[i].index] = i + 1;
+        }
         const auto init_candidate = [&](std::size_t idx) {
             const auto& release = releases[idx];
             auto& candidate     = candidates_[idx];
@@ -140,10 +155,9 @@ public:
                 }
             }
             candidate.allowed =
-                std::none_of(release.sources.begin(), release.sources.end(), [&](auto h) {
-                    return Policy::contains(excluded, h) ||
-                           Policy::contains(cursor.protected_points, h);
-                }) &&
+                (blocked.empty() ||
+                 std::none_of(release.sources.begin(), release.sources.end(),
+                              [&](auto h) { return h.index < blocked.size() && blocked[h.index]; })) &&
                 policy.may_revoke(release.sources, cursor.rights);
             if (candidate.allowed) {
                 candidate.replaces_input =
@@ -166,9 +180,12 @@ public:
                         candidate.parts.back().additions.push_back(h);
                     }
                 }
-                for (std::size_t i = 0; i < later_snapshots.size(); ++i)
-                    if (Policy::contains(release.sources, later_snapshots[i]))
-                        candidate.snapshot_order = i + 1;
+                if (!snapshot_ord.empty()) {
+                    for (const auto h : release.sources)
+                        if (h.index < snapshot_ord.size() &&
+                            snapshot_ord[h.index] > candidate.snapshot_order)
+                            candidate.snapshot_order = snapshot_ord[h.index];
+                }
             }
         };
         if (active_indices.empty()) {

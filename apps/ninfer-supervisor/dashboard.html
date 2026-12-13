@@ -9793,7 +9793,6 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   window.addEventListener('beforeunload', e => { if (cfgDirtyCount() || reserveDraft != null || feDirty()) { e.preventDefault(); e.returnValue = ''; } });
   setPendingRestart(pendingRestartPid);
   applyDisplay(document.documentElement.dataset.display || 'auto');
-  selectView();
   // ---------------------------------------------------------------------
   // Runtime Overlays management (live hot-load/unload/default without restart)
   // ---------------------------------------------------------------------
@@ -10030,6 +10029,8 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   // One stream powers every view; transport failures are visible and recover automatically.
   refreshModelCatalog();
   refreshOverlays();
+  // Direct Settings links read overlay state on the first navigation.
+  selectView();
   const es = new EventSource('/api/events');
   es.onmessage = e => {
     try { const s = JSON.parse(e.data); setConnection(true); if (isDocumentVisible) render(s); }

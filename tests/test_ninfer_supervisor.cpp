@@ -11,7 +11,14 @@
 #include "reserve_budget.hpp"
 
 #include <httplib.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1085,13 +1092,13 @@ int test_request_log_tail() {
 
     RequestLogTail tail;
     RecordingSink sink;
-    auto p = tail.poll(log.wstring(), 1u << 20, sink);
+    auto p = tail.poll(log, 1u << 20, sink);
     f += check(p.status == RequestLogStatus::Missing && sink.begins.empty() && sink.gones == 0,
                "a log that does not exist yet is missing, not an error");
 
     // An unfinished last line is a record still being written: not handed over yet.
     write_bytes(log, "a\nb\r\nc", false);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(p.status == RequestLogStatus::Ok && sink.begins.size() == 1 &&
                    sink.begins[0].number == 1 && sink.begins[0].seed_begin == 0 &&
                    sink.begins[0].seed_end == 5,
@@ -1104,19 +1111,19 @@ int test_request_log_tail() {
 
     sink.clear_lines();
     write_bytes(log, "x\nd\n", true);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.lives == Lines{"cx", "d"} && sink.histories == Lines{"cx", "d"} &&
                    sink.history_begins == std::vector<std::uint64_t>{5, 8} &&
                    sink.begins.size() == 1,
                "the finished line and the next one reach both readers once");
     sink.clear_lines();
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.lives.empty() && sink.histories.empty() && p.history_offset == 10,
                "nothing appended, nothing handed over");
 
     // Truncated below what was read: a new file, read from its start.
     write_bytes(log, "e\n", false);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.begins.size() == 2 && sink.begins[1].number == 2 && sink.seeds == Lines{"e"} &&
                    sink.histories == Lines{"e"} && sink.lives.empty(),
                "truncation starts a new generation");
@@ -1125,24 +1132,28 @@ int test_request_log_tail() {
     sink.clear_lines();
     const fs::path next = dir / "next.jsonl";
     write_bytes(next, "f\ng\nhhhhhhhhhh\n", false);
+#ifdef _WIN32
     f += check(
         MoveFileExW(next.wstring().c_str(), log.wstring().c_str(), MOVEFILE_REPLACE_EXISTING) != 0,
         "replace the log");
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+#else
+    f += check(::rename(next.c_str(), log.c_str()) == 0, "replace the log");
+#endif
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.begins.size() == 3 && sink.histories == Lines{"f", "g", "hhhhhhhhhh"},
                "a replaced file is a new generation even when it is longer");
 
     // Removed, then created again.
     fs::remove(log, ec);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f +=
         check(p.status == RequestLogStatus::Missing && sink.gones == 1, "removal is reported once");
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f +=
         check(p.status == RequestLogStatus::Missing && sink.gones == 1, "still missing, no repeat");
     sink.clear_lines();
     write_bytes(log, "i\n", false);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.begins.size() == 4 && sink.histories == Lines{"i"}, "a recreated log is read");
 
     fs::remove_all(dir, ec);
@@ -1165,7 +1176,7 @@ int test_request_log_tail_window_and_budget() {
     write_bytes(log, body, false);
     RequestLogTail tail(35, 1024, 3); // 3-byte blocks: every line crosses a block boundary
     RecordingSink sink;
-    auto p = tail.poll(log.wstring(), 1, sink); // one line of history per poll
+    auto p = tail.poll(log, 1, sink); // one line of history per poll
     f += check(sink.begins.size() == 1 && sink.begins[0].seed_begin == 70 &&
                    sink.begins[0].seed_end == 100 &&
                    sink.seeds == Lines{"line7....", "line8....", "line9...."},
@@ -1174,7 +1185,7 @@ int test_request_log_tail_window_and_budget() {
                "history advances a bounded amount per poll");
     int polls = 1;
     while (!p.history_at_end && polls < 100) {
-        p = tail.poll(log.wstring(), 1, sink);
+        p = tail.poll(log, 1, sink);
         ++polls;
     }
     f += check(sink.histories.size() == 10 && sink.histories[9] == "line9...." && polls == 10,
@@ -1186,7 +1197,7 @@ int test_request_log_tail_window_and_budget() {
     RequestLogTail strict(1 << 20, 8, 4);
     RecordingSink strict_sink;
     write_bytes(log, "short\n" + std::string(20, 'x') + "\nafter\n", false);
-    strict.poll(log.wstring(), 1u << 20, strict_sink);
+    strict.poll(log, 1u << 20, strict_sink);
     f += check(strict_sink.histories == Lines{"short", "after"} && strict.oversized_lines() == 1,
                "an oversized line is skipped without buffering it");
 
@@ -1294,9 +1305,9 @@ int test_request_log_fold_follows_growth() {
         const std::size_t n = std::min(piece, jsonl.size() - written);
         write_bytes(log, jsonl.substr(written, n), written != 0);
         written += n;
-        tail.poll(log.wstring(), 97, sink);
+        tail.poll(log, 97, sink);
     }
-    for (int i = 0; i < 1000 && !tail.poll(log.wstring(), 97, sink).history_at_end; ++i) {}
+    for (int i = 0; i < 1000 && !tail.poll(log, 97, sink).history_at_end; ++i) {}
     f += check(folded.report("mem") == whole,
                "the followed log reports what the whole file reports");
     fs::remove_all(dir, ec);
@@ -1323,6 +1334,15 @@ int test_series_persist() {
         parse_series_sample_line(R"({"t_ms":10,"budget_bytes":20,"nvidia_used_bytes":30})", s) &&
             s.t_ms == 10 && s.budget_bytes == 20 && s.nvidia_used_bytes == 30,
         "parse sample");
+    VramSample nullable{};
+    f += check(
+        parse_series_sample_line(R"({"t_ms":12,"budget_bytes":null,"nvidia_used_bytes":null})",
+                                 nullable) &&
+            nullable.t_ms == 12 && !nullable.budget_bytes.has_value() &&
+            !nullable.nvidia_used_bytes.has_value() &&
+            format_series_sample_line(nullable) ==
+                R"({"t_ms":12,"budget_bytes":null,"nvidia_used_bytes":null})",
+        "parse and format sample with unavailable readings");
     VramSeriesEvent e{};
     f += check(parse_series_event_line(
                    R"({"t_ms":11,"kind":"vram_release","label":"seed store released"})", e) &&
@@ -1547,7 +1567,11 @@ int test_single_instance_name() {
     int f        = 0;
     const auto a = single_instance_name("C:/NInfer/supervisor.json");
     const auto b = single_instance_name("c:\\ninfer\\SUPERVISOR.json");
+#ifdef _WIN32
     f += check(a == b, "case and separator differences are the same instance");
+#else
+    f += check(a != b, "POSIX config paths are case-sensitive");
+#endif
     f += check(a != single_instance_name("C:/NInfer/other.json"), "different configs differ");
     f += check(a.rfind("Local\\", 0) == 0, "namespaced Local");
     f += check(a.find('\\', 6) == std::string::npos, "no backslash after the namespace prefix");
@@ -3449,6 +3473,7 @@ int test_child_pipe_isolation(const char* executable) {
     cfg.engine.executable = std::filesystem::absolute(executable).string();
     cfg.engine.args = {"--test-supervisor-child"};
     cfg.logs_dir = std::filesystem::temp_directory_path().string();
+#ifdef _WIN32
     const auto log = "ninfer-child-" + std::to_string(GetCurrentProcessId()) + ".log";
     EngineChild child(cfg, log);
     SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
@@ -3463,6 +3488,23 @@ int test_child_pipe_isolation(const char* executable) {
     const bool closed = !PeekNamedPipe(reader, nullptr, 0, nullptr, nullptr, nullptr) &&
                         GetLastError() == ERROR_BROKEN_PIPE;
     CloseHandle(reader);
+#else
+    const auto log = "ninfer-child-" + std::to_string(getpid()) + ".log";
+    EngineChild child(cfg, log);
+    int fds[2]{-1, -1};
+    if (pipe(fds) != 0) { return fail("create adjacent log pipe"); }
+    std::thread worker([&] { child.run_loop(); });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!child.status().ready && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    close(fds[1]);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    char byte = 0;
+    const ssize_t n = read(fds[0], &byte, 1);
+    const bool closed = (n == 0);
+    close(fds[0]);
+#endif
     const auto status = child.status();
     child.request_quit();
     child.stop();
@@ -3476,7 +3518,7 @@ int test_child_pipe_isolation(const char* executable) {
 int main(int argc, char** argv) {
     if (argc >= 2 && std::string(argv[1]) == "--test-supervisor-child") {
         std::cerr << "server status=ready\n" << std::flush;
-        Sleep(15000);
+        std::this_thread::sleep_for(std::chrono::seconds(15));
         return 0;
     }
     int failures = 0;

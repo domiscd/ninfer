@@ -57,6 +57,8 @@ inline void pdf_page(const httplib::Request& req, httplib::Response& res,
         res.set_content(std::move(rendered.png), "image/png");
     } catch (const std::invalid_argument& e) {
         write_engine_error(res, 400, "invalid_request_error", e.what());
+    } catch (const OcrPdfUnsupportedError& e) {
+        write_engine_error(res, 501, "unsupported", e.what());
     } catch (const std::exception&) {
         write_engine_error(res, 500, "server_error", "Could not render the PDF page.");
     }

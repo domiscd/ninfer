@@ -103,23 +103,29 @@ ninfer_add_test(ninfer_http_overlays_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_overlays.cpp"
   LIBRARIES ninfer_serve ninfer_model_loading)
 
+find_program(NINFER_TEST_NODE_EXECUTABLE NAMES node)
+if(NINFER_TEST_NODE_EXECUTABLE)
+  add_test(NAME ninfer_supervisor_dashboard_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_supervisor_dashboard.py"
+      --node "${NINFER_TEST_NODE_EXECUTABLE}"
+      --html "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/dashboard.html")
+endif()
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET ninfer-supervisor)
+  add_test(NAME ninfer_supervisor_linux_test
+    COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_supervisor_linux.py"
+      "$<TARGET_FILE:ninfer-supervisor>" "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/dashboard.html")
+  set_tests_properties(ninfer_supervisor_linux_test PROPERTIES TIMEOUT 90)
+endif()
+ninfer_add_test(ninfer_supervisor_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_ninfer_supervisor.cpp"
+          "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/engine_child.cpp"
+          "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/sidecar_manager.cpp"
+          "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/frontend_server.cpp"
+          "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/engine_proxy.cpp"
+  LIBRARIES ninfer::httplib ninfer::json ninfer_product_config Threads::Threads)
+target_include_directories(ninfer_supervisor_test PRIVATE
+  ${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor)
 if(WIN32)
-  find_program(NINFER_TEST_NODE_EXECUTABLE NAMES node)
-  if(NINFER_TEST_NODE_EXECUTABLE)
-    add_test(NAME ninfer_supervisor_dashboard_test
-      COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/../test_supervisor_dashboard.py"
-        --node "${NINFER_TEST_NODE_EXECUTABLE}"
-        --html "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/dashboard.html")
-  endif()
-  ninfer_add_test(ninfer_supervisor_test
-    SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_ninfer_supervisor.cpp"
-            "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/engine_child.cpp"
-            "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/sidecar_manager.cpp"
-            "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/frontend_server.cpp"
-            "${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor/engine_proxy.cpp"
-    LIBRARIES ninfer::httplib ninfer::json ninfer_product_config)
-  target_include_directories(ninfer_supervisor_test PRIVATE
-    ${PROJECT_SOURCE_DIR}/apps/ninfer-supervisor)
   # Same httplib configuration as the supervisor, whose frontend server this test links.
   target_compile_definitions(ninfer_supervisor_test PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX)

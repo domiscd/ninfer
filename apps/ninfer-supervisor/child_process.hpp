@@ -1,5 +1,6 @@
 #pragma once
 
+#ifdef _WIN32
 #include <windows.h>
 
 namespace ninfer::supervisor {
@@ -52,3 +53,4 @@ inline bool spawn_captured_process(wchar_t* cmd, const wchar_t* cwd, HANDLE& rea
 }
 
 } // namespace ninfer::supervisor
+#endif // _WIN32

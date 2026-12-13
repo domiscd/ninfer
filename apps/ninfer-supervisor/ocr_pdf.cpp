@@ -1,11 +1,13 @@
 #include "ocr_pdf.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Data.Pdf.h>
 #include <winrt/Windows.Graphics.Imaging.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +18,7 @@
 #include <utility>
 
 namespace ninfer::supervisor {
+#ifdef _WIN32
 namespace {
 
 using namespace winrt::Windows::Storage::Streams;
@@ -40,6 +43,7 @@ auto complete(const Operation& op) {
 constexpr char kPasswordError[] = "Unlock the password-protected PDF before opening it.";
 
 } // namespace
+#endif // _WIN32
 
 OcrPdfPage render_ocr_pdf_page(std::string_view pdf, int page, int max_edge) {
     if (pdf.empty() || pdf.size() > kOcrPdfMaxBytes) {
@@ -50,6 +54,7 @@ OcrPdfPage render_ocr_pdf_page(std::string_view pdf, int page, int max_edge) {
         throw std::invalid_argument("Choose a PDF page size of 1540 or 2200 pixels.");
     }
 
+#ifdef _WIN32
     try {
         WorkerApartment apartment;
         InMemoryRandomAccessStream input;
@@ -105,6 +110,10 @@ OcrPdfPage render_ocr_pdf_page(std::string_view pdf, int page, int max_edge) {
         }
         throw std::invalid_argument("Windows could not open or render this PDF. Try an unlocked, valid PDF.");
     }
+#else
+    throw OcrPdfUnsupportedError(
+        "PDF rendering is not supported on headless Linux; upload a PNG or JPEG image instead.");
+#endif
 }
 
 } // namespace ninfer::supervisor

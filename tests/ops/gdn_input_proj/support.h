@@ -17,7 +17,10 @@ struct Profile {
 
     int qk_rows = 2048;
 
-    int value_rows() const { return qk_rows == 1024 ? 3072 : (hidden == 2048 ? 4096 : 6144); }
+    int value_rows() const {
+        if (format == QType::BF16) return 2048;
+        return qk_rows == 1024 ? 3072 : (hidden == 2048 ? 4096 : 6144);
+    }
 };
 
 // The complete A16 Op includes BF16 output rounding. The fork retains its qualified
@@ -29,6 +32,9 @@ inline constexpr ReductionCriterion kGdnInputProjConvSnapshotA16Tolerance{3.15e-
 // and nonlinear output, with a finite gross cap; fused routes avoid the inner cast.
 inline constexpr ReductionCriterion kQ8GdnInputProjConvSnapshotA16Tolerance{
     2.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
+// The composed BF16 Op can round both its projection and its convolved output.
+// Compare against the unrounded FP64 formula over the represented BF16 operands.
+inline constexpr ReductionCriterion kBf16ConvTolerance{1.0 / 256.0, 0., 2.0 / 256.0};
 inline constexpr ReductionCriterion kGdnInputProjConvSnapshotA4Tolerance{0.16, 4.0e-3, 0.16};
 inline constexpr ReductionCriterion kFp8GdnInputProjConvSnapshotA16Tolerance{
     1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
@@ -41,6 +47,7 @@ inline bool fp8_row_format(QType format) {
 
 inline const ReductionCriterion& projection_conv_criterion(Profile profile,
                                                            ops::LinearPolicy policy) {
+    if (profile.format == QType::BF16) return kBf16ConvTolerance;
     if (profile.format == QType::Q8_G32_FP16) return kQ8GdnInputProjConvSnapshotA16Tolerance;
     if (fp8_row_format(profile.format))
         return policy == ops::LinearPolicy::A16Only ? kFp8GdnInputProjConvSnapshotA16Tolerance
@@ -59,6 +66,7 @@ inline constexpr Profile profiles[]{{QType::Q4_G64_FP16, 5120, "q4_q5"},
                                     // Qwen4-35B-A3B FP32-row FP8 [12288,2048] parent (16QK/32V).
                                     {QType::FP8_E4M3FN_ROW_FP32, 2048, "fp8_fp32"}};
 
+inline constexpr Profile bf16_profile{QType::BF16, 1024, "bf16"};
 inline constexpr Profile local_profile{QType::Q8_G32_FP16, 2560, "q8_local", 1024};
 
 const char* policy_name(ops::LinearPolicy policy);

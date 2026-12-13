@@ -6622,7 +6622,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     const current = Number(draftParam('max_concurrency')) || 1;
     const group = document.createElement('div'); group.className = 's-seg s-lanes'; group.setAttribute('role', 'radiogroup');
     group.setAttribute('aria-labelledby', 'param-max_concurrency-label');
-    for (let n = 1; n <= 8; n++) {
+    for (let n = spec.min; n <= spec.max; n++) {
       const option = document.createElement('label');
       const input = document.createElement('input'); input.type = 'radio'; input.name = 'max_concurrency'; input.value = String(n);
       if (n === 1) input.id = 'param-max_concurrency';

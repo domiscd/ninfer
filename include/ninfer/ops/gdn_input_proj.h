@@ -43,6 +43,7 @@ void gdn_input_proj_conv_update(const Tensor& x, const ProjectionWeights& weight
  *
  * Logical shapes / supported domain:
  *   H=input rows, Q=query/key rows (2048 unless stated), V=value/z rows, C=2*Q+V.
+ *   RTX Blackwell supports contiguous BF16 [8192,1024] (V=2048, C=6144).
  *   Single Q8-G32/FP16 weights use [12288,2048] (V=4096), [16384,2560] (V=6144), or
  *   on DGX Spark [8192,2560] (Q=1024,V=3072). FP8 row-scale and NVFP4 block-scale
  *   weights use [16384,5120] (V=6144). Paired Q4-G64/FP16 [4096,5120] and Q5-G64/FP16

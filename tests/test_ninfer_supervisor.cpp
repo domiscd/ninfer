@@ -1738,6 +1738,31 @@ int test_artifact_headers() {
         R"({"components":{"text":{"config":{"architectures":["Inkling2ForCausalLM"],)"
         R"("max_position_embeddings":327680}}},"files":[]})");
     const auto inkling_limits = artifact_position_limits(inkling);
+    nlohmann::json compact{{"architectures", {"Qwen3_5ForCausalLM"}}, {"hidden_size", 1024},
+        {"intermediate_size", 3584}, {"num_attention_heads", 8}, {"num_key_value_heads", 2},
+        {"head_dim", 256}, {"linear_num_key_heads", 16}, {"linear_key_head_dim", 128},
+        {"linear_num_value_heads", 16}, {"linear_value_head_dim", 128},
+        {"linear_conv_kernel_dim", 4}};
+    const auto compact_limits = [&] {
+        nlohmann::json directory;
+        directory["components"]["text"]["config"] = compact;
+        return artifact_position_limits(write("compact.ninfer", kNinferV3Magic, directory.dump()));
+    };
+    const auto ocr = compact_limits();
+    f += check(ocr.max_concurrency == 12 && inkling_limits.max_concurrency == 8 &&
+                   validate_engine_param_combination({{"max_concurrency", "12"}, {"kv_dtype", "bf16"}},
+                                                     {}, ocr).empty(),
+               "compact BF16 decoder allows twelve resident requests without relying on a name");
+    f += check(!validate_engine_param_combination({{"max_concurrency", "9"}, {"kv_dtype", "fp8"}},
+                                                      {}, ocr).empty() &&
+                   !validate_engine_param_combination({{"max_concurrency", "9"}, {"spec", "mtp"}},
+                                                      {}, ocr).empty(),
+               "extended lanes exclude quantized KV and speculative decoding");
+    compact["linear_value_head_dim"] = 64;
+    f += check(compact_limits().max_concurrency == 8 &&
+                   !validate_engine_param_combination({{"max_concurrency", "9"}}, "lighton-ocr-3-0.8b",
+                                                      compact_limits()).empty(),
+               "a model name cannot raise the eight-lane limit on a different geometry");
     f += check(inkling_limits.architecture == "Inkling2ForCausalLM" &&
                    inkling_limits.text == 327680,
                "the Text architecture is read from an unnamed artifact");
@@ -1985,7 +2010,9 @@ int test_engine_param_validation() {
                    .empty(),
                "zero lookup drafts is off under any backend");
     f += check(validate_engine_params({{"max_concurrency", "8"}}).empty(), "in-range value passes");
-    f += check(!validate_engine_params({{"max_concurrency", "16"}}).empty(),
+    f += check(validate_engine_params({{"max_concurrency", "12"}}).empty(),
+               "compact OCR concurrency reaches model validation");
+    f += check(!validate_engine_params({{"max_concurrency", "13"}}).empty(),
                "the engine's own concurrency limit is enforced");
     f += check(!validate_engine_params({{"max_context", "not-a-number"}}).empty(),
                "non-numeric int is rejected");

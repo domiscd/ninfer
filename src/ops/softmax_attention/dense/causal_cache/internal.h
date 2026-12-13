@@ -25,7 +25,8 @@ struct CausalSlicePlan {
     CausalSliceGraphWords graph_words(int heads, int width, int batch) const;
 };
 
-void require_causal_geometry(AttentionHeadGeometry geometry, const char* op);
+void require_causal_geometry(AttentionHeadGeometry geometry, KvCacheStorage storage,
+                             const char* op);
 int causal_rows_per_launch(int batch, int width);
 void validate_causal_batch_cache(const ConstPagedKVBatchLayerView& cache, std::int32_t kv_heads,
                                  const char* op, Device device);

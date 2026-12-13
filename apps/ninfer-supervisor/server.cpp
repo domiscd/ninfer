@@ -86,6 +86,10 @@ nlohmann::json DashboardServer::config_json() const {
                 continue;
             choices.push_back(std::string(choice));
         }
+        long long maximum = spec.max_value;
+        if (spec.key == "max_context" && positions.text != 0)
+            maximum = static_cast<long long>(model_context_limit(positions.text, parsed.params));
+        if (spec.key == "max_concurrency") maximum = positions.max_concurrency;
         schema.push_back({{"key", std::string(spec.key)},
                           {"flag", std::string(spec.flag)},
                           {"kind", param_kind_name(spec.kind)},
@@ -93,11 +97,7 @@ nlohmann::json DashboardServer::config_json() const {
                           {"label", std::string(spec.label)},
                           {"help", std::string(spec.help)},
                           {"min", spec.min_value},
-                          // The model's own limit under the configured YaRN factor.
-                          {"max", spec.key == "max_context" && positions.text != 0
-                                      ? static_cast<long long>(
-                                            model_context_limit(positions.text, parsed.params))
-                                      : spec.max_value},
+                          {"max", maximum},
                           {"choices", choices}});
     }
 

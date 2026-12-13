@@ -67,6 +67,49 @@ and prefill remain outside speculative acceleration. A later request cannot enab
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
 
+## LightOnOCR
+
+[LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) uses the dense Qwen3.5
+model on RTX Blackwell. Convert an existing local checkpoint with its tokenizer, chat template
+and processor resources. The recipe keeps a single BF16 vocabulary tensor shared by the
+embedding and language head. Use BF16 KV for its eight query heads and two KV heads.
+The converter reads the image and video settings from the standalone processor files
+when available. It fills missing settings from the corresponding nested objects in
+`processor_config.json`. Explicit resource overrides take precedence.
+
+```bash
+python -m tools.convert --model /models/LightOnOCR-3-0.8B \
+  --recipe lightonocr_3_0_8b --components text,vision --name lighton-ocr-3-0.8b \
+  --device cpu --out models/lighton.ninfer
+./build/rtx5090-release/apps/ninfer-serve models/lighton.ninfer \
+  --model-id lighton-ocr-3-0.8b --host 127.0.0.1 --port 18102 \
+  --vision --no-thinking --max-context 16384 --prefill-chunk 4096 \
+  --max-concurrency 12 --kv-dtype bf16 --context-capacity 2GiB \
+  --host-cache-capacity 0B --no-prefix-reuse
+```
+
+Send one user message with an `image_url` part to `/v1/chat/completions` for transcription.
+Pass a PNG or JPEG data URI as `image_url.url`. Use `chat_template_kwargs.enable_thinking=false`
+if the server was started without `--no-thinking`. The artifact has no MTP weights.
+
+For parallel service, copy the `sidecars` entry from the
+[supervisor example](../apps/ninfer-supervisor/supervisor.lightonocr.example.json)
+into the supervisor configuration. Set the executable, working directory, model path, and
+unused loopback port on the target host. The two port settings must match. Preserve the
+main engine configuration and any other sidecars. The complete example monitors an existing
+main engine and manages only OCR. Check the OCR process on its own `/health` and `/v1/models`
+endpoints. Each process reserves its own GPU memory. The context budget excludes weights,
+vision workspace, CUDA graphs and other fixed allocations.
+
+Keep the sidecar ID `lighton-ocr` and model ID `lighton-ocr-3-0.8b` for the
+[Windows document reader](windows-app.md#document-reader). After restarting the
+supervisor, choose **Monitor → Sidecars → Test OCR** to try a sample. The supervisor
+reads the sidecar list at startup. Select **Rates** to inspect its own throughput.
+
+When serving this model as the main engine, the supervisor reads the decoder dimensions
+from the artifact before offering 9–12 concurrent requests. Those batch sizes require BF16
+KV, FP32 recurrent state and speculation off. The Engine validates the profile at startup.
+
 ## Docker
 
 Build the runtime image on a host with the NVIDIA Container Toolkit:
@@ -2205,9 +2248,12 @@ raw counters and seconds over rounded stderr rates.
 
 ## Execution behavior
 
-The server owns one resident Engine with `1..8` execution lanes fixed at startup. At each decode
+The server owns one resident Engine with a fixed number of execution lanes. The normal range
+is `1..8`. The [compact OCR profile](#lightonocr) accepts up to 12 on RTX Blackwell with BF16
+KV, FP32 recurrent state and no speculative decoding. At each decode
 boundary, eligible decode-ready requests form one compact batch, processed by one model traversal
-and, when graphs are enabled, one exact-batch CUDA Graph replay. A
+and, when graphs are enabled, one CUDA Graph replay. Nine and eleven active lanes use
+ten- and twelve-row graphs respectively, with the unused row masked. A
 request joins that batch only after its single-request prefill finishes; when it completes or is
 cancelled, the next boundary rebuilds the batch without an empty row.
 

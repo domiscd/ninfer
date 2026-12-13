@@ -7,6 +7,8 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/q8/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
 
+#include "ops/linear/split/dispatch.h"
+#include <array>
 #include <stdexcept>
 
 namespace ninfer::ops::detail::gdn_input {
@@ -15,6 +17,15 @@ void launch_projection(const Tensor& x, const WeightOperands& weights, Projected
                        ProjectionPlan plan, const Scratch& scratch, cudaStream_t stream) {
     const auto& w = *weights.first;
     switch (weights.format) {
+    case Format::Bf16: {
+#if NINFER_TARGET_RTX5090
+        const std::array outputs{out.qkv, out.z};
+        linear_split::kBf16SplitN8192K1024.launch(x, {w}, outputs, nullptr, stream);
+        break;
+#else
+        throw std::logic_error("GDN input: no BF16 projection on this target");
+#endif
+    }
     case Format::Q4Q5:
         q4_q5_gdn_input_dispatch(x, w, *weights.second, out.qkv, out.z, stream);
         break;

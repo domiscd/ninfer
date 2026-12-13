@@ -261,7 +261,8 @@ unchanged; Settings › Logs and launch shows the arguments the engine runs with
 Open **OCR** or select **Test OCR** in Monitor. Recognition requires a separately
 configured local sidecar with the ID `lighton-ocr` and a compatible streaming chat
 endpoint serving `lighton-ocr-3-0.8b`. You can preview a file while the service is
-offline. The supervisor does not install or convert the OCR model.
+offline. Follow the [native LightOnOCR guide](serving.md#lightonocr) to convert the
+checkpoint and configure the sidecar.
 
 Select **Try a sample**, paste an image, or drop a PNG, JPEG (up to 16 MiB) or unlocked
 PDF (up to 32 MiB). The first page runs automatically when the service is ready.

@@ -58,6 +58,7 @@ The built-in recipes are ordinary Python functions in
 
 | Recipe | Main representation choices | Additional source |
 |---|---|---|
+| `lightonocr_3_0_8b` | BF16 text and Vision, tied embedding and language head. Use `--components text,vision` and [BF16 KV](serving.md#lightonocr) | None |
 | `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
 | `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
 | `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |

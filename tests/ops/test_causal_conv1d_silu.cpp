@@ -975,6 +975,7 @@ int main(int argc, char** argv) {
     ragged("scalar_state_grid_stride", std::vector<int>(65536, 1), 1, 0, RaggedState::Mixed);
     ragged("split5120_single", {130}, 5120, 1024, RaggedState::InPlace);
     ragged("split5120", varied, 5120, 1024, RaggedState::Mixed, false, true);
+    ragged("split6144", varied, 6144, 2048, RaggedState::Mixed);
     ragged("split8192_skew", {1, 4095}, 8192, 2048, RaggedState::Shared);
     ragged("split8192_short", std::vector<int>(8, 3), 8192, 2048, RaggedState::InPlace, false,
            true);
@@ -1116,6 +1117,8 @@ int main(int argc, char** argv) {
     for (int t : {1, 2, 6, 16, 33, 257, 512, 4096})
         for (bool alias : {false, true})
             split(5120, 1024, 1024, 3072, t, alias, false, 11000U + t, true);
+    for (int t : {1, 8, 33, 257})
+        for (bool alias : {false, true}) split(6144, 2048, 2048, 2048, t, alias, false, 13000U + t);
     for (int t : {16, 33, 257}) split(5120, 1024, 1024, 3072, t, false, true, 12000U + t);
 
     // Argument rejection, on both sides of the route bound.

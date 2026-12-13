@@ -116,6 +116,16 @@ struct Geometry {
 };
 
 constexpr std::array kNewGeometries{
+#if NINFER_TARGET_RTX5090
+    Geometry{768, 1536, {1, 8, 256}},
+    Geometry{2304, 768, {1, 8, 256}},
+    Geometry{768, 768, {1, 8, 256}},
+    Geometry{3072, 768, {1, 8, 256}},
+    Geometry{768, 3072, {1, 8, 256}},
+    Geometry{3072, 3072, {1, 8, 256}},
+    Geometry{1024, 3072, {1, 8, 256}},
+    Geometry{248320, 1024, {1, 16}},
+#endif
     Geometry{48, 2560, {1, 8, 12, 16, 128}},
     Geometry{96, 2560, {1, 4, 16, 128, 512}},
     Geometry{1664, 2560, {1, 16, 48, 64, 96, 128, 512}},

@@ -690,7 +690,7 @@ void RankProgramImpl::install_sampling(bool speculative) {
     auto* masks          = static_cast<std::uint32_t*>(resources.sampling_ingress().data);
     f.dead_positions.assign(f.rows.size(), 0);
     f.row_mask_modes.assign(batch, models::GrammarMaskMode::Unconstrained);
-    std::array<ops::SamplingMask, kMaximumConcurrency> row_masks{};
+    std::array<ops::SamplingMask, kStandardMaximumConcurrency> row_masks{};
     bool any_constrained = false;
     runtime::DecisionConsumed consumed{f.request.ticket, f.decision->stage, {}};
     for (std::size_t b = 0; b < batch; ++b) {

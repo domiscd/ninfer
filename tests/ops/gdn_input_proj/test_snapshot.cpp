@@ -1,3 +1,5 @@
+#include "support.h"
+#include "ops/direct_bf16_weight.h"
 #include "ops/state_fixture.h"
 #include "core/weight.h"
 #include "cuda_fixture.h"
@@ -300,7 +302,8 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
                      std::int32_t z_rows, std::int32_t width, std::int32_t batch,
                      std::vector<std::int32_t> valid_columns, const std::vector<float>& conv_weight,
                      std::size_t workspace_bytes, const ReductionCriterion& criterion,
-                     ProjectQkv&& project_qkv, ProjectZ&& project_z, Launch&& launch) {
+                     ProjectQkv&& project_qkv, ProjectZ&& project_z, Launch&& launch,
+                     bool full_reference = false) {
     const std::int32_t channels          = kQueryRows + kKeyRows + value_rows;
     const std::int32_t aggregate_columns = width * batch;
     const std::int32_t slots             = aggregate_columns + batch;
@@ -438,12 +441,28 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
             slot_stride;
         const std::span<const std::uint16_t> initial_state(state_before.data() + initial_base,
                                                            slot_stride);
+        if (full_reference && valid_extent) {
+            // The two retained taps are copies of BF16 history. A floating-point
+            // tolerance would mask a one-bit change in a shifted state row.
+            const auto base = std::size_t(snapshot_bases[batch_row]) * slot_stride;
+            const auto* previous = initial_state.data();
+            for (int t = 0; t < valid_extent; ++t) {
+                const auto* current = state_after.data() + base + t * slot_stride;
+                if (!std::equal(previous + channels, previous + slot_stride, current)) {
+                    std::cerr << label << ": history shift mismatch at batch " << batch_row
+                              << " token " << t << '\n';
+                    ++failures;
+                    break;
+                }
+                previous = current;
+            }
+        }
         const SnapshotOracle oracle =
             snapshot_oracle(value_rows, valid_extent, conv_weight, initial_state,
                             [&](std::int32_t row, std::int32_t column) {
                                 return project_qkv(row, batch_row * width + column, activation);
-                            });
-        const std::int32_t sample_count = snapshot_sample_count(valid_extent);
+                            }, full_reference);
+        const std::int32_t sample_count = snapshot_sample_count(valid_extent, full_reference);
         append(query_actual, gather_batch_rows(query_values, kQueryRows, kQueryRows, width,
                                                batch_row, valid_extent, sample_count));
         append(query_expected, oracle.query);
@@ -454,7 +473,8 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
                                                batch_row, valid_extent, sample_count));
         append(value_expected, oracle.value);
         append(state_actual, gather_state(state_after, channels, value_rows, valid_extent,
-                                          snapshot_bases[static_cast<std::size_t>(batch_row)]));
+                                          snapshot_bases[static_cast<std::size_t>(batch_row)],
+                                          full_reference));
         append(state_expected, oracle.state);
 
         std::vector<double> row_z_expected;
@@ -474,7 +494,8 @@ int run_batched_case(std::string_view label, std::int32_t hidden, std::int32_t v
         failures += compare(std::string(label) + " state", state_actual, state_expected, criterion);
     }
     failures += compare(std::string(label) + " z", z_actual, z_expected, criterion);
-    std::cout << label << ": sampled FP64 reference over " << width << " columns x " << batch
+    std::cout << label << (full_reference ? ": full" : ": sampled")
+              << " FP64 reference over " << width << " columns x " << batch
               << " batch rows (" << aggregate_columns << " aggregate columns), compared "
               << (query_actual.size() + key_actual.size() + value_actual.size()) << " output values"
               << " + " << state_actual.size() << " state values, failures " << failures << '\n';
@@ -521,7 +542,7 @@ template <class Project>
 int run_projection_batch(const std::string& label, std::int32_t hidden, std::int32_t value_rows,
                          std::int32_t width, std::int32_t batch, std::vector<std::int32_t> valid,
                          const ops::ProjectionWeights& weights, const ReductionCriterion& criterion,
-                         std::uint32_t conv_seed, Project&& project) {
+                         std::uint32_t conv_seed, Project&& project, bool full_reference = false) {
     const std::int32_t channels = kQueryRows + kKeyRows + value_rows;
     const auto capacity =
         ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(weights, batch, width, width);
@@ -547,8 +568,38 @@ int run_projection_batch(const std::string& label, std::int32_t hidden, std::int
                                                   valid_columns, {q, k, v, z}, workspace,
                                                   execution);
             }
-        });
+        },
+        full_reference);
 }
+
+#if NINFER_TARGET_RTX5090
+int run_bf16() {
+    constexpr int hidden = gdn_input_conv::bf16_profile.hidden;
+    constexpr int rows   = 2048;
+    direct_bf16_weight::DeviceWeight parent(
+        direct_bf16_weight::make_patterned(4 * rows, hidden, 2017U));
+    const ops::SingleProjectionWeight weights{parent.view()};
+    const auto project = [&](int row, const float* input) {
+        return direct_bf16_weight::dot_fp64(parent.host, row, {input, hidden});
+    };
+    const auto check = [&](int width, int batch, std::vector<std::int32_t> valid) {
+        return run_projection_batch("BF16 GDN", hidden, rows, width, batch, std::move(valid),
+                                    weights, gdn_input_conv::kBf16ConvTolerance, 2027U, project,
+                                    width * batch <= 12);
+    };
+
+    // Decode with aliased state, masked lanes, snapshot replay, then both prefill schedules.
+    int failures = check(1, 1, {});
+    failures += check(1, 8, {1, 0, 1, 1, 0, 1, 1, 1});
+    failures += check(1, 10, {1, 1, 1, 1, 1, 1, 1, 1, 1, 0});
+    failures += check(1, 12, {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0});
+    failures += check(4, 2, {4, 2});
+    failures += check(9, 1, {});
+    failures += check(16, 8, {16, 14, 8, 3, 0, 2, 1, 15});
+    failures += check(257, 1, {});
+    return failures + parent.verify_preserved("BF16 GDN parent");
+}
+#endif
 
 // Concurrency coverage: physical batches above eight mix live rows with zero-extent rows,
 // whose selectors are -1 and which read and publish no history; a lone zero-extent request
@@ -1464,14 +1515,7 @@ int run_fp8(QType format, std::int32_t kHidden) {
     return failures;
 }
 
-} // namespace
-
-int main() {
-    if (cuda_unavailable()) {
-        std::cout << "SKIP: no usable CUDA device\n";
-        return 77;
-    }
-
+int run_quantized() {
     const ops::PairedProjectionWeights q4_q5_capacity_weights{
         {capacity_weight(QType::Q4_G64_FP16, 4096, 5120)},
         {capacity_weight(QType::Q5_G64_FP16, 12288, 5120)}};
@@ -1618,4 +1662,15 @@ int main() {
     failures += run_fp8(QType::FP8_E4M3FN_ROW_FP32, 2048);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_snapshot\n";
     return failures == 0 ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    OpSuite suite;
+#if NINFER_TARGET_RTX5090
+    suite.add("gdn_input_snapshot/bf16", run_bf16, {{"format", "bf16"}});
+#endif
+    suite.add("gdn_input_snapshot/quantized", run_quantized, {{"format", "quantized"}});
+    return suite.main(argc, argv);
 }

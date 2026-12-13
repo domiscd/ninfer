@@ -7,7 +7,8 @@
 ## 1. 核心思路
 
 Engine 集中产生调度计划，通过 LocalExecutor 或 DistributedExecutor 驱动各 rank，
-启动固定 1–8 个 resident lanes。Hybrid 模型复用一个前缀，需要
+启动时通常固定 1–8 个 resident lanes。[紧凑 BF16 OCR 配置](../serving.md#lightonocr)
+最多可用 12 个。Hybrid 模型复用一个前缀，需要
 该位置的完整 recurrent state 和连续 KV 覆盖。KV 可以逐页共享，recurrent state 则是某个位置
 的完整恢复镜像。因此，缓存管理同时使用三个单位：
 
@@ -68,7 +69,7 @@ reader lease 保护实际读取的副本直至计算或传输完成；保留等�
 |---|---|
 | `max_context` | 单请求逻辑上下文上限 |
 | `context_capacity` | 每 rank Device Context 的总字节容量；`auto` 按启动预算求解 |
-| `max_concurrency` | 同时占用执行绑定的上限 C，范围 1–8 |
+| `max_concurrency` | 同时占用执行绑定的上限 C，通常为 1–8，紧凑 BF16 OCR 配置为 1–12 |
 | `context_cache.host_capacity_bytes` | Host State、KV、暂停快照和在途目的共用的 pinned 字节容量 |
 
 State 与各 history 的记录共用 Context backing，容量不预先按用途切分。模型声明记录布局与

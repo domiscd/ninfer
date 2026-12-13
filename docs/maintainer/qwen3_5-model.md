@@ -83,6 +83,17 @@ Ops: the current fused input projections have explicit Dense/MoE shapes, GDN use
 The current multimodal RoPE entry requires the implemented interleaved axis mapping. These checks
 belong to the relevant consumers; parsing a config is not a promise to execute every size.
 
+### LightOnOCR-3-0.8B
+
+The [OCR recipe](../serving.md#lightonocr) uses the same dense execution path with 24 text
+layers at width 1024 and intermediate width 3584. Six full-attention layers use eight query
+heads and two KV heads of dimension 256, with BF16 cache storage. The other 18 layers have
+16 key heads and 16 value heads of dimension 128. Their combined projection has 8192 rows
+in Q, K, V, Z order. The first 6144 rows feed the four-tap convolution. The 32-row BF16
+control projection stores A followed by B. The embedding and head share 248320 rows.
+The 12-layer Vision encoder has width 768, 12 heads of dimension 64 and intermediate width
+3072. Spatial merging projects to the decoder width. There is no speculative component.
+
 ### Static YaRN extension
 
 `--yarn-factor F` (`EngineOptions::yarn_factor`) selects Qwen's static YaRN extension at startup.

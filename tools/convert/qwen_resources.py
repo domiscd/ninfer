@@ -13,8 +13,8 @@ VISION_RESOURCES = ("preprocessor_config.json", "video_preprocessor_config.json"
 
 def _resolve_tokenizer_compat_overrides(
     model_dir: Path, overrides: Mapping[str, str | Path] | None
-) -> dict[str, str | Path]:
-    resolved = dict(overrides or {})
+) -> dict[str, str | Path | bytes]:
+    resolved: dict[str, str | Path | bytes] = dict(overrides or {})
     compat_dir = model_dir / "tokenizer-compat"
     if not compat_dir.is_dir():
         return resolved
@@ -52,6 +52,21 @@ def load_qwen_resources(
     if vision_config is not None:
         roles["vision"] = VISION_RESOURCES
     resolved_overrides = _resolve_tokenizer_compat_overrides(model_dir, overrides)
+    if vision_config is not None:
+        # Transformers also publishes a combined processor_config.json. Explicit
+        # overrides and standalone resources have priority over its nested configs.
+        combined = model_dir / "processor_config.json"
+        processors = None
+        for role, key in zip(VISION_RESOURCES, ("image_processor", "video_processor")):
+            if role in resolved_overrides or (model_dir / role).is_file() or not combined.is_file():
+                continue
+            if processors is None:
+                processors = json.loads(combined.read_bytes())
+            if not isinstance(processors, dict) or not isinstance(processors.get(key), dict):
+                raise ValueError(f"processor_config.json: expected {key} object")
+            resolved_overrides[role] = json.dumps(
+                processors[key], sort_keys=True, separators=(",", ":"), allow_nan=False
+            ).encode()
     result = load_resources(
         model_dir, vocab_size=vocab_size, roles=roles, overrides=resolved_overrides
     )

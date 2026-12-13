@@ -117,6 +117,15 @@ def _dense_groupwise(model, recipe, vocabulary):
         _assign(recipe, name, format)
 
 
+def lightonocr_3_0_8b(model, recipe, sources):
+    """Keep the dense Qwen3.5 OCR checkpoint in native precision, including Vision."""
+    if "vision" not in model.components or not model.config.get("tie_word_embeddings"):
+        raise ValueError("LightOnOCR requires Vision and tied vocabulary weights")
+    if "num_experts" in model.config or model.config["hidden_size"] != 1024:
+        raise ValueError("LightOnOCR-3-0.8B requires the 1024-wide dense decoder")
+    recipe.share("text/output_head", "text/token_embedding")
+
+
 def qwen3_6_27b(model, recipe, sources):
     _dense_groupwise(model, recipe, Q6)
 
@@ -1749,6 +1758,7 @@ def inkling2(model, recipe, sources):
 
 
 RECIPES = {
+    "lightonocr_3_0_8b": lightonocr_3_0_8b,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b_orcarouter_nvfp4": qwen3_8_27b_orcarouter_nvfp4,

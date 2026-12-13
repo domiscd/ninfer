@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/buffer.h"
+#include "core/platform.h"
 #include "ninfer/ops/gdn_control.h"
 #include "ops/op_tester.h"
 
@@ -35,9 +36,12 @@ struct Profile {
     DType control_dtype = DType::FP32;
 };
 
-inline constexpr std::array kProfiles{Profile{48, 5120}, Profile{48, 5120, Storage::Pair},
-                                      Profile{32, 2048}, Profile{48, 2560},
-                                      Profile{48, 2560, Storage::Parent, DType::BF16}};
+inline constexpr std::array kProfiles{
+#if NINFER_TARGET_RTX5090
+    Profile{16, 1024},
+#endif
+    Profile{48, 5120}, Profile{48, 5120, Storage::Pair}, Profile{32, 2048}, Profile{48, 2560},
+    Profile{48, 2560, Storage::Parent, DType::BF16}};
 
 struct Case {
     int columns;

@@ -27,9 +27,16 @@ async function check(browser, width, height, colorScheme) {
     if (candidate && url.pathname === '/') return route.fulfill({path: candidate, contentType: 'text/html'});
     return route.continue();
   });
-  await page.goto(root.href, {waitUntil: 'domcontentloaded'});
-  await page.waitForFunction(() => document.querySelector('#live-label').textContent === 'Live');
   const by = selector => page.locator(selector);
+  // Exercise a cold Settings link before any in-page navigation has initialized the controls.
+  const config = page.waitForResponse(new URL('api/config', root).href);
+  await page.goto(root.href + '#settings/memory', {waitUntil: 'domcontentloaded'});
+  const {schema} = await (await config).json();
+  const lanesSpec = schema.find(s => s.key === 'max_concurrency');
+  await by('#mem-lanes input').first().waitFor({state: 'attached'});
+  await page.waitForFunction(() => document.querySelector('#live-label').textContent === 'Live');
+  assert.equal(await by('#mem-lanes input').count(), lanesSpec.max - lanesSpec.min + 1);
+  assert.equal(await by('#mem-lanes input').last().getAttribute('value'), String(lanesSpec.max));
   async function go(hash) {
     const [view, sub] = hash.split('/');
     await page.evaluate(route => { location.hash = route; }, hash);

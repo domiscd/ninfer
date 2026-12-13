@@ -2,6 +2,7 @@
 #include "client_activity.hpp"
 #include "config.hpp"
 #include "engine_proxy.hpp"
+#include "embeddings_proxy.hpp"
 #include "frontend_server.hpp"
 #include "sidecar_manager.hpp"
 #include "insights.hpp"
@@ -2638,6 +2639,41 @@ int test_client_activity_causes() {
 
 // The dashboard's API bench in front of the fake engine: local callers with the control header
 // reach engine routes with the supervisor's key, streams arrive as written, admin writes pass.
+int test_embeddings_playground() {
+    using namespace ninfer::supervisor;
+    using json = nlohmann::json;
+    int f = 0;
+    const auto request = embeddings::batch(R"({"input":["query","a","b"],"dimensions":256})");
+    f += check(request && json::parse(*request) == json{{"model", "embeddinggemma-2"},
+                       {"encoding_format", "float"}, {"input", {"query", "a", "b"}}, {"dimensions", 256}},
+               "embeddings preserves text order and fixes the model and encoding");
+    const auto full = embeddings::batch(R"({"input":["q","text"]})");
+    f += check(full && !json::parse(*full).contains("dimensions"), "native size is model-defined");
+    for (const auto& invalid : {"{", "null", R"({"input":["q"]})", R"({"input":["q","  "]})",
+             R"({"input":["q",[42]]})", R"({"input":["q","b"],"model":"other"})",
+             R"({"input":["q","b"],"dimensions":256.5})", R"({"input":["q","b"],"dimensions":0})"}) {
+        f += check(!embeddings::batch(invalid), "embeddings rejects invalid or extra fields");
+    }
+    json batch{{"input", std::vector<std::string>(33, "line")}};
+    f += check(embeddings::batch(batch.dump()).has_value(), "query and 32 passages fit");
+    batch["input"].push_back("one too many");
+    f += check(!embeddings::batch(batch.dump()), "33 passages exceed the playground limit");
+    SupervisorConfig cfg;
+    auto& sc = cfg.sidecars.emplace_back();
+    sc.id = embeddings::kSidecar;
+    sc.engine_host = "0.0.0.0";
+    sc.engine_port = 18231;
+    const auto local = playground::local_engine(cfg, embeddings::kSidecar);
+    f += check(local && local->engine_port == sc.engine_port &&
+                   engine_connect_host(*local) == "127.0.0.1", "wildcard maps to loopback");
+    sc.enabled = false;
+    f += check(!playground::local_engine(cfg, embeddings::kSidecar), "reject disabled sidecars");
+    sc.enabled = true;
+    sc.engine_host = "192.0.2.1";
+    f += check(!playground::local_engine(cfg, embeddings::kSidecar), "reject non-local sidecars");
+    return f;
+}
+
 int test_engine_bench() {
     using namespace ninfer::supervisor;
     namespace fs       = std::filesystem;
@@ -3500,6 +3536,7 @@ int main(int argc, char** argv) {
     failures += test_frontend_routing();
     failures += test_frontend_proxy();
     failures += test_engine_bench();
+    failures += test_embeddings_playground();
     failures += test_frontends_request();
     failures += test_frontend_host_apply();
     failures += test_vram_auto_ple_policy();

@@ -528,6 +528,36 @@ checks are `ninfer_cli_options_test`, `ninfer_serve_options_test` and
 file/argv provenance, fork controls and literal/inline child arguments. The Windows
 `ninfer_supervisor_test` also checks child edits and resolved memory-plan controls.
 
+### Supervisor browser smoke test
+
+With a managed local Supervisor and a ready engine, run the optional workstation check with
+Node, an existing `playwright-core` module on the Node search path, and its Chromium browser.
+
+```bash
+node tests/test_supervisor_workstation.cjs http://127.0.0.1:8099/
+```
+
+Append `apps/ninfer-supervisor/dashboard.html` to preview a local dashboard against the same
+service before rebuilding. The check uses isolated browser contexts at desktop, tablet and
+phone sizes. It checks every page and section, chart layout, keyboard navigation, draft
+handoff, model discovery, filtering and Settings discard. It compares page edges and title
+positions across all 56 directed page transitions, including scroll reset and browser history.
+It blocks requests outside the specified origin and all methods except GET. For OCR inference
+use the built-in sample separately on a healthy LightOnOCR sidecar. Run
+`python tests/test_supervisor_ocr.py --url http://127.0.0.1:8099` with Python 3.11
+to check local upload validation, PDF rendering and recognition of a synthetic page.
+
+For the Embeddings playground, point the separate check at the Supervisor and its local
+EmbeddingGemma-2 sidecar. This check sends synthetic text to both endpoints and requires
+a sidecar that accepts a direct local request without credentials. It compares displayed
+scores with independently normalized vectors at native, 512, 256 and 128 dimensions on
+desktop and phone. It also simulates unordered responses, malformed vectors, errors and
+cancellation inside the browser.
+
+```bash
+node tests/test_supervisor_embeddings.cjs http://127.0.0.1:8099/ http://127.0.0.1:8011/
+```
+
 ## Expert sources and replicas
 
 `ninfer_weight_bank_test` checks local matrix/plane addressing for INT, NVFP4 and block-FP8.

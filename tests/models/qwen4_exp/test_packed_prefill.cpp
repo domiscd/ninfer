@@ -1396,7 +1396,16 @@ void qwen4_exp_execution_headroom_batching_and_capture_exactness(
                         .metadata_budget_bytes = 32ULL << 20};
         Executor executor(spec);
         q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
-        rt::ResourceManager<q4::RuntimeTypes> rm(true, rt::generic_context_machine_cost_model());
+        auto costs = rt::generic_context_machine_cost_model();
+        // Scale byte transfer cost for synthetic 4 KiB KV / 64 KiB State sizes so KV demotions
+        // strictly outrank larger State demotions (matching real multi-MB State vs KV ratios).
+        costs.transfer[0].batch_ns        = 0;
+        costs.transfer[0].operation_ns    = 0;
+        costs.transfer[0].ns_per_byte_q32 = 2 * rt::kContextCostQ32One;
+        costs.transfer[1].batch_ns        = 0;
+        costs.transfer[1].operation_ns    = 0;
+        costs.transfer[1].ns_per_byte_q32 = 2 * rt::kContextCostQ32One;
+        rt::ResourceManager<q4::RuntimeTypes> rm(true, costs);
 
         // Capture one cold checkpoint of cp_main_blocks * 16 pages (= cp_main_blocks * 1024 tokens).
         const auto cp_tokens = static_cast<std::uint32_t>(cp_main_blocks * 1024);
@@ -1810,6 +1819,392 @@ void qwen4_exp_state_shortage_hot_state_uses_cold_partial_main_kv_donors(
     require(session.abort(fill_seq).status == rt::ConsumeStatus::Consumed,
             "hot-state-donor: filler abort failed");
 }
+void qwen4_exp_a3_540_history_saturated_host_reclaim_admit(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::size_t kBlockBytes = 65536;
+    constexpr std::size_t kMainBytes  = 4096; // 16 MainKV pages per 64 KiB block
+    constexpr std::uint32_t kMaxCtx   = 6144;
+    constexpr std::uint32_t kChunk    = 6144;
+
+    enum class ScenarioKind { SingleCohort48Host, TailHeadroom18to32, FragmentedMultiCohort };
+    const auto run_540_scenario = [&](const char* label, ScenarioKind kind,
+                                      std::uint32_t min_expected_d2h) {
+        const bool fragmented_device = (kind == ScenarioKind::FragmentedMultiCohort);
+        constexpr std::size_t kHotHost  = 16;
+        constexpr std::size_t kDevTotal = 140;
+        std::vector<std::uint32_t> cold_host_pages;
+        if (kind == ScenarioKind::SingleCohort48Host) {
+            // 384 cold Host x 48pg (18,432 Host KV pages) + 16 hot Host x 16pg (256 pages).
+            cold_host_pages.assign(384, 48);
+        } else if (kind == ScenarioKind::TailHeadroom18to32) {
+            // 200 cold Host x 64pg + 184 cold Host x 2pg (1 victim frees 1 State block + 2 MainKV
+            // = 18 MainKV slots -> Call #1 expands 1->18pg, Call #2 uses carried headroom_extra_pages
+            // to expand 18->32pg in one step instead of 14 Loop-C combines).
+            cold_host_pages.reserve(384);
+            cold_host_pages.insert(cold_host_pages.end(), 200, 64);
+            cold_host_pages.insert(cold_host_pages.end(), 184, 2);
+        } else {
+            // 200 cold Host x 64pg (12,800 Host KV pages) + 184 cold Host x 4pg (256-tok cheap
+            // victims, so demoting 6..12pg Device cohorts beats direct Device eviction).
+            cold_host_pages.reserve(384);
+            cold_host_pages.insert(cold_host_pages.end(), 200, 64);
+            cold_host_pages.insert(cold_host_pages.end(), 184, 4);
+        }
+        const std::uint32_t hot_host_pages =
+            (kind == ScenarioKind::SingleCohort48Host) ? 16U : 2U;
+        std::size_t total_host_kv_pages = kHotHost * hot_host_pages;
+        for (const auto p : cold_host_pages) total_host_kv_pages += p;
+        require(total_host_kv_pages % 16 == 0, "A.3 540-history: Host KV pages must fill blocks");
+        const std::size_t host_blocks =
+            (cold_host_pages.size() + kHotHost) + (total_host_kv_pages / 16);
+
+        std::vector<std::uint32_t> dev_pages(kDevTotal);
+        std::size_t dev_kv_pages = 0;
+        if (kind == ScenarioKind::SingleCohort48Host) {
+            // 140 Device x 80..96pg (5120..6144 tokens > 3072 tokens of 48pg cold Host victims).
+            dev_pages[0] = 80; // excluded
+            for (std::size_t i = 1; i < kDevTotal; ++i) dev_pages[i] = (i % 2 == 0) ? 80 : 96;
+        } else if (kind == ScenarioKind::TailHeadroom18to32) {
+            // 140 Device x 48pg (3072 tokens >> 128 tokens of 2pg cold Host victims).
+            dev_pages.assign(kDevTotal, 48);
+        } else {
+            // 140 fragmented Device cohorts (6, 8, 10, 12pg -> 384..768 tokens > 256-tok cold Host).
+            dev_pages[0] = 12; // excluded
+            constexpr std::array<std::uint32_t, 4> kFrag{6, 8, 10, 12};
+            for (std::size_t i = 1; i < kDevTotal; ++i) dev_pages[i] = kFrag[(i - 1) % kFrag.size()];
+            std::size_t sum = 0;
+            for (const auto p : dev_pages) sum += p;
+            if (sum % 16 != 0) dev_pages[kDevTotal - 1] += static_cast<std::uint32_t>(16 - (sum % 16));
+        }
+        for (const auto p : dev_pages) dev_kv_pages += p;
+        // Exact full Device blocks + 2 blocks for active filler (1 State + 16 MainKV pages).
+        require(dev_kv_pages % 16 == 0, "A.3 540-history fixture: dev_kv_pages must fill blocks");
+        const std::size_t dev_blocks = kDevTotal + (dev_kv_pages / 16) + 2;
+
+        q4::WorkContract spec{{.max_context     = kMaxCtx,
+                               .max_concurrency = batch,
+                               .prefill_chunk   = kChunk,
+                               .draft_tokens    = 0,
+                               .kv_storage      = KvCacheStorage::BFloat16,
+                               .purpose         = EnginePurpose::Generation,
+                               .context_cache   = true},
+                              257,
+                              257,
+                              false,
+                              false,
+                              kMaxCtx,
+                              std::make_shared<const models::BatchExecutionPlan>(
+                                  models::make_batch_execution_spec(batch, 1, false))};
+        q4::SessionPlan plan{spec.shape, spec.batches};
+        plan.context = {.ranks                 = {{0, dev_blocks * kBlockBytes,
+                                                   host_blocks * kBlockBytes}},
+                        .state                 = {600, {{0, {{0, kBlockBytes, 256}}}}},
+                        .pools                 = {{.pool_id       = 0,
+                                                   .logical_pages = 40000,
+                                                   .histories     = 600,
+                                                   .page_capacity = kMaxCtx / 64,
+                                                   .table_rows    = batch,
+                                                   .parts         = {{0, {kMainBytes, 256}}}}},
+                        .metadata_budget_bytes = 256ULL << 20};
+        Executor executor(spec);
+        q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+        auto costs = rt::generic_context_machine_cost_model();
+        // Scale byte transfer cost for synthetic 4 KiB KV / 64 KiB State sizes so KV demotions
+        // strictly outrank larger State demotions (matching real multi-MB State vs KV ratios).
+        costs.transfer[0].batch_ns        = 0;
+        costs.transfer[0].operation_ns    = 0;
+        costs.transfer[0].ns_per_byte_q32 = 2 * rt::kContextCostQ32One;
+        costs.transfer[1].batch_ns        = 0;
+        costs.transfer[1].operation_ns    = 0;
+        costs.transfer[1].ns_per_byte_q32 = 2 * rt::kContextCostQ32One;
+        rt::ResourceManager<q4::RuntimeTypes> rm(true, costs);
+
+        const auto make_unique_seq = [](std::uint32_t len, std::uint32_t seed) {
+            auto out = make_seq(len, seed);
+            if (len >= 4) {
+                out[0] = static_cast<TokenId>(1 + (seed % 240));
+                out[1] = static_cast<TokenId>(1 + ((seed / 240) % 240));
+                out[2] = static_cast<TokenId>(1 + ((seed / 57600) % 240));
+                out[3] = static_cast<TokenId>(1 + ((seed * 7 + 19) % 240));
+            }
+            return out;
+        };
+
+        std::uint64_t pub_order = 1;
+        const auto capture_cp = [&](std::uint32_t seed, std::uint32_t pages,
+                                    rt::CaptureStorage storage, bool make_hot) {
+            const std::uint32_t tokens     = pages * 64;
+            const std::uint32_t prompt_len = make_hot ? tokens + 1 : tokens;
+            const auto seq_ids             = make_unique_seq(prompt_len, seed);
+            std::vector<CoreFixture::Opportunity> opps;
+            if (make_hot) {
+                opps.push_back({.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+                                .evidence = SharedCandidateEvidence::EngineStructural,
+                                .frontier = tokens});
+            }
+            auto base = session.plan_request(CoreFixture::make_prompt(seq_ids, std::move(opps)),
+                                             {.requested_output_tokens  = 2,
+                                              .allow_prefix_reuse       = true,
+                                              .allow_prefix_publication = true});
+            const auto src = session.inspect_source(base, {});
+            require(src && session.start_binding(base, {0}, *src, nullptr,
+                                                 q4::ExecutionUnitKind::Prefill, prompt_len),
+                    "A.3 540-history: bind failed");
+            const auto bound = next<q4::ContextProgress>(session);
+            const auto seq   = *bound.sequence;
+            const q4::ExecutionUnit u{seq, q4::ExecutionUnitKind::Prefill, tokens};
+            require(bool(session.reserve_units({&u, 1})), "A.3 540-history: reserve_units failed");
+            const auto cap = session.prepare_capture(seq, {}, storage);
+            require(cap && cap->reserved, "A.3 540-history: prepare_capture failed");
+            require(session.start_prefill(seq).has_value(), "A.3 540-history: start_prefill failed");
+            const auto pf = next<q4::PrefillProgress>(session);
+            require(pf.rows.size() == 1 && pf.rows[0].capture_ready,
+                    "A.3 540-history: capture not ready");
+            require(session.start_capture(seq) == rt::ContextStart::Started,
+                    "A.3 540-history: start_capture failed");
+            const auto done  = next<q4::ContextProgress>(session);
+            const auto cp    = done.captured_checkpoints.front();
+            const auto order = pub_order++;
+            const auto owner = rm.adopt(session, {.source = *src}, base, order, false);
+            rm.publish(session, owner, cp);
+            rm.finish(session, owner, base, order);
+            require(session.abort(seq).status == rt::ConsumeStatus::Consumed,
+                    "A.3 540-history: abort failed");
+            return cp;
+        };
+
+        const auto demote_batch_to_host = [&](std::span<const q4::CheckpointHandle> batch_cps) {
+            const auto rp = session.plan_reclaim(batch_cps, {}, {}, false);
+            require(!rp.demotions.empty(), "A.3 540-history: setup demotions empty");
+            const auto combined = session.combine_demotions(rp.demotions);
+            require(session.start_demote(combined, {}) == rt::ContextStart::Started,
+                    "A.3 540-history: setup start_demote failed");
+            const auto settled = next<q4::ContextProgress>(session);
+            require(settled.published, "A.3 540-history: setup demote did not settle");
+        };
+
+        // Populate 384 cold Host + 16 hot Host checkpoints, demoting in batches of 16.
+        std::vector<q4::CheckpointHandle> all_cps;
+        std::vector<q4::CheckpointHandle> hot_host;
+        std::vector<std::uint32_t> hot_seeds;
+        std::vector<q4::CheckpointHandle> setup_batch;
+        all_cps.reserve(cold_host_pages.size() + kHotHost + kDevTotal);
+        hot_host.reserve(kHotHost);
+        hot_seeds.reserve(kHotHost);
+        setup_batch.reserve(16);
+        for (std::size_t i = 0; i < cold_host_pages.size(); ++i) {
+            const auto cp = capture_cp(static_cast<std::uint32_t>(1000 + i * 3), cold_host_pages[i],
+                                       rt::CaptureStorage::Host, false);
+            all_cps.push_back(cp);
+            setup_batch.push_back(cp);
+            if (setup_batch.size() == 16) {
+                demote_batch_to_host(setup_batch);
+                setup_batch.clear();
+            }
+        }
+        for (std::size_t i = 0; i < kHotHost; ++i) {
+            const auto seed = static_cast<std::uint32_t>(50000 + i * 5);
+            const auto cp   = capture_cp(seed, hot_host_pages, rt::CaptureStorage::Host, true);
+            all_cps.push_back(cp);
+            hot_host.push_back(cp);
+            hot_seeds.push_back(seed);
+            setup_batch.push_back(cp);
+            if (setup_batch.size() == 16) {
+                demote_batch_to_host(setup_batch);
+                setup_batch.clear();
+            }
+        }
+        if (!setup_batch.empty()) {
+            demote_batch_to_host(setup_batch);
+            setup_batch.clear();
+        }
+
+        // Populate 140 Device checkpoints (index 0 is excluded_cp).
+        std::vector<q4::CheckpointHandle> dev_cps;
+        dev_cps.reserve(kDevTotal);
+        for (std::size_t i = 0; i < kDevTotal; ++i) {
+            const auto cp = capture_cp(static_cast<std::uint32_t>(100000 + i * 7), dev_pages[i],
+                                       rt::CaptureStorage::Device, false);
+            all_cps.push_back(cp);
+            dev_cps.push_back(cp);
+        }
+        const auto excluded_cp = dev_cps.front();
+
+        // Heat the 16 hot Host checkpoints AFTER publishing the 140 Device checkpoints so
+        // they stay hot within CacheRetentionPriority::request_window.
+        for (std::size_t i = 0; i < kHotHost; ++i) {
+            auto hot_ids = make_unique_seq(hot_host_pages * 64, hot_seeds[i]);
+            auto suffix  = make_seq(32, hot_seeds[i] + 950000);
+            hot_ids.insert(hot_ids.end(), suffix.begin(), suffix.end());
+            auto hot_base = session.plan_request(CoreFixture::make_prompt(hot_ids),
+                                                 {.requested_output_tokens = 2,
+                                                  .allow_prefix_reuse      = true});
+            const auto cands = rm.candidates(session, hot_base);
+            const auto it    = std::find_if(cands.begin(), cands.end(), [&](const auto& c) {
+                return c.source.checkpoint == hot_host[i];
+            });
+            require(it != cands.end(), "A.3 540-history: hot re-touch candidate missing");
+            const auto hot_order = pub_order++;
+            const auto hot_owner = rm.adopt(session, *it, hot_base, hot_order, false);
+            rm.finish(session, hot_owner, hot_base, hot_order);
+            require(session.valid_checkpoint(hot_host[i]), "A.3 540-history: hot re-touch retired cp");
+        }
+
+        // Bind pinned active filler (1 State + 16 MainKV pages = 2 blocks) -> Device 100% full.
+        auto fill_base = session.plan_request(CoreFixture::make_prompt(make_seq(1024, 777777)),
+                                              {.requested_output_tokens = 2});
+        const auto fill_src = session.inspect_source(fill_base, {});
+        require(fill_src && session.start_binding(fill_base, {1}, *fill_src, nullptr,
+                                                  q4::ExecutionUnitKind::Prefill, 1024),
+                "A.3 540-history: filler bind failed");
+        const auto fill_bound = next<q4::ContextProgress>(session);
+        const auto fill_seq   = *fill_bound.sequence;
+
+        // Verify HostReleaseMeasureTable == per-object release_measure bit-for-bit across all objects!
+        if (kind == ScenarioKind::SingleCohort48Host) {
+            models::context::ContextDemand dev_d;
+            dev_d.add_history(0, 1, models::context::ContextMemory::Device);
+            const auto rp = session.plan_reclaim(all_cps, {}, dev_d, false);
+            if constexpr (requires { session.build_host_release_measure_table(*rp.inventory); }) {
+                const auto table = session.build_host_release_measure_table(*rp.inventory);
+                const auto& objs = rp.inventory->objects();
+                require(table.objects.size() == objs.size(),
+                        "A.3 HostReleaseMeasureTable size mismatch");
+                const std::array<models::context::HostWriteRequirements, 3> probes{
+                    models::context::HostWriteRequirements{.state_images = 0, .kv_pages = {1}},
+                    models::context::HostWriteRequirements{.state_images = 0, .kv_pages = {32}},
+                    models::context::HostWriteRequirements{.state_images = 1, .kv_pages = {0}}};
+                for (const auto& w : probes) {
+                    const auto ha   = session.assess(session.host_demand(w));
+                    const auto fast = session.release_measures(table, ha);
+                    require(fast.size() == objs.size(), "A.3 release_measures size mismatch");
+                    for (std::size_t oi = 0; oi < objs.size(); ++oi) {
+                        const auto slow = session.release_measure(objs[oi].released, ha);
+                        require(fast[oi].bytes == slow.bytes &&
+                                    fast[oi].metadata_objects == slow.metadata_objects,
+                                "A.3 HostReleaseMeasureTable diverged from release_measure()");
+                    }
+                }
+            }
+        }
+
+        models::context::ContextDemand demand;
+        demand.add_history(0, fragmented_device ? 2U : 1U, models::context::ContextMemory::Device);
+        const auto run_reclaim_once = [&](const char* pass_tag, bool check_cohort_count) {
+            const auto assess = session.assess(demand);
+            require(assess.status == models::context::ContextAvailability::NeedsReclaim,
+                    "A.3 540-history: Device was not saturated");
+            {
+                models::context::HostWriteRequirements one_pg{.kv_pages = {1}};
+                require(!session.can_place_host(one_pg),
+                        "A.3 540-history: Host was not saturated");
+            }
+
+            executor.last_context_actions.clear();
+            const auto t0 = std::chrono::steady_clock::now();
+            auto cursor = rm.begin_reclaim(session, std::nullopt,
+                                           rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission, 1});
+            const auto progress = rm.reclaim(
+                session, assess, std::span<const q4::CheckpointHandle>(&excluded_cp, 1), cursor);
+            const auto t1   = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            require(progress == rt::ReclaimProgress::Transferring,
+                    "A.3 540-history: reclaim_admit did not start demotion");
+            const auto settled = next<q4::ContextProgress>(session);
+            require(settled.published, "A.3 540-history: demotion did not publish");
+
+            std::uint32_t d2h_main = 0;
+            if (const auto it = executor.last_context_actions.find(0);
+                it != executor.last_context_actions.end()) {
+                for (const auto& op : it->second.operations) {
+                    const auto* copy = std::get_if<models::context::RecordCopy>(&op);
+                    if (!copy || copy->source.memory != models::context::ContextMemory::Device ||
+                        copy->destination.memory != models::context::ContextMemory::Host)
+                        continue;
+                    if (copy->page_groups != 0 && copy->source.bytes == kMainBytes)
+                        d2h_main += copy->page_groups;
+                }
+            }
+            const auto& rc         = rm.reclaim_counters();
+            std::size_t alive_host = 0, alive_dev = 0, demoted_dev_cohorts = 0;
+            for (std::size_t i = 0; i < cold_host_pages.size() + kHotHost; ++i)
+                alive_host += session.valid_checkpoint(all_cps[i]) ? 1 : 0;
+            for (const auto cp : dev_cps) {
+                if (session.valid_checkpoint(cp)) {
+                    ++alive_dev;
+                    if (!session.checkpoint_restore_requirements(cp).empty())
+                        ++demoted_dev_cohorts;
+                }
+            }
+            std::cout << "[A3-qwen4-540] " << label << "/" << pass_tag << ": " << ms
+                      << " ms/call, d2h_main=" << d2h_main
+                      << " pg, demoted_cohorts=" << demoted_dev_cohorts
+                      << ", tier_stops=" << rc.demotion_tier_stops
+                      << ", wait_stops=" << rc.demotion_waiting_stops
+                      << ", demotes=" << rc.start_demote_started
+                      << ", host_evicted=" << ((cold_host_pages.size() + kHotHost) - alive_host)
+                      << ", dev_evicted=" << (kDevTotal - alive_dev) << "\n";
+            require(d2h_main >= min_expected_d2h && d2h_main <= 32,
+                    "A.3 540-history: unexpected demoted MainKV page count");
+            if (check_cohort_count) {
+                if (fragmented_device) {
+                    require(demoted_dev_cohorts >= 8,
+                            "A.3 540-history fragmented scenario did not combine multiple cohorts");
+                } else if constexpr (requires {
+                                         session.build_host_release_measure_table(
+                                             std::declval<const models::context::ReleaseInventory<
+                                                 q4::ContextReleaseSet>&>());
+                                     }) {
+                    require(demoted_dev_cohorts == 1,
+                            "A.3 540-history single-cohort scenario unexpectedly split across cohorts");
+                }
+            }
+            require(session.assess(demand).ready(),
+                    "A.3 540-history: Device demand not ready after demotion");
+            require(session.valid_checkpoint(excluded_cp) &&
+                        session.checkpoint_restore_requirements(excluded_cp).empty(),
+                    "A.3 540-history: excluded checkpoint was modified or evicted");
+            for (const auto h : hot_host) {
+                require(session.valid_checkpoint(h),
+                        "A.3 540-history: HOT/reused Host checkpoint was evicted!");
+            }
+        };
+
+        // Call #1: cold cached_relations_.
+        run_reclaim_once("call1-cold", true);
+        // Re-saturate Device (1 State + 16 MainKV = 2 blocks freed by demoting 32pg -> bind a
+        // 2-block filler: 1 State + 16 MainKV pages = 1024 tokens) and measure warm steady-state
+        // Call #2 (exercises CachedRelations subset-projection hit after Host eviction).
+        auto fill2_base = session.plan_request(CoreFixture::make_prompt(make_unique_seq(1024, 888888)),
+                                               {.requested_output_tokens = 2});
+        const auto fill2_src = session.inspect_source(fill2_base, {});
+        require(fill2_src && session.start_binding(fill2_base, {2}, *fill2_src, nullptr,
+                                                   q4::ExecutionUnitKind::Prefill, 1024),
+                "A.3 540-history: filler2 bind failed");
+        const auto fill2_bound = next<q4::ContextProgress>(session);
+        const auto fill2_seq   = *fill2_bound.sequence;
+        // Re-saturate Host as well only if Call #1 freed excess Host space (only run Call #2 if
+        // both Device and Host are saturated).
+        {
+            models::context::HostWriteRequirements one_pg{.kv_pages = {1}};
+            if (session.assess(demand).status == models::context::ContextAvailability::NeedsReclaim &&
+                !session.can_place_host(one_pg)) {
+                run_reclaim_once("call2-warm", false);
+            }
+        }
+        require(session.abort(fill2_seq).status == rt::ConsumeStatus::Consumed,
+                "A.3 540-history: filler2 abort failed");
+        require(session.abort(fill_seq).status == rt::ConsumeStatus::Consumed,
+                "A.3 540-history: filler abort failed");
+    };
+
+    // 1. Single-cohort 32pg cold headroom (48pg Host victims -> Call #1 expands 1->32pg).
+    run_540_scenario("single-cohort-32pg", ScenarioKind::SingleCohort48Host, 32);
+    // 2. Single-cohort 1->18->32pg headroom tail carry-over (Call #1 1->18pg, Call #2 18->32pg).
+    run_540_scenario("tail-headroom-18to32", ScenarioKind::TailHeadroom18to32, 32);
+    // 3. Fragmented 6..12pg cohorts (P5 saturated sort + Host-loss LB + Loop C binary search).
+    run_540_scenario("fragmented-multi-cohort", ScenarioKind::FragmentedMultiCohort, 24);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1829,6 +2224,7 @@ int main(int argc, char** argv) {
         qwen4_exp_execution_headroom_batching_and_capture_exactness(definition);
         qwen4_exp_valid_demotion_non_catalog_holders_and_foreign_catalog(definition);
         qwen4_exp_state_shortage_hot_state_uses_cold_partial_main_kv_donors(definition);
+        qwen4_exp_a3_540_history_saturated_host_reclaim_admit(definition);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

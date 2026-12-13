@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <optional>
@@ -4335,8 +4336,190 @@ void test_cached_relations_subset_projection_matches_fresh_oracle() {
             "CachedRelations subset projection diverged from fresh recovery_relations oracle");
 }
 
+void test_a3_540_history_saturated_host_reclaim_admit_and_oracle() {
+    namespace rt = ninfer::runtime;
+    rt::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32        = 100 * rt::kContextCostQ32One;
+    costs.transfer[0].ns_per_byte_q32 = 10 * rt::kContextCostQ32One;
+    costs.transfer[1].ns_per_byte_q32 = 10 * rt::kContextCostQ32One;
+
+    // 1. 540-history saturated Host + Device fixture: 380 cold Host + 20 hot Host (short tokens
+    // so hot-Host protection is actively stressed) + 140 cold Device cohorts (4..16 B) + 1 excluded.
+    constexpr std::size_t kColdHost = 380;
+    constexpr std::size_t kHotHost  = 20;
+    constexpr std::size_t kDevCold  = 140;
+    const std::size_t total_host_bytes = (kColdHost + kHotHost) * 16;
+
+    Fixture f(total_host_bytes);
+    f.cache                   = Fixture::Cache(true, costs);
+    f.program.device_capacity = 8192;
+
+    std::vector<Handle> hot_host;
+    hot_host.reserve(kHotHost);
+    for (std::size_t i = 0; i < kColdHost; ++i) {
+        const auto h = f.program.add(tokens(static_cast<std::uint32_t>(16 + (i % 48)),
+                                            static_cast<std::uint32_t>(10000 + i * 7)),
+                                     {f.program.host_block(16)});
+        f.program.contents[h.index].device_state = false;
+        f.program.contents[h.index].main_pages   = 0;
+        f.publish(h);
+    }
+    for (std::size_t i = 0; i < kHotHost; ++i) {
+        // Tiny token count (2 tokens) -> lowest raw loss, MUST still be protected by reuse tier!
+        const auto h = f.program.add(tokens(2, static_cast<std::uint32_t>(50000 + i * 13)),
+                                     {f.program.host_block(16)});
+        f.program.contents[h.index].device_state = false;
+        f.program.contents[h.index].main_pages   = 0;
+        f.publish(h);
+        hot_host.push_back(h);
+    }
+    const auto excluded_dev = f.program.add(tokens(96, 90000));
+    f.program.contents[excluded_dev.index].main_pages     = 0;
+    f.program.contents[excluded_dev.index].demotion_bytes = 8;
+    f.publish(excluded_dev);
+    for (std::size_t i = 0; i < kDevCold; ++i) {
+        const auto h = f.program.add(tokens(static_cast<std::uint32_t>(120 + (i % 64)),
+                                            static_cast<std::uint32_t>(100000 + i * 11)));
+        f.program.contents[h.index].main_pages     = 0;
+        f.program.contents[h.index].demotion_bytes = 4 + (i % 4) * 4; // 4, 8, 12, 16 B
+        f.publish(h);
+    }
+    // Heat the 20 hot Host checkpoints AFTER publishing Device entries so they stay within
+    // CacheRetentionPriority::request_window.
+    for (const auto h : hot_host) f.use_shared(h);
+
+    // 1a. Oracle equivalence: compare host_victims across distinct write sizes against a fresh
+    // uncached ReclaimCursor per call.
+    {
+        auto shared_cursor = f.cache.begin_reclaim(
+            f.program, std::nullopt, rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission, 1}, true);
+        for (const std::size_t req_bytes : {std::size_t{16}, std::size_t{48}, std::size_t{128}}) {
+            const auto actual = f.cache.host_victims(
+                f.program, req_bytes, {}, {}, std::span<const Handle>(&excluded_dev, 1), {},
+                &shared_cursor);
+            auto fresh_cursor = f.cache.begin_reclaim(
+                f.program, std::nullopt, rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission, 1},
+                false);
+            const auto oracle = f.cache.host_victims(
+                f.program, req_bytes, {}, {}, std::span<const Handle>(&excluded_dev, 1), {},
+                &fresh_cursor);
+            require(actual && oracle && *actual == *oracle,
+                    "A.3 540-history host_victims diverged from fresh uncached oracle");
+            for (const auto v : *actual) {
+                require(std::find(hot_host.begin(), hot_host.end(), v) == hot_host.end(),
+                        "A.3 540-history host_victims evicted a hot/reused Host checkpoint");
+            }
+        }
+    }
+
+    // 1b. Measure 540-history saturated-Host reclaim_admit (excluded=1, multi-cohort combining).
+    {
+        const auto demand = f.program.pressure(12).demand;
+        const auto t0     = std::chrono::steady_clock::now();
+        auto cursor       = f.cache.begin_reclaim(
+            f.program, std::nullopt, rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission, 1});
+        const auto progress = f.cache.reclaim(f.program, f.program.assess(demand),
+                                              std::span<const Handle>(&excluded_dev, 1), cursor);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms =
+            std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::cout << "[A3-mock-540] reclaim_admit(excluded=1, demand=12): " << ms
+                  << " ms, demoted=" << f.program.demoted.size()
+                  << ", released=" << f.program.released.size() << "\n";
+        require(progress == rt::ReclaimProgress::Changed && f.program.assess(demand).feasible(),
+                "A.3 540-history reclaim_admit failed to satisfy 12-unit demand");
+        require(f.program.demotion_submissions == 1 && f.program.demoted.size() == 12,
+                "A.3 540-history reclaim_admit did not combine 12 cold demotions into 1 tx");
+        require(f.program.valid_checkpoint(excluded_dev) &&
+                    std::find(f.program.demoted.begin(), f.program.demoted.end(), excluded_dev) ==
+                        f.program.demoted.end(),
+                "A.3 540-history reclaim_admit touched excluded source");
+        for (const auto h : hot_host) {
+            require(f.program.valid_checkpoint(h),
+                    "A.3 540-history reclaim_admit evicted a hot/reused Host checkpoint");
+        }
+    }
+
+    // 2. Binary-search stop-counter exactness: 3 cold Host slots + 7 hot Host slots (80B total).
+    // Demand=10 cold Device units -> binary search MUST accept exactly 3 cold cohorts, protect
+    // all 7 hot Host checkpoints, and record demotion_tier_stops == 0 or 1 (never over-counted).
+    {
+        Fixture bs(80);
+        bs.cache                   = Fixture::Cache(true, costs);
+        bs.program.device_capacity = 512;
+        std::vector<Handle> bs_hot;
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto h = bs.program.add(tokens(10 + i, 2000 + i * 19), {bs.program.host_block(8)});
+            bs.program.contents[h.index].device_state = false;
+            bs.program.contents[h.index].main_pages   = 0;
+            bs.publish(h);
+        }
+        for (unsigned i = 0; i < 7; ++i) {
+            const auto h = bs.program.add(tokens(2 + i, 3000 + i * 23), {bs.program.host_block(8)});
+            bs.program.contents[h.index].device_state = false;
+            bs.program.contents[h.index].main_pages   = 0;
+            bs.publish(h);
+            bs.use_shared(h);
+            bs_hot.push_back(h);
+        }
+        for (unsigned i = 0; i < 10; ++i) {
+            const auto h = bs.program.add(tokens(80 + i, 4000 + i * 29));
+            bs.program.contents[h.index].main_pages     = 0;
+            bs.program.contents[h.index].demotion_bytes = 8;
+            bs.publish(h);
+        }
+        const auto demand = bs.program.pressure(10).demand;
+        auto cursor = bs.cache.begin_reclaim(bs.program, std::nullopt,
+                                             rt::ReclaimRights{rt::ReclaimPurpose::Execution, 1});
+        const auto progress = bs.cache.reclaim(bs.program, bs.program.assess(demand), {}, cursor);
+        require(progress == rt::ReclaimProgress::Changed &&
+                    bs.program.demotion_submissions == 1 && bs.program.demoted.size() == 3 &&
+                    bs.program.released.size() == 3,
+                "A.3 binary-search combining did not stop at exact cold Host boundary (3)");
+        require(bs.cache.reclaim_counters().demotion_tier_stops <= 1 &&
+                    bs.cache.reclaim_counters().demotion_waiting_stops == 0,
+                "A.3 binary-search combining over-counted stop counters during speculative probes");
+        for (const auto h : bs_hot) {
+            require(bs.program.valid_checkpoint(h),
+                    "A.3 binary-search combining evicted a hot Host checkpoint");
+        }
+    }
+
+    // 3. P5 soundness edge case: partially free Host (8B free -> 8B demotion fits WITHOUT eviction
+    // at 0 Host loss, whereas 16B demotion requires evicting a 200-token Host victim).
+    // Ensures min_cold_host_loss NEVER prunes the smaller free-Host demotion!
+    {
+        Fixture pf(24); // 16B occupied + 8B free
+        pf.cache                   = Fixture::Cache(true, costs);
+        pf.program.device_capacity = 512;
+        const auto host_big = pf.program.add(tokens(200, 7100), {pf.program.host_block(16)});
+        pf.program.contents[host_big.index].device_state = false;
+        pf.program.contents[host_big.index].main_pages   = 0;
+        pf.publish(host_big);
+        // Large Device cohort (2 units = device_state + 1 main_page, 16B write -> forces Host evict)
+        const auto dev_large = pf.program.add(tokens(300, 7200));
+        pf.program.contents[dev_large.index].main_pages     = 1;
+        pf.program.contents[dev_large.index].demotion_bytes = 16;
+        pf.publish(dev_large);
+        // Smaller Device cohort (1 unit, 8B write -> fits in 8B free Host with 0 Host eviction!)
+        const auto dev_small = pf.program.add(tokens(300, 7300));
+        pf.program.contents[dev_small.index].main_pages     = 0;
+        pf.program.contents[dev_small.index].demotion_bytes = 8;
+        pf.publish(dev_small);
+        const auto demand = pf.program.pressure(1).demand;
+        auto cursor = pf.cache.begin_reclaim(pf.program, std::nullopt,
+                                             rt::ReclaimRights{rt::ReclaimPurpose::Execution, 1});
+        const auto progress = pf.cache.reclaim(pf.program, pf.program.assess(demand), {}, cursor);
+        require(progress == rt::ReclaimProgress::Changed &&
+                    pf.program.demoted == std::vector<Handle>{dev_small} &&
+                    pf.program.released.empty() && pf.program.valid_checkpoint(host_big),
+                "A.3 P5 host_loss lower bound falsely pruned a smaller free-Host demotion");
+    }
+}
+
 int main() {
     try {
+        test_a3_540_history_saturated_host_reclaim_admit_and_oracle();
         test_capture_preservation_rechecks_placement_on_shape_or_capacity_change();
         test_saturated_host_keeps_distinct_reuse_epochs_separate();
         test_saturated_host_combines_cold_demotions_and_protects_hot_host();

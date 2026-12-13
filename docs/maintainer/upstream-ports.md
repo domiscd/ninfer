@@ -2853,4 +2853,37 @@ Merged into `fork/workstation`:
     demotion outcomes and batching stops. Capture preservation reuses the last exact Host
     placement result within one synchronous search and avoids repeated release-credit queries.
     The existing reuse priority, waiting and admission limits continue to apply.
+  - **Track A.3 (`perf/reclaim-admit-a3`, source integration)**:
+    - Eliminates the redundant second `PhysicalReclaim` on both `reclaim_admit` (`excluded != {}`)
+      and `reclaim_exec` (`excluded == {}`) by preparing the recovery ledger before seeding
+      `Evaluation::Host` and reusing the seeded plan whenever its recorded `excluded` set is
+      contained in `protected_sources`.
+    - Moves `all_cold_host_released` / `cold_feasible` evaluation onto `Evaluation::Host` and
+      defers it lazily so unconstrained Host cache hits never copy/sort Host release sets or run
+      extra `can_place_host()` scans.
+    - Adds `ContextDirectory::HostReleaseMeasureTable` (precomputed once per `Evaluation::Host`
+      with exact integer equivalence to `ContextDirectory::release_measure()`), O(1) blocked/snapshot
+      lookups in `ReclaimSelection`, zero-copy cached Host selection (`selected_cache_index`),
+      cached `victims_facts`/`waiting` on `CachedHostPlan`, and optional 4-arg
+      `qwen4_exp::Session::demotion_work(..., host_released)` to avoid redundant `footprint()` scans.
+    - Fixes `qwen4_exp::SessionImpl::expand_demotion_for_headroom()` to preserve the remaining
+      `headroom_extra_pages` tail across Call #1 (`allow_extra_host=false`) -> Call #2
+      (`allow_extra_host=true`), replaces linear step-by-step saturated-Host combining in Loops A
+      and C with target-first / binary-search prefix probing (preserving exact `demotion_tier_stops`
+      and `demotion_waiting_stops` accounting and restoring `Evaluation::Host` on failed probes),
+      and adds saturated-Host largest-`units` tie-breaking plus a sound cold Host-loss lower bound
+      (`min_cold_host_loss`, gated on unit-requirement infeasibility and cold `waiting==0` bounds).
+    - Filters `PhysicalReclaim::Group::pages` to `pages.device_resident()` (preserving full
+      `group.released.pages`/`.records`) and hoists per-history scratch vectors.
+    - Synthetic CPU-only Release 540-history saturated Host+Device `reclaim_admit` (`excluded=1`,
+      5 runs each, cold `CachedRelations`, real `qwen4_exp::Session`, 16 hot Host checkpoints
+      preserved untouched):
+      - `single-cohort-32pg` (18.7k Host + 12.3k Dev KV pg): `19.59 ms` median (`21.71 ms` mean)
+        -> `12.24 ms` median (`11.93 ms` mean, `1.60x` median / `1.82x` mean), `demoted_cohorts=1`.
+      - `tail-headroom-18to32` (13.2k Host + 6.7k Dev KV pg, 1->18->32pg): `30.72 ms` median
+        (`31.53 ms` mean, `demoted_cohorts=15`) -> `9.55 ms` median (`10.00 ms` mean,
+        `demoted_cohorts=1`, `3.22x` median / `3.15x` mean).
+      - `fragmented-multi-cohort` (13.6k Host + 1.3k Dev KV pg, 14 cohorts combined to 32pg):
+        `28.20 ms` median (`28.13 ms` mean) -> `10.13 ms` median (`9.78 ms` mean, `2.78x` median /
+        `2.88x` mean), `demoted_cohorts=14`.
   - Hardware qualification on live saturated-Host workloads remains pending live server testing.

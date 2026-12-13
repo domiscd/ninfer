@@ -307,7 +307,8 @@ public:
                     runtime::CaptureStorage = runtime::CaptureStorage::Device) const;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
     demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {},
-                  bool host_ready_no_maintenance = false) const;
+                  bool host_ready_no_maintenance       = false,
+                  const ContextReleaseSet* host_released = nullptr) const;
     [[nodiscard]] runtime::PrefillBudgetPolicy prefill_budget_policy() const noexcept;
     [[nodiscard]] runtime::PrefillCandidateInfo prefill_candidate(SequenceHandle) const;
     [[nodiscard]] std::optional<SequenceHandle> prefill_continuation() const;
@@ -328,6 +329,10 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> release_limits(const ContextAssessment&) const;
     [[nodiscard]] runtime::ContextReleaseMeasure release_measure(const ContextReleaseSet&,
                                                                  const ContextAssessment&) const;
+    [[nodiscard]] context::HostReleaseMeasureTable build_host_release_measure_table(
+        const context::ReleaseInventory<ContextReleaseSet>&) const;
+    [[nodiscard]] std::vector<runtime::ContextReleaseMeasure>
+    release_measures(const context::HostReleaseMeasureTable&, const ContextAssessment&) const;
     // Deferred/Stale schedule no work; the caller owns retry and its cost receipt.
     [[nodiscard]] runtime::ContextStart start_maintenance(const ContextAssessment&);
 

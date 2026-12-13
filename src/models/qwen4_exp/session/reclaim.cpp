@@ -783,8 +783,9 @@ SessionImpl::expand_demotion_for_headroom(const ContextDemotion& quote, std::uin
     valid_extras.reserve(max_add);
     cum_host_pages.reserve(max_add + 1);
     cum_host_pages.push_back(0);
-    for (std::size_t i = 0; i < extras.size() && valid_extras.size() < max_add; ++i) {
-        const auto pg = extras[i];
+    std::size_t scanned = 0;
+    for (; scanned < extras.size() && valid_extras.size() < max_add; ++scanned) {
+        const auto pg = extras[scanned];
         if (!pages.valid(pg) || !pages.device_resident(pg) || pages.source_pins(pg) ||
             pages.active_history_references(pg) || !pages.can_pin_source(pg))
             continue;
@@ -830,6 +831,14 @@ SessionImpl::expand_demotion_for_headroom(const ContextDemotion& quote, std::uin
             released.records.push_back(probe.device_record);
             if (!on_host) extra_host_bytes += probe.bytes;
         }
+    }
+    if (add_count < valid_extras.size() || scanned < extras.size()) {
+        expanded->headroom_extra_pages.reserve((valid_extras.size() - add_count) +
+                                               (extras.size() - scanned));
+        expanded->headroom_extra_pages.insert(expanded->headroom_extra_pages.end(),
+                                              valid_extras.begin() + add_count, valid_extras.end());
+        expanded->headroom_extra_pages.insert(expanded->headroom_extra_pages.end(),
+                                              extras.begin() + scanned, extras.end());
     }
     seal(*expanded);
     released.normalize();
@@ -968,6 +977,24 @@ std::vector<std::uint64_t> Session::release_limits(const ContextAssessment& asse
 runtime::ContextReleaseMeasure Session::release_measure(const ContextReleaseSet& released,
                                                         const ContextAssessment& assessment) const {
     return impl_->directory.release_measure(released, assessment);
+}
+
+context::HostReleaseMeasureTable Session::build_host_release_measure_table(
+    const context::ReleaseInventory<ContextReleaseSet>& inventory) const {
+    context::HostReleaseMeasureTable table;
+    const auto& objects = inventory.objects();
+    table.objects.reserve(objects.size());
+    table.domains.reserve(objects.size());
+    table.classes.reserve(objects.size() * 2);
+    for (const auto& obj : objects)
+        impl_->directory.append_host_release_measure(table, obj.released);
+    return table;
+}
+
+std::vector<runtime::ContextReleaseMeasure>
+Session::release_measures(const context::HostReleaseMeasureTable& table,
+                          const ContextAssessment& assessment) const {
+    return impl_->directory.release_measures(table, assessment);
 }
 
 runtime::ContextStart Session::start_maintenance(const ContextAssessment& assessment) {
@@ -1179,13 +1206,15 @@ Session::recovery_target(const RequestBasePlan& base, std::uint32_t f, runtime::
 
 std::vector<runtime::ContextTransferRequirement>
 Session::demotion_work(const ContextDemotion& plan, std::span<const CheckpointHandle> victims,
-                       bool host_ready_no_maintenance) const {
+                       bool host_ready_no_maintenance,
+                       const ContextReleaseSet* host_released) const {
     if (!plan.impl || plan.impl->owner != impl_.get())
         throw std::invalid_argument("demotion quote belongs to another session");
     auto work = context::demotion_work(impl_->directory, plan.released);
     if (host_ready_no_maintenance && victims.empty()) return work;
     auto moves = context::maintenance_work(impl_->directory.assess(
-        host_demand(demotion_host_requirements(plan)), impl_->footprint(victims, true)));
+        host_demand(demotion_host_requirements(plan)),
+        host_released ? *host_released : impl_->footprint(victims, true)));
     work.insert(work.end(), moves.begin(), moves.end());
     return work;
 }

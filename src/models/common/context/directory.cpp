@@ -724,6 +724,37 @@ std::size_t ContextDirectory::released_bytes(const ContextReleaseSet& release) c
 }
 
 namespace {
+std::uint64_t class_shortage_credit(const PoolAssessment& placement,
+                                    const RecordClassShortage& sh, std::size_t cnt) {
+    if (!cnt) return 0;
+    if (sh.deficit_records > 0 && sh.records_per_block > 0) {
+        const auto deficit_blocks =
+            (sh.deficit_records + sh.records_per_block - 1) / sh.records_per_block;
+        const auto covered = std::min(cnt, sh.deficit_records);
+        std::uint64_t credit =
+            (static_cast<std::uint64_t>(deficit_blocks) * placement.block_bytes * covered) /
+            sh.deficit_records;
+        if (cnt > sh.deficit_records) {
+            const auto extra = cnt - sh.deficit_records;
+            credit += (static_cast<std::uint64_t>(extra) * placement.block_bytes) /
+                      sh.records_per_block;
+        }
+        return credit;
+    }
+    if (sh.free_block_records > 0) {
+        const auto covered = std::min(cnt, sh.free_block_records);
+        std::uint64_t credit =
+            (static_cast<std::uint64_t>(covered) * placement.block_bytes) / sh.free_block_records;
+        if (cnt > sh.free_block_records && sh.records_per_block > 0) {
+            const auto extra = cnt - sh.free_block_records;
+            credit += (static_cast<std::uint64_t>(extra) * placement.block_bytes) /
+                      sh.records_per_block;
+        }
+        return credit;
+    }
+    return 0;
+}
+
 std::uint64_t domain_useful_credit(const ContextPool& pool, ContextDomainId domain,
                                    const PoolAssessment& placement,
                                    std::span<const RecordRelease> records) {
@@ -749,31 +780,7 @@ std::uint64_t domain_useful_credit(const ContextPool& pool, ContextDomainId doma
     }
     std::uint64_t credit = 0;
     for (std::size_t c = 0; c < shs.size(); ++c) {
-        const auto cnt = class_counts[c];
-        if (!cnt) continue;
-        const auto& sh = shs[c];
-        if (sh.deficit_records > 0 && sh.records_per_block > 0) {
-            const auto deficit_blocks =
-                (sh.deficit_records + sh.records_per_block - 1) / sh.records_per_block;
-            const auto covered = std::min(cnt, sh.deficit_records);
-            credit += (static_cast<std::uint64_t>(deficit_blocks) * placement.block_bytes *
-                       covered) /
-                      sh.deficit_records;
-            if (cnt > sh.deficit_records) {
-                const auto extra = cnt - sh.deficit_records;
-                credit += (static_cast<std::uint64_t>(extra) * placement.block_bytes) /
-                          sh.records_per_block;
-            }
-        } else if (sh.free_block_records > 0) {
-            const auto covered = std::min(cnt, sh.free_block_records);
-            credit += (static_cast<std::uint64_t>(covered) * placement.block_bytes) /
-                      sh.free_block_records;
-            if (cnt > sh.free_block_records && sh.records_per_block > 0) {
-                const auto extra = cnt - sh.free_block_records;
-                credit += (static_cast<std::uint64_t>(extra) * placement.block_bytes) /
-                          sh.records_per_block;
-            }
-        }
+        credit += class_shortage_credit(placement, shs[c], class_counts[c]);
     }
     return credit;
 }
@@ -825,6 +832,97 @@ ContextDirectory::release_measure(const ContextReleaseSet& release,
     if (assessment.metadata_shortage)
         result.metadata_objects = release.states.size() + release.pages.size() +
                                   release.histories.size() + release.catalog.size();
+    return result;
+}
+
+void ContextDirectory::append_host_release_measure(HostReleaseMeasureTable& table,
+                                                   const ContextReleaseSet& release) const {
+    const auto domain_begin = static_cast<std::uint32_t>(table.domains.size());
+    const auto strictly_sorted = [](std::span<const RecordRelease> recs) {
+        for (std::size_t i = 1; i < recs.size(); ++i)
+            if (!(release_key(recs[i - 1]) < release_key(recs[i]))) return false;
+        return true;
+    };
+    std::vector<RecordRelease> normalized;
+    std::span<const RecordRelease> records = release.records;
+    if (records.size() > 1 && !strictly_sorted(records)) {
+        normalized = normalized_releases(release.records);
+        records    = normalized;
+    }
+    // Records are sorted by (domain.rank, domain.memory, ...), so Host records for each
+    // domain appear in contiguous runs; handle any ordering safely anyway.
+    for (std::size_t i = 0; i < records.size();) {
+        if (records[i].domain.memory != ContextMemory::Host) {
+            ++i;
+            continue;
+        }
+        const auto domain = records[i].domain;
+        const auto& pool  = records_.pool(domain);
+        const auto class_begin = static_cast<std::uint32_t>(table.classes.size());
+        std::uint64_t raw_bytes = 0;
+        std::size_t j = i;
+        while (j < records.size() && records[j].domain == domain) {
+            const auto binding = pool.resolve(records[j].allocation);
+            raw_bytes += binding.bytes;
+            if (binding.record_class.valid()) {
+                const auto rc = binding.record_class.index;
+                bool found    = false;
+                for (std::uint32_t k = class_begin; k < table.classes.size(); ++k) {
+                    if (table.classes[k].record_class == rc) {
+                        ++table.classes[k].count;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) table.classes.push_back({rc, 1});
+            }
+            ++j;
+        }
+        table.domains.push_back(
+            {domain, raw_bytes, class_begin, static_cast<std::uint32_t>(table.classes.size())});
+        i = j;
+    }
+    const std::uint64_t meta = release.states.size() + release.pages.size() +
+                               release.histories.size() + release.catalog.size();
+    table.objects.push_back({domain_begin, static_cast<std::uint32_t>(table.domains.size()), meta});
+}
+
+std::vector<runtime::ContextReleaseMeasure>
+ContextDirectory::release_measures(const HostReleaseMeasureTable& table,
+                                   const ContextAssessment& assessment) const {
+    std::vector<const DomainAssessment*> active_domains;
+    active_domains.reserve(assessment.placement.domains.size());
+    for (const auto& domain : assessment.placement.domains) {
+        if (domain.placement.status != PoolAvailability::Ready) active_domains.push_back(&domain);
+    }
+    const bool need_meta = assessment.metadata_shortage;
+    std::vector<runtime::ContextReleaseMeasure> result(table.objects.size());
+    for (std::size_t oi = 0; oi < table.objects.size(); ++oi) {
+        const auto& obj = table.objects[oi];
+        auto& out       = result[oi];
+        out.bytes.resize(active_domains.size(), 0);
+        for (std::size_t di = 0; di < active_domains.size(); ++di) {
+            const auto& dom = *active_domains[di];
+            std::uint64_t credit = 0;
+            for (std::uint32_t k = obj.domain_begin; k < obj.domain_end; ++k) {
+                const auto& de = table.domains[k];
+                if (!(de.domain == dom.domain)) continue;
+                const auto& shs = dom.placement.class_shortages;
+                if (shs.empty() || !dom.placement.block_bytes) {
+                    credit += de.raw_bytes;
+                } else {
+                    for (std::uint32_t ci = de.class_begin; ci < de.class_end; ++ci) {
+                        const auto& cc = table.classes[ci];
+                        if (cc.record_class < shs.size())
+                            credit += class_shortage_credit(dom.placement, shs[cc.record_class],
+                                                            cc.count);
+                    }
+                }
+            }
+            out.bytes[di] = credit;
+        }
+        if (need_meta) out.metadata_objects = obj.metadata_objects;
+    }
     return result;
 }
 

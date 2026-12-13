@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "engine_child.hpp"
+#include "sidecar_metrics.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -60,6 +61,8 @@ private:
         std::unique_ptr<EngineChild> child;
         std::thread loop_thread;
         std::atomic<int> last_health_status{0};
+        mutable std::mutex stats_mu;
+        SidecarStatsTracker stats;
     };
 
     void health_loop();

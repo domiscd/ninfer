@@ -26,10 +26,12 @@ const char* sidecar_state_name(EngineState s) {
     return "Stopped";
 }
 
-std::int64_t sidecar_now_unix_s() {
+std::int64_t sidecar_now_unix_ms() {
     using namespace std::chrono;
-    return duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
+
+std::int64_t sidecar_now_unix_s() { return sidecar_now_unix_ms() / 1000; }
 
 } // namespace
 
@@ -77,12 +79,16 @@ void SidecarManager::health_loop() {
             if (stop_health_.load()) { break; }
             if (!entry->spec.enabled) {
                 entry->last_health_status.store(0, std::memory_order_relaxed);
+                std::lock_guard lock(entry->stats_mu);
+                entry->stats.note_unreachable(sidecar_now_unix_ms());
                 continue;
             }
             const EngineStatus st = entry->child->status();
             if (!monitor_only_ && st.state != EngineState::Running &&
                 st.state != EngineState::Starting) {
                 entry->last_health_status.store(0, std::memory_order_relaxed);
+                std::lock_guard lock(entry->stats_mu);
+                entry->stats.note_unreachable(sidecar_now_unix_ms());
                 continue;
             }
             httplib::Client client(sidecar_connect_host(entry->spec), entry->spec.engine_port);
@@ -92,6 +98,27 @@ void SidecarManager::health_loop() {
             if (auto res = client.Get("/health")) { status = res->status; }
             entry->last_health_status.store(status, std::memory_order_relaxed);
             entry->child->observe_health(status);
+
+            const std::int64_t now_ms = sidecar_now_unix_ms();
+            if (status == 200) {
+                httplib::Headers hdrs;
+                if (!entry->spec.api_key_file.empty()) {
+                    const std::string key = read_api_key_quiet(entry->spec.api_key_file);
+                    if (!key.empty()) { hdrs.emplace("Authorization", "Bearer " + key); }
+                }
+                auto m = hdrs.empty() ? client.Get("/metrics") : client.Get("/metrics", hdrs);
+                if (m && m->status == 200) {
+                    const SidecarMetricsSnapshot snap = parse_sidecar_metrics(m->body);
+                    std::lock_guard lock(entry->stats_mu);
+                    entry->stats.observe(now_ms, snap);
+                } else {
+                    std::lock_guard lock(entry->stats_mu);
+                    entry->stats.note_unreachable(now_ms);
+                }
+            } else {
+                std::lock_guard lock(entry->stats_mu);
+                entry->stats.note_unreachable(now_ms);
+            }
         }
         for (int i = 0; i < 10 && !stop_health_.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -130,8 +157,9 @@ SidecarControlResult SidecarManager::control(std::string_view id, std::string_vi
 }
 
 nlohmann::json SidecarManager::status_json() const {
-    nlohmann::json out = nlohmann::json::array();
-    const std::int64_t now_s = sidecar_now_unix_s();
+    nlohmann::json out         = nlohmann::json::array();
+    const std::int64_t now_ms  = sidecar_now_unix_ms();
+    const std::int64_t now_s   = now_ms / 1000;
     for (const auto& entry : entries_) {
         const EngineStatus st = entry->child->status();
         const int health_code = entry->last_health_status.load(std::memory_order_relaxed);
@@ -139,6 +167,11 @@ nlohmann::json SidecarManager::status_json() const {
             st.started_unix_ms == 0 || st.state != EngineState::Running
                 ? 0
                 : std::max<std::int64_t>(0, now_s - st.started_unix_ms / 1000);
+        nlohmann::json stats_json;
+        {
+            std::lock_guard lock(entry->stats_mu);
+            stats_json = entry->stats.to_json(now_ms);
+        }
         out.push_back({
             {"id", entry->spec.id},
             {"name", entry->spec.name.empty() ? entry->spec.id : entry->spec.name},
@@ -157,6 +190,7 @@ nlohmann::json SidecarManager::status_json() const {
             {"crash_loop_halted", st.crash_loop_halted},
             {"last_event", st.last_event},
             {"last_error_line", st.last_error_line},
+            {"stats", std::move(stats_json)},
         });
     }
     return out;

@@ -10,6 +10,7 @@
 #include "reserve_budget.hpp"
 
 #include <httplib.h>
+#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
@@ -3220,8 +3221,230 @@ int test_sidecars_config_and_lifecycle() {
     return f;
 }
 
-int main() {
+int test_sidecar_metrics_parsing_and_rates() {
+    using namespace ninfer::supervisor;
+    int f = 0;
+
+    // 1. Parse real embeddinggemma-2 Prometheus exposition.
+    const std::string sample_prom =
+        "# HELP ninfer_engine_ready Whether Engine can accept work.\n"
+        "# TYPE ninfer_engine_ready gauge\n"
+        "ninfer_engine_ready 1\n"
+        "ninfer_server_start_time_seconds 1796945657.5\n"
+        "ninfer_model_info{model_name=\"embeddinggemma-2\",speculative_backend=\"none\"} 1\n"
+        "ninfer_max_context_tokens 8192\n"
+        "ninfer_prompt_tokens_total 384\n"
+        "ninfer_generation_tokens_total 0\n"
+        "ninfer_requests_running 2\n"
+        "ninfer_requests_waiting 1\n"
+        "ninfer_rank_compute_units_total{rank=\"0\",node=\"0\",path=\"graph\"} 18\n"
+        "ninfer_rank_compute_units_total{rank=\"0\",node=\"0\",path=\"eager\"} 2\n"
+        "ninfer_memory_allocation_bytes{rank=\"0\",node=\"0\",resource=\"weights\",location=\"device\"} 542011140\n"
+        "ninfer_memory_allocation_bytes{rank=\"0\",node=\"0\",resource=\"workspace\",location=\"device\"} 328681216\n"
+        "ninfer_memory_allocation_bytes{rank=\"0\",node=\"0\",resource=\"io\",location=\"host_pinned\"} 1246220\n"
+        "ninfer_engine_requests_total{outcome=\"submitted\"} 20\n"
+        "ninfer_engine_requests_total{outcome=\"completed\"} 18\n"
+        "ninfer_engine_requests_total{outcome=\"failed\"} 1\n"
+        "ninfer_engine_requests_total{outcome=\"cancelled\"} 1\n";
+
+    const auto s0 = parse_sidecar_metrics(sample_prom);
+    f += check(s0.valid, "sidecar metrics parsed as valid");
+    f += check(s0.model_id == "embeddinggemma-2", "sidecar model_id parsed");
+    f += check(s0.max_context_tokens == 8192, "sidecar max_context_tokens parsed");
+    f += check(s0.prompt_tokens_total == 384 && s0.generation_tokens_total == 0,
+               "sidecar prompt/gen tokens parsed");
+    f += check(s0.requests_submitted == 20 && s0.requests_completed == 18 &&
+                   s0.requests_failed == 1 && s0.requests_cancelled == 1,
+               "sidecar request outcomes parsed");
+    f += check(s0.requests_running == 2 && s0.requests_waiting == 1,
+               "sidecar running/waiting gauges parsed");
+    f += check(s0.compute_units_graph == 18 && s0.compute_units_eager == 2,
+               "sidecar graph/eager compute units parsed");
+    f += check(s0.weights_bytes == 542011140 && s0.workspace_bytes == 328681216 &&
+                   s0.device_bytes == 542011140ULL + 328681216ULL,
+               "sidecar device_bytes sums only location=device allocations");
+
+    // 2. Rate tracker: baseline -> burst -> idle -> restart safety -> window prune -> unreachable.
+    SidecarStatsTracker tracker;
+    const std::int64_t t0 = 1'000'000;
+    tracker.observe(t0, s0);
+    f += check(tracker.available() && tracker.tok_s() == 0.0 && tracker.series_size() == 0,
+               "first observation sets baseline without emitting a rate point");
+
+    auto s1 = s0;
+    s1.prompt_tokens_total += 2500;
+    s1.requests_completed += 5;
+    tracker.observe(t0 + 1000, s1);
+    f += check(std::fabs(tracker.tok_s() - 2500.0) < 1e-6 &&
+                   std::fabs(tracker.req_s() - 5.0) < 1e-6 && tracker.series_size() == 1,
+               "1s delta computes exact tok/s and req/s and appends burst point");
+
+    // Idle poll: live rate returns to 0 without pushing zero into sparse series.
+    tracker.observe(t0 + 2000, s1);
+    f += check(tracker.tok_s() == 0.0 && tracker.req_s() == 0.0 && tracker.series_size() == 1,
+               "idle poll zeroes live rates without polluting sparse series");
+
+    // Sidecar restart with lower counters & new start timestamp must not emit bogus spikes.
+    auto s_restart = s0;
+    s_restart.server_start_time_s = 1796949999.0;
+    s_restart.prompt_tokens_total = 100;
+    s_restart.requests_completed  = 1;
+    tracker.observe(t0 + 3000, s_restart);
+    f += check(tracker.tok_s() == 0.0 && tracker.req_s() == 0.0 && tracker.series_size() == 0,
+               "restart drops stale history and resets counter baseline without a spike");
+
+    // After restart, next positive delta works normally.
+    auto s_after = s_restart;
+    s_after.prompt_tokens_total = 600;
+    s_after.requests_completed  = 3;
+    tracker.observe(t0 + 4000, s_after);
+    f += check(std::fabs(tracker.tok_s() - 500.0) < 1e-6 &&
+                   std::fabs(tracker.req_s() - 2.0) < 1e-6 && tracker.series_size() == 1,
+               "deltas recover cleanly after sidecar restart");
+
+    // Window pruning (> 11 minutes later drops old peak).
+    tracker.observe(t0 + SidecarStatsTracker::kWindowMs + 10'000, s_after);
+    f += check(tracker.series_size() == 0 && tracker.peak_tok_s() == 0.0,
+               "points older than 11 min window are pruned");
+
+    // Unreachable zeroes live gauges and marks available=false.
+    tracker.note_unreachable(t0 + SidecarStatsTracker::kWindowMs + 11'000);
+    const auto unreach_j = tracker.to_json(t0 + SidecarStatsTracker::kWindowMs + 11'000);
+    f += check(!unreach_j.at("available").get<bool>() &&
+                   unreach_j.at("requests_running").get<std::uint64_t>() == 0 &&
+                   unreach_j.at("tok_s").get<double>() == 0.0,
+               "unreachable sidecar clears live availability and running gauges");
+
+    auto ocr = parse_sidecar_metrics(
+        "ninfer_max_concurrency 12\n"
+        "ninfer_request_duration_seconds_sum 3.5\n"
+        "ninfer_request_duration_seconds_count 2\n"
+        "ninfer_time_to_first_token_seconds_sum 0.4\n"
+        "ninfer_time_to_first_token_seconds_count 2\n"
+        "ninfer_engine_requests_total{outcome=\"completed\"} 2\n"
+        "ninfer_requests_total{outcome=\"completed\"} 14\n"
+        "ninfer_prompt_tokens_total 1200\nninfer_generation_tokens_total 350\n");
+    SidecarStatsTracker stream;
+    stream.observe(t0, ocr);
+    ocr.requests_completed += 2;
+    ocr.prompt_tokens_total += 400;
+    ocr.generation_tokens_total += 250;
+    stream.observe(t0 + 2000, ocr);
+    const auto live = stream.to_json(t0 + 2000);
+    f += check(live.at("mean_latency_ms") == 1750 && live.at("mean_ttft_ms") == 200 &&
+               live.at("max_concurrency") == 12 && live.at("requests_completed") == 4 &&
+               live.at("series").at("gen_tok_s").at(0) == 125 &&
+               live.at("series").at("prompt_tok_s").at(0) == 200 &&
+               live.at("series").at("tok_s").at(0) == 325 && live.at("req_s") == 1,
+               "generation rates split input and output with independent engine counters");
+    stream.note_unreachable(t0 + 3000);
+    ocr.requests_completed += 10;
+    stream.observe(t0 + 5000, ocr);
+    f += check(stream.req_s() == 0 && stream.series_size() == 1 &&
+               unreach_j.at("mean_latency_ms").is_null(),
+               "a missed scrape cannot create a burst and unavailable latency stays unknown");
+
+    // 3. Live loopback poll via SidecarManager in monitor_only mode.
+    httplib::Server mock;
+    std::atomic<std::uint64_t> scrape_n{0};
+    mock.Get("/health", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(R"({"status":"ok","model":"loaded"})", "application/json");
+    });
+    mock.Get("/metrics", [&scrape_n](const httplib::Request&, httplib::Response& res) {
+        const std::uint64_t n = ++scrape_n;
+        const std::string body =
+            "ninfer_engine_ready 1\n"
+            "ninfer_server_start_time_seconds 1700000000.0\n"
+            "ninfer_model_info{model_name=\"mock-embed\"} 1\n"
+            "ninfer_max_context_tokens 4096\n"
+            "ninfer_prompt_tokens_total " + std::to_string(n * 1000) + "\n"
+            "ninfer_engine_requests_total{outcome=\"completed\"} " + std::to_string(n * 4) + "\n"
+            "ninfer_rank_compute_units_total{rank=\"0\",node=\"0\",path=\"graph\"} " + std::to_string(n * 4) + "\n"
+            "ninfer_memory_allocation_bytes{rank=\"0\",node=\"0\",resource=\"weights\",location=\"device\"} 1048576\n";
+        res.set_content(body, "text/plain");
+    });
+    const int port = mock.bind_to_any_port("127.0.0.1");
+    std::thread mock_thread([&mock] { mock.listen_after_bind(); });
+
+    SupervisorConfig cfg;
+    cfg.monitor_only = true;
+    SidecarSpec spec;
+    spec.id          = "mock-embed";
+    spec.name        = "Mock Embed";
+    spec.engine_host = "127.0.0.1";
+    spec.engine_port = port;
+    spec.enabled     = true;
+    cfg.sidecars.push_back(spec);
+
+    {
+        SidecarManager mgr(cfg);
+        mgr.start_all();
+        nlohmann::json st;
+        for (int i = 0; i < 40; ++i) {
+            st = mgr.status_json();
+            if (st.is_array() && st.size() == 1 && st[0].contains("stats") &&
+                st[0]["stats"].value("available", false) &&
+                st[0]["stats"].value("tok_s", 0.0) > 0.0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        mgr.stop_all();
+        const bool ok_live = st.is_array() && st.size() == 1 && st[0].contains("stats") &&
+                             st[0]["stats"].value("available", false) &&
+                             st[0]["stats"].value("model_id", "") == "mock-embed" &&
+                             st[0]["stats"].value("device_bytes", std::uint64_t{0}) == 1048576ULL &&
+                             st[0]["stats"].value("tok_s", 0.0) > 0.0 &&
+                             st[0]["stats"].value("req_s", 0.0) > 0.0 &&
+                             !st[0]["stats"]["series"]["t_ms"].empty();
+        f += check(ok_live, "SidecarManager live health_loop scrapes /metrics and emits live stats");
+    }
+
+    mock.stop();
+    if (mock_thread.joinable()) { mock_thread.join(); }
+    return f;
+}
+
+// Hold an inheritable pipe open exactly as a concurrent engine launch would.
+// A long-lived sibling must not keep that pipe writable after its owner exits.
+int test_child_pipe_isolation(const char* executable) {
+    using namespace ninfer::supervisor;
+    SupervisorConfig cfg;
+    cfg.engine.executable = std::filesystem::absolute(executable).string();
+    cfg.engine.args = {"--test-supervisor-child"};
+    cfg.logs_dir = std::filesystem::temp_directory_path().string();
+    const auto log = "ninfer-child-" + std::to_string(GetCurrentProcessId()) + ".log";
+    EngineChild child(cfg, log);
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE reader{}, writer{};
+    if (!CreatePipe(&reader, &writer, &sa, 0)) { return fail("create adjacent log pipe"); }
+    std::thread worker([&] { child.run_loop(); });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!child.status().ready && std::chrono::steady_clock::now() < end) {
+        Sleep(10);
+    }
+    CloseHandle(writer);
+    const bool closed = !PeekNamedPipe(reader, nullptr, 0, nullptr, nullptr, nullptr) &&
+                        GetLastError() == ERROR_BROKEN_PIPE;
+    CloseHandle(reader);
+    const auto status = child.status();
+    child.request_quit();
+    child.stop();
+    worker.join();
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(cfg.logs_dir) / log, ec);
+    return check(status.ready && status.pid, "child can write its own startup log") +
+           check(closed, "a live sibling must not block EOF on a stopped engine's log pipe");
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--test-supervisor-child") {
+        std::cerr << "server status=ready\n" << std::flush;
+        Sleep(15000);
+        return 0;
+    }
     int failures = 0;
+    failures += test_child_pipe_isolation(argv[0]);
     failures += test_retired_flag_migration();
     failures += test_reserve_budget_with_planned_capacity();
     failures += test_context_plan_from_server_start();
@@ -3281,6 +3504,7 @@ int main() {
     failures += test_frontend_host_apply();
     failures += test_vram_auto_ple_policy();
     failures += test_sidecars_config_and_lifecycle();
+    failures += test_sidecar_metrics_parsing_and_rates();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

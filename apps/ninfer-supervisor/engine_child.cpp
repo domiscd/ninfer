@@ -3,6 +3,7 @@
 #include "reserve_budget.hpp"
 
 #include <windows.h>
+#include "child_process.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -382,34 +383,13 @@ void EngineChild::spawn() {
     std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
     cmd_buf.push_back(L'\0');
 
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength        = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
     HANDLE out_r = nullptr;
-    HANDLE out_w = nullptr;
-    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
-        throw std::runtime_error("CreatePipe failed");
-    }
-    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb          = sizeof(si);
-    si.dwFlags     = STARTF_USESTDHANDLES;
-    si.hStdOutput  = out_w;
-    si.hStdError   = out_w;
-    si.hStdInput   = GetStdHandle(STD_INPUT_HANDLE);
-
     PROCESS_INFORMATION pi{};
     const std::wstring cwd = utf8_to_wide(cfg_.engine.workdir);
     const wchar_t* cwd_ptr = cwd.empty() ? nullptr : cwd.c_str();
-    if (!CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                        nullptr, cwd_ptr, &si, &pi)) {
-        CloseHandle(out_r);
-        CloseHandle(out_w);
-        throw std::runtime_error("CreateProcessW failed");
+    if (!spawn_captured_process(cmd_buf.data(), cwd_ptr, out_r, pi)) {
+        throw std::runtime_error("could not launch engine with isolated log handles");
     }
-    CloseHandle(out_w);
     CloseHandle(pi.hThread);
 
     if (job_handle_ == nullptr) {

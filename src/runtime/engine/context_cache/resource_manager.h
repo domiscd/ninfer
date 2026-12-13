@@ -1356,14 +1356,37 @@ public:
         };
 
         const auto host_requires_eviction = [&](const HostRequirement& write) -> bool {
-            if (!evaluation.host || !can_cache_host_requirement()) return false;
+            if (!evaluation.host || !can_cache_host_requirement() ||
+                evaluation.host->any_host_metadata_shortage)
+                return false;
+            for (const auto& entry : evaluation.host->cache) {
+                if (assessment_has_metadata_shortage(entry.assessment)) {
+                    evaluation.host->any_host_metadata_shortage = true;
+                    return false;
+                }
+            }
             for (const auto& entry : evaluation.host->cache) {
                 if (same_host_requirement(entry.write, write)) return !entry.directly_feasible;
                 if (!entry.directly_feasible && host_requirement_at_least(write, entry.write))
                     return true;
             }
+            const auto probe_unit = [&](HostRequirement unit) -> const typename Evaluation::Host::UnitHostProbe& {
+                auto& probes = evaluation.host->unit_direct_feasible;
+                auto it      = std::find_if(probes.begin(), probes.end(), [&](const auto& item) {
+                    return same_host_requirement(item.write, unit);
+                });
+                if (it == probes.end()) {
+                    const auto unit_assess = session.assess(session.host_demand(unit));
+                    probes.push_back({std::move(unit), unit_assess.feasible(),
+                                      assessment_has_metadata_shortage(unit_assess)});
+                    it = std::prev(probes.end());
+                }
+                return *it;
+            };
             // Check minimal single-unit requirements (cached once per pool/variant) so smaller
-            // writes know immediately whether saturated Host forces eviction.
+            // writes know immediately whether saturated Host forces eviction. If any unit probe
+            // hits a metadata shortage, disable the Host-only loss floor (Device-only metadata
+            // releases could satisfy it more cheaply).
             if constexpr (requires {
                               write.state_images;
                               write.state_variant;
@@ -1373,47 +1396,34 @@ public:
                     if (!write.kv_pages[p]) continue;
                     HostRequirement unit{};
                     unit.kv_pages.assign(write.kv_pages.size(), 0);
-                    unit.kv_pages[p] = 1;
-                    auto it = std::find_if(
-                        evaluation.host->unit_direct_feasible.begin(),
-                        evaluation.host->unit_direct_feasible.end(),
-                        [&](const auto& item) { return same_host_requirement(item.first, unit); });
-                    if (it == evaluation.host->unit_direct_feasible.end()) {
-                        const bool direct = session.can_place_host(unit);
-                        evaluation.host->unit_direct_feasible.emplace_back(std::move(unit), direct);
-                        it = std::prev(evaluation.host->unit_direct_feasible.end());
+                    unit.kv_pages[p]  = 1;
+                    const auto& probe = probe_unit(std::move(unit));
+                    if (probe.metadata_shortage) {
+                        evaluation.host->any_host_metadata_shortage = true;
+                        return false;
                     }
-                    if (!it->second) return true;
+                    if (!probe.directly_feasible) return true;
                 }
                 if (write.state_images > 0) {
                     HostRequirement unit{};
                     unit.state_images  = 1;
                     unit.state_variant = write.state_variant;
                     unit.kv_pages.assign(write.kv_pages.size(), 0);
-                    auto it = std::find_if(
-                        evaluation.host->unit_direct_feasible.begin(),
-                        evaluation.host->unit_direct_feasible.end(),
-                        [&](const auto& item) { return same_host_requirement(item.first, unit); });
-                    if (it == evaluation.host->unit_direct_feasible.end()) {
-                        const bool direct = session.can_place_host(unit);
-                        evaluation.host->unit_direct_feasible.emplace_back(std::move(unit), direct);
-                        it = std::prev(evaluation.host->unit_direct_feasible.end());
+                    const auto& probe = probe_unit(std::move(unit));
+                    if (probe.metadata_shortage) {
+                        evaluation.host->any_host_metadata_shortage = true;
+                        return false;
                     }
-                    if (!it->second) return true;
+                    if (!probe.directly_feasible) return true;
                 }
             } else if constexpr (std::is_arithmetic_v<HostRequirement>) {
                 if (write > 0) {
-                    HostRequirement unit = static_cast<HostRequirement>(1);
-                    auto it = std::find_if(
-                        evaluation.host->unit_direct_feasible.begin(),
-                        evaluation.host->unit_direct_feasible.end(),
-                        [&](const auto& item) { return same_host_requirement(item.first, unit); });
-                    if (it == evaluation.host->unit_direct_feasible.end()) {
-                        const bool direct = session.can_place_host(unit);
-                        evaluation.host->unit_direct_feasible.emplace_back(unit, direct);
-                        it = std::prev(evaluation.host->unit_direct_feasible.end());
+                    const auto& probe = probe_unit(static_cast<HostRequirement>(1));
+                    if (probe.metadata_shortage) {
+                        evaluation.host->any_host_metadata_shortage = true;
+                        return false;
                     }
-                    if (!it->second) return true;
+                    if (!probe.directly_feasible) return true;
                 }
             }
             return false;
@@ -1834,6 +1844,7 @@ public:
                         std::size_t index;
                         Demotion prefix_plan;
                     };
+                    auto pre_gather = save_host_selection();
                     std::vector<Gathered> gathered;
                     StopReason trailing_stop = StopReason::None;
                     auto running_plan        = plan;
@@ -1895,8 +1906,11 @@ public:
                             selected_victims             = std::move(best_victims);
                             selected_host_ready_no_maint = best_ready;
                             combined_parts += accepted;
+                        } else {
+                            restore_host_selection(pre_gather);
                         }
                     } else {
+                        restore_host_selection(pre_gather);
                         record_stop(trailing_stop);
                     }
                 }
@@ -1977,6 +1991,7 @@ public:
                                 std::size_t index;
                                 Demotion prefix_plan;
                             };
+                            auto pre_gather = save_host_selection();
                             std::vector<Gathered> gathered;
                             StopReason trailing_stop = StopReason::None;
                             auto running_plan        = plan;
@@ -2046,8 +2061,11 @@ public:
                                     selected_host_ready_no_maint = best_ready;
                                     combined_parts += accepted;
                                     expanded_headroom = true;
+                                } else {
+                                    restore_host_selection(pre_gather);
                                 }
                             } else {
+                                restore_host_selection(pre_gather);
                                 record_stop(trailing_stop);
                             }
                         }
@@ -2553,6 +2571,7 @@ private:
             HostRequirement write;
             ContextAssessment assessment;
             std::vector<ContextReleaseMeasure> measures;
+            std::vector<std::size_t> useful_indices;
             bool directly_feasible    = false;
             bool ready_no_maintenance = false;
             bool feasible             = false;
@@ -2566,6 +2585,12 @@ private:
         };
 
         struct Host {
+            struct UnitHostProbe {
+                HostRequirement write;
+                bool directly_feasible = false;
+                bool metadata_shortage = false;
+            };
+
             std::vector<Handle> allowed;
             HostReleasePlan plan;
             std::vector<Handle> excluded;
@@ -2586,7 +2611,7 @@ private:
             std::uint64_t min_reused_last_demand = UINT64_MAX;
             ContextReleaseSet all_cold_host_released;
             std::optional<std::uint64_t> min_cold_host_loss;
-            std::vector<std::pair<HostRequirement, bool>> unit_direct_feasible;
+            std::vector<UnitHostProbe> unit_direct_feasible;
 
             [[nodiscard]] std::span<const Handle> selected_handles() const noexcept {
                 if (selected_cache_index && *selected_cache_index < cache.size())
@@ -3335,6 +3360,11 @@ private:
                 }
                 return std::nullopt;
             }
+            // Prepare ledger & recovery BEFORE creating/reusing evaluation.host so
+            // prepare_ledger()'s active->host.reset() cannot destroy evaluation.host underneath
+            // local references (plan, step0_facts, cache) when host_victims() is the first call
+            // in a ScopedEvaluation.
+            (void)recovery(session, evaluation);
             if (!evaluation.host || !later_snapshots.empty() ||
                 evaluation.host->has_later_snapshots || !host_plan_covers_protected()) {
                 std::vector<Handle> allowed;
@@ -3384,7 +3414,9 @@ private:
             evaluation.host->step0_facts.assign(plan.releases.size(), std::nullopt);
         auto* step0_facts = &evaluation.host->step0_facts;
 
-        // Precompute per-Evaluation::Host measure table and Host-useful release indices ONCE.
+        // Precompute per-Evaluation::Host measure table and write-independent Host-useful release
+        // indices ONCE (never derived from a single write's measures, which may omit other Host
+        // domains or classes).
         if constexpr (supports_host_measure_table()) {
             if (!evaluation.host->measure_table) {
                 evaluation.host->measure_table =
@@ -3393,6 +3425,34 @@ private:
                 std::vector<std::uint8_t> useful_handle(plan.inventory->capacity(), 0);
                 for (std::size_t oi = 0; oi < objects.size(); ++oi) {
                     if (!evaluation.host->measure_table->objects[oi].has_host_records()) continue;
+                    for (const auto h : objects[oi].holders)
+                        if (h.index < useful_handle.size()) useful_handle[h.index] = 1;
+                }
+                evaluation.host->host_useful_indices.clear();
+                evaluation.host->host_useful_indices.reserve(plan.releases.size());
+                for (std::size_t ri = 0; ri < plan.releases.size(); ++ri) {
+                    const auto& rel = plan.releases[ri];
+                    if (std::any_of(rel.sources.begin(), rel.sources.end(), [&](auto h) {
+                            return h.index < useful_handle.size() && useful_handle[h.index];
+                        }))
+                        evaluation.host->host_useful_indices.push_back(ri);
+                }
+                evaluation.host->host_useful_ready = true;
+            }
+        } else if constexpr (requires(const ContextReleaseSet& r) {
+                                 r.records.begin()->domain.memory;
+                             }) {
+            if (!evaluation.host->host_useful_ready) {
+                using Mem = std::decay_t<
+                    decltype(std::declval<const ContextReleaseSet&>().records.begin()->domain.memory)>;
+                const auto& objects = plan.inventory->objects();
+                std::vector<std::uint8_t> useful_handle(plan.inventory->capacity(), 0);
+                for (std::size_t oi = 0; oi < objects.size(); ++oi) {
+                    const auto& recs = objects[oi].released.records;
+                    const bool has_host =
+                        std::any_of(recs.begin(), recs.end(),
+                                    [](const auto& rec) { return rec.domain.memory == Mem::Host; });
+                    if (!has_host) continue;
                     for (const auto h : objects[oi].holders)
                         if (h.index < useful_handle.size()) useful_handle[h.index] = 1;
                 }
@@ -3456,7 +3516,9 @@ private:
                 if (entry.feasible) {
                     entry.victims.assign(base_sel.handles().begin(), base_sel.handles().end());
                     entry.released = base_sel.released();
-                    if (!need_meta && !evaluation.host->host_useful_ready) {
+                    // Keep write-specific useful_indices on this CachedHostPlan when no
+                    // write-independent Host inventory index is available.
+                    if (!evaluation.host->host_useful_ready) {
                         std::vector<std::uint8_t> useful_handle(plan.inventory->capacity(), 0);
                         const auto& objects = plan.inventory->objects();
                         for (std::size_t oi = 0; oi < objects.size(); ++oi) {
@@ -3466,16 +3528,14 @@ private:
                             for (const auto h : objects[oi].holders)
                                 if (h.index < useful_handle.size()) useful_handle[h.index] = 1;
                         }
-                        evaluation.host->host_useful_indices.clear();
-                        evaluation.host->host_useful_indices.reserve(plan.releases.size());
+                        entry.useful_indices.reserve(plan.releases.size());
                         for (std::size_t ri = 0; ri < plan.releases.size(); ++ri) {
                             const auto& rel = plan.releases[ri];
                             if (std::any_of(rel.sources.begin(), rel.sources.end(), [&](auto h) {
                                     return h.index < useful_handle.size() && useful_handle[h.index];
                                 }))
-                                evaluation.host->host_useful_indices.push_back(ri);
+                                entry.useful_indices.push_back(ri);
                         }
-                        evaluation.host->host_useful_ready = true;
                     }
                 }
                 found_idx = cache.size();
@@ -3486,6 +3546,8 @@ private:
             cached_measures = found.measures;
             if (!need_meta && evaluation.host->host_useful_ready)
                 active_indices = evaluation.host->host_useful_indices;
+            else if (!found.useful_indices.empty())
+                active_indices = found.useful_indices;
             const bool disjoint = std::none_of(
                 found.victims.begin(), found.victims.end(),
                 [&](Handle h) { return contains(protected_sources, h); });

@@ -1396,16 +1396,7 @@ void qwen4_exp_execution_headroom_batching_and_capture_exactness(
                         .metadata_budget_bytes = 32ULL << 20};
         Executor executor(spec);
         q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
-        auto costs = rt::generic_context_machine_cost_model();
-        // Scale byte transfer cost for synthetic 4 KiB KV / 64 KiB State sizes so KV demotions
-        // strictly outrank larger State demotions (matching real multi-MB State vs KV ratios).
-        costs.transfer[0].batch_ns        = 0;
-        costs.transfer[0].operation_ns    = 0;
-        costs.transfer[0].ns_per_byte_q32 = 2 * rt::kContextCostQ32One;
-        costs.transfer[1].batch_ns        = 0;
-        costs.transfer[1].operation_ns    = 0;
-        costs.transfer[1].ns_per_byte_q32 = 2 * rt::kContextCostQ32One;
-        rt::ResourceManager<q4::RuntimeTypes> rm(true, costs);
+        rt::ResourceManager<q4::RuntimeTypes> rm(true, rt::generic_context_machine_cost_model());
 
         // Capture one cold checkpoint of cp_main_blocks * 16 pages (= cp_main_blocks * 1024 tokens).
         const auto cp_tokens = static_cast<std::uint32_t>(cp_main_blocks * 1024);

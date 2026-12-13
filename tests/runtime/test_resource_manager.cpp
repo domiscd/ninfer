@@ -7,6 +7,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -227,6 +228,9 @@ struct Program {
     mutable std::uint64_t rebuild_quotes       = 0;
     mutable std::uint64_t recovery_scans           = 0;
     mutable std::uint64_t recovery_relations_calls = 0;
+    std::function<ninfer::runtime::ContextReleaseMeasure(const Usage&, const Assessment&)>
+        release_measure_override;
+    std::function<bool(std::size_t, const Usage&)> can_place_host_override;
     mutable std::uint64_t demotion_work_quotes     = 0;
     mutable PrefixFixture prefixes;
 
@@ -440,6 +444,7 @@ struct Program {
 
     ninfer::runtime::ContextReleaseMeasure release_measure(const Usage& released,
                                                            const Assessment& assessment) const {
+        if (release_measure_override) return release_measure_override(released, assessment);
         return {{assessment.demand.device_bytes ? released.device_bytes : 0,
                  assessment.demand.host_bytes ? released.host_bytes : 0}};
     }
@@ -781,6 +786,7 @@ struct Program {
     }
 
     bool can_place_host(std::size_t bytes, const Usage& released) const {
+        if (can_place_host_override) return can_place_host_override(bytes, released);
         const auto usage = physical_usage();
         for (const auto h : placement_holders) {
             if (!bytes || !valid_checkpoint(h)) continue;
@@ -4517,8 +4523,67 @@ void test_a3_540_history_saturated_host_reclaim_admit_and_oracle() {
     }
 }
 
+void test_a3_distinct_host_write_shapes_preserve_domain_victims() {
+    namespace rt = ninfer::runtime;
+    rt::ContextMachineCostModel costs;
+    costs.prefill.token_ns_q32 = 100 * rt::kContextCostQ32One;
+
+    // Simulate two disjoint Host domains/classes (8B domain A vs 16B domain B) on a Session
+    // without HostReleaseMeasureTable: write #1 (8B) gives 0 release_measure credit to host_b,
+    // while write #2 (16B) gives 0 credit to host_a and requires host_b inside ONE ScopedEvaluation.
+    Fixture f(24);
+    f.cache                   = Fixture::Cache(true, costs);
+    f.program.device_capacity = 512;
+    const auto host_a = f.program.add(tokens(8, 8100), {f.program.host_block(8)});
+    f.program.contents[host_a.index].device_state = false;
+    f.program.contents[host_a.index].main_pages   = 0;
+    f.publish(host_a);
+    const auto host_b = f.program.add(tokens(10, 8200), {f.program.host_block(16)});
+    f.program.contents[host_b.index].device_state = false;
+    f.program.contents[host_b.index].main_pages   = 0;
+    f.publish(host_b);
+    const auto incoming_dev = f.program.add(tokens(100, 8300));
+    f.program.contents[incoming_dev.index].main_pages     = 0;
+    f.program.contents[incoming_dev.index].demotion_bytes = 16;
+    f.publish(incoming_dev);
+
+    f.program.release_measure_override = [](const Usage& released, const Assessment& assessment) {
+        if (assessment.demand.host_bytes == 8) {
+            return rt::ContextReleaseMeasure{{0, released.host_bytes == 8 ? 8ULL : 0ULL}};
+        }
+        if (assessment.demand.host_bytes == 16) {
+            return rt::ContextReleaseMeasure{{0, released.host_bytes == 16 ? 16ULL : 0ULL}};
+        }
+        return rt::ContextReleaseMeasure{{assessment.demand.device_bytes ? released.device_bytes : 0,
+                                          assessment.demand.host_bytes ? released.host_bytes : 0}};
+    };
+    f.program.can_place_host_override = [host_a, host_b](std::size_t bytes, const Usage& released) {
+        const auto has = [&](Handle h) {
+            return std::find(released.records.begin(), released.records.end(), h.index) !=
+                   released.records.end();
+        };
+        if (bytes == 8) return has(host_a);
+        if (bytes == 16) return has(host_b);
+        return false;
+    };
+
+    auto cursor = f.cache.begin_reclaim(
+        f.program, std::nullopt, rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission, 1}, true);
+    Fixture::Cache::ScopedEvaluation scope(&cursor);
+
+    // Write #1 (domain A, 8B): selects host_a; host_b had 0 measure on write #1.
+    const auto v1 = f.cache.host_victims(f.program, 8, incoming_dev, {}, {}, {}, &cursor);
+    require(v1 && *v1 == std::vector<Handle>{host_a},
+            "A.3 multi-domain write #1 did not select domain-A Host victim");
+    // Write #2 (domain B, 16B) inside the SAME Evaluation::Host: MUST still find host_b!
+    const auto v2 = f.cache.host_victims(f.program, 16, incoming_dev, {}, {}, {}, &cursor);
+    require(v2 && *v2 == std::vector<Handle>{host_b},
+            "A.3 multi-domain write #2 lost domain-B Host victim due to stale write-#1 useful_indices");
+}
+
 int main() {
     try {
+        test_a3_distinct_host_write_shapes_preserve_domain_victims();
         test_a3_540_history_saturated_host_reclaim_admit_and_oracle();
         test_capture_preservation_rechecks_placement_on_shape_or_capacity_change();
         test_saturated_host_keeps_distinct_reuse_epochs_separate();

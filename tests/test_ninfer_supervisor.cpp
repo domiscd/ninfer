@@ -2741,6 +2741,10 @@ int test_embeddings_playground() {
              R"({"input":[[{"type":"image_url","image_url":{"url":"data:audio/wav;base64,AAAA"}}],"b"]})",
              R"({"input":[[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA==","fps":999}}],"b"]})",
              R"({"input":[[{"type":"input_audio","input_audio":{"data":""}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"exe"}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":"AAAA","url":"file:///C:/Windows/win.ini"}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":"data:image/png;base64,AAAA"}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":"http://127.0.0.1/a.wav"}}],"b"]})",
              R"({"input":[[{"type":"text","text":"   "}],"b"]})",
              R"({"input":[[],"b"]})",
          }) {

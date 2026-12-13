@@ -22,6 +22,41 @@ inline bool has_non_whitespace(std::string_view s) {
     return s.find_first_not_of(" \t\r\n\f\v") != std::string_view::npos;
 }
 
+inline bool starts_with_ci(std::string_view s, std::string_view prefix) {
+    if (s.size() < prefix.size()) { return false; }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool is_allowed_audio_format(std::string_view raw) {
+    if (raw.empty() || raw.size() > 16u) { return false; }
+    std::string fmt;
+    fmt.reserve(raw.size());
+    for (const char c : raw) {
+        fmt.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return fmt == "wav" || fmt == "wave" || fmt == "x-wav" || fmt == "mp3" || fmt == "mpeg" ||
+           fmt == "ogg" || fmt == "flac" || fmt == "x-flac" || fmt == "m4a" || fmt == "x-m4a" ||
+           fmt == "mp4" || fmt == "opus" || fmt == "webm" || fmt == "aac" || fmt == "aiff" ||
+           fmt == "aif" || fmt == "x-aiff";
+}
+
+inline bool valid_raw_base64(std::string_view s) {
+    if (s.empty()) { return false; }
+    for (const char c : s) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (!std::isalnum(uc) && c != '+' && c != '/' && c != '=' && c != '-' && c != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Strictly accept inline base64 data URIs of the expected MIME family so the browser playground
 // can never trigger SSRF or local file reads through the supervisor proxy.
 inline bool valid_data_uri(std::string_view uri, std::string_view mime_prefix) {
@@ -117,19 +152,20 @@ inline bool valid_content_parts(const nlohmann::json& arr) {
                 return false;
             }
             const auto& aud = part["input_audio"];
-            if (!aud.contains("data") || !aud["data"].is_string() ||
-                aud["data"].get_ref<const std::string&>().empty()) {
+            if (!aud.contains("data") || !aud["data"].is_string()) {
+                return false;
+            }
+            const auto& data = aud["data"].get_ref<const std::string&>();
+            if (starts_with_ci(data, "data:")) {
+                if (!valid_data_uri(data, "audio/")) { return false; }
+            } else if (!valid_raw_base64(data)) {
                 return false;
             }
             std::size_t expected = 1u;
             if (aud.contains("format")) {
                 if (!aud["format"].is_string()) { return false; }
                 const auto& fmt = aud["format"].get_ref<const std::string&>();
-                if (fmt.empty() || fmt.size() > 16u) { return false; }
-                for (const char c : fmt) {
-                    const unsigned char uc = static_cast<unsigned char>(c);
-                    if (!std::isalnum(uc) && c != '-' && c != '+' && c != '.') { return false; }
-                }
+                if (!is_allowed_audio_format(fmt)) { return false; }
                 ++expected;
             }
             if (aud.size() != expected) { return false; }

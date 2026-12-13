@@ -665,6 +665,64 @@ int test_multimodal_embeddings_wire_and_flags() {
         err = expect_api_error(
             [&] {
                 (void)parse_openai_embedding_request(
+                    RequestJson{{"input", RequestJson::array({{{"type", "input_audio"},
+                                                               {"input_audio",
+                                                                {{"data", "UklGRg=="},
+                                                                 {"format", "exe"}}}}})}},
+                    limits);
+            },
+            f, "input_audio unknown format rejected");
+        f += check(err.status == 400, "input_audio unknown format -> 400");
+
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{{"input", RequestJson::array({{{"type", "input_audio"},
+                                                               {"input_audio",
+                                                                {{"data", "AAAA"},
+                                                                 {"url", "file:///C:/Windows/win.ini"}}}}})}},
+                    limits);
+            },
+            f, "input_audio injected url rejected");
+        f += check(err.status == 400, "input_audio injected url -> 400");
+
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{{"input", RequestJson::array({{{"type", "input_audio"},
+                                                               {"input_audio",
+                                                                {{"data", "data:image/png;base64,AAAA"}}}}})}},
+                    limits);
+            },
+            f, "input_audio non-audio data URI rejected");
+        f += check(err.status == 400, "input_audio non-audio data URI -> 400");
+
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{{"input", RequestJson::array({{{"type", "audio_url"},
+                                                               {"audio_url",
+                                                                {{"url", "data:audio/wav;base64,AAAA"},
+                                                                 {"data", "AAAA"}}}}})}},
+                    limits);
+            },
+            f, "audio_url ambiguous url+data rejected");
+        f += check(err.status == 400, "audio_url ambiguous url+data -> 400");
+
+        for (const char* fmt : {"WAV", "mp3", "opus", "webm", "flac", "m4a", "ogg"}) {
+            const auto ok_req = parse_openai_embedding_request(
+                RequestJson{{"input", RequestJson::array({{{"type", "input_audio"},
+                                                           {"input_audio",
+                                                            {{"data", "UklGRg=="}, {"format", fmt}}}}})}},
+                limits);
+            f += check(ok_req.media_sources.size() == 1 &&
+                           ok_req.media_sources[0].kind == ninfer::MediaKind::Audio,
+                       "allowed input_audio format accepted");
+        }
+
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
                     RequestJson{{"input", RequestJson::array(
                                               {{{"type", "audio_url"},
                                                 {"audio_url",

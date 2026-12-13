@@ -8548,11 +8548,12 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     return null;
   }
   function embDefaultMime(kind, file) {
-    if (file?.type && file.type.startsWith(kind + '/')) return file.type;
+    const rawType = (file?.type || '').split(';')[0].trim().toLowerCase();
+    if (rawType && rawType.startsWith(kind + '/')) return rawType;
     const ext = (file?.name || '').split('.').pop()?.toLowerCase() || '';
     if (kind === 'image') return ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';
     if (kind === 'video') return ext === 'webm' ? 'video/webm' : 'video/mp4';
-    return ext === 'mp3' ? 'audio/mpeg' : ext === 'ogg' ? 'audio/ogg' : ext === 'flac' ? 'audio/flac' : ext === 'm4a' ? 'audio/mp4' : 'audio/wav';
+    return ext === 'mp3' ? 'audio/mpeg' : ext === 'ogg' ? 'audio/ogg' : ext === 'flac' ? 'audio/flac' : ext === 'm4a' ? 'audio/mp4' : ext === 'opus' ? 'audio/opus' : ext === 'webm' ? 'audio/webm' : 'audio/wav';
   }
   function embReadFile(file) {
     const kind = embMediaKind(file);
@@ -8569,8 +8570,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
         const comma = dataUrl.indexOf(',');
         if (comma < 0) { reject(new Error('Could not read ' + file.name)); return; }
         const mime = embDefaultMime(kind, file);
-        if (!dataUrl.startsWith('data:' + kind + '/')) {
-          dataUrl = 'data:' + mime + ';base64,' + dataUrl.slice(comma + 1);
+        const expectedPrefix = 'data:' + mime + ';base64,';
+        if (!dataUrl.startsWith(expectedPrefix)) {
+          dataUrl = expectedPrefix + dataUrl.slice(comma + 1);
         }
         resolve({id:emb.nextMediaId++, kind, name:file.name || (kind + ' file'), size:file.size || 0, dataUrl, caption:''});
       };

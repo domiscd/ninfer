@@ -1,0 +1,48 @@
+{
+  "engine": {
+    "unmanaged": true,
+    "engine_host": "127.0.0.1",
+    "engine_port": 8010
+  },
+  "sidecars": [
+    {
+      "id": "lighton-ocr",
+      "name": "LightOnOCR-3-0.8B",
+      "executable": "C:/NInfer/apps/ninfer-serve.exe",
+      "workdir": "C:/NInfer",
+      "engine_host": "127.0.0.1",
+      "engine_port": 18102,
+      "enabled": true,
+      "auto_start": true,
+      "args": [
+        "C:/models/lighton.ninfer",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18102",
+        "--model-id",
+        "lighton-ocr-3-0.8b",
+        "--vision",
+        "--no-thinking",
+        "--max-context",
+        "16384",
+        "--max-concurrency",
+        "12",
+        "--prefill-chunk",
+        "4096",
+        "--kv-dtype",
+        "bf16",
+        "--context-capacity",
+        "2GiB",
+        "--host-cache-capacity",
+        "0B",
+        "--no-prefix-reuse"
+      ]
+    }
+  ],
+  "supervisor": {
+    "host": "127.0.0.1",
+    "port": 18099,
+    "run_at_login": false
+  }
+}

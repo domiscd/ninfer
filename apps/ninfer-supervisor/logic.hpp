@@ -633,9 +633,8 @@ struct EngineParamSpec {
     std::array<std::string_view, 6> choices{};
 };
 
-// Ranges are the engine's own limits where one exists (max_concurrency throws
-// above 8 in the engine, so the form must not offer 16), and otherwise a bound
-// wide enough not to be a policy while still catching a typo'd extra digit.
+// Use the engine's absolute limits here. Model-specific limits are checked after
+// combining the edited fields with the rest of the launch parameters.
 inline const std::vector<EngineParamSpec>& engine_param_specs() {
     static const std::vector<EngineParamSpec> specs = {
         // The bound here is the Engine's own ceiling (4x YaRN over 262,144 positions). The
@@ -653,7 +652,7 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
         {"--context-capacity", "context_capacity", ParamKind::CapacityOrAuto, "memory", "Context capacity",
          "GPU memory every request shares for its KV cache and state.", 1, 262144LL << 20, {}},
         {"--max-concurrency", "max_concurrency", ParamKind::Int, "memory", "Concurrent requests",
-         "Requests that run at once, sharing the pool; 8 is the Engine's fixed limit.", 1, 8, {}},
+         "Resident requests sharing the pool. Above 8 requires compact Qwen3.5 with BF16 KV, FP32 state and speculation off.", 1, kMaximumConcurrency, {}},
         {"--max-pending-requests", "max_pending_requests", ParamKind::Int, "requests",
          "Max pending requests", "Queue depth before new requests are rejected.", 1, 4096, {}},
         {"--pending-timeout", "pending_timeout", ParamKind::Duration, "requests",
@@ -947,13 +946,14 @@ inline std::vector<std::string> validate_engine_params(const std::vector<EngineP
     return errors;
 }
 
-// Position capacities the artifact's own configs declare; zero when unknown.
+// Position capacities and maximum lane count from the artifact's component configs.
 struct ArtifactPositionLimits {
     std::uint32_t text  = 0; // the model's native Text positions
     std::uint32_t draft = 0; // a DFlash/DFlash2 draft component's positions, when present
     // The Text config's architecture (`Inkling2ForCausalLM`, ...); empty when unknown. Artifacts
     // without a public metadata name are still recognised by it.
     std::string architecture;
+    std::uint32_t max_concurrency = kStandardMaximumConcurrency;
 };
 
 // The longest --max-context the model admits under the configured YaRN factor (the Engine's
@@ -1037,6 +1037,17 @@ inline std::vector<std::string> validate_engine_param_combination(
     }
     const std::string* draft_tokens = find_param_value(params, "draft_tokens");
     const std::string* spec_backend = find_param_value(params, "spec");
+    long long lanes = 1;
+    if (const auto* value = find_param_value(params, "max_concurrency");
+        value && parse_long_long(*value, lanes) && lanes > kStandardMaximumConcurrency) {
+        const auto* kv = find_param_value(params, "kv_dtype");
+        if (lanes > limits.max_concurrency) {
+            errors.emplace_back("This model supports at most " +
+                                std::to_string(limits.max_concurrency) + " concurrent requests");
+        } else if ((kv && *kv != "bf16") || (spec_backend && *spec_backend != "none")) {
+            errors.emplace_back("More than 8 concurrent requests requires BF16 KV and speculation off");
+        }
+    }
     if (draft_tokens != nullptr && *draft_tokens != "0" && spec_backend == nullptr) {
         errors.emplace_back("Draft tokens has no effect without a speculative backend");
     }

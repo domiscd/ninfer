@@ -56,7 +56,7 @@ constexpr FieldSpec kFields[] = {
      "Collect result/commit CUDA stream intervals at existing completion boundaries.",
      Scope::Common},
     {Field::MaxConcurrency, "engine.max_concurrency", "--max-concurrency", "", "N",
-     "Resident execution lane capacity (1..8)."},
+     "Resident lanes (1..8, up to 12 for compact BF16 Qwen3.5 generation)."},
     {Field::MaxPendingRequests, "engine.max_pending_requests", "--max-pending-requests", "", "N",
      "Pending request capacity (16)."},
     {Field::PendingTimeout, "engine.pending_timeout", "--pending-timeout", "", "DURATION",

@@ -40,6 +40,10 @@ contribute `T=8B`; fifteen drafts contribute `T=16B`. Their union gives the prio
 - DFlash/DFlash2 with seven drafts: `8,16,24,32,40,48,56,64`.
 - DFlash/DFlash2 with fifteen drafts: `16,32,48,64,80,96,112,128`.
 
+The [compact BF16 OCR profile](../serving.md#lightonocr) additionally admits 9–12 active
+requests for ordinary decode. Graph replay pads nine to ten and eleven to twelve rows.
+Measure those two extra graph widths on the compact projections. Speculation stays off.
+
 Use the highest applicable priority for an overlapping point. Proposal and fused/stateful Ops use
 their own actual extents; verification width does not describe every call in a speculative round.
 For workloads such as Vision, choose priority points from their actual use rather than applying

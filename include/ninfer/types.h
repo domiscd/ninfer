@@ -24,10 +24,10 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
-// Fork: the Engine admits at most eight resident requests. Upstream lifted this limit
-// (54466d120); the fork keeps it until its token readouts, expert trace and top-k keys
-// path are qualified above eight lanes.
-inline constexpr std::uint32_t kMaximumConcurrency               = 8;
+// The general resident limit remains eight. The compact dense Qwen3.5 BF16
+// generation profile can admit up to twelve after model-specific validation.
+inline constexpr std::uint32_t kStandardMaximumConcurrency       = 8;
+inline constexpr std::uint32_t kMaximumConcurrency               = 12;
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
 // Aggregate encoded image/video payload retained by one prompt, independent of item count.

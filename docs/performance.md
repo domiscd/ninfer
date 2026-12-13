@@ -75,6 +75,48 @@ hidden widths 2,048 and 2,560. This build predates the
 [PRO 6000 runtime shortlist measurements](performance/rtx-pro-6000.md#qwen4-35b-a3b-runtime-mtp-shortlist).
 Flash Next's current execution scope is documented [here](maintainer/qwen4_exp-model.md).
 
+## LightOnOCR-3-0.8B on RTX PRO 6000 Blackwell
+
+On 2026-12-12, a Windows Release build (local changes on `fc4bca185`, CUDA 13.3,
+MSVC 14.52 with 14.44 headers, driver 621.14) served a [BF16 conversion](serving.md#lightonocr)
+of `lightonai/LightOnOCR-3-0.8B` revision `36d8636925327c671bd8e479c517a004f7566bd9`.
+The baseline was Linux vLLM 0.35.0 under Docker on the same shared 96 GB GPU, with BF16
+weights, a 16384-token context and 32 maximum sequences. This compares complete HTTP
+services, including runtime, transport and OS differences. It does not isolate kernel speed.
+
+Use [the OCR benchmark](../tools/bench/README.md#lightonocr-http-comparison) with Arial,
+12 pages per run, two rounds, greedy decoding and a 2048-token limit. Each round uses
+nine 1536×2048 pages and three 768×1024 pages per load, with the same inputs for both
+engines and reversed server order in the second round. The table pools both rounds per load.
+Rates divide total completions or tokens by total round wall time. Latencies pool the 24
+requests and p95 uses nearest rank. First text is median time to first nonempty content.
+
+| Clients | Server | Pages/s | Output tokens/s | Mean s | p95 s | Worst s | First text ms |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 1 | vLLM | 0.334 | 391 | 2.989 | 4.038 | 4.048 | 183 |
+| 1 | NInfer | 0.474 | 555 | 2.108 | 2.675 | 2.682 | 115 |
+| 8 | vLLM | 1.417 | 1656 | 3.769 | 5.091 | 5.123 | 256 |
+| 8 | NInfer | 1.823 | 2130 | 2.942 | 3.853 | 3.860 | 156 |
+| 12 | vLLM | 2.244 | 2624 | 4.301 | 5.481 | 5.517 | 695 |
+| 12 | NInfer | 2.689 | 3144 | 3.656 | 4.468 | 4.469 | 300 |
+
+In the twelve-lane run (`--offset 20000`) the per-round page-rate ratios were 1.416×/1.420×,
+1.260×/1.313× and 1.161×/1.235× at 1, 8 and 12 clients. Every paired request finished
+sooner. First text took 73 ms longer on one eight-client request. All 72 prompt counts,
+output texts and stop reasons matched. Completion counts matched on 71 pages. On page
+20023 at eight clients, NInfer reported 259 tokens and vLLM reported 262 for identical
+text. The rates above use each server's reported counts. There were no truncations. The
+whitespace-normalized character error rate was 2.64–2.73% for both engines and zero after
+stripping leading Markdown headings and bullets. These are synthetic inventory pages.
+Other document layouts, desktop workloads, hardware and OS combinations need separate checks.
+
+The earlier eight-lane run (`--offset 10000`) reached 1.785× and 1.352× the baseline page
+rate at 1 and 8 clients but only 0.875× at 12 (1.820 vs 2.081 pages/s). The two slowest
+relative completions at 12 clients lagged by up to 1.298 s, with first text up to 2.861 s
+later. Two of 72 outputs differed in formatting. The eight-lane configuration queued part
+of the twelve-client burst. The two campaigns used different pages and recorded different
+baseline speeds, so use the paired comparisons within each campaign.
+
 ## Reading the results
 
 | Question | Metric to use |

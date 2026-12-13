@@ -8,7 +8,7 @@ NInfer 由公共 Engine 组织模型执行。CLI、Serve、推理基准和 PPL �
 
 编译目标由 [Build system](build-system.md)定义：`rtx5090` 与 `dgx_spark` 各自选择本地源码和
 优化实现，模型 Config 与 Op 数学接口保持独立。一个模型实例由协调侧 Session 和一个或多个
-RankWorker 组成，启动时固定 `max_concurrency=1..8`。单 rank 由 LocalExecutor 在进程内执行；
+RankWorker 组成，启动时固定 `max_concurrency=1..8`（[LightOnOCR](../serving.md#lightonocr) 的 BF16 配置允许最多 12 个）。单 rank 由 LocalExecutor 在进程内执行；
 多 rank 由 DistributedExecutor 分发统一执行计划，通信与分片由对应模型实现。
 各 rank 独立拥有设备权重、固定执行资源和 Context backing。
 

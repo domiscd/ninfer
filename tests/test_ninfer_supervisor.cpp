@@ -2134,6 +2134,12 @@ int test_frontend_config() {
     const auto none = load_config_json(R"({"engine":{"executable":"x.exe"}})");
     f += check(none.frontends.empty() && !config_to_json(none).contains("frontends"),
                "a config without frontends is not rewritten with an empty list");
+    f += check(none.engine.auto_start, "engine auto_start defaults to true");
+    const auto no_engine_start = load_config_json(
+        R"({"engine":{"executable":"x.exe","auto_start":false}})");
+    const auto no_engine_round = load_config_json(config_to_json(no_engine_start).dump());
+    f += check(!no_engine_start.engine.auto_start && !no_engine_round.engine.auto_start,
+               "engine auto_start false survives a configuration save");
     const auto rejects = [&](const std::string& frontends, const std::string& label) {
         try {
             (void)load_config_json(base + R"("frontends":)" + frontends + "}");

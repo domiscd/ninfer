@@ -34,6 +34,9 @@ struct EngineSpec {
     std::string request_log;
     int device      = 0;
     bool unmanaged  = false; // observe an engine this process did not spawn
+    // Start the engine with the supervisor. false keeps sidecars running and
+    // leaves the engine stopped until it is started explicitly.
+    bool auto_start = true;
 };
 
 // A wildcard is a listening address, not a destination for the supervisor's
@@ -628,6 +631,7 @@ inline nlohmann::json config_to_json(const SupervisorConfig& cfg) {
         {"request_log", cfg.engine.request_log},
         {"device", cfg.engine.device},
         {"unmanaged", cfg.engine.unmanaged},
+        {"auto_start", cfg.engine.auto_start},
     };
     nlohmann::json supervisor = {
         {"host", cfg.host},
@@ -797,6 +801,7 @@ inline SupervisorConfig load_config_json(const std::string& json_text,
         cfg.engine.request_log  = e.value("request_log", "");
         cfg.engine.device       = e.value("device", 0);
         cfg.engine.unmanaged    = e.value("unmanaged", false);
+        cfg.engine.auto_start   = e.value("auto_start", true);
         if (e.contains("args") && e.at("args").is_array()) {
             for (const auto& a : e.at("args")) {
                 if (a.is_string()) { cfg.engine.args.push_back(a.get<std::string>()); }

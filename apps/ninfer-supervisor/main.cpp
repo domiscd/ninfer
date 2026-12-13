@@ -297,7 +297,7 @@ int main(int argc, char** argv) {
 #else
         ConfigLock instance_lock(config_abs);
 #endif
-        ninfer::supervisor::EngineChild child(cfg);
+        ninfer::supervisor::EngineChild child(cfg, "engine.log", cfg.engine.auto_start);
         // Before run_loop's first spawn, not in the TrayIcon constructor: the
         // engine thread starts below and would otherwise launch once with the
         // config's reserve and only pick up the stored choice on a later restart.

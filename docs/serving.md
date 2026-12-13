@@ -99,7 +99,9 @@ unused loopback port on the target host. The two port settings must match. Prese
 main engine configuration and any other sidecars. The complete example monitors an existing
 main engine and manages only OCR. Check the OCR process on its own `/health` and `/v1/models`
 endpoints. Each process reserves its own GPU memory. The context budget excludes weights,
-vision workspace, CUDA graphs and other fixed allocations.
+vision workspace, CUDA graphs and other fixed allocations. On a 32 GiB card that also hosts a
+generation engine, give each sidecar `--desktop-reserve 1GiB --memory-headroom 256MiB`; the
+engine default reserve is 8 GiB and refuses to start a sidecar once the main engine is resident.
 
 Keep the sidecar ID `lighton-ocr` and model ID `lighton-ocr-3-0.8b` for the
 [Windows document reader](windows-app.md#document-reader). After restarting the
@@ -2412,7 +2414,9 @@ The monitor reconnects when the engine returns. Process controls return HTTP 409
 mode. For a supervisor-owned engine, remove `unmanaged` and `monitor_only`, then set
 `engine.executable` to the path of `ninfer-serve`, `engine.workdir` to its working
 directory, and `engine.args` to its argument array, for example
-`["/models/model.ninfer", "--port", "8010"]`. The supervisor captures stdout and stderr
+`["/models/model.ninfer", "--port", "8010"]`. Set `engine.auto_start` to `false` to bring up
+configured sidecars while leaving the engine stopped until the dashboard or `POST /api/start`
+starts it. The supervisor captures stdout and stderr
 in `engine.log`, applies the configured restart policy, and stops its child process group
 with SIGTERM at shutdown. A group that still runs after five seconds receives SIGKILL. For systemd, use the foreground command as `ExecStart` and set
 `WorkingDirectory` for any relative paths. SIGINT and SIGTERM shut down the dashboard.

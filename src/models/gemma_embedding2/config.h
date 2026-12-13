@@ -43,6 +43,47 @@ struct VisionConfig {
     }
 };
 
+struct AudioConfig {
+    std::uint32_t hidden_size                = 0;
+    std::uint32_t intermediate_size          = 0;
+    std::uint32_t num_hidden_layers          = 0;
+    std::uint32_t num_attention_heads        = 0;
+    std::uint32_t head_dim                   = 0;
+    std::uint32_t sscp_channels0             = 0;
+    std::uint32_t sscp_channels1             = 0;
+    std::uint32_t feature_size               = 0;
+    std::uint32_t conv_kernel_size           = 0;
+    float residual_weight                    = 0.5F;
+    float rms_norm_eps                       = 1.0e-6F;
+    float gradient_clipping                  = 1.0e10F;
+    bool use_clipped_linears                 = true;
+    std::uint32_t attention_chunk_size       = 12;
+    std::uint32_t attention_context_left     = 13;
+    std::uint32_t attention_context_right    = 0;
+    float attention_logit_cap                = 50.0F;
+    std::uint32_t output_proj_dims           = 0;
+    std::uint32_t text_hidden_size           = 0;
+    std::int32_t boa_token_id                = 0;
+    std::int32_t eoa_token_id                = 0;
+    std::int32_t audio_token_id              = 0;
+
+    [[nodiscard]] std::uint32_t sscp_flat_dim() const noexcept {
+        const std::uint32_t f1 = (feature_size + 1U) / 2U;
+        const std::uint32_t f2 = (f1 + 1U) / 2U;
+        return f2 * sscp_channels1;
+    }
+
+    [[nodiscard]] std::uint32_t rel_pos_count() const noexcept {
+        const std::uint32_t ctx =
+            attention_chunk_size + attention_context_left - 1U + attention_context_right;
+        return ctx / 2U + 1U;
+    }
+
+    [[nodiscard]] std::uint32_t causal_window_size() const noexcept {
+        return attention_context_left - 1U; // 12 (dist in [0, 11])
+    }
+};
+
 struct Config {
     std::uint32_t vocab_size                  = 0;
     std::uint32_t hidden_size                 = 0;
@@ -73,6 +114,7 @@ struct Config {
     bool add_bos_token                        = true;
     bool add_eos_token                        = true;
     std::optional<VisionConfig> vision;
+    std::optional<AudioConfig> audio;
 
     [[nodiscard]] bool is_full_attention(std::uint32_t layer) const {
         return layer_types.at(layer) == LayerAttentionKind::Full;
@@ -111,6 +153,9 @@ struct Config {
 [[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& json,
                                                std::uint32_t vocab_size,
                                                std::uint32_t text_hidden_size);
-[[nodiscard]] Config parse_config(const artifact::Directory& directory, bool load_vision = true);
+[[nodiscard]] AudioConfig parse_audio_config(const artifact::Json& json, std::uint32_t vocab_size,
+                                             std::uint32_t text_hidden_size);
+[[nodiscard]] Config parse_config(const artifact::Directory& directory, bool load_vision = true,
+                                  bool load_audio = true);
 
 } // namespace ninfer::models::gemma_embedding2

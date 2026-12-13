@@ -86,15 +86,20 @@ ConstructedModel build_embedding_model(const artifact::Reader& reader, EngineOpt
         throw std::invalid_argument(
             "GemmaEmbedding2 artifact does not contain a vision component (--vision requested)");
     }
-    if (options.embedding.enable_audio.value_or(false)) {
+    const bool artifact_has_audio =
+        reader.directory().components.contains(models::gemma_embedding2::spec::kAudioComponent);
+    const bool load_audio = options.embedding.enable_audio.value_or(artifact_has_audio);
+    if (load_audio && !artifact_has_audio) {
         throw std::invalid_argument(
-            "GemmaEmbedding2 audio component loading is not yet supported");
+            "GemmaEmbedding2 artifact does not contain an audio component (--audio requested)");
     }
     options.enable_vision           = load_vision;
     options.embedding.enable_vision = load_vision;
+    options.embedding.enable_audio  = load_audio;
 
     auto definition = models::gemma_embedding2::read_definition(
-        reader, models::gemma_embedding2::DefinitionOptions{.load_vision = load_vision});
+        reader, models::gemma_embedding2::DefinitionOptions{.load_vision = load_vision,
+                                                            .load_audio  = load_audio});
     const auto& cfg = definition->config();
     const std::uint32_t min_ctx = std::max<std::uint32_t>(1U, cfg.min_wrapped_tokens());
     if (options.max_context < min_ctx || options.max_context > cfg.max_position_embeddings) {

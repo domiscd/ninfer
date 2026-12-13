@@ -47,14 +47,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--components",
         default="auto",
-        help="comma-separated components to materialize: auto (default: text + vision if present), text, or text,vision",
+        help="comma-separated components to materialize: auto (default: text + vision/audio if present), text, text,vision, text,audio, or text,vision,audio",
     )
     parser.add_argument(
         "--resource",
         action="append",
         default=[],
         metavar="ROLE=PATH",
-        help="override embedded resource (tokenizer.json, tokenizer_config.json, or processor_config.json)",
+        help="override embedded resource (tokenizer.json, tokenizer_config.json, processor_config.json, or preprocessor_config.json)",
     )
     parser.add_argument(
         "--max-file-bytes",

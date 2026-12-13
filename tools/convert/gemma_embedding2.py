@@ -2,7 +2,7 @@
 
 Supports both:
   1. Official HuggingFace `google/embeddinggemma-2` checkpoints (safetensors + config.json +
-     tokenizer.json + tokenizer_config.json + optional vision tower + processor_config.json).
+     tokenizer.json + tokenizer_config.json + optional vision tower + optional audio tower).
   2. Local GGUF v3 text checkpoints (`general.architecture == "gemma-embedding2"`, e.g. Ollama's
      `embeddinggemma-2` blob or `ggml-org/embeddinggemma-2-GGUF`), deterministically synthesizing
      canonical `tokenizer.json` and `tokenizer_config.json` from `tokenizer.ggml.*` metadata.
@@ -14,6 +14,10 @@ Emits a v3 `.ninfer` artifact matching `src/models/gemma_embedding2/spec.h` byte
   - Optional Vision component (`gemma4_vision` + `embed_vision`): 163 physical BF16 tensor
     objects + 1 resource (`processor_config.json`), 211 logical bindings (packed
     `w.v{i}.attn.qkv` and `w.v{i}.ffn.gate_up`), 114 `uses` entries with `A16Only`.
+  - Optional Audio component (`gemma4_audio` + `embed_audio`): 260 physical tensor objects
+    (248 BF16 + 12 FP32 `[10, 4]` `clip_bounds` packing all 480 ClippableLinear bounds) +
+    1 resource (`preprocessor_config.json`), 284 logical bindings (packed `w.a{i}.attn.qkv`),
+    135 `uses` entries with `A16Only` — consuming all 752 HF audio tensors.
 """
 
 from __future__ import annotations
@@ -44,15 +48,33 @@ MODEL_TYPE = "gemma_embedding2"
 COMPONENT = "text"
 VISION_COMPONENT = "vision"
 VISION_MODEL_TYPE = "gemma4_vision"
+AUDIO_COMPONENT = "audio"
+AUDIO_MODEL_TYPE = "gemma4_audio"
 
 TOKENIZER_ROLE = "tokenizer.json"
 TOKENIZER_CONFIG_ROLE = "tokenizer_config.json"
 PROCESSOR_CONFIG_ROLE = "processor_config.json"
+PREPROCESSOR_CONFIG_ROLE = "preprocessor_config.json"
 TOKENIZER_OBJECT_ID = "r.tokenizer"
 TOKENIZER_CONFIG_OBJECT_ID = "r.tokenizer_config"
 PROCESSOR_CONFIG_OBJECT_ID = "r.processor_config"
+PREPROCESSOR_CONFIG_OBJECT_ID = "r.preprocessor_config"
 
-SUPPORTED_COMPONENTS = (COMPONENT, VISION_COMPONENT)
+SUPPORTED_COMPONENTS = (COMPONENT, VISION_COMPONENT, AUDIO_COMPONENT)
+
+AUDIO_CLIP_LINEARS = (
+    "feed_forward1.ffw_layer_1",
+    "feed_forward1.ffw_layer_2",
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.post",
+    "lconv1d.linear_start",
+    "lconv1d.linear_end",
+    "feed_forward2.ffw_layer_1",
+    "feed_forward2.ffw_layer_2",
+)
+AUDIO_CLIP_FIELDS = ("input_min", "input_max", "output_min", "output_max")
 
 METASPACE = "\u2581"  # U+2581 LOWER ONE EIGHTH BLOCK
 TRAINED_CONTEXT_LENGTH = 8192
@@ -496,6 +518,124 @@ def vision_config_from_hf(
     }
 
 
+def audio_config_from_hf(
+    source_config: Mapping[str, object],
+    text_config: Mapping[str, object],
+    preprocessor_config: Mapping[str, object] | None = None,
+) -> dict:
+    """Parse and validate canonical `gemma4_audio` config from HF `config.json`."""
+    raw = source_config.get("audio_config")
+    if not isinstance(raw, Mapping):
+        raise ValueError("HF config.json missing audio_config object")
+
+    model_type = raw.get("model_type")
+    if model_type != AUDIO_MODEL_TYPE:
+        raise ValueError(
+            f"expected audio_config.model_type={AUDIO_MODEL_TYPE!r}, got {model_type!r}"
+        )
+    if "hidden_act" in raw:
+        expect_value(raw, "hidden_act", "silu", "gemma4_audio")
+    if raw.get("use_clipped_linears", True) is not True:
+        raise ValueError("gemma4_audio requires use_clipped_linears=True")
+
+    hidden = positive_integer(raw.get("hidden_size"), "gemma4_audio.hidden_size")
+    intermediate = positive_integer(
+        raw.get("intermediate_size", hidden * 4), "gemma4_audio.intermediate_size"
+    )
+    num_layers = positive_integer(
+        raw.get("num_hidden_layers"), "gemma4_audio.num_hidden_layers"
+    )
+    num_heads = positive_integer(
+        raw.get("num_attention_heads"), "gemma4_audio.num_attention_heads"
+    )
+    if hidden % num_heads != 0:
+        raise ValueError("gemma4_audio hidden_size must be divisible by num_attention_heads")
+    head_dim = hidden // num_heads
+
+    conv_channels_raw = raw.get("subsampling_conv_channels")
+    if (
+        not isinstance(conv_channels_raw, list)
+        or len(conv_channels_raw) != 2
+        or any(not isinstance(c, int) or isinstance(c, bool) or c <= 0 for c in conv_channels_raw)
+    ):
+        raise ValueError("gemma4_audio.subsampling_conv_channels must be a 2-element positive int list")
+    conv_channels = [int(conv_channels_raw[0]), int(conv_channels_raw[1])]
+
+    conv_kernel = positive_integer(
+        raw.get("conv_kernel_size", 5), "gemma4_audio.conv_kernel_size"
+    )
+    residual_weight = positive_float(
+        raw.get("residual_weight", 0.5), "gemma4_audio.residual_weight"
+    )
+    rms_norm_eps = _snap_f32_eps(
+        positive_float(raw.get("rms_norm_eps", 1e-6), "gemma4_audio.rms_norm_eps")
+    )
+    gradient_clipping = positive_float(
+        raw.get("gradient_clipping", 1e10), "gemma4_audio.gradient_clipping"
+    )
+    attn_chunk = positive_integer(
+        raw.get("attention_chunk_size", 12), "gemma4_audio.attention_chunk_size"
+    )
+    attn_left = positive_integer(
+        raw.get("attention_context_left", 13), "gemma4_audio.attention_context_left"
+    )
+    attn_right_raw = raw.get("attention_context_right", 0)
+    if type(attn_right_raw) is not int or attn_right_raw < 0:
+        raise ValueError("gemma4_audio.attention_context_right must be a non-negative integer")
+    if attn_right_raw != 0:
+        raise ValueError("gemma4_audio requires causal attention_context_right == 0")
+    attn_logit_cap = positive_float(
+        raw.get("attention_logit_cap", 50.0), "gemma4_audio.attention_logit_cap"
+    )
+    attn_invalid_val = float(raw.get("attention_invalid_logits_value", -1e9))
+    if not isfinite(attn_invalid_val):
+        raise ValueError("gemma4_audio.attention_invalid_logits_value must be finite")
+    output_proj_dims = positive_integer(
+        raw.get("output_proj_dims"), "gemma4_audio.output_proj_dims"
+    )
+
+    feature_size = 128
+    if isinstance(preprocessor_config, Mapping) and "feature_size" in preprocessor_config:
+        feature_size = positive_integer(
+            preprocessor_config["feature_size"], "preprocessor_config.feature_size"
+        )
+
+    boa_id = int(source_config.get("boa_token_id", 256000))
+    eoa_id = int(
+        source_config.get(
+            "eoa_token_id", source_config.get("eoa_token_index", 258883)
+        )
+    )
+    audio_id = int(source_config.get("audio_token_id", 258881))
+
+    return {
+        "model_type": AUDIO_MODEL_TYPE,
+        "hidden_size": hidden,
+        "intermediate_size": intermediate,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": num_heads,
+        "head_dim": head_dim,
+        "subsampling_conv_channels": conv_channels,
+        "feature_size": feature_size,
+        "conv_kernel_size": conv_kernel,
+        "hidden_act": "silu",
+        "residual_weight": residual_weight,
+        "rms_norm_eps": rms_norm_eps,
+        "gradient_clipping": gradient_clipping,
+        "use_clipped_linears": True,
+        "attention_chunk_size": attn_chunk,
+        "attention_context_left": attn_left,
+        "attention_context_right": attn_right_raw,
+        "attention_logit_cap": attn_logit_cap,
+        "attention_invalid_logits_value": attn_invalid_val,
+        "output_proj_dims": output_proj_dims,
+        "text_hidden_size": int(text_config["hidden_size"]),
+        "boa_token_id": boa_id,
+        "eoa_token_id": eoa_id,
+        "audio_token_id": audio_id,
+    }
+
+
 def synthesize_tokenizer_resources_from_gguf(
     kv: Mapping[str, object],
 ) -> tuple[bytes, bytes]:
@@ -668,11 +808,14 @@ def _load_or_synthesize_resources(
     model_dir: Path | None,
     resource_overrides: Mapping[str, str | Path | bytes] | None,
     include_vision: bool = False,
+    include_audio: bool = False,
 ) -> tuple[dict[str, bytes], int, tuple[int, ...]]:
     overrides = {} if resource_overrides is None else dict(resource_overrides)
     allowed = {TOKENIZER_ROLE, TOKENIZER_CONFIG_ROLE}
     if include_vision:
         allowed.add(PROCESSOR_CONFIG_ROLE)
+    if include_audio:
+        allowed.add(PREPROCESSOR_CONFIG_ROLE)
     extra = set(overrides) - allowed
     if extra:
         raise ValueError(f"unsupported resource override roles: {sorted(extra)}")
@@ -713,6 +856,24 @@ def _load_or_synthesize_resources(
         if not isinstance(proc_json, dict):
             raise ValueError("processor_config.json resource must contain a JSON object")
         out[PROCESSOR_CONFIG_OBJECT_ID] = proc_bytes
+    if include_audio:
+        default_preproc: bytes | None = None
+        if (
+            PREPROCESSOR_CONFIG_ROLE not in overrides
+            and (model_dir is None or not (model_dir / PREPROCESSOR_CONFIG_ROLE).is_file())
+            and model_dir is not None
+            and (model_dir / PROCESSOR_CONFIG_ROLE).is_file()
+        ):
+            proc_data = json.loads((model_dir / PROCESSOR_CONFIG_ROLE).read_text(encoding="utf-8"))
+            if isinstance(proc_data, dict) and isinstance(proc_data.get("feature_extractor"), dict):
+                default_preproc = (
+                    json.dumps(proc_data["feature_extractor"], indent=2, sort_keys=True) + "\n"
+                ).encode("utf-8")
+        preproc_bytes = resolve(PREPROCESSOR_CONFIG_ROLE, default_preproc)
+        preproc_json = json.loads(preproc_bytes.decode("utf-8"))
+        if not isinstance(preproc_json, dict):
+            raise ValueError("preprocessor_config.json resource must contain a JSON object")
+        out[PREPROCESSOR_CONFIG_OBJECT_ID] = preproc_bytes
     return out, count, special
 
 
@@ -724,8 +885,11 @@ def _build_plan(
     *,
     vision_config: dict | None = None,
     resolve_vision_tensor: Callable[[str, tuple[int, ...], torch.dtype], LogicalSource] | None = None,
+    audio_config: dict | None = None,
+    resolve_audio_tensor: Callable[[str, tuple[int, ...], torch.dtype], LogicalSource] | None = None,
+    resolve_audio_clip_bounds: Callable[[int], tuple[LogicalSource, tuple[str, ...]]] | None = None,
 ) -> PreparedGemmaEmbedding2:
-    """Build physical tensor specs, logical bindings, and A16Only uses for text (+ optional vision)."""
+    """Build physical tensor specs, logical bindings, and A16Only uses for text (+ optional vision/audio)."""
     v = config["vocab_size"]
     h = config["hidden_size"]
     inter = config["intermediate_size"]
@@ -1121,6 +1285,223 @@ def _build_plan(
             },
         }
 
+    if audio_config is not None:
+        if resolve_audio_tensor is None or resolve_audio_clip_bounds is None:
+            raise ValueError("audio_config requires resolve_audio_tensor and resolve_audio_clip_bounds")
+        ah = audio_config["hidden_size"]
+        ainter = audio_config["intermediate_size"]
+        alayers = audio_config["num_hidden_layers"]
+        ad = audio_config["head_dim"]
+        c0, c1 = audio_config["subsampling_conv_channels"]
+        feat = audio_config["feature_size"]
+        f1 = (feat + 1) // 2
+        f2 = (f1 + 1) // 2
+        sscp_flat = f2 * c1
+        conv_k = audio_config["conv_kernel_size"]
+        aout = audio_config["output_proj_dims"]
+
+        def add_a_single(
+            obj_id: str,
+            binding_name: str,
+            logical_key: str,
+            shape: tuple[int, ...],
+            *,
+            fmt: str = "bf16",
+            use_input: str | None = None,
+        ) -> None:
+            torch_dt = torch.float32 if fmt == "fp32" else torch.bfloat16
+            src = resolve_audio_tensor(logical_key, shape, torch_dt)
+            spec = TensorSpec(obj_id, shape, fmt, "contiguous_le_v1")
+            jobs.append(PhysicalWriteJob(spec, src, (binding_name,), (src.label,)))
+            bindings[binding_name] = {"object": obj_id}
+            if use_input is not None:
+                uses.append(
+                    {
+                        "parameter": binding_name,
+                        "input": use_input,
+                        "activation_policy": "A16Only",
+                    }
+                )
+
+        def add_a_packed(
+            obj_id: str,
+            parts: list[tuple[str, str, tuple[int, ...]]],
+            use_input: str,
+        ) -> None:
+            sources: list[LogicalSource] = []
+            total_rows = 0
+            cols = parts[0][2][1]
+            for _, logical_key, part_shape in parts:
+                if len(part_shape) != 2 or part_shape[1] != cols:
+                    raise ValueError(
+                        f"{obj_id}: incompatible packed audio part shape {part_shape}"
+                    )
+                sources.append(resolve_audio_tensor(logical_key, part_shape, torch.bfloat16))
+                total_rows += part_shape[0]
+            packed_shape = (total_rows, cols)
+            packed_src = concat_sources(sources, label=obj_id)
+            spec = TensorSpec(obj_id, packed_shape, "bf16", "contiguous_le_v1")
+            jobs.append(
+                PhysicalWriteJob(
+                    spec,
+                    packed_src,
+                    tuple(b for b, _, _ in parts),
+                    tuple(s.label for s in sources),
+                )
+            )
+            cursor = 0
+            for binding_name, _, part_shape in parts:
+                elems = prod(part_shape)
+                bindings[binding_name] = {
+                    "parts": [{"object": obj_id, "range": [cursor, cursor + elems]}]
+                }
+                uses.append(
+                    {
+                        "parameter": binding_name,
+                        "input": use_input,
+                        "activation_policy": "A16Only",
+                    }
+                )
+                cursor += elems
+
+        # 8 non-layer audio parameters -> 8 physical BF16 objects
+        add_a_single("w.audio.sscp.l0.conv", "audio/sscp/layer0/conv", "sscp_l0_conv", (c0, 1, 3, 3))
+        add_a_single("w.audio.sscp.l0.norm", "audio/sscp/layer0/norm", "sscp_l0_norm", (c0,))
+        add_a_single("w.audio.sscp.l1.conv", "audio/sscp/layer1/conv", "sscp_l1_conv", (c1, c0, 3, 3))
+        add_a_single("w.audio.sscp.l1.norm", "audio/sscp/layer1/norm", "sscp_l1_norm", (c1,))
+        add_a_single(
+            "w.audio.sscp.input_proj",
+            "audio/sscp/input_proj",
+            "sscp_input_proj",
+            (ah, sscp_flat),
+            use_input="audio/sscp_flat",
+        )
+        add_a_single(
+            "w.audio.output_proj.weight",
+            "audio/output_proj/weight",
+            "output_proj_weight",
+            (aout, ah),
+            use_input="audio/encoder_out",
+        )
+        add_a_single(
+            "w.audio.output_proj.bias",
+            "audio/output_proj/bias",
+            "output_proj_bias",
+            (aout,),
+        )
+        add_a_single(
+            "w.audio.embed_audio.embedding_projection",
+            "audio/embed_audio/embedding_projection",
+            "embed_audio_proj",
+            (h, aout),
+            use_input="audio/output_norm",
+        )
+
+        # 12 layers x (23 logical parameters -> 21 physical objects, consuming 62 HF tensors/layer)
+        for il in range(alayers):
+            bp = f"audio/layers/{il}/"
+            op = f"w.a{il}."
+            add_a_single(op + "ff1.pre_norm", bp + "ff1/pre_norm", f"a{il}.ff1_pre_norm", (ah,))
+            add_a_single(
+                op + "ff1.linear1",
+                bp + "ff1/linear1",
+                f"a{il}.ff1_linear1",
+                (ainter, ah),
+                use_input=bp + "ff1_in",
+            )
+            add_a_single(
+                op + "ff1.linear2",
+                bp + "ff1/linear2",
+                f"a{il}.ff1_linear2",
+                (ah, ainter),
+                use_input=bp + "ff1_act",
+            )
+            add_a_single(op + "ff1.post_norm", bp + "ff1/post_norm", f"a{il}.ff1_post_norm", (ah,))
+            add_a_single(op + "attn.pre_norm", bp + "attention/pre_norm", f"a{il}.attn_pre_norm", (ah,))
+            add_a_packed(
+                op + "attn.qkv",
+                [
+                    (bp + "attention/query", f"a{il}.attn_query", (ah, ah)),
+                    (bp + "attention/key", f"a{il}.attn_key", (ah, ah)),
+                    (bp + "attention/value", f"a{il}.attn_value", (ah, ah)),
+                ],
+                use_input=bp + "attention_in",
+            )
+            add_a_single(
+                op + "attn.relative_k_proj",
+                bp + "attention/relative_k_proj",
+                f"a{il}.attn_relative_k_proj",
+                (ah, ah),
+                use_input=bp + "rel_pos_emb",
+            )
+            add_a_single(
+                op + "attn.per_dim_scale",
+                bp + "attention/per_dim_scale",
+                f"a{il}.attn_per_dim_scale",
+                (ad,),
+            )
+            add_a_single(
+                op + "attn.post",
+                bp + "attention/post",
+                f"a{il}.attn_post",
+                (ah, ah),
+                use_input=bp + "attention_out",
+            )
+            add_a_single(op + "attn.post_norm", bp + "attention/post_norm", f"a{il}.attn_post_norm", (ah,))
+            add_a_single(op + "lconv.pre_norm", bp + "lconv/pre_norm", f"a{il}.lconv_pre_norm", (ah,))
+            add_a_single(
+                op + "lconv.linear_start",
+                bp + "lconv/linear_start",
+                f"a{il}.lconv_linear_start",
+                (2 * ah, ah),
+                use_input=bp + "lconv_in",
+            )
+            add_a_single(
+                op + "lconv.depthwise_conv",
+                bp + "lconv/depthwise_conv",
+                f"a{il}.lconv_depthwise_conv",
+                (ah, 1, conv_k),
+            )
+            add_a_single(op + "lconv.conv_norm", bp + "lconv/conv_norm", f"a{il}.lconv_conv_norm", (ah,))
+            add_a_single(
+                op + "lconv.linear_end",
+                bp + "lconv/linear_end",
+                f"a{il}.lconv_linear_end",
+                (ah, ah),
+                use_input=bp + "lconv_act",
+            )
+            add_a_single(op + "ff2.pre_norm", bp + "ff2/pre_norm", f"a{il}.ff2_pre_norm", (ah,))
+            add_a_single(
+                op + "ff2.linear1",
+                bp + "ff2/linear1",
+                f"a{il}.ff2_linear1",
+                (ainter, ah),
+                use_input=bp + "ff2_in",
+            )
+            add_a_single(
+                op + "ff2.linear2",
+                bp + "ff2/linear2",
+                f"a{il}.ff2_linear2",
+                (ah, ainter),
+                use_input=bp + "ff2_act",
+            )
+            add_a_single(op + "ff2.post_norm", bp + "ff2/post_norm", f"a{il}.ff2_post_norm", (ah,))
+            add_a_single(op + "norm_out", bp + "norm_out", f"a{il}.norm_out", (ah,))
+
+            clip_src, clip_labels = resolve_audio_clip_bounds(il)
+            clip_obj = op + "clip_bounds"
+            clip_binding = bp + "clip_bounds"
+            clip_spec = TensorSpec(clip_obj, (len(AUDIO_CLIP_LINEARS), 4), "fp32", "contiguous_le_v1")
+            jobs.append(PhysicalWriteJob(clip_spec, clip_src, (clip_binding,), clip_labels))
+            bindings[clip_binding] = {"object": clip_obj}
+
+        components[AUDIO_COMPONENT] = {
+            "config": audio_config,
+            "resources": {
+                PREPROCESSOR_CONFIG_ROLE: PREPROCESSOR_CONFIG_OBJECT_ID,
+            },
+        }
+
     return PreparedGemmaEmbedding2(
         config=config,
         components=components,
@@ -1228,6 +1609,48 @@ def _hf_vision_tensor_name(logical_key: str) -> str:
     return f"vision_tower.encoder.layers.{il}.{layer_map[suffix]}"
 
 
+def _hf_audio_tensor_name(logical_key: str) -> str:
+    non_layer = {
+        "sscp_l0_conv": "audio_tower.subsample_conv_projection.layer0.conv.weight",
+        "sscp_l0_norm": "audio_tower.subsample_conv_projection.layer0.norm.weight",
+        "sscp_l1_conv": "audio_tower.subsample_conv_projection.layer1.conv.weight",
+        "sscp_l1_norm": "audio_tower.subsample_conv_projection.layer1.norm.weight",
+        "sscp_input_proj": "audio_tower.subsample_conv_projection.input_proj_linear.weight",
+        "output_proj_weight": "audio_tower.output_proj.weight",
+        "output_proj_bias": "audio_tower.output_proj.bias",
+        "embed_audio_proj": "embed_audio.embedding_projection.weight",
+    }
+    if logical_key in non_layer:
+        return non_layer[logical_key]
+    layer_tag, suffix = logical_key.split(".", 1)
+    il = int(layer_tag[1:])
+    layer_map = {
+        "ff1_pre_norm": "feed_forward1.pre_layer_norm.weight",
+        "ff1_linear1": "feed_forward1.ffw_layer_1.linear.weight",
+        "ff1_linear2": "feed_forward1.ffw_layer_2.linear.weight",
+        "ff1_post_norm": "feed_forward1.post_layer_norm.weight",
+        "attn_pre_norm": "norm_pre_attn.weight",
+        "attn_query": "self_attn.q_proj.linear.weight",
+        "attn_key": "self_attn.k_proj.linear.weight",
+        "attn_value": "self_attn.v_proj.linear.weight",
+        "attn_relative_k_proj": "self_attn.relative_k_proj.weight",
+        "attn_per_dim_scale": "self_attn.per_dim_scale",
+        "attn_post": "self_attn.post.linear.weight",
+        "attn_post_norm": "norm_post_attn.weight",
+        "lconv_pre_norm": "lconv1d.pre_layer_norm.weight",
+        "lconv_linear_start": "lconv1d.linear_start.linear.weight",
+        "lconv_depthwise_conv": "lconv1d.depthwise_conv1d.weight",
+        "lconv_conv_norm": "lconv1d.conv_norm.weight",
+        "lconv_linear_end": "lconv1d.linear_end.linear.weight",
+        "ff2_pre_norm": "feed_forward2.pre_layer_norm.weight",
+        "ff2_linear1": "feed_forward2.ffw_layer_1.linear.weight",
+        "ff2_linear2": "feed_forward2.ffw_layer_2.linear.weight",
+        "ff2_post_norm": "feed_forward2.post_layer_norm.weight",
+        "norm_out": "norm_out.weight",
+    }
+    return f"audio_tower.layers.{il}.{layer_map[suffix]}"
+
+
 def _normalize_components(components: tuple[str, ...] | list[str] | str | None) -> tuple[str, ...] | None:
     if components is None:
         return None
@@ -1258,6 +1681,16 @@ def _hf_has_vision(store: SafetensorsSource) -> bool:
     )
 
 
+def _hf_has_audio(store: SafetensorsSource) -> bool:
+    return (
+        isinstance(store.config.get("audio_config"), Mapping)
+        and store.has("audio_tower.subsample_conv_projection.layer0.conv.weight")
+        and store.has("audio_tower.output_proj.weight")
+        and store.has("audio_tower.output_proj.bias")
+        and store.has("embed_audio.embedding_projection.weight")
+    )
+
+
 def prepare_from_gguf(
     store: GgufSource,
     *,
@@ -1265,8 +1698,12 @@ def prepare_from_gguf(
     resource_overrides: Mapping[str, str | Path | bytes] | None = None,
 ) -> PreparedGemmaEmbedding2:
     requested = _normalize_components(components)
-    if requested is not None and VISION_COMPONENT in requested:
-        raise ValueError("GGUF sources contain text weights only; cannot include 'vision' component")
+    if requested is not None and (
+        VISION_COMPONENT in requested or AUDIO_COMPONENT in requested
+    ):
+        raise ValueError(
+            "GGUF sources contain text weights only; cannot include 'vision' or 'audio' components"
+        )
     config = config_from_gguf(store.kv)
     default_tok, default_tok_cfg = synthesize_tokenizer_resources_from_gguf(store.kv)
     resources, _, _ = _load_or_synthesize_resources(
@@ -1314,13 +1751,20 @@ def prepare_from_safetensors(
 ) -> PreparedGemmaEmbedding2:
     requested = _normalize_components(components)
     has_vision = _hf_has_vision(store)
+    has_audio = _hf_has_audio(store)
     if requested is None:
         include_vision = has_vision
+        include_audio = has_audio
     else:
         include_vision = VISION_COMPONENT in requested
+        include_audio = AUDIO_COMPONENT in requested
         if include_vision and not has_vision:
             raise ValueError(
                 f"{store.path}: 'vision' component requested, but checkpoint lacks vision_config or vision weights"
+            )
+        if include_audio and not has_audio:
+            raise ValueError(
+                f"{store.path}: 'audio' component requested, but checkpoint lacks audio_config or audio weights"
             )
 
     config = config_from_hf(store.config)
@@ -1331,12 +1775,18 @@ def prepare_from_safetensors(
         model_dir=store.root,
         resource_overrides=resource_overrides,
         include_vision=include_vision,
+        include_audio=include_audio,
     )
 
     vision_cfg: dict | None = None
     if include_vision:
         proc_json = json.loads(resources[PROCESSOR_CONFIG_OBJECT_ID].decode("utf-8"))
         vision_cfg = vision_config_from_hf(store.config, config, proc_json)
+
+    audio_cfg: dict | None = None
+    if include_audio:
+        preproc_json = json.loads(resources[PREPROCESSOR_CONFIG_OBJECT_ID].decode("utf-8"))
+        audio_cfg = audio_config_from_hf(store.config, config, preproc_json)
 
     if store.has("language_model.embed_tokens.weight"):
         prefix = "language_model."
@@ -1349,6 +1799,7 @@ def prepare_from_safetensors(
 
     consumed_text: set[str] = set()
     consumed_vision: set[str] = set()
+    consumed_audio: set[str] = set()
 
     def _resolve_hf(
         hf_name: str, shape: tuple[int, ...], torch_dt: torch.dtype, bucket: set[str]
@@ -1373,7 +1824,51 @@ def prepare_from_safetensors(
     def resolve_vision(logical_key: str, shape: tuple[int, ...], torch_dt: torch.dtype) -> LogicalSource:
         return _resolve_hf(_hf_vision_tensor_name(logical_key), shape, torch_dt, consumed_vision)
 
-    selected_components = [COMPONENT] + ([VISION_COMPONENT] if include_vision else [])
+    def resolve_audio(logical_key: str, shape: tuple[int, ...], torch_dt: torch.dtype) -> LogicalSource:
+        return _resolve_hf(_hf_audio_tensor_name(logical_key), shape, torch_dt, consumed_audio)
+
+    def resolve_audio_clip_bounds(layer_idx: int) -> tuple[LogicalSource, tuple[str, ...]]:
+        names: list[str] = []
+        values: list[float] = []
+        for lin in AUDIO_CLIP_LINEARS:
+            quad: list[float] = []
+            for field in AUDIO_CLIP_FIELDS:
+                hf_name = f"audio_tower.layers.{layer_idx}.{lin}.{field}"
+                info = store.describe(hf_name)
+                if info.dtype not in ("BF16", "F32", "F16"):
+                    raise ValueError(f"{hf_name}: unsupported clip bound dtype {info.dtype}")
+                if info.shape not in ((), (1,)):
+                    raise ValueError(f"{hf_name}: expected scalar clip bound, got {info.shape}")
+                consumed_audio.add(hf_name)
+                val = float(store.read_flat(hf_name, 0, 1).to(torch.float32).item())
+                if not isfinite(val):
+                    raise ValueError(f"{hf_name}: non-finite clip bound {val}")
+                names.append(f"{store.path}:{hf_name}")
+                quad.append(val)
+            if quad[0] > quad[1] or quad[2] > quad[3]:
+                raise ValueError(
+                    f"audio_tower.layers.{layer_idx}.{lin}: invalid clip bounds {quad}"
+                )
+            values.extend(quad)
+        packed = torch.tensor(values, dtype=torch.float32)
+
+        def read_bounds(begin: int, end: int) -> torch.Tensor:
+            return packed[begin:end]
+
+        return (
+            LogicalSource(
+                (len(AUDIO_CLIP_LINEARS), 4),
+                f"{store.path}:audio_tower.layers.{layer_idx}.clip_bounds",
+                read_bounds,
+            ),
+            tuple(names),
+        )
+
+    selected_components = (
+        [COMPONENT]
+        + ([VISION_COMPONENT] if include_vision else [])
+        + ([AUDIO_COMPONENT] if include_audio else [])
+    )
     provenance = {
         "converter": "ninfer-v3-gemma-embedding2",
         "source_kind": "safetensors",
@@ -1389,6 +1884,9 @@ def prepare_from_safetensors(
         provenance,
         vision_config=vision_cfg,
         resolve_vision_tensor=resolve_vision if include_vision else None,
+        audio_config=audio_cfg,
+        resolve_audio_tensor=resolve_audio if include_audio else None,
+        resolve_audio_clip_bounds=resolve_audio_clip_bounds if include_audio else None,
     )
 
     if prefix:
@@ -1414,6 +1912,17 @@ def prepare_from_safetensors(
         if unconsumed_vision:
             raise ValueError(
                 f"HF safetensors source contains {len(unconsumed_vision)} unconsumed vision tensors: {unconsumed_vision[:5]}"
+            )
+    if include_audio:
+        audio_tensors = {
+            n
+            for n in store.weight_map
+            if n.startswith(("audio_tower.", "embed_audio."))
+        }
+        unconsumed_audio = sorted(audio_tensors - consumed_audio)
+        if unconsumed_audio:
+            raise ValueError(
+                f"HF safetensors source contains {len(unconsumed_audio)} unconsumed audio tensors: {unconsumed_audio[:5]}"
             )
     return plan
 

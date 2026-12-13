@@ -81,6 +81,46 @@ struct VisionParameters {
     std::vector<VisionLayerParameters> layers;
 };
 
+struct AudioLayerParameters {
+    Tensor ff1_pre_norm;
+    ops::SingleProjectionWeight ff1_linear1;
+    ops::SingleProjectionWeight ff1_linear2;
+    Tensor ff1_post_norm;
+    Tensor attn_pre_norm;
+    ops::SingleProjectionWeight attn_qkv;
+    ops::SingleProjectionWeight attn_query;
+    ops::SingleProjectionWeight attn_key;
+    ops::SingleProjectionWeight attn_value;
+    ops::SingleProjectionWeight attn_relative_k_proj;
+    Tensor attn_per_dim_scale;
+    ops::SingleProjectionWeight attn_post;
+    Tensor attn_post_norm;
+    Tensor lconv_pre_norm;
+    ops::SingleProjectionWeight lconv_linear_start;
+    Tensor lconv_depthwise_conv; // BF16 [5, 1, 1024]
+    Tensor lconv_conv_norm;
+    ops::SingleProjectionWeight lconv_linear_end;
+    Tensor ff2_pre_norm;
+    ops::SingleProjectionWeight ff2_linear1;
+    ops::SingleProjectionWeight ff2_linear2;
+    Tensor ff2_post_norm;
+    Tensor norm_out;
+    AudioLayerClipBounds clip_bounds;
+    bool qkv_shared_input_clip = false;
+};
+
+struct AudioParameters {
+    Tensor sscp_l0_conv; // BF16 [3, 3, 1, 128]
+    Tensor sscp_l0_norm; // BF16 [128]
+    Tensor sscp_l1_conv; // BF16 [3, 3, 128, 32]
+    Tensor sscp_l1_norm; // BF16 [32]
+    ops::SingleProjectionWeight sscp_input_proj;
+    ops::SingleProjectionWeight output_proj_weight;
+    Tensor output_proj_bias; // BF16 [1536]
+    ops::SingleProjectionWeight embed_audio_proj;
+    std::vector<AudioLayerParameters> layers;
+};
+
 struct Parameters {
     explicit Parameters(const ModelShard& model);
 
@@ -95,6 +135,7 @@ struct Parameters {
     ops::SingleProjectionWeight output_proj;
     std::vector<LayerParameters> layers;
     std::optional<VisionParameters> vision;
+    std::optional<AudioParameters> audio;
 };
 
 } // namespace ninfer::models::gemma_embedding2

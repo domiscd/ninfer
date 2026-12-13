@@ -1358,7 +1358,24 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
 #emb-form{gap:8px;align-self:start}
 #emb-form textarea{display:block;resize:vertical;min-height:70px;padding:11px 13px;background:var(--s-bg);border:1px solid var(--s-line-strong);border-radius:8px;font:15px/1.55 var(--s-font);color:var(--s-ink)}
 #emb-form textarea::placeholder{color:var(--s-gray)}
-#emb-query{margin-bottom:var(--gap)}
+#emb-query{margin-bottom:4px}
+.emb-drop{display:flex;flex-direction:column;gap:6px;border-radius:8px;transition:outline-color .15s}
+.emb-drop.dragover{outline:2px dashed var(--s-accent);outline-offset:3px}
+.emb-media-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:var(--gap)}
+.emb-mods{display:inline-flex;gap:5px;align-items:center;flex-wrap:wrap}
+.emb-mod{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font:500 11px/1.6 var(--s-font);background:var(--s-soft);color:var(--s-ink);border:1px solid var(--s-line)}
+.emb-chips{display:flex;flex-direction:column;gap:6px}
+.emb-chip{display:flex;align-items:center;gap:9px;padding:7px 9px;background:var(--s-surface);border:1px solid var(--s-line-strong);border-radius:8px}
+.emb-thumb{width:40px;height:40px;object-fit:cover;border-radius:6px;border:1px solid var(--s-line);flex:none;background:var(--s-bg)}
+.emb-badge{display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:6px;flex:none;font:600 11px/1 var(--s-font);letter-spacing:.03em;text-transform:uppercase;background:var(--s-soft);color:var(--s-accent);border:1px solid var(--s-line)}
+.emb-chip-body{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+.emb-chip-meta{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--s-gray);min-width:0}
+.emb-chip-name{color:var(--s-ink);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.emb-chip-cap{width:100%;height:28px;padding:0 8px;background:var(--s-bg);border:1px solid var(--s-line);border-radius:6px;font:13px var(--s-font);color:var(--s-ink)}
+.emb-chip-rm{flex:none;min-height:26px;padding:0 8px}
+.emb-res-head{display:flex;align-items:center;gap:8px;min-width:0}
+.emb-res-thumb{width:34px;height:34px;object-fit:cover;border-radius:5px;border:1px solid var(--s-line);flex:none}
+.emb-res-tag{display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font:600 11px/1.5 var(--s-font);background:var(--s-soft);color:var(--s-accent);border:1px solid var(--s-line)}
 #emb-passages{min-height:165px;height:min(35dvh,490px,100dvh - 482px)}
 @media (min-width:881px) and (max-width:1079px){#emb-passages{height:min(35dvh,490px,100dvh - 578px)}}
 #emb-hint{margin-top:-4px}
@@ -1785,7 +1802,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
 <section id="view-embeddings" class="view view-cdu view-embeddings" hidden>
   <div class="cdu">
     <header class="page-tools playground-bar">
-      <div class="playground-service">EmbeddingGemma-2 <span class="sidecar-pill" id="emb-ready">Checking…</span></div>
+      <div class="playground-service">EmbeddingGemma-2 <span class="sidecar-pill" id="emb-ready">Checking…</span> <span class="emb-mods" id="emb-mods"></span></div>
       <div class="ocr-tools">
         <label>Dimensions <select id="emb-dim">
           <option value="">Native</option><option>512</option><option>256</option><option>128</option>
@@ -1797,15 +1814,29 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
       <form id="emb-form" autocomplete="off">
         <div class="emb-line emb-query-line">
           <label for="emb-query">Query</label>
-          <button class="key key-tiny" id="emb-example" type="button">Try an example</button>
+          <div class="emb-line">
+            <button class="key key-tiny" id="emb-query-attach" type="button" hidden>Attach media</button>
+            <input type="file" id="emb-query-file" hidden>
+            <button class="key key-tiny" id="emb-example" type="button">Try an example</button>
+          </div>
         </div>
-        <textarea rows="2" id="emb-query" placeholder="What are you looking for?"></textarea>
+        <div class="emb-drop" id="emb-query-drop">
+          <textarea rows="2" id="emb-query" placeholder="What are you looking for? (or drop an image, video, or audio clip)"></textarea>
+          <div class="emb-chips" id="emb-query-media"></div>
+        </div>
         <div class="emb-line">
           <label for="emb-passages">Passages</label>
-          <span id="emb-count">0 of 32</span>
+          <div class="emb-line">
+            <button class="key key-tiny" id="emb-passage-attach" type="button" hidden>Add media passage</button>
+            <input type="file" id="emb-passage-files" multiple hidden>
+            <span id="emb-count">0 of 32</span>
+          </div>
         </div>
         <p id="emb-hint">Enter one passage per line. Blank lines are skipped.</p>
-        <textarea rows="7" id="emb-passages" aria-describedby="emb-hint emb-count" placeholder="Paste the texts you want to compare"></textarea>
+        <div class="emb-drop" id="emb-passages-drop">
+          <textarea rows="6" id="emb-passages" aria-describedby="emb-hint emb-count" placeholder="Paste the texts you want to compare (or drop media files to add as passages)"></textarea>
+          <div class="emb-chips" id="emb-passage-media"></div>
+        </div>
         <div class="emb-line emb-actions">
           <span id="emb-shortcut">Ctrl + Enter to compare</span>
           <button class="key key-insert" id="emb-compare" type="submit" aria-keyshortcuts="Control+Enter Meta+Enter" disabled>Compare</button>
@@ -1825,7 +1856,7 @@ dialog p{margin:12px 0 16px;font-size:13px;color:var(--s-gray)}
         <div id="emb-empty">
           <svg class="icon" aria-hidden="true"><use href="#i-embeddings"/></svg>
           <h3>Find the closest match</h3>
-          <p>Compare a query with your passages to rank them by cosine similarity.</p>
+          <p>Compare text, image, video, or audio queries against passages to rank them by cosine similarity.</p>
         </div>
         <p id="emb-summary" role="status" aria-live="polite"></p>
         <ol id="emb-results" aria-label="Passages ranked by cosine similarity"></ol>
@@ -8501,32 +8532,235 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     }
   }
   // The query and passages live only in this tab. A model result belongs to one
-  // exact draft, including the selected dimension, and survives telemetry ticks.
-  const emb = {ready:false, pending:null, scores:null, vectors:null};
+  // exact draft, including the selected dimension and attached media, and survives telemetry ticks.
+  const emb = {
+    ready:false, pending:null, scores:null, vectors:null,
+    modalities:{vision:false, video:false, audio:false}, propsLoaded:false,
+    queryMedia:null, passageMedia:[], nextMediaId:1
+  };
+  const EMB_MAX_BYTES = 48 * 1024 * 1024;
+  function embMediaKind(file) {
+    const mime = (file?.type || '').toLowerCase();
+    const name = (file?.name || '').toLowerCase();
+    if (mime.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/.test(name)) return 'image';
+    if (mime.startsWith('video/') || /\.(mp4|webm|mkv|mov|avi)$/.test(name)) return 'video';
+    if (mime.startsWith('audio/') || /\.(wav|mp3|ogg|flac|m4a|opus|aac)$/.test(name)) return 'audio';
+    return null;
+  }
+  function embDefaultMime(kind, file) {
+    const rawType = (file?.type || '').split(';')[0].trim().toLowerCase();
+    if (rawType && rawType.startsWith(kind + '/')) return rawType;
+    const ext = (file?.name || '').split('.').pop()?.toLowerCase() || '';
+    if (kind === 'image') return ext === 'jpg' || ext === 'jpeg' ? 'image/jpeg' : ext === 'webp' ? 'image/webp' : 'image/png';
+    if (kind === 'video') return ext === 'webm' ? 'video/webm' : 'video/mp4';
+    return ext === 'mp3' ? 'audio/mpeg' : ext === 'ogg' ? 'audio/ogg' : ext === 'flac' ? 'audio/flac' : ext === 'm4a' ? 'audio/mp4' : ext === 'opus' ? 'audio/opus' : ext === 'webm' ? 'audio/webm' : 'audio/wav';
+  }
+  function embReadFile(file) {
+    const kind = embMediaKind(file);
+    if (!kind) return Promise.reject(new Error('Unsupported media file: ' + (file?.name || 'unknown')));
+    if ((kind === 'image' && !emb.modalities.vision) ||
+        (kind === 'video' && !emb.modalities.video) ||
+        (kind === 'audio' && !emb.modalities.audio)) {
+      return Promise.reject(new Error('The running EmbeddingGemma sidecar does not have ' + kind + ' enabled.'));
+    }
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        let dataUrl = String(reader.result || '');
+        const comma = dataUrl.indexOf(',');
+        if (comma < 0) { reject(new Error('Could not read ' + file.name)); return; }
+        const mime = embDefaultMime(kind, file);
+        const expectedPrefix = 'data:' + mime + ';base64,';
+        if (!dataUrl.startsWith(expectedPrefix)) {
+          dataUrl = expectedPrefix + dataUrl.slice(comma + 1);
+        }
+        resolve({id:emb.nextMediaId++, kind, name:file.name || (kind + ' file'), size:file.size || 0, dataUrl, caption:''});
+      };
+      reader.onerror = () => reject(new Error('Could not read ' + file.name));
+      reader.readAsDataURL(file);
+    });
+  }
+  function embAcceptString() {
+    const parts = [];
+    if (emb.modalities.vision) parts.push('image/*');
+    if (emb.modalities.video) parts.push('video/*');
+    if (emb.modalities.audio) parts.push('audio/*');
+    return parts.join(',');
+  }
+  function renderEmbModalities() {
+    const host = $('emb-mods');
+    host.replaceChildren();
+    const pills = ['Text'];
+    if (emb.modalities.vision) pills.push('Image');
+    if (emb.modalities.video) pills.push('Video');
+    if (emb.modalities.audio) pills.push('Audio');
+    for (const label of pills) {
+      const span = document.createElement('span');
+      span.className = 'emb-mod';
+      span.textContent = label;
+      host.append(span);
+    }
+    const accept = embAcceptString();
+    const anyMedia = !!accept;
+    $('emb-query-attach').hidden = !anyMedia;
+    $('emb-passage-attach').hidden = !anyMedia;
+    $('emb-query-file').accept = accept;
+    $('emb-passage-files').accept = accept;
+  }
+  async function loadEmbeddingProps() {
+    try {
+      const r = await fetch('/api/embeddings/props', {cache:'no-store', headers:{'X-NInfer-Supervisor':'1'}});
+      if (!r.ok) return;
+      const p = await r.json().catch(() => null);
+      const m = p?.modalities || {};
+      emb.modalities = {vision:!!m.vision, video:!!m.video, audio:!!m.audio};
+      emb.propsLoaded = true;
+      renderEmbModalities();
+      embeddingControls();
+    } catch {}
+  }
   function embeddingService(sc) {
     const ready = playgroundStatus(sc, $('emb-ready'));
     $('emb-offline').hidden = ready;
+    if (ready && !emb.propsLoaded) loadEmbeddingProps();
+    if (!ready) { emb.propsLoaded = false; emb.modalities = {vision:false, video:false, audio:false}; renderEmbModalities(); }
     if (ready !== emb.ready) { emb.ready = ready; embeddingControls(); }
   }
-  function embeddingInput() {
-    const query = $('emb-query').value.trim();
-    const passages = $('emb-passages').value.split('\n').map(s => s.trim()).filter(Boolean);
-    return [query, ...passages];
+  function embPartForMedia(m) {
+    if (m.kind === 'image') return {type:'image_url', image_url:{url:m.dataUrl}};
+    if (m.kind === 'video') return {type:'video_url', video_url:{url:m.dataUrl}};
+    return {type:'audio_url', audio_url:{url:m.dataUrl}};
+  }
+  function embFormatBytes(n) {
+    return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MiB' : Math.max(1, Math.round(n / 1024)) + ' KiB';
+  }
+  function renderEmbMediaChips() {
+    const qHost = $('emb-query-media');
+    qHost.replaceChildren();
+    if (emb.queryMedia) {
+      const m = emb.queryMedia;
+      const chip = document.createElement('div');
+      chip.className = 'emb-chip';
+      if (m.kind === 'image') {
+        const img = document.createElement('img');
+        img.className = 'emb-thumb';
+        img.src = m.dataUrl;
+        img.alt = m.name;
+        chip.append(img);
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'emb-badge';
+        badge.textContent = m.kind;
+        chip.append(badge);
+      }
+      const body = document.createElement('div');
+      body.className = 'emb-chip-body';
+      const meta = document.createElement('div');
+      meta.className = 'emb-chip-meta';
+      const name = document.createElement('span');
+      name.className = 'emb-chip-name';
+      name.textContent = m.name;
+      const sz = document.createElement('span');
+      sz.textContent = m.kind.toUpperCase() + ' · ' + embFormatBytes(m.size);
+      meta.append(name, sz);
+      body.append(meta);
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'key key-tiny emb-chip-rm';
+      rm.textContent = 'Remove';
+      rm.disabled = !!emb.pending;
+      rm.onclick = () => { emb.queryMedia = null; renderEmbMediaChips(); resetEmbeddings(); };
+      chip.append(body, rm);
+      qHost.append(chip);
+    }
+
+    const pHost = $('emb-passage-media');
+    pHost.replaceChildren();
+    for (const m of emb.passageMedia) {
+      const chip = document.createElement('div');
+      chip.className = 'emb-chip';
+      if (m.kind === 'image') {
+        const img = document.createElement('img');
+        img.className = 'emb-thumb';
+        img.src = m.dataUrl;
+        img.alt = m.name;
+        chip.append(img);
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'emb-badge';
+        badge.textContent = m.kind;
+        chip.append(badge);
+      }
+      const body = document.createElement('div');
+      body.className = 'emb-chip-body';
+      const meta = document.createElement('div');
+      meta.className = 'emb-chip-meta';
+      const name = document.createElement('span');
+      name.className = 'emb-chip-name';
+      name.textContent = m.name;
+      const sz = document.createElement('span');
+      sz.textContent = m.kind.toUpperCase() + ' · ' + embFormatBytes(m.size);
+      meta.append(name, sz);
+      const cap = document.createElement('input');
+      cap.type = 'text';
+      cap.className = 'emb-chip-cap';
+      cap.placeholder = 'Optional caption or text context for this ' + m.kind;
+      cap.value = m.caption;
+      cap.disabled = !!emb.pending;
+      cap.oninput = () => { m.caption = cap.value; resetEmbeddings(); };
+      body.append(meta, cap);
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'key key-tiny emb-chip-rm';
+      rm.textContent = 'Remove';
+      rm.disabled = !!emb.pending;
+      rm.onclick = () => {
+        emb.passageMedia = emb.passageMedia.filter(x => x.id !== m.id);
+        renderEmbMediaChips();
+        resetEmbeddings();
+      };
+      chip.append(body, rm);
+      pHost.append(chip);
+    }
+  }
+  function embeddingItems() {
+    const qText = $('emb-query').value.trim();
+    const hasQuery = !!qText || !!emb.queryMedia;
+    let queryWire = qText;
+    if (emb.queryMedia) {
+      const parts = [];
+      if (qText) parts.push({type:'text', text:qText});
+      parts.push(embPartForMedia(emb.queryMedia));
+      queryWire = parts;
+    }
+    const passages = [];
+    for (const line of $('emb-passages').value.split('\n').map(s => s.trim()).filter(Boolean)) {
+      passages.push({wire:line, text:line, media:null});
+    }
+    for (const m of emb.passageMedia) {
+      const cap = (m.caption || '').trim();
+      const parts = [];
+      if (cap) parts.push({type:'text', text:cap});
+      parts.push(embPartForMedia(m));
+      passages.push({wire:parts, text:cap ? ('[' + m.kind + ': ' + m.name + '] ' + cap) : ('[' + m.kind + ': ' + m.name + ']'), media:m});
+    }
+    return {hasQuery, queryWire, passages};
   }
   function embeddingControls() {
-    const [query, ...passages] = embeddingInput();
+    const {hasQuery, passages} = embeddingItems();
     const busy = !!emb.pending, count = passages.length, over = count > 32;
     $('emb-count').textContent = count + ' of 32';
     $('emb-count').classList.toggle('over', over);
     $('emb-passages').setAttribute('aria-invalid', String(over));
     $('emb-hint').textContent = over ? 'Remove ' + (count - 32) + ' more to compare up to 32 passages.' :
-      'Enter one passage per line. Blank lines are skipped.';
-    for (const id of ['emb-query','emb-passages','emb-dim']) $(id).disabled = busy;
-    $('emb-compare').disabled = !emb.ready || busy || !query || !count || over;
+      'Enter one passage per line (blank lines skipped) and/or attach media passages.';
+    for (const id of ['emb-query','emb-passages','emb-dim','emb-query-attach','emb-passage-attach']) $(id).disabled = busy;
+    $('emb-compare').disabled = !emb.ready || busy || !hasQuery || !count || over;
     $('emb-compare').hidden = $('emb-shortcut').hidden = busy;
     $('emb-cancel').hidden = !busy;
-    $('emb-clear').disabled = busy || (!$('emb-query').value && !$('emb-passages').value);
-    $('emb-example').hidden = !!query || !!count;
+    const anyDraft = !!$('emb-query').value || !!$('emb-passages').value || !!emb.queryMedia || emb.passageMedia.length > 0;
+    $('emb-clear').disabled = busy || !anyDraft;
+    $('emb-example').hidden = hasQuery || !!count;
     $('emb-empty').hidden = busy || !!emb.scores;
     $('emb-copy').hidden = !emb.scores;
   }
@@ -8537,15 +8771,16 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
     $('emb-error').textContent = $('emb-summary').textContent = '';
     embeddingControls();
   }
-  function rankEmbeddings(response, input, dimensions) {
+  function rankEmbeddings(response, passages, dimensions) {
+    const total = passages.length + 1;
     const invalid = () => { throw new Error('EmbeddingGemma returned incomplete or invalid vectors. Try again.'); };
-    if (!Array.isArray(response?.data) || response.data.length !== input.length) invalid();
+    if (!Array.isArray(response?.data) || response.data.length !== total) invalid();
     const vectors = [], norms = [];
     let size = dimensions;
     // Responses carry an index. Arrival order need not match the submitted order.
     for (const item of response.data) {
       const i = item?.index, v = item?.embedding;
-      if (!Number.isInteger(i) || i < 0 || i >= input.length || vectors[i] ||
+      if (!Number.isInteger(i) || i < 0 || i >= total || vectors[i] ||
           !Array.isArray(v) || !v.length || (size && v.length !== size)) invalid();
       size = v.length;
       let squares = 0;
@@ -8558,27 +8793,44 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       norms[i] = Math.sqrt(squares);
     }
     const scores = [];
-    for (let i = 1; i < input.length; i++) {
+    for (let i = 1; i < total; i++) {
       let dot = 0;
       for (let j = 0; j < size; j++) dot += vectors[0][j] * vectors[i][j];
       const cosine = dot / (norms[0] * norms[i]);
       if (!Number.isFinite(cosine)) invalid();
-      scores.push({passage:i, text:input[i], score:Math.max(-1, Math.min(1, cosine))});
+      const p = passages[i - 1];
+      scores.push({passage:i, text:p.text, media:p.media, score:Math.max(-1, Math.min(1, cosine))});
     }
     scores.sort((a,b) => b.score - a.score || a.passage - b.passage);
     return {scores, vectors, size};
   }
   function showEmbeddings(result, tokens, elapsed) {
-    emb.scores = result.scores;
+    emb.scores = result.scores.map(({passage, text, score}) => ({passage, text, score}));
     emb.vectors = result.vectors;
     const metrics = [result.size + ' dimensions'];
     if (Number.isSafeInteger(tokens) && tokens >= 0) metrics.push(tokens.toLocaleString() + ' tokens');
     metrics.push(Math.round(elapsed) + ' ms round trip');
     $('emb-summary').textContent = 'Cosine similarity · ' + metrics.join(' · ');
-    for (const {passage, text, score} of result.scores) {
+    for (const {passage, text, media, score} of result.scores) {
       const row = document.createElement('li');
-      row.innerHTML = '<span></span><p></p><div class="emb-track" aria-hidden="true"><i></i></div><strong></strong>';
-      row.querySelector('span').textContent = 'Passage ' + passage;
+      row.innerHTML = '<div class="emb-res-head"></div><div class="emb-track" aria-hidden="true"><i></i></div><strong></strong><p></p>';
+      const head = row.querySelector('.emb-res-head');
+      const label = document.createElement('span');
+      label.textContent = 'Passage ' + passage;
+      head.append(label);
+      if (media) {
+        if (media.kind === 'image') {
+          const img = document.createElement('img');
+          img.className = 'emb-res-thumb';
+          img.src = media.dataUrl;
+          img.alt = media.name;
+          head.append(img);
+        }
+        const tag = document.createElement('span');
+        tag.className = 'emb-res-tag';
+        tag.textContent = media.kind.toUpperCase();
+        head.append(tag);
+      }
       row.querySelector('p').textContent = text;
       row.querySelector('strong').textContent = score.toFixed(5);
       const bar = row.querySelector('i');
@@ -8589,14 +8841,17 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   }
   async function compareEmbeddings() {
     if ($('emb-compare').disabled) return;
-    const input = embeddingInput(), size = Number($('emb-dim').value);
+    const {queryWire, passages} = embeddingItems();
+    const input = [queryWire, ...passages.map(p => p.wire)];
+    const size = Number($('emb-dim').value);
     const body = JSON.stringify(size ? {input, dimensions:size} : {input});
     const controller = new AbortController();
     emb.pending = controller;
     resetEmbeddings();
+    renderEmbMediaChips();
     $('emb-summary').textContent = 'Comparing passages…';
     try {
-      if (new TextEncoder().encode(body).length > 262144) throw new Error('Shorten the query or passages to fit in 256 KiB.');
+      if (new TextEncoder().encode(body).length > EMB_MAX_BYTES) throw new Error('Shorten or shrink media so the comparison fits in 48 MiB.');
       const start = performance.now();
       const response = await fetch('/api/embeddings', {method:'POST', cache:'no-store',
         headers:{'Content-Type':'application/json','X-NInfer-Supervisor':'1'}, signal:controller.signal, body});
@@ -8604,7 +8859,7 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       const elapsed = performance.now() - start;
       if (controller.signal.aborted) return;
       if (!response.ok) throw new Error(data?.error?.message || 'Comparison failed (HTTP ' + response.status + '). Try again.');
-      showEmbeddings(rankEmbeddings(data, input, size), data?.usage?.prompt_tokens, elapsed);
+      showEmbeddings(rankEmbeddings(data, passages, size), data?.usage?.prompt_tokens, elapsed);
     } catch (e) {
       $('emb-summary').textContent = '';
       if (!controller.signal.aborted) {
@@ -8613,12 +8868,51 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       }
     } finally {
       emb.pending = null;
+      renderEmbMediaChips();
       embeddingControls();
       if (activeView === 'embeddings' && emb.scores && matchMedia('(max-width:880px)').matches) {
         $('emb-result-title').scrollIntoView({block:'start'});
       }
     }
   }
+  async function attachQueryFile(file) {
+    if (!file) return;
+    try {
+      emb.queryMedia = await embReadFile(file);
+      renderEmbMediaChips();
+      resetEmbeddings();
+    } catch (e) {
+      $('emb-error').textContent = e.message;
+      $('emb-error').hidden = false;
+    }
+  }
+  async function attachPassageFiles(files) {
+    for (const file of Array.from(files || [])) {
+      try {
+        emb.passageMedia.push(await embReadFile(file));
+      } catch (e) {
+        $('emb-error').textContent = e.message;
+        $('emb-error').hidden = false;
+      }
+    }
+    renderEmbMediaChips();
+    resetEmbeddings();
+  }
+  function wireEmbDrop(el, handler) {
+    el.ondragover = e => { e.preventDefault(); if (embAcceptString()) el.classList.add('dragover'); };
+    el.ondragleave = () => el.classList.remove('dragover');
+    el.ondrop = e => {
+      e.preventDefault();
+      el.classList.remove('dragover');
+      if (e.dataTransfer?.files?.length) handler(e.dataTransfer.files);
+    };
+  }
+  $('emb-query-attach').onclick = () => $('emb-query-file').click();
+  $('emb-query-file').onchange = e => { attachQueryFile(e.target.files?.[0]); e.target.value = ''; };
+  $('emb-passage-attach').onclick = () => $('emb-passage-files').click();
+  $('emb-passage-files').onchange = e => { attachPassageFiles(e.target.files); e.target.value = ''; };
+  wireEmbDrop($('emb-query-drop'), files => attachQueryFile(files[0]));
+  wireEmbDrop($('emb-passages-drop'), attachPassageFiles);
   $('emb-form').onsubmit = e => { e.preventDefault(); compareEmbeddings(); };
   $('emb-form').onkeydown = e => {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
@@ -8630,6 +8924,9 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
   $('emb-cancel').onclick = () => emb.pending?.abort();
   $('emb-clear').onclick = () => {
     $('emb-query').value = $('emb-passages').value = '';
+    emb.queryMedia = null;
+    emb.passageMedia = [];
+    renderEmbMediaChips();
     resetEmbeddings();
     $('emb-query').focus();
   };
@@ -8641,11 +8938,15 @@ window.addEventListener('keydown',function(e){if(e.key==='Escape'&&!e.defaultPre
       'Preheat the oven before baking the bread.',
       'A biblioteca oferece empréstimo gratuito de livros.'
     ].join('\n');
+    emb.queryMedia = null;
+    emb.passageMedia = [];
+    renderEmbMediaChips();
     resetEmbeddings();
     if (emb.ready) compareEmbeddings(); else $('emb-query').focus();
   };
   $('emb-copy-scores').onclick = e => copyText(e.currentTarget, JSON.stringify(emb.scores, null, 2));
   $('emb-copy-vectors').onclick = e => copyText(e.currentTarget, JSON.stringify(emb.vectors));
+  renderEmbModalities();
   resetEmbeddings();
 
 

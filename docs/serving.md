@@ -148,7 +148,7 @@ docker run --rm \
 | `POST /v1/score` | closed-set scoring of isolated questions against one shared prefix |
 | `POST /v1/hidden_states` | per-token hidden states of a prompt at up to 8 layers, from one prefill pass |
 | `POST /v1/rerank` | Jina-shaped document reranking scored by an in-process System One Choice |
-| `POST /v1/embeddings` | OpenAI-compatible dense text & multimodal (image/video) embeddings (`float` / `base64`, Matryoshka `dimensions`, strict overflow) |
+| `POST /v1/embeddings` | OpenAI-compatible dense text & multimodal (image/video/audio) embeddings (`float` / `base64`, Matryoshka `dimensions`, strict overflow) |
 | `POST /api/embed` | Ollama-compatible dense text embeddings (`truncate` default `true`, Matryoshka `dimensions`) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
@@ -2442,12 +2442,16 @@ on an embedding server, and embedding endpoints return HTTP 400 on a generation 
 - `--max-batch-tokens N` sets the maximum ragged token capacity packed per GPU forward step
   (default `8192`).
 - `--vision / --no-vision`: when a multimodal embedding v3 artifact carries a `vision` component
-  (e.g. `GemmaEmbedding2` converted with `--components auto` / `text,vision`), `ninfer-serve`
-  auto-loads the vision encoder by default (`GET /props` reports `modalities.vision: true`,
-  `modalities.video: true`, `modalities.audio: false`). Pass `--no-vision` to keep the server
-  text-only and omit the vision weights from VRAM (multimodal image/video requests then return
-  HTTP 400 `vision_not_supported`). Text-only embedding artifacts load cleanly without extra flags
-  and report `modalities.vision: false`.
+  (e.g. `GemmaEmbedding2` converted with `--components auto` / `text,vision` / `text,vision,audio`),
+  `ninfer-serve` auto-loads the vision encoder by default (`GET /props` reports
+  `modalities.vision: true`, `modalities.video: true`). Pass `--no-vision` to omit vision weights
+  from VRAM (image/video requests then return HTTP 400 `vision_not_supported`).
+- `--audio / --no-audio`: when a multimodal embedding v3 artifact carries an `audio` component
+  (`gemma4_audio`, converted with `--components auto` / `text,audio` / `text,vision,audio`),
+  `ninfer-serve` auto-loads the audio encoder by default (`GET /props` reports
+  `modalities.audio: true`). Pass `--no-audio` to omit audio weights from VRAM (audio requests then
+  return HTTP 400 `audio_not_supported`). Text-only embedding artifacts load cleanly without extra
+  flags and report `modalities.vision: false`, `modalities.video: false`, `modalities.audio: false`.
 - `POST /v1/embeddings` follows the OpenAI embeddings contract plus dual multimodal input forms:
   - **Text / token IDs**: `input` as a single string, array of strings, single array of token IDs,
     or array of token-ID arrays (pre-tokenized inputs are forwarded verbatim).
@@ -2455,16 +2459,19 @@ on an embedding server, and embedding endpoints return HTTP 400 on a generation 
     or `input` as a content-parts array (or batch of content-parts arrays / heterogeneous batch
     mixing strings, content-parts arrays, and Sentence-Transformers dicts) with parts of type
     `text`, `image_url` (`{"url": "data:...|https://...|file://", "max_soft_tokens": 70..1120}`),
-    and `video_url` (`{"url": "...", "max_soft_tokens": 70..1120, "fps": (0..120], "max_frames": 1..256}`).
+    `video_url` (`{"url": "...", "max_soft_tokens": 70..1120, "fps": (0..120], "max_frames": 1..256}`),
+    `audio_url` (`{"url": "data:...|https://...|file://"}`), and `input_audio`
+    (`{"data": "<base64>", "format": "wav|mp3|ogg|flac|m4a|opus|webm"}`).
     `file://` URIs are restricted to loopback HTTP clients (non-loopback peers receive HTTP 400
     `loopback_only`) and local-host paths only (remote hosts, UNC/SMB shares, and NUL bytes are
-    rejected).
+    rejected). `system` messages accept `text` parts only.
   - **Sentence-Transformers dict**: `input` as an object (or array of objects)
-    `{"text": "...", "image": "..."|[...], "video": "..."|[...]}` with optional `<|image|>` /
-    `<|video|>` placeholders (when omitted, media items are appended in order).
+    `{"text": "...", "image": "..."|[...], "video": "..."|[...], "audio": "..."|[...]}` with
+    optional `<|image|>` / `<|video|>` / `<|audio|>` placeholders (when omitted, media items are
+    appended in order).
   - Top-level `max_soft_tokens`, `fps`, and `max_frames` set request-wide defaults (overridable per
-    item/part). Audio parts (`audio_url`, `input_audio`, or dict `"audio"`) return HTTP 400
-    `audio_not_supported` until native audio encoder support is added.
+    item/part). Audio is decoded via LGPL FFmpeg (`libswresample`) to 16 kHz mono FP32 PCM with
+    strict byte and duration/sample caps.
   - `encoding_format`: `"float"` (default) or `"base64"` (IEEE-754 little-endian `float32`).
   - `dimensions`: optional Matryoshka truncation (`1..output_dim`, re-applying L2 normalization).
   - Strict context validation: any sequence exceeding `max_model_len` returns HTTP 400.

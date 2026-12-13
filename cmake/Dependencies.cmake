@@ -25,7 +25,7 @@ if(WIN32)
     message(FATAL_ERROR "FFmpeg headers not found under ${FFMPEG_ROOT}/include; set FFMPEG_ROOT")
   endif()
   set(ninfer_ffmpeg_libraries "")
-  foreach(component IN ITEMS avformat avcodec avutil swscale)
+  foreach(component IN ITEMS avformat avcodec avutil swscale swresample)
     string(TOUPPER ${component} upper)
     find_library(${upper}_LIBRARY NAMES ${component}
       HINTS ${FFMPEG_ROOT}/lib NO_DEFAULT_PATH)
@@ -41,7 +41,7 @@ if(WIN32)
 else()
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET GLOBAL
-    libavformat libavcodec libavutil libswscale)
+    libavformat libavcodec libavutil libswscale libswresample)
   add_library(ninfer::ffmpeg ALIAS PkgConfig::FFMPEG)
 endif()
 

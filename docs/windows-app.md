@@ -137,19 +137,23 @@ trace. History covers up to 11 minutes and resets when the service restarts.
 
 Open **Embeddings** or select **Test embeddings** on the EmbeddingGemma sidecar in Monitor.
 **Try an example** runs a multilingual comparison when the sidecar is ready. For your own test,
-enter a query and one passage per line, then select **Compare** or press Ctrl+Enter. The page
-trims surrounding whitespace, skips blank lines and sends up to 32 passages with the query in
-one batch. Include any task prefixes in your text. The request must fit in 256 KiB.
+enter a query and one passage per line (or attach/drop images, videos, or audio clips onto the
+query or passages when the sidecar's `/props` advertises vision or audio), then select **Compare**
+or press Ctrl+Enter. The page trims surrounding whitespace, skips blank lines, and sends up to 32
+text and/or media passages with the query in one cross-modal batch (up to 48 MiB). Include any task
+prefixes in your text.
 
-Results are sorted by cosine similarity from highest to lowest. Passage numbers refer to input
-order. The summary shows the returned vector size, total input tokens and local round-trip time.
-Choose **Native** for the model's full vector or select 512, 256 or 128 dimensions to compare
-shorter vectors. **Copy scores** copies the ranked results as JSON. **Copy vectors** copies an
-array in input order, starting with the query. Editing clears the previous results. Drafts stay
-in the current page session until you clear or reload it.
+Results are sorted by cosine similarity from highest to lowest, showing image thumbnails or
+modality badges alongside scores. Passage numbers refer to input order. The summary shows the
+returned vector size, total input tokens and local round-trip time. Choose **Native** for the
+model's full vector or select 512, 256 or 128 dimensions to compare shorter vectors. **Copy scores**
+copies the ranked results as JSON. **Copy vectors** copies an array in input order, starting with
+the query. Editing clears the previous results. Drafts stay in the current page session until you
+clear or reload it.
 
 The playground uses the enabled local `embeddinggemma-2` sidecar and its configured API key
-file. Its loopback-only `POST /api/embeddings` route requires the supervisor control header.
+file. Its loopback-only `POST /api/embeddings` and `GET /api/embeddings/props` routes require the
+supervisor control header and accept only inline `data:` media URIs (no remote or `file://` URLs).
 It sends float requests to the sidecar's `/v1/embeddings` endpoint independently of Chat.
 
 **Connect** lets you copy the configured base URL and the model ID reported by the running

@@ -8,6 +8,7 @@
 #include "ninfer/ops/residual_add_rmsnorm.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rmsnorm_rope.h"
+#include "ninfer/ops/audio_gemma4.h"
 #include "ninfer/ops/vision_gemma4.h"
 
 #include "core/buffer.h"
@@ -1929,6 +1930,384 @@ int test_gemma4_vision_ops() {
     return failures;
 }
 
+// ============================================================================
+// 12. Gemma4 Audio Conformer Ops (SSCP Conv2d+LN+ReLU, CausalRelAttn, LConv1d,
+//     Clamped QKV, Scaled Post-Norm Residual, Unweighted RMSNorm, BF16 Linears)
+// ============================================================================
+int test_gemma4_audio_ops() {
+    int failures = 0;
+    auto exec    = cuda_environment().default_execution;
+    auto dev     = exec.device();
+
+    // 12a. SSCP Layer 0 (1->128) + Layer 1 (128->32) across 2 ragged clips (T=15, T=9 -> 8,5 -> 4,3)
+    {
+        constexpr std::int32_t c0 = 128, c1 = 32, f0 = 128, f1 = 64, f2 = 32;
+        constexpr std::int32_t t0_a = 15, t0_b = 9, t0 = t0_a + t0_b;
+        constexpr std::int32_t t1_a = 8, t1_b = 5, t1 = t1_a + t1_b;
+        constexpr std::int32_t t2_a = 4, t2_b = 3, t2 = t2_a + t2_b;
+        const std::vector<std::int32_t> desc0{0, t0_a, 0, t1_a, t0_a, t0_b, t1_a, t1_b};
+        const std::vector<std::int32_t> desc1{0, t1_a, 0, t2_a, t1_a, t1_b, t2_a, t2_b};
+
+        std::vector<float> mel_h(static_cast<std::size_t>(f0) * t0);
+        std::vector<float> w0_h(static_cast<std::size_t>(c0) * 1 * 9);
+        std::vector<float> nw0_h(c0);
+        std::vector<float> w1_h(static_cast<std::size_t>(c1) * c0 * 9);
+        std::vector<float> nw1_h(c1);
+        fill_uniform(mel_h, 1201, -4.0f, 2.0f);
+        fill_uniform(w0_h, 1202, -0.3f, 0.3f);
+        fill_uniform(nw0_h, 1203, 0.5f, 2.5f);
+        fill_uniform(w1_h, 1204, -0.15f, 0.15f);
+        fill_uniform(nw1_h, 1205, 0.5f, 2.5f);
+        round_to_bf16(mel_h);
+        round_to_bf16(w0_h);
+        round_to_bf16(nw0_h);
+        round_to_bf16(w1_h);
+        round_to_bf16(nw1_h);
+
+        auto sscp_oracle = [&](const std::vector<float>& x, std::int32_t cin, std::int32_t fin,
+                               const std::vector<float>& w, const std::vector<float>& nw,
+                               std::int32_t cout, std::int32_t fout,
+                               const std::vector<std::int32_t>& descs, std::int32_t tout) {
+            std::vector<double> out(static_cast<std::size_t>(cout) * fout * tout, 0.0);
+            for (std::size_t m = 0; m < descs.size() / 4; ++m) {
+                const std::int32_t in_off  = descs[m * 4 + 0];
+                const std::int32_t in_len  = descs[m * 4 + 1];
+                const std::int32_t out_off = descs[m * 4 + 2];
+                const std::int32_t out_len = descs[m * 4 + 3];
+                for (std::int32_t tl = 0; tl < out_len; ++tl) {
+                    for (std::int32_t fo = 0; fo < fout; ++fo) {
+                        std::vector<double> conv_v(cout, 0.0);
+                        double mean = 0.0;
+                        for (std::int32_t co = 0; co < cout; ++co) {
+                            double acc = 0.0;
+                            for (int kh = 0; kh < 3; ++kh) {
+                                const std::int32_t itl = 2 * tl - 1 + kh;
+                                if (itl < 0 || itl >= in_len) continue;
+                                const std::int32_t it = in_off + itl;
+                                for (int kw = 0; kw < 3; ++kw) {
+                                    const std::int32_t inf = 2 * fo - 1 + kw;
+                                    if (inf < 0 || inf >= fin) continue;
+                                    for (std::int32_t ci = 0; ci < cin; ++ci) {
+                                        const double xv = x[(static_cast<std::size_t>(it) * fin + inf) * cin + ci];
+                                        const double wv = w[((static_cast<std::size_t>(co) * cin + ci) * 3 + kh) * 3 + kw];
+                                        acc += xv * wv;
+                                    }
+                                }
+                            }
+                            conv_v[co] = bf16_to_f32(f32_to_bf16(static_cast<float>(acc)));
+                            mean += conv_v[co];
+                        }
+                        mean /= static_cast<double>(cout);
+                        double var = 0.0;
+                        for (std::int32_t co = 0; co < cout; ++co) {
+                            const double diff = conv_v[co] - mean;
+                            var += diff * diff;
+                        }
+                        const double inv = 1.0 / std::sqrt(var / static_cast<double>(cout) + kRmsEps);
+                        const std::size_t base = (static_cast<std::size_t>(out_off + tl) * fout + fo) * cout;
+                        for (std::int32_t co = 0; co < cout; ++co) {
+                            const double v = (conv_v[co] - mean) * inv * static_cast<double>(nw[co]);
+                            out[base + co] = std::max(0.0, v);
+                        }
+                    }
+                }
+            }
+            return out;
+        };
+
+        const auto ref0 = sscp_oracle(mel_h, 1, f0, w0_h, nw0_h, c0, f1, desc0, t1);
+        std::vector<float> ref0_bf16(ref0.size());
+        for (std::size_t i = 0; i < ref0.size(); ++i) {
+            ref0_bf16[i] = bf16_to_f32(f32_to_bf16(static_cast<float>(ref0[i])));
+        }
+        const auto ref1 = sscp_oracle(ref0_bf16, c0, f1, w1_h, nw1_h, c1, f2, desc1, t2);
+
+        DeviceBuffer d_mel   = to_device_bf16(mel_h);
+        DeviceBuffer d_w0    = to_device_bf16(w0_h);
+        DeviceBuffer d_nw0   = to_device_bf16(nw0_h);
+        DeviceBuffer d_w1    = to_device_bf16(w1_h);
+        DeviceBuffer d_nw1   = to_device_bf16(nw1_h);
+        DeviceBuffer d_desc0 = to_device(desc0);
+        DeviceBuffer d_desc1 = to_device(desc1);
+        GuardedDeviceBuffer d_o0(ref0.size() * 2U);
+        GuardedDeviceBuffer d_o1(ref1.size() * 2U);
+
+        Tensor mel_t(d_mel.span(), DType::BF16, {1, f0, t0});
+        Tensor w0_t(d_w0.span(), DType::BF16, {3, 3, 1, c0});
+        Tensor nw0_t(d_nw0.span(), DType::BF16, {c0});
+        Tensor d0_t(d_desc0.span(), DType::I32, {4, 2});
+        Tensor o0_t(d_o0.span(), DType::BF16, {c0, f1, t1});
+
+        Tensor w1_t(d_w1.span(), DType::BF16, {3, 3, c0, c1});
+        Tensor nw1_t(d_nw1.span(), DType::BF16, {c1});
+        Tensor d1_t(d_desc1.span(), DType::I32, {4, 2});
+        Tensor o1_t(d_o1.span(), DType::BF16, {c1, f2, t2});
+
+        ops::audio_sscp_conv2d_layernorm_relu(mel_t, w0_t, nw0_t, d0_t, kRmsEps, o0_t, exec);
+        ops::audio_sscp_conv2d_layernorm_relu(o0_t, w1_t, nw1_t, d1_t, kRmsEps, o1_t, exec);
+        cuda_synchronize();
+
+        const auto got0 = from_device_bf16(d_o0.data(), ref0.size());
+        const auto got1 = from_device_bf16(d_o1.data(), ref1.size());
+        failures += verify_reduction("audio_sscp_l0", got0, ref0, {5e-3, 2e-2, 6e-2});
+        failures += verify_reduction("audio_sscp_l1", got1, ref1, {8e-3, 3e-2, 8e-2});
+        failures += d_o0.verify_guards("audio_sscp_l0");
+        failures += d_o1.verify_guards("audio_sscp_l1");
+    }
+
+    // 12b. Causal local relative self-attention (D=128, H=8, W=12, logit_cap=50.0, 2 ragged clips)
+    {
+        constexpr std::int32_t D = 128, H = 8, W = 12;
+        const std::vector<std::int32_t> cu{0, 17, 25};
+        const std::int32_t T = cu.back();
+        const float cap      = 50.0f;
+
+        std::vector<float> q_h(static_cast<std::size_t>(D) * H * T);
+        std::vector<float> k_h(static_cast<std::size_t>(D) * H * T);
+        std::vector<float> v_h(static_cast<std::size_t>(D) * H * T);
+        std::vector<float> rk_h(static_cast<std::size_t>(D) * H * W);
+        std::vector<float> pds_h(D);
+        fill_uniform(q_h, 1210, -1.5f, 1.5f);
+        fill_uniform(k_h, 1211, -1.5f, 1.5f);
+        fill_uniform(v_h, 1212, -1.0f, 1.0f);
+        fill_uniform(rk_h, 1213, -1.0f, 1.0f);
+        fill_uniform(pds_h, 1214, -4.0f, 1.0f);
+        round_to_bf16(q_h);
+        round_to_bf16(k_h);
+        round_to_bf16(v_h);
+        round_to_bf16(rk_h);
+        round_to_bf16(pds_h);
+
+        constexpr double kLn2    = 0.693147180559945309417232121458176568;
+        constexpr double kEulerE = 2.718281828459045235360287471352662498;
+        const double q_scale     = 1.0 / (std::sqrt(static_cast<double>(D)) * kLn2);
+        const double k_scale     = std::log(1.0 + kEulerE) / kLn2;
+
+        std::vector<double> ref(static_cast<std::size_t>(D) * H * T, 0.0);
+        for (std::size_t s = 0; s + 1 < cu.size(); ++s) {
+            const std::int32_t s0 = cu[s], s1 = cu[s + 1];
+            for (std::int32_t q = s0; q < s1; ++q) {
+                const std::int32_t vlen = std::min(W, q - s0 + 1);
+                for (std::int32_t h = 0; h < H; ++h) {
+                    std::vector<double> scores(vlen);
+                    double mx = -1e30;
+                    for (std::int32_t dist = 0; dist < vlen; ++dist) {
+                        const std::int32_t k = q - dist;
+                        double dot           = 0.0;
+                        for (std::int32_t d = 0; d < D; ++d) {
+                            const double sp = bf16_to_f32(f32_to_bf16(static_cast<float>(
+                                std::log1p(std::exp(static_cast<double>(pds_h[d]))))));
+                            const double qv = static_cast<double>(q_h[(q * H + h) * D + d]) * q_scale * sp;
+                            const double kv = static_cast<double>(k_h[(k * H + h) * D + d]) * k_scale;
+                            const double rv = static_cast<double>(rk_h[(dist * H + h) * D + d]);
+                            dot += qv * (kv + rv);
+                        }
+                        scores[dist] = cap * std::tanh(dot / cap);
+                        mx           = std::max(mx, scores[dist]);
+                    }
+                    double sum_e = 0.0;
+                    for (std::int32_t dist = 0; dist < vlen; ++dist) {
+                        scores[dist] = std::exp(scores[dist] - mx);
+                        sum_e += scores[dist];
+                    }
+                    for (std::int32_t d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (std::int32_t dist = 0; dist < vlen; ++dist) {
+                            acc += (scores[dist] / sum_e) *
+                                   static_cast<double>(v_h[((q - dist) * H + h) * D + d]);
+                        }
+                        ref[(q * H + h) * D + d] = acc;
+                    }
+                }
+            }
+        }
+
+        DeviceBuffer d_q   = to_device_bf16(q_h);
+        DeviceBuffer d_k   = to_device_bf16(k_h);
+        DeviceBuffer d_v   = to_device_bf16(v_h);
+        DeviceBuffer d_rk  = to_device_bf16(rk_h);
+        DeviceBuffer d_pds = to_device_bf16(pds_h);
+        DeviceBuffer d_cu  = to_device(cu);
+        GuardedDeviceBuffer d_out(ref.size() * 2U);
+
+        Tensor qt(d_q.span(), DType::BF16, {D, H, T});
+        Tensor kt(d_k.span(), DType::BF16, {D, H, T});
+        Tensor vt(d_v.span(), DType::BF16, {D, H, T});
+        Tensor rkt(d_rk.span(), DType::BF16, {D, H, W});
+        Tensor pdst(d_pds.span(), DType::BF16, {D});
+        Tensor cut(d_cu.span(), DType::I32, {static_cast<std::int32_t>(cu.size())});
+        Tensor ot(d_out.span(), DType::BF16, {D, H, T});
+
+        ops::audio_causal_rel_attention(qt, kt, vt, rkt, pdst, cut, cap, W, ot, exec);
+        cuda_synchronize();
+
+        const auto got = from_device_bf16(d_out.data(), ref.size());
+        failures += verify_reduction("audio_causal_rel_attention", got, ref, {4e-3, 1.5e-2, 4e-2});
+        failures += d_out.verify_guards("audio_causal_rel_attention");
+    }
+
+    // 12c. GLU + Causal Depthwise Conv1d (K=5) + Scaled Post-RMSNorm Residual + Unweighted RMSNorm
+    {
+        constexpr std::int32_t H = 1024, K = 5;
+        const std::vector<std::int32_t> cu{0, 11, 20};
+        const std::int32_t T = cu.back();
+
+        std::vector<float> glu_in(static_cast<std::size_t>(2 * H) * T);
+        std::vector<float> dw_w(static_cast<std::size_t>(H) * K);
+        std::vector<float> res_h(static_cast<std::size_t>(H) * T);
+        std::vector<float> nw_h(H);
+        fill_uniform(glu_in, 1220, -2.0f, 2.0f);
+        fill_uniform(dw_w, 1221, -0.5f, 0.5f);
+        fill_uniform(res_h, 1222, -1.5f, 1.5f);
+        fill_uniform(nw_h, 1223, -10.0f, 25.0f);
+        round_to_bf16(glu_in);
+        round_to_bf16(dw_w);
+        round_to_bf16(res_h);
+        round_to_bf16(nw_h);
+
+        std::vector<float> glu_ref(static_cast<std::size_t>(H) * T);
+        for (std::int32_t t = 0; t < T; ++t) {
+            for (std::int32_t d = 0; d < H; ++d) {
+                const double a = glu_in[static_cast<std::size_t>(t) * 2 * H + d];
+                const double b = glu_in[static_cast<std::size_t>(t) * 2 * H + H + d];
+                glu_ref[static_cast<std::size_t>(t) * H + d] =
+                    bf16_to_f32(f32_to_bf16(static_cast<float>(a / (1.0 + std::exp(-b)))));
+            }
+        }
+        std::vector<double> conv_ref(static_cast<std::size_t>(H) * T, 0.0);
+        for (std::size_t s = 0; s + 1 < cu.size(); ++s) {
+            const std::int32_t s0 = cu[s], s1 = cu[s + 1];
+            for (std::int32_t t = s0; t < s1; ++t) {
+                const std::int32_t tl = t - s0;
+                for (std::int32_t c = 0; c < H; ++c) {
+                    double acc = 0.0;
+                    for (std::int32_t j = 0; j < K; ++j) {
+                        const std::int32_t u = tl - (K - 1) + j;
+                        if (u >= 0) {
+                            acc += static_cast<double>(dw_w[static_cast<std::size_t>(c) * K + j]) *
+                                   static_cast<double>(glu_ref[static_cast<std::size_t>(s0 + u) * H + c]);
+                        }
+                    }
+                    conv_ref[static_cast<std::size_t>(t) * H + c] = acc;
+                }
+            }
+        }
+
+        std::vector<double> scaled_res_ref(static_cast<std::size_t>(H) * T, 0.0);
+        for (std::int32_t t = 0; t < T; ++t) {
+            double sq = 0.0;
+            for (std::int32_t d = 0; d < H; ++d) {
+                const double b = bf16_to_f32(f32_to_bf16(static_cast<float>(conv_ref[static_cast<std::size_t>(t) * H + d])));
+                sq += b * b;
+            }
+            const double inv = 1.0 / std::sqrt(sq / H + kRmsEps);
+            for (std::int32_t d = 0; d < H; ++d) {
+                const double b = bf16_to_f32(f32_to_bf16(static_cast<float>(conv_ref[static_cast<std::size_t>(t) * H + d])));
+                const double n = bf16_to_f32(f32_to_bf16(static_cast<float>(b * inv * nw_h[d])));
+                scaled_res_ref[static_cast<std::size_t>(t) * H + d] = res_h[static_cast<std::size_t>(t) * H + d] + 0.5 * n;
+            }
+        }
+
+        DeviceBuffer d_gin  = to_device_bf16(glu_in);
+        DeviceBuffer d_dw   = to_device_bf16(dw_w);
+        DeviceBuffer d_cu   = to_device(cu);
+        DeviceBuffer d_res  = to_device_bf16(res_h);
+        DeviceBuffer d_nw   = to_device_bf16(nw_h);
+        GuardedDeviceBuffer d_glu(static_cast<std::size_t>(H) * T * 2U);
+        GuardedDeviceBuffer d_conv(static_cast<std::size_t>(H) * T * 2U);
+
+        Tensor gin_t(d_gin.span(), DType::BF16, {2 * H, T});
+        Tensor glu_t(d_glu.span(), DType::BF16, {H, T});
+        Tensor dw_t(d_dw.span(), DType::BF16, {K, 1, H});
+        Tensor cut(d_cu.span(), DType::I32, {static_cast<std::int32_t>(cu.size())});
+        Tensor conv_t(d_conv.span(), DType::BF16, {H, T});
+        Tensor res_t(d_res.span(), DType::BF16, {H, T});
+        Tensor nw_t(d_nw.span(), DType::BF16, {H});
+
+        ops::audio_glu_bf16(gin_t, glu_t, exec);
+        ops::audio_causal_dwconv1d_bf16(glu_t, dw_t, cut, conv_t, exec);
+        ops::audio_post_rmsnorm_scaled_residual_add(res_t, conv_t, nw_t, kRmsEps, 0.5f, res_t, exec);
+        cuda_synchronize();
+
+        const auto got_conv = from_device_bf16(d_conv.data(), conv_ref.size());
+        const auto got_res  = from_device_bf16(d_res.data(), scaled_res_ref.size());
+        failures += verify_reduction("audio_glu_dwconv1d", got_conv, conv_ref, {4e-3, 1.5e-2, 4e-2});
+        failures += verify_reduction("audio_scaled_post_rmsnorm_res", got_res, scaled_res_ref,
+                                     {5e-3, 2e-2, 6e-2});
+        failures += d_glu.verify_guards("audio_glu");
+        failures += d_conv.verify_guards("audio_dwconv1d");
+    }
+
+    // 12d. New BF16 audio linear shapes: [2048, 1024], [1536, 1024], [512, 1536] + unweighted RMSNorm (D=1536)
+    {
+        struct S { std::int32_t n, k; };
+        constexpr std::array<S, 3> shapes{{{2048, 1024}, {1536, 1024}, {512, 1536}}};
+        constexpr std::int32_t kT = 50;
+        std::uint32_t seed        = 1240;
+        for (const auto sh : shapes) {
+            std::vector<float> x_h(static_cast<std::size_t>(sh.k) * kT);
+            std::vector<float> w_h(static_cast<std::size_t>(sh.n) * sh.k);
+            fill_uniform(x_h, seed++, -0.5f, 0.5f);
+            fill_uniform(w_h, seed++, -0.25f, 0.25f);
+            round_to_bf16(x_h);
+            round_to_bf16(w_h);
+            std::vector<double> ref(static_cast<std::size_t>(sh.n) * kT, 0.0);
+            for (int t = 0; t < kT; ++t) {
+                for (int n = 0; n < sh.n; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < sh.k; ++k) {
+                        acc += static_cast<double>(w_h[static_cast<std::size_t>(n) * sh.k + k]) *
+                               static_cast<double>(x_h[static_cast<std::size_t>(t) * sh.k + k]);
+                    }
+                    ref[static_cast<std::size_t>(t) * sh.n + n] = acc;
+                }
+            }
+            DeviceBuffer d_x = to_device_bf16(x_h);
+            DeviceBuffer d_w = to_device_bf16(w_h);
+            GuardedDeviceBuffer d_y(ref.size() * 2U);
+            Tensor xt(d_x.span(), DType::BF16, {sh.k, kT});
+            Tensor yt(d_y.span(), DType::BF16, {sh.n, kT});
+            ops::linear(xt, make_bf16_weight(d_w, sh.n, sh.k), yt, exec);
+            cuda_synchronize();
+            const auto got = from_device_bf16(d_y.data(), ref.size());
+            failures += verify_reduction(
+                "audio linear [" + std::to_string(sh.n) + "," + std::to_string(sh.k) + "]", got,
+                ref, {3e-3, 1.5e-2, 5e-2});
+            failures += d_y.verify_guards("audio linear");
+        }
+
+        // Unweighted RMSNorm (D=1536, in-place)
+        constexpr std::int32_t D = 1536;
+        std::vector<float> x_h(static_cast<std::size_t>(D) * kT);
+        fill_uniform(x_h, 1260, -10.0f, 10.0f);
+        round_to_bf16(x_h);
+        std::vector<double> ref(x_h.size(), 0.0);
+        for (int t = 0; t < kT; ++t) {
+            double sq = 0.0;
+            for (int d = 0; d < D; ++d) {
+                const double v = x_h[static_cast<std::size_t>(t) * D + d];
+                sq += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(sq / D + kRmsEps);
+            for (int d = 0; d < D; ++d) {
+                ref[static_cast<std::size_t>(t) * D + d] =
+                    static_cast<double>(x_h[static_cast<std::size_t>(t) * D + d]) * inv;
+            }
+        }
+        DeviceBuffer d_x = to_device_bf16(x_h);
+        Tensor xt(d_x.span(), DType::BF16, {D, kT});
+        ops::audio_unweighted_rmsnorm_bf16(xt, kRmsEps, xt, exec);
+        cuda_synchronize();
+        const auto got = from_device_bf16(d_x.data(), ref.size());
+        failures += verify_pointwise("audio_unweighted_rmsnorm_bf16", got, ref, {2e-4, 5e-3});
+    }
+
+    if (failures == 0) {
+        std::cout << "[PASS] gemma4_audio ops (SSCP Conv2d+LN+ReLU, CausalRelAttn, GLU+DWConv1d, ScaledPostNorm, UnweightedRMS, [2048,1024]/[1536,1024]/[512,1536])\n";
+    }
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1965,6 +2344,8 @@ int main(int argc, char** argv) {
         failures += test_cuda_graph_replay();
         std::cout << std::flush;
         failures += test_gemma4_vision_ops();
+        std::cout << std::flush;
+        failures += test_gemma4_audio_ops();
         std::cout << std::flush;
 
         if (do_bench && failures == 0) { run_microbenchmarks(); }

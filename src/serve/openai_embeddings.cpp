@@ -264,6 +264,121 @@ ParsedMediaDescriptor parse_media_value(const RequestJson& value, const char* fi
                       std::string(param));
 }
 
+bool starts_with_ci(std::string_view s, std::string_view prefix) noexcept {
+    if (s.size() < prefix.size()) { return false; }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(s[i])) !=
+            std::tolower(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_allowed_audio_format(std::string_view fmt) noexcept {
+    return fmt == "wav" || fmt == "wave" || fmt == "x-wav" || fmt == "mp3" || fmt == "mpeg" ||
+           fmt == "ogg" || fmt == "flac" || fmt == "x-flac" || fmt == "m4a" || fmt == "x-m4a" ||
+           fmt == "mp4" || fmt == "opus" || fmt == "webm" || fmt == "aac" || fmt == "aiff" ||
+           fmt == "aif" || fmt == "x-aiff";
+}
+
+ParsedMediaDescriptor parse_inline_audio_data_object(const RequestJson& value, const char* field,
+                                                     std::string_view param) {
+    ParsedMediaDescriptor out;
+    const std::string& raw_data = value.at("data").get_ref<const std::string&>();
+    if (raw_data.empty()) {
+        embed_bad_request(std::string(field) + " 'data' must not be empty", std::string(param));
+    }
+    if (starts_with_ci(raw_data, "data:")) {
+        const std::string mime = extract_data_uri_mime(raw_data);
+        if (!starts_with_ci(mime, "audio/")) {
+            embed_bad_request(std::string(field) + " data URI must have an 'audio/*' MIME type",
+                              std::string(param));
+        }
+        out.source.kind       = ninfer::product::media_acquire::SourceKind::Data;
+        out.source.media_type = mime;
+        out.source.value      = raw_data;
+        return out;
+    }
+    std::string fmt = "wav";
+    if (value.contains("format") && !value.at("format").is_null()) {
+        if (!value.at("format").is_string()) {
+            embed_bad_request(std::string(field) + " 'format' must be a string",
+                              std::string(param));
+        }
+        fmt = value.at("format").get<std::string>();
+        if (fmt.empty() || fmt.size() > 16) {
+            embed_bad_request(std::string(field) + " 'format' is invalid", std::string(param));
+        }
+        for (char& ch : fmt) {
+            const unsigned char uc = static_cast<unsigned char>(ch);
+            ch                     = static_cast<char>(std::tolower(uc));
+        }
+        if (!is_allowed_audio_format(fmt)) {
+            embed_bad_request(std::string(field) + " unsupported audio format '" + fmt + "'",
+                              std::string(param));
+        }
+    }
+    out.source.kind       = ninfer::product::media_acquire::SourceKind::Data;
+    out.source.media_type = "audio/" + fmt;
+    out.source.value      = "data:audio/" + fmt + ";base64," + raw_data;
+    return out;
+}
+
+ParsedMediaDescriptor parse_audio_url_value(const RequestJson& value, const char* field,
+                                            std::string_view param) {
+    ParsedMediaDescriptor out;
+    if (value.is_string()) {
+        out.source = parse_media_uri_string(value.get_ref<const std::string&>(), field, param);
+        return out;
+    }
+    if (value.is_object()) {
+        const bool has_url  = value.contains("url") && !value.at("url").is_null();
+        const bool has_data = value.contains("data") && !value.at("data").is_null();
+        if (has_url && has_data) {
+            embed_bad_request(std::string(field) + " object must not contain both 'url' and 'data'",
+                              std::string(param));
+        }
+        if (has_url) {
+            if (!value.at("url").is_string()) {
+                embed_bad_request(std::string(field) + " 'url' must be a string",
+                                  std::string(param));
+            }
+            out.source =
+                parse_media_uri_string(value.at("url").get_ref<const std::string&>(), field, param);
+            return out;
+        }
+        if (has_data) {
+            if (!value.at("data").is_string()) {
+                embed_bad_request(std::string(field) + " 'data' must be a string",
+                                  std::string(param));
+            }
+            return parse_inline_audio_data_object(value, field, param);
+        }
+        embed_bad_request(std::string(field) +
+                              " object must contain a string 'url' or base64 'data'",
+                          std::string(param));
+    }
+    embed_bad_request(std::string(field) + " must be a URL string or object with 'url' or 'data'",
+                      std::string(param));
+}
+
+ParsedMediaDescriptor parse_input_audio_value(const RequestJson& value, std::string_view param) {
+    if (!value.is_object()) {
+        embed_bad_request("input_audio must be an object containing a base64 string 'data'",
+                          std::string(param));
+    }
+    if (value.contains("url")) {
+        embed_bad_request("input_audio does not accept 'url'; use 'audio_url' for URLs",
+                          std::string(param));
+    }
+    if (!value.contains("data") || !value.at("data").is_string()) {
+        embed_bad_request("input_audio must be an object containing a base64 string 'data'",
+                          std::string(param));
+    }
+    return parse_inline_audio_data_object(value, "input_audio", param);
+}
+
 struct MultimodalDefaults {
     std::optional<std::uint32_t> max_soft_tokens;
     std::optional<double> video_fps;
@@ -343,8 +458,39 @@ void append_content_parts_array(const RequestJson& parts_arr, std::size_t input_
                 .kind        = ninfer::MediaKind::Video,
                 .source      = std::move(desc.source),
             });
-        } else if (type == "audio_url" || type == "input_audio" || type == "audio") {
-            embed_bad_request("audio embeddings are not yet supported", p, "audio_not_supported");
+        } else if (type == "audio_url" || type == "audio") {
+            const char* field = part.contains("audio_url") ? "audio_url" : "audio";
+            if (!part.contains(field)) {
+                embed_bad_request("audio content part must contain 'audio_url' or 'audio'", p);
+            }
+            auto desc                  = parse_audio_url_value(part.at(field), field, p);
+            const std::size_t part_idx = mm.parts.size();
+            ninfer::EmbeddingPart ep;
+            ep.kind       = ninfer::MessagePartKind::Media;
+            ep.media.kind = ninfer::MediaKind::Audio;
+            mm.parts.push_back(std::move(ep));
+            media_sources.push_back(OpenAIEmbeddingMediaSource{
+                .input_index = input_index,
+                .part_index  = part_idx,
+                .kind        = ninfer::MediaKind::Audio,
+                .source      = std::move(desc.source),
+            });
+        } else if (type == "input_audio") {
+            if (!part.contains("input_audio")) {
+                embed_bad_request("input_audio content part must contain 'input_audio'", p);
+            }
+            auto desc                  = parse_input_audio_value(part.at("input_audio"), p);
+            const std::size_t part_idx = mm.parts.size();
+            ninfer::EmbeddingPart ep;
+            ep.kind       = ninfer::MessagePartKind::Media;
+            ep.media.kind = ninfer::MediaKind::Audio;
+            mm.parts.push_back(std::move(ep));
+            media_sources.push_back(OpenAIEmbeddingMediaSource{
+                .input_index = input_index,
+                .part_index  = part_idx,
+                .kind        = ninfer::MediaKind::Audio,
+                .source      = std::move(desc.source),
+            });
         } else {
             embed_bad_request("unsupported content part type '" + type + "'", p);
         }
@@ -357,10 +503,6 @@ void append_st_dict_input(const RequestJson& obj, std::size_t input_index, std::
                           std::vector<OpenAIEmbeddingMediaSource>& media_sources) {
     if (!obj.is_object()) {
         embed_bad_request("multimodal input item must be an object", std::string(param));
-    }
-    if (obj.contains("audio") && !obj.at("audio").is_null()) {
-        embed_bad_request("audio embeddings are not yet supported", std::string(param),
-                          "audio_not_supported");
     }
 
     ninfer::MultimodalEmbeddingInput mm;
@@ -392,18 +534,24 @@ void append_st_dict_input(const RequestJson& obj, std::size_t input_index, std::
                                   std::string(param));
             }
             for (std::size_t idx = 0; idx < v.size(); ++idx) {
+                const std::string item_param =
+                    std::string(param) + "." + key + "[" + std::to_string(idx) + "]";
                 media_items.emplace_back(
-                    kind, parse_media_value(v[idx], key, is_video,
-                                            std::string(param) + "." + key + "[" +
-                                                std::to_string(idx) + "]"));
+                    kind, (kind == ninfer::MediaKind::Audio)
+                              ? parse_audio_url_value(v[idx], key, item_param)
+                              : parse_media_value(v[idx], key, is_video, item_param));
             }
         } else {
+            const std::string item_param = std::string(param) + "." + key;
             media_items.emplace_back(
-                kind, parse_media_value(v, key, is_video, std::string(param) + "." + key));
+                kind, (kind == ninfer::MediaKind::Audio)
+                          ? parse_audio_url_value(v, key, item_param)
+                          : parse_media_value(v, key, is_video, item_param));
         }
     };
     collect_media("image", ninfer::MediaKind::Image, /*is_video=*/false);
     collect_media("video", ninfer::MediaKind::Video, /*is_video=*/true);
+    collect_media("audio", ninfer::MediaKind::Audio, /*is_video=*/false);
 
     if (!has_text && media_items.empty()) {
         if (obj.contains("text") && obj.at("text").is_string()) {
@@ -412,7 +560,7 @@ void append_st_dict_input(const RequestJson& obj, std::size_t input_index, std::
             return;
         }
         embed_bad_request(
-            "multimodal input object must contain at least one of 'text', 'image', or 'video'",
+            "multimodal input object must contain at least one of 'text', 'image', 'video', or 'audio'",
             std::string(param));
     }
 
@@ -491,10 +639,6 @@ void parse_messages_field(const RequestJson& messages, const MultimodalDefaults&
                     embed_bad_request("system message content part must contain string 'type'", pp);
                 }
                 const std::string& type = part.at("type").get_ref<const std::string&>();
-                if (type == "audio_url" || type == "input_audio" || type == "audio") {
-                    embed_bad_request("audio embeddings are not yet supported", pp,
-                                      "audio_not_supported");
-                }
                 if (type != "text") {
                     embed_bad_request("system message content parts only support type 'text'", pp);
                 }

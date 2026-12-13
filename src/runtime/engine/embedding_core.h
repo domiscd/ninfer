@@ -174,6 +174,7 @@ public:
         auto pending              = std::make_shared<PendingRequest>();
         pending->sequences        = std::move(prepared.sequences);
         pending->sequence_vision  = std::move(prepared.sequence_vision);
+        pending->sequence_audio   = std::move(prepared.sequence_audio);
         pending->input_tokens     = std::move(prepared.input_tokens);
         pending->total_tokens     = prepared.total_tokens;
         pending->dimensions       = prepared.dimensions;
@@ -258,6 +259,7 @@ private:
     struct PendingRequest {
         std::vector<std::vector<TokenId>> sequences;
         std::vector<models::gemma_embedding2::PreparedSequenceVision> sequence_vision;
+        std::vector<models::gemma_embedding2::PreparedSequenceAudio> sequence_audio;
         std::vector<std::uint32_t> input_tokens;
         std::uint64_t total_tokens = 0;
         std::uint32_t dimensions   = 0;
@@ -543,6 +545,11 @@ private:
                      !req.sequence_vision[item.sequence_index].empty())
                         ? &req.sequence_vision[item.sequence_index]
                         : nullptr;
+                const models::gemma_embedding2::PreparedSequenceAudio* aud_ptr =
+                    (item.sequence_index < req.sequence_audio.size() &&
+                     !req.sequence_audio[item.sequence_index].empty())
+                        ? &req.sequence_audio[item.sequence_index]
+                        : nullptr;
                 seq_views.push_back({
                     std::span<const TokenId>(req.sequences[item.sequence_index]),
                     req.dimensions,
@@ -550,6 +557,7 @@ private:
                     req.embeddings.data() +
                         item.sequence_index * static_cast<std::size_t>(req.dimensions),
                     vis_ptr,
+                    aud_ptr,
                 });
             }
 

@@ -70,7 +70,8 @@ void EmbeddingService::acquire_media(OpenAIEmbeddingRequest& request,
             error.type    = "invalid_request_error";
             error.param   = "input";
             error.code    = "audio_not_supported";
-            error.message = "audio embeddings are not supported on this server";
+            error.message =
+                "audio encoder is not loaded on this server (start without --no-audio on a multimodal artifact)";
             throw ApiException(std::move(error));
         }
         if ((item.kind == ninfer::MediaKind::Image || item.kind == ninfer::MediaKind::Video) &&

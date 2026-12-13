@@ -11,6 +11,9 @@
 
 #include <httplib.h>
 
+#include "embeddings_proxy.hpp"
+#include "ocr_proxy.hpp"
+
 #include <chrono>
 #include <cstdio>
 #include <iostream>
@@ -1303,6 +1306,8 @@ void DashboardServer::run() {
     // key, from the dashboard's origin.
     add_engine_bench_routes(svr, [this] { return child_.config().engine; }, stop_,
                             [this](const std::string& remote) { return control_allowed(remote); });
+    add_ocr_routes(svr, cfg_, sidecars_, stop_);
+    add_embeddings_route(svr, cfg_, sidecars_, stop_);
 
     const std::string host = cfg_.bind_any ? "0.0.0.0" : cfg_.host;
     if (cfg_.bind_any || !is_loopback_host(host)) {

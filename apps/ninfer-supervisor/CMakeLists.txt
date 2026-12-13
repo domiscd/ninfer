@@ -23,6 +23,7 @@ add_executable(ninfer-supervisor WIN32
   dashboard.cpp
   "${CMAKE_CURRENT_BINARY_DIR}/dashboard.rc"
   engine_child.cpp
+  ocr_pdf.cpp
   sidecar_manager.cpp
   collector.cpp
   server.cpp
@@ -31,7 +32,7 @@ add_executable(ninfer-supervisor WIN32
   tray.cpp)
 target_include_directories(ninfer-supervisor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
   ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(ninfer-supervisor PRIVATE ninfer::httplib ninfer::json ninfer_product_config CUDA::cudart)
+target_link_libraries(ninfer-supervisor PRIVATE ninfer::httplib ninfer::json ninfer_product_config CUDA::cudart windowsapp)
 target_link_options(ninfer-supervisor PRIVATE
   "LINKER:/ENTRY:mainCRTStartup"
   "LINKER:/DEFAULTLIB:dxgi"

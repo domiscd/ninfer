@@ -14,6 +14,7 @@
 #include <httplib.h>
 
 #include <windows.h>
+#include "child_process.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -153,22 +154,6 @@ std::string capacity_line_from_server_start(const std::string& line) {
 // Runs a console command with no visible window and captures its stdout. The supervisor is a
 // windowless process, so `_popen` (which goes through cmd.exe) flashed a console on every poll.
 bool run_hidden_capture(const std::string& command_line, std::string& output, int& exit_code) {
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength        = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    HANDLE out_r = nullptr;
-    HANDLE out_w = nullptr;
-    if (!CreatePipe(&out_r, &out_w, &sa, 0)) { return false; }
-    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb         = sizeof(si);
-    si.dwFlags    = STARTF_USESTDHANDLES;
-    si.hStdOutput = out_w;
-    si.hStdError  = out_w;
-    si.hStdInput  = nullptr;
-
     // The command line is ASCII (a fixed nvidia-smi invocation); widen it byte by byte.
     std::vector<wchar_t> cmd_buf;
     cmd_buf.reserve(command_line.size() + 1);
@@ -177,14 +162,9 @@ bool run_hidden_capture(const std::string& command_line, std::string& output, in
     }
     cmd_buf.push_back(L'\0');
 
+    HANDLE out_r = nullptr;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                        nullptr, &si, &pi)) {
-        CloseHandle(out_r);
-        CloseHandle(out_w);
-        return false;
-    }
-    CloseHandle(out_w);
+    if (!spawn_captured_process(cmd_buf.data(), nullptr, out_r, pi)) { return false; }
     CloseHandle(pi.hThread);
 
     char buf[512];

@@ -194,6 +194,7 @@ _FP8_ROW_QUANTIZERS = {
 }
 # Tall, narrow tables (PLE shards are [2.5M,160]) read at least this many values per chunk.
 _MIN_CHUNK_VALUES = 1 << 22
+_MAX_FP32 = float(torch.finfo(torch.float32).max)
 
 
 def _preflight(request: PrepareRequest, *, values: bool = True) -> None:
@@ -556,6 +557,70 @@ def nvfp4_batched_maxabs(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce, auxiliaries=auxiliaries)
 
 
+def nvfp4_batched_mse(request: PrepareRequest) -> PreparedMethod:
+    """Encode an ``[E,N,K]`` NVFP4 expert bank with per-expert exhaustive G16 MSE scale search.
+
+    Expert ``e`` gets the FP32 divisor ``binary32(2688 / max|W_e|)`` (clamped to finite FP32
+    for subnormal nonzero maxima, ``1.0`` for an all-zero expert) over its complete ``[N,K]``
+    matrix, then searches all 126 positive finite E4M3FN scales per 16-value K group in FP64
+    via :func:`quantize_stored_scale` (CUDA kernel on GPU, exact NumPy fallback on CPU).
+    Every AllowA4 Use requires an explicit activation divisor; A16Only Uses require none.
+    """
+    target = request.target
+    if (
+        target.format != "nvfp4"
+        or len(target.shape) != 3
+        or target.layout != BATCHED_BLOCK_SCALE_K16_M128X4_V1.name
+    ):
+        raise ValueError("nvfp4_batched_mse requires an NVFP4 expert-bank target")
+    _preflight(request)
+    experts, n, k = target.shape
+    if n % 128 or k % 16:
+        raise ValueError(
+            "NVFP4 expert bank requires complete 128-row and 16-column tiles"
+        )
+    size = n * k
+    auxiliaries = _supplied_divisors(request)
+    for item in request.inputs:
+        for use in item.uses:
+            if (
+                request.policies[use] == "AllowA4"
+                and (*use, "activation_input_divisor") not in auxiliaries
+            ):
+                raise ValueError(f"{use[0]}: an explicit activation divisor is required")
+
+    def produce(output):
+        read = lambda begin, end: request.values(begin * size, end * size)
+        for expert, _, values in request.read_chunks(read, experts, 1):
+            if not values.dtype.is_floating_point:
+                raise TypeError(
+                    f"expert {expert}: nvfp4_batched_mse source must be floating-point"
+                )
+            values_f = values.reshape(n, k).to(request.device).float()
+            if not bool(torch.isfinite(values_f).all()):
+                raise ValueError(
+                    f"expert {expert}: NVFP4 source contains NaN or infinity"
+                )
+            maximum = float(values_f.abs().amax().item())
+            if maximum:
+                raw_divisor = min(2688.0 / maximum, _MAX_FP32)
+                divisor = struct.pack("<f", raw_divisor)
+                if not valid_positive_fp32_word(struct.unpack("<I", divisor)[0]):
+                    raise ValueError(
+                        f"expert {expert}: amax produces an invalid FP32 object divisor"
+                    )
+            else:
+                divisor = nvfp4_weight_divisor(0.0)
+            encoded = quantize_stored_scale(
+                values_f, "nvfp4", divisor, device=request.device
+            )
+            output.write_codes(
+                0, encoded.codes.cpu(), encoded.scales.cpu(), divisor, matrix=expert
+            )
+
+    return request.job(produce=produce, auxiliaries=auxiliaries)
+
+
 def u4z8_maxabs(request: PrepareRequest) -> PreparedMethod:
     """Encode a table with U4Z8_RANGE_RNE_V1: per 16 values, the smallest binary16 multiplier
     that keeps positive values within +7 and negative values within -8, and round-to-nearest-even
@@ -630,6 +695,7 @@ METHODS: dict[str, Method] = {
     "import_encoded": import_encoded,
     "nvfp4_maxabs": nvfp4_maxabs,
     "nvfp4_batched_maxabs": nvfp4_batched_maxabs,
+    "nvfp4_batched_mse": nvfp4_batched_mse,
     "u4z8_maxabs": u4z8_maxabs,
     "stored_scale_mse": stored_scale_mse,
 }

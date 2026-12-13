@@ -2887,3 +2887,35 @@ Merged into `fork/workstation`:
         `28.20 ms` median (`28.13 ms` mean) -> `10.13 ms` median (`9.78 ms` mean, `2.78x` median /
         `2.88x` mean), `demoted_cohorts=14`.
   - Hardware qualification on live saturated-Host workloads remains pending live server testing.
+
+### Qwen4-35B-A3B GSQ-RCO Blackwell Recipes & `nvfp4_batched_mse` (Source Integration)
+
+Added in fork converter tooling (`tools/convert/methods.py`, `tools/convert/official_recipes.py`,
+`tests/convert/test_qwen4_rco_recipes.py`) with zero C++/CUDA runtime changes:
+
+- **`nvfp4_batched_mse` (`tools/convert/methods.py`)**: Rank-3 `[E,N,K]` batched NVFP4 encoder
+  computing per-expert FP32 divisors (`binary32(2688 / max|W_e|)`, clamped to finite FP32 for
+  subnormal maxima, `1.0` for all-zero experts) and exhaustive 126-scale E4M3FN G16 FP64 MSE search
+  via `quantize_stored_scale` (identical CPU and CUDA semantics; strictly `<=` per-group MSE vs
+  `nvfp4_batched_maxabs`). Pre-existing official recipes remain pinned to `nvfp4_batched_maxabs` to
+  preserve published artifact reproducibility.
+- **Three GSQ-RCO-guided Blackwell mixed-precision recipes for `Qwen4-35B-A3B` (`official_recipes.py`)**:
+  - `qwen4_35b_a3b_pro6000_rco_balanced` (`~26.4 GiB` non-PLE / `~37.3 GiB` incl. Device NF4 PLE):
+    Top-16 hottest MoE layers in `FP8_E4M3FN_BLOCK128X128_BF16` (`AllowA8`), next-8 warm in NVFP4
+    MSE (`A16Only`), bottom-16 cool in NVFP4 MSE (`AllowA4`), `BF16` shared experts on all 40
+    layers, selective `BF16`/`Q8_G32_FP16`/`FP8_E4M3FN_ROW_FP32` mixers (`QSA index` all `BF16`,
+    `GDN in` never `BF16`), `BF16` `token_embedding` & `final_hc`, `FP8_E4M3FN_ROW_BF16`
+    `output_head` (preserves DFlash2 `ProposalHead::Optimized` shortlist) & layer HCs.
+  - `qwen4_35b_a3b_pro6000_rco_quality` (`~29.7 GiB` non-PLE / `~40.6 GiB` incl. Device NF4 PLE):
+    Top-24 MoE layers + MTP in `FP8_E4M3FN_BLOCK128X128_BF16`, bottom-16 in NVFP4 MSE (`A16Only`,
+    zero W4A4), all 30 GDN `in` in `Q8_G32_FP16`, all GDN `out` and all 10 QSA `qgkv`/`index`/`out`
+    in `BF16`, `FP8_E4M3FN_ROW_BF16` `output_head` & layer HCs (retaining DFlash2 shortlist and MTP
+    `linear_topk`).
+  - `qwen4_35b_a3b_rtx5090_rco_asym` (`~21.8 GiB` non-PLE for 32 GB RTX 5090 / RTX PRO 4500 with
+    Host/Disk NF4 PLE): Top-20 `down`-sensitive MoE layers in asymmetric `Q4_G64_FP16` gate/up +
+    `Q6_G64_FP16` down (`grouped_mse`, mandatory `Q8_G32_FP16` shared experts), remaining 20 layers
+    + MTP in NVFP4 MSE (`AllowA4`, `BF16` shared experts), preserving CPU expert offload across all
+    40 layers, plus selective `BF16`/`Q8` mixers and `FP8_E4M3FN_ROW_BF16` `output_head`.
+- **Verification status**: Source integration, CPU unit/oracle/dry-run tests, and real-config plan
+  validation complete; end-to-end GPU conversion and live RTX PRO 6000 / RTX 5090 quality and
+  throughput qualification remain pending.

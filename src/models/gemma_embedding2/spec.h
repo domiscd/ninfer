@@ -17,6 +17,8 @@ inline constexpr std::string_view kModelType        = "gemma_embedding2";
 inline constexpr std::string_view kComponent        = "text";
 inline constexpr std::string_view kVisionComponent  = "vision";
 inline constexpr std::string_view kVisionModelType  = "gemma4_vision";
+inline constexpr std::string_view kAudioComponent   = "audio";
+inline constexpr std::string_view kAudioModelType   = "gemma4_audio";
 
 // ============================================================================
 // Canonical Mathematical Constants (google/embeddinggemma-2, verified in #508)
@@ -100,10 +102,17 @@ inline constexpr std::array<std::int32_t, 9> kDefaultGraphBuckets{
 //     3 non-layer + 13 * 16 per-layer = 211 logical parameters.
 //     With QKV packed into 1 parent and FFN gate+up packed into 1 parent per layer:
 //     3 non-layer + 10 * 16 per-layer = 163 physical BF16 tensor objects.
+//   Optional Audio encoder (12 layers gemma4_audio + embed_audio):
+//     8 non-layer + 23 * 12 per-layer = 284 logical parameters (packing 480 clip scalars into
+//     12 [10, 4] FP32 clip_bounds tensors).
+//     With QKV packed into 1 parent per layer:
+//     8 non-layer + 21 * 12 per-layer = 260 physical tensor objects (248 BF16 + 12 FP32).
 inline constexpr std::size_t kTotalLogicalParameters        = 413;
 inline constexpr std::size_t kTotalPhysicalTensorObjects    = 341;
 inline constexpr std::size_t kVisionLogicalParameters       = 211;
 inline constexpr std::size_t kVisionPhysicalTensorObjects   = 163;
+inline constexpr std::size_t kAudioLogicalParameters        = 284;
+inline constexpr std::size_t kAudioPhysicalTensorObjects    = 260;
 
 namespace vision {
 
@@ -213,6 +222,143 @@ inline constexpr std::string_view kFfnAct     = "ffn_act";
 } // namespace uses_inputs
 
 } // namespace vision
+
+namespace audio {
+
+inline constexpr std::uint32_t kHiddenSize             = 1024;
+inline constexpr std::uint32_t kIntermediateSize       = 4096;
+inline constexpr std::uint32_t kNumHiddenLayers        = 12;
+inline constexpr std::uint32_t kNumAttentionHeads      = 8;
+inline constexpr std::uint32_t kHeadDim                = 128;
+inline constexpr std::uint32_t kSscpChannels0          = 128;
+inline constexpr std::uint32_t kSscpChannels1          = 32;
+inline constexpr std::uint32_t kFeatureSize            = 128;
+inline constexpr std::uint32_t kConvKernelSize         = 5;
+inline constexpr std::uint32_t kOutputProjDims         = 1536;
+inline constexpr std::uint32_t kAttentionChunkSize     = 12;
+inline constexpr std::uint32_t kAttentionContextLeft   = 13;
+inline constexpr std::uint32_t kAttentionContextRight  = 0;
+inline constexpr float kResidualWeight                 = 0.5F;
+inline constexpr float kRmsNormEps                     = 1.0e-6F;
+inline constexpr float kAttentionLogitCap              = 50.0F;
+inline constexpr std::size_t kClipLinearCount          = 10;
+
+inline constexpr std::int32_t kBoaTokenId   = 256000;
+inline constexpr std::int32_t kEoaTokenId   = 258883;
+inline constexpr std::int32_t kAudioTokenId = 258881;
+
+enum ClipLinearIndex : std::size_t {
+    kClipFf1Linear1 = 0,
+    kClipFf1Linear2 = 1,
+    kClipAttnQuery  = 2,
+    kClipAttnKey    = 3,
+    kClipAttnValue  = 4,
+    kClipAttnPost   = 5,
+    kClipLconvStart = 6,
+    kClipLconvEnd   = 7,
+    kClipFf2Linear1 = 8,
+    kClipFf2Linear2 = 9,
+};
+
+namespace config_keys {
+inline constexpr std::string_view kModelType                = "model_type";
+inline constexpr std::string_view kHiddenSize               = "hidden_size";
+inline constexpr std::string_view kIntermediateSize         = "intermediate_size";
+inline constexpr std::string_view kNumHiddenLayers          = "num_hidden_layers";
+inline constexpr std::string_view kNumAttentionHeads        = "num_attention_heads";
+inline constexpr std::string_view kHeadDim                  = "head_dim";
+inline constexpr std::string_view kSubsamplingConvChannels  = "subsampling_conv_channels";
+inline constexpr std::string_view kFeatureSize              = "feature_size";
+inline constexpr std::string_view kConvKernelSize           = "conv_kernel_size";
+inline constexpr std::string_view kHiddenAct                = "hidden_act";
+inline constexpr std::string_view kResidualWeight           = "residual_weight";
+inline constexpr std::string_view kRmsNormEps               = "rms_norm_eps";
+inline constexpr std::string_view kGradientClipping         = "gradient_clipping";
+inline constexpr std::string_view kUseClippedLinears        = "use_clipped_linears";
+inline constexpr std::string_view kAttentionChunkSize       = "attention_chunk_size";
+inline constexpr std::string_view kAttentionContextLeft     = "attention_context_left";
+inline constexpr std::string_view kAttentionContextRight    = "attention_context_right";
+inline constexpr std::string_view kAttentionLogitCap        = "attention_logit_cap";
+inline constexpr std::string_view kOutputProjDims           = "output_proj_dims";
+inline constexpr std::string_view kTextHiddenSize           = "text_hidden_size";
+inline constexpr std::string_view kBoaTokenId               = "boa_token_id";
+inline constexpr std::string_view kEoaTokenId               = "eoa_token_id";
+inline constexpr std::string_view kAudioTokenId             = "audio_token_id";
+} // namespace config_keys
+
+namespace resources {
+inline constexpr std::string_view kPreprocessorConfigRole     = "preprocessor_config.json";
+inline constexpr std::string_view kPreprocessorConfigObjectId = "r.preprocessor_config";
+} // namespace resources
+
+namespace bindings {
+inline constexpr std::string_view kSscpL0Conv       = "audio/sscp/layer0/conv";
+inline constexpr std::string_view kSscpL0Norm       = "audio/sscp/layer0/norm";
+inline constexpr std::string_view kSscpL1Conv       = "audio/sscp/layer1/conv";
+inline constexpr std::string_view kSscpL1Norm       = "audio/sscp/layer1/norm";
+inline constexpr std::string_view kSscpInputProj    = "audio/sscp/input_proj";
+inline constexpr std::string_view kOutputProjWeight = "audio/output_proj/weight";
+inline constexpr std::string_view kOutputProjBias   = "audio/output_proj/bias";
+inline constexpr std::string_view kEmbedAudioProj   = "audio/embed_audio/embedding_projection";
+
+inline constexpr std::string_view kFf1PreNorm        = "ff1/pre_norm";
+inline constexpr std::string_view kFf1Linear1        = "ff1/linear1";
+inline constexpr std::string_view kFf1Linear2        = "ff1/linear2";
+inline constexpr std::string_view kFf1PostNorm       = "ff1/post_norm";
+inline constexpr std::string_view kAttnPreNorm       = "attention/pre_norm";
+inline constexpr std::string_view kAttnQuery         = "attention/query";
+inline constexpr std::string_view kAttnKey           = "attention/key";
+inline constexpr std::string_view kAttnValue         = "attention/value";
+inline constexpr std::string_view kAttnRelativeKProj = "attention/relative_k_proj";
+inline constexpr std::string_view kAttnPerDimScale   = "attention/per_dim_scale";
+inline constexpr std::string_view kAttnPost          = "attention/post";
+inline constexpr std::string_view kAttnPostNorm      = "attention/post_norm";
+inline constexpr std::string_view kLconvPreNorm      = "lconv/pre_norm";
+inline constexpr std::string_view kLconvLinearStart  = "lconv/linear_start";
+inline constexpr std::string_view kLconvDepthwise    = "lconv/depthwise_conv";
+inline constexpr std::string_view kLconvConvNorm     = "lconv/conv_norm";
+inline constexpr std::string_view kLconvLinearEnd    = "lconv/linear_end";
+inline constexpr std::string_view kFf2PreNorm        = "ff2/pre_norm";
+inline constexpr std::string_view kFf2Linear1        = "ff2/linear1";
+inline constexpr std::string_view kFf2Linear2        = "ff2/linear2";
+inline constexpr std::string_view kFf2PostNorm       = "ff2/post_norm";
+inline constexpr std::string_view kNormOut           = "norm_out";
+inline constexpr std::string_view kClipBounds        = "clip_bounds";
+
+[[nodiscard]] inline std::string layer_binding(std::uint32_t layer, std::string_view suffix) {
+    std::string out = "audio/layers/";
+    out += std::to_string(layer);
+    out.push_back('/');
+    out.append(suffix);
+    return out;
+}
+} // namespace bindings
+
+namespace uses_inputs {
+inline constexpr std::string_view kSscpFlat   = "audio/sscp_flat";
+inline constexpr std::string_view kEncoderOut = "audio/encoder_out";
+inline constexpr std::string_view kOutputNorm = "audio/output_norm";
+
+inline constexpr std::string_view kFf1In      = "ff1_in";
+inline constexpr std::string_view kFf1Act     = "ff1_act";
+inline constexpr std::string_view kAttnIn     = "attention_in";
+inline constexpr std::string_view kRelPosEmb  = "rel_pos_emb";
+inline constexpr std::string_view kAttnOut    = "attention_out";
+inline constexpr std::string_view kLconvIn    = "lconv_in";
+inline constexpr std::string_view kLconvAct   = "lconv_act";
+inline constexpr std::string_view kFf2In      = "ff2_in";
+inline constexpr std::string_view kFf2Act     = "ff2_act";
+
+[[nodiscard]] inline std::string layer_input(std::uint32_t layer, std::string_view suffix) {
+    std::string out = "audio/layers/";
+    out += std::to_string(layer);
+    out.push_back('/');
+    out.append(suffix);
+    return out;
+}
+} // namespace uses_inputs
+
+} // namespace audio
 
 [[nodiscard]] constexpr bool is_full_attention_layer(std::uint32_t layer_index) noexcept {
     return (layer_index % kFullAttentionInterval) == (kFullAttentionInterval - 1);

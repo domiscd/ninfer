@@ -124,6 +124,65 @@ Parameters::Parameters(const ModelShard& source)
         }
         vision = std::move(vp);
     }
+
+    if (w.audio && config.audio) {
+        const auto& aw          = *w.audio;
+        const auto audio_clips  = def.audio_layer_clip_bounds();
+        AudioParameters ap{};
+        ap.sscp_l0_conv       = prepare_tensor(source, aw.sscp_l0_conv);
+        ap.sscp_l0_norm       = prepare_tensor(source, aw.sscp_l0_norm);
+        ap.sscp_l1_conv       = prepare_tensor(source, aw.sscp_l1_conv);
+        ap.sscp_l1_norm       = prepare_tensor(source, aw.sscp_l1_norm);
+        ap.sscp_input_proj    = prepare_single(source, aw.sscp_input_proj);
+        ap.output_proj_weight = prepare_single(source, aw.output_proj_weight);
+        ap.output_proj_bias   = prepare_tensor(source, aw.output_proj_bias);
+        ap.embed_audio_proj   = prepare_single(source, aw.embed_audio_proj);
+        ap.layers.reserve(aw.layers.size());
+        for (std::uint32_t i = 0; i < aw.layers.size(); ++i) {
+            const auto& alw     = aw.layers[i];
+            const std::string p = "audio/layers/" + std::to_string(i);
+            AudioLayerParameters alp{};
+            alp.ff1_pre_norm  = prepare_tensor(source, alw.ff1_pre_norm);
+            alp.ff1_linear1   = prepare_single(source, alw.ff1_linear1);
+            alp.ff1_linear2   = prepare_single(source, alw.ff1_linear2);
+            alp.ff1_post_norm = prepare_tensor(source, alw.ff1_post_norm);
+            alp.attn_pre_norm = prepare_tensor(source, alw.attn_pre_norm);
+            alp.attn_qkv      = with_context(p + "/attention/qkv", [&] {
+                const std::array qkv{
+                    source.input(alw.attn_query),
+                    source.input(alw.attn_key),
+                    source.input(alw.attn_value),
+                };
+                return ops::prepare_linear_weight(qkv);
+            });
+            alp.attn_query           = prepare_single(source, alw.attn_query);
+            alp.attn_key             = prepare_single(source, alw.attn_key);
+            alp.attn_value           = prepare_single(source, alw.attn_value);
+            alp.attn_relative_k_proj = prepare_single(source, alw.attn_relative_k_proj);
+            alp.attn_per_dim_scale   = prepare_tensor(source, alw.attn_per_dim_scale);
+            alp.attn_post            = prepare_single(source, alw.attn_post);
+            alp.attn_post_norm       = prepare_tensor(source, alw.attn_post_norm);
+            alp.lconv_pre_norm       = prepare_tensor(source, alw.lconv_pre_norm);
+            alp.lconv_linear_start   = prepare_single(source, alw.lconv_linear_start);
+            alp.lconv_depthwise_conv = prepare_tensor(source, alw.lconv_depthwise_conv);
+            alp.lconv_conv_norm      = prepare_tensor(source, alw.lconv_conv_norm);
+            alp.lconv_linear_end     = prepare_single(source, alw.lconv_linear_end);
+            alp.ff2_pre_norm         = prepare_tensor(source, alw.ff2_pre_norm);
+            alp.ff2_linear1          = prepare_single(source, alw.ff2_linear1);
+            alp.ff2_linear2          = prepare_single(source, alw.ff2_linear2);
+            alp.ff2_post_norm        = prepare_tensor(source, alw.ff2_post_norm);
+            alp.norm_out             = prepare_tensor(source, alw.norm_out);
+            alp.clip_bounds          = audio_clips[i];
+            const auto& cq           = alp.clip_bounds.at(spec::audio::kClipAttnQuery);
+            const auto& ck           = alp.clip_bounds.at(spec::audio::kClipAttnKey);
+            const auto& cv           = alp.clip_bounds.at(spec::audio::kClipAttnValue);
+            alp.qkv_shared_input_clip =
+                (cq.input_min == ck.input_min && cq.input_min == cv.input_min &&
+                 cq.input_max == ck.input_max && cq.input_max == cv.input_max);
+            ap.layers.push_back(std::move(alp));
+        }
+        audio = std::move(ap);
+    }
 }
 
 } // namespace ninfer::models::gemma_embedding2

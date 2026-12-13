@@ -285,11 +285,103 @@ VisionConfig parse_vision_config(const artifact::Json& json, std::uint32_t vocab
     }
 }
 
-Config parse_config(const artifact::Directory& directory, bool load_vision) {
+AudioConfig parse_audio_config(const artifact::Json& json, std::uint32_t vocab_size,
+                               std::uint32_t text_hidden_size) {
+    namespace ak = spec::audio::config_keys;
+
+    if (!json.is_object()) {
+        throw ArtifactError("GemmaEmbedding2 audio config must be a JSON object");
+    }
+
+    try {
+        if (string_field(json, ak::kModelType) != spec::kAudioModelType) {
+            throw ArtifactError("GemmaEmbedding2 audio model_type must be \"gemma4_audio\"");
+        }
+        if (json.contains(std::string(ak::kHiddenAct)) &&
+            string_field(json, ak::kHiddenAct) != "silu") {
+            throw ArtifactError("GemmaEmbedding2 audio hidden_act must be \"silu\"");
+        }
+
+        AudioConfig out{};
+        out.hidden_size             = uint32_field(json, ak::kHiddenSize);
+        out.intermediate_size       = uint32_field(json, ak::kIntermediateSize);
+        out.num_hidden_layers       = uint32_field(json, ak::kNumHiddenLayers);
+        out.num_attention_heads     = uint32_field(json, ak::kNumAttentionHeads);
+        out.head_dim                = uint32_field(json, ak::kHeadDim);
+        out.feature_size            = uint32_field(json, ak::kFeatureSize);
+        out.conv_kernel_size        = uint32_field(json, ak::kConvKernelSize);
+        out.residual_weight         = positive_float_field(json, ak::kResidualWeight);
+        out.rms_norm_eps            = positive_float_field(json, ak::kRmsNormEps);
+        out.gradient_clipping       = positive_float_field(json, ak::kGradientClipping);
+        out.use_clipped_linears     = bool_field(json, ak::kUseClippedLinears);
+        out.attention_chunk_size    = uint32_field(json, ak::kAttentionChunkSize);
+        out.attention_context_left  = uint32_field(json, ak::kAttentionContextLeft);
+        out.attention_context_right = uint32_field(json, ak::kAttentionContextRight, false);
+        out.attention_logit_cap     = positive_float_field(json, ak::kAttentionLogitCap);
+        out.output_proj_dims        = uint32_field(json, ak::kOutputProjDims);
+        out.text_hidden_size        = uint32_field(json, ak::kTextHiddenSize);
+        out.boa_token_id            = int32_nonnegative_field(json, ak::kBoaTokenId);
+        out.eoa_token_id            = int32_nonnegative_field(json, ak::kEoaTokenId);
+        out.audio_token_id          = int32_nonnegative_field(json, ak::kAudioTokenId);
+
+        if (!json.contains(std::string(ak::kSubsamplingConvChannels))) {
+            throw ArtifactError(
+                "GemmaEmbedding2 audio config missing required field 'subsampling_conv_channels'");
+        }
+        const auto& chans = json.at(std::string(ak::kSubsamplingConvChannels));
+        if (!chans.is_array() || chans.size() != 2) {
+            throw ArtifactError(
+                "GemmaEmbedding2 audio subsampling_conv_channels must be a 2-element array");
+        }
+        out.sscp_channels0 = static_cast<std::uint32_t>(
+            artifact::require_u64(chans[0], "subsampling_conv_channels[0]", true));
+        out.sscp_channels1 = static_cast<std::uint32_t>(
+            artifact::require_u64(chans[1], "subsampling_conv_channels[1]", true));
+
+        require_exact_u32(out.hidden_size, spec::audio::kHiddenSize, ak::kHiddenSize);
+        require_exact_u32(out.intermediate_size, spec::audio::kIntermediateSize,
+                          ak::kIntermediateSize);
+        require_exact_u32(out.num_hidden_layers, spec::audio::kNumHiddenLayers,
+                          ak::kNumHiddenLayers);
+        require_exact_u32(out.num_attention_heads, spec::audio::kNumAttentionHeads,
+                          ak::kNumAttentionHeads);
+        require_exact_u32(out.head_dim, spec::audio::kHeadDim, ak::kHeadDim);
+        require_exact_u32(out.sscp_channels0, spec::audio::kSscpChannels0,
+                          "subsampling_conv_channels[0]");
+        require_exact_u32(out.sscp_channels1, spec::audio::kSscpChannels1,
+                          "subsampling_conv_channels[1]");
+        require_exact_u32(out.feature_size, spec::audio::kFeatureSize, ak::kFeatureSize);
+        require_exact_u32(out.conv_kernel_size, spec::audio::kConvKernelSize, ak::kConvKernelSize);
+        require_exact_u32(out.attention_chunk_size, spec::audio::kAttentionChunkSize,
+                          ak::kAttentionChunkSize);
+        require_exact_u32(out.attention_context_left, spec::audio::kAttentionContextLeft,
+                          ak::kAttentionContextLeft);
+        require_exact_u32(out.attention_context_right, spec::audio::kAttentionContextRight,
+                          ak::kAttentionContextRight);
+        require_exact_u32(out.output_proj_dims, spec::audio::kOutputProjDims, ak::kOutputProjDims);
+        require_exact_u32(out.text_hidden_size, text_hidden_size, ak::kTextHiddenSize);
+        if (!out.use_clipped_linears) {
+            throw ArtifactError("GemmaEmbedding2 audio requires use_clipped_linears=true");
+        }
+
+        require_token_in_vocab(out.boa_token_id, vocab_size, ak::kBoaTokenId);
+        require_token_in_vocab(out.eoa_token_id, vocab_size, ak::kEoaTokenId);
+        require_token_in_vocab(out.audio_token_id, vocab_size, ak::kAudioTokenId);
+        return out;
+    } catch (const Json::exception& error) {
+        throw ArtifactError(std::string("invalid GemmaEmbedding2 audio config: ") + error.what());
+    }
+}
+
+Config parse_config(const artifact::Directory& directory, bool load_vision, bool load_audio) {
     Config out = parse_text_config(directory.component(spec::kComponent).config);
     if (load_vision && directory.components.contains(spec::kVisionComponent)) {
         out.vision = parse_vision_config(directory.component(spec::kVisionComponent).config,
                                          out.vocab_size, out.hidden_size);
+    }
+    if (load_audio && directory.components.contains(spec::kAudioComponent)) {
+        out.audio = parse_audio_config(directory.component(spec::kAudioComponent).config,
+                                       out.vocab_size, out.hidden_size);
     }
     return out;
 }

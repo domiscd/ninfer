@@ -18,7 +18,7 @@ constexpr FieldSpec kFields[] = {
      "Load Vision resources (auto-loaded on multimodal embedding models unless --no-vision).",
      Scope::Common},
     {Field::Audio, "model.audio", "--audio", "--no-audio", "",
-     "Load Audio resources (reserved for multimodal audio encoders).", Scope::Common},
+     "Load Audio encoder resources when present in the artifact.", Scope::Common},
     {Field::DesktopReserve, "engine.desktop_reserve", "--desktop-reserve", "", "SIZE",
      "Device memory kept free for the desktop (8GiB).", Scope::Common, ConfigurationUnit::Bytes},
     {Field::ClampConcurrency, "engine.clamp_concurrency_to_pool", "--clamp-concurrency-to-pool",

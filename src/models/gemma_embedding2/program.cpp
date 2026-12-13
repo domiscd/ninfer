@@ -4,12 +4,15 @@
 #include "core/startup.h"
 #include "core/transfer.h"
 #include "models/gemma_embedding2/spec.h"
+#include "ninfer/ops/add_bias.h"
+#include "ninfer/ops/audio_gemma4.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/gelu.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_geglu.h"
 #include "ninfer/ops/pooling.h"
+#include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/residual_add_rmsnorm.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rmsnorm_rope.h"
@@ -94,6 +97,65 @@ std::size_t max_vision_op_workspace(const VisionParameters& vp, std::int32_t p_m
         include_linear(layer.ffn_down, p_max);
     }
     return ws;
+}
+
+std::size_t max_audio_op_workspace(const AudioParameters& ap, std::int32_t t2_max,
+                                   std::int32_t rel_w) {
+    std::size_t ws = 0;
+    const auto include_linear = [&](const ops::SingleProjectionWeight& p, std::int32_t max_cols) {
+        ws = std::max(ws, ops::linear_workspace_capacity_bytes(
+                              p.weight.qtype, p.weight.n, p.weight.k, p.policy, 1, max_cols));
+    };
+    include_linear(ap.sscp_input_proj, t2_max);
+    include_linear(ap.output_proj_weight, t2_max);
+    include_linear(ap.embed_audio_proj, t2_max);
+    for (const auto& layer : ap.layers) {
+        include_linear(layer.ff1_linear1, t2_max);
+        include_linear(layer.ff1_linear2, t2_max);
+        include_linear(layer.attn_qkv, t2_max);
+        include_linear(layer.attn_query, t2_max);
+        include_linear(layer.attn_key, t2_max);
+        include_linear(layer.attn_value, t2_max);
+        include_linear(layer.attn_relative_k_proj, rel_w);
+        include_linear(layer.attn_post, t2_max);
+        include_linear(layer.lconv_linear_start, t2_max);
+        include_linear(layer.lconv_linear_end, t2_max);
+        include_linear(layer.ff2_linear1, t2_max);
+        include_linear(layer.ff2_linear2, t2_max);
+    }
+    return ws;
+}
+
+std::uint16_t fp32_to_bf16_rn(float v) noexcept {
+    const std::uint32_t bits = std::bit_cast<std::uint32_t>(v);
+    if ((bits & 0x7F800000U) == 0x7F800000U && (bits & 0x007FFFFFU) != 0U) {
+        return static_cast<std::uint16_t>((bits >> 16U) | 0x0040U);
+    }
+    const std::uint32_t rounding = 0x00007FFFU + ((bits >> 16U) & 1U);
+    return static_cast<std::uint16_t>((bits + rounding) >> 16U);
+}
+
+std::vector<std::uint16_t> build_audio_rel_pos_encoding(std::int32_t hidden_size,
+                                                        std::int32_t window_size) {
+    // Concatenated [sin..., cos...] layout for dist in [0, window_size - 1]:
+    //   inv_timescale[k] = exp(-k * ln(10000) / (hidden_size / 2 - 1))
+    const std::int32_t half = hidden_size / 2;
+    const double log_inc    = std::log(10000.0) / static_cast<double>(std::max(half - 1, 1));
+    std::vector<double> inv_ts(static_cast<std::size_t>(half));
+    for (std::int32_t k = 0; k < half; ++k) {
+        inv_ts[static_cast<std::size_t>(k)] = std::exp(-static_cast<double>(k) * log_inc);
+    }
+    std::vector<std::uint16_t> pe(static_cast<std::size_t>(window_size) *
+                                  static_cast<std::size_t>(hidden_size));
+    for (std::int32_t dist = 0; dist < window_size; ++dist) {
+        std::uint16_t* col = pe.data() + static_cast<std::size_t>(dist) * hidden_size;
+        for (std::int32_t k = 0; k < half; ++k) {
+            const double angle = static_cast<double>(dist) * inv_ts[static_cast<std::size_t>(k)];
+            col[k]             = fp32_to_bf16_rn(static_cast<float>(std::sin(angle)));
+            col[half + k]      = fp32_to_bf16_rn(static_cast<float>(std::cos(angle)));
+        }
+    }
+    return pe;
 }
 
 std::size_t max_linear_op_workspace(const Parameters& params, std::int32_t t_max,
@@ -598,8 +660,313 @@ void Program::encode_vision_frames(std::span<const PreparedVisionFrame* const> f
     }
 }
 
+void Program::encode_audio_clips(std::span<const PreparedAudioClip* const> clips,
+                                 Tensor& out_embeddings, CudaExecutionView exec) {
+    if (!params_->audio || !params_->config.audio) {
+        throw std::invalid_argument("GemmaEmbedding2 audio encoder is not loaded");
+    }
+    if (clips.empty()) { return; }
+
+    const auto& ac       = *params_->config.audio;
+    const auto& ap       = *params_->audio;
+    const auto ah        = static_cast<std::int32_t>(ac.hidden_size);
+    const auto ainter    = static_cast<std::int32_t>(ac.intermediate_size);
+    const auto ahq       = static_cast<std::int32_t>(ac.num_attention_heads);
+    const auto ad        = static_cast<std::int32_t>(ac.head_dim);
+    const auto c0        = static_cast<std::int32_t>(ac.sscp_channels0);
+    const auto c1        = static_cast<std::int32_t>(ac.sscp_channels1);
+    const auto f0        = static_cast<std::int32_t>(ac.feature_size);
+    const auto f1        = (f0 + 1) / 2;
+    const auto f2        = (f1 + 1) / 2;
+    const auto aout      = static_cast<std::int32_t>(ac.output_proj_dims);
+    const auto window_sz = static_cast<std::int32_t>(ac.causal_window_size());
+    const float aeps     = ac.rms_norm_eps;
+    const float res_w    = ac.residual_weight;
+
+    const std::vector<std::uint16_t> h_rel_pe = build_audio_rel_pos_encoding(ah, window_sz);
+
+    // Chunk clips to cap peak transient audio activation VRAM (~180 MiB even for long clips).
+    constexpr std::int32_t kMaxChunkMelFrames = 16384;
+
+    std::size_t clip_cursor  = 0;
+    std::int32_t soft_cursor = 0;
+    while (clip_cursor < clips.size()) {
+        std::size_t chunk_end = clip_cursor;
+        std::int32_t chunk_t0 = 0;
+        std::int32_t chunk_t1 = 0;
+        std::int32_t chunk_t2 = 0;
+        while (chunk_end < clips.size()) {
+            const auto* c = clips[chunk_end];
+            if (chunk_end > clip_cursor && chunk_t0 + c->mel_frames > kMaxChunkMelFrames) { break; }
+            const std::int32_t t1 = (c->mel_frames + 1) / 2;
+            const std::int32_t t2 = (t1 + 1) / 2;
+            chunk_t0 += c->mel_frames;
+            chunk_t1 += t1;
+            chunk_t2 += t2;
+            ++chunk_end;
+        }
+        const auto m_clips = static_cast<std::int32_t>(chunk_end - clip_cursor);
+
+        std::vector<std::uint16_t> h_mel;
+        h_mel.reserve(static_cast<std::size_t>(chunk_t0) * static_cast<std::size_t>(f0));
+        std::vector<std::int32_t> h_desc0(static_cast<std::size_t>(m_clips) * 4U, 0);
+        std::vector<std::int32_t> h_desc1(static_cast<std::size_t>(m_clips) * 4U, 0);
+        std::vector<std::int32_t> h_cu(static_cast<std::size_t>(m_clips) + 1U, 0);
+
+        std::int32_t t0_off = 0;
+        std::int32_t t1_off = 0;
+        std::int32_t t2_off = 0;
+        for (std::int32_t i = 0; i < m_clips; ++i) {
+            const auto& c         = *clips[clip_cursor + static_cast<std::size_t>(i)];
+            const std::int32_t t1 = (c.mel_frames + 1) / 2;
+            const std::int32_t t2 = (t1 + 1) / 2;
+            h_mel.insert(h_mel.end(), c.mel_bf16.begin(), c.mel_bf16.end());
+            h_desc0[static_cast<std::size_t>(i) * 4U + 0U] = t0_off;
+            h_desc0[static_cast<std::size_t>(i) * 4U + 1U] = c.mel_frames;
+            h_desc0[static_cast<std::size_t>(i) * 4U + 2U] = t1_off;
+            h_desc0[static_cast<std::size_t>(i) * 4U + 3U] = t1;
+            h_desc1[static_cast<std::size_t>(i) * 4U + 0U] = t1_off;
+            h_desc1[static_cast<std::size_t>(i) * 4U + 1U] = t1;
+            h_desc1[static_cast<std::size_t>(i) * 4U + 2U] = t2_off;
+            h_desc1[static_cast<std::size_t>(i) * 4U + 3U] = t2;
+            t0_off += c.mel_frames;
+            t1_off += t1;
+            t2_off += t2;
+            h_cu[static_cast<std::size_t>(i) + 1U] = t2_off;
+        }
+
+        const std::size_t op_ws_bytes = max_audio_op_workspace(ap, chunk_t2, window_sz);
+        const std::int32_t max_scr    = std::max({ainter, 3 * ah, 2 * ah, aout});
+        const std::size_t sscp0_bytes =
+            checked_mul_size(static_cast<std::size_t>(c0) * static_cast<std::size_t>(f1),
+                             static_cast<std::size_t>(chunk_t1)) *
+            2U;
+        const std::size_t sscp1_bytes =
+            checked_mul_size(static_cast<std::size_t>(c1) * static_cast<std::size_t>(f2),
+                             static_cast<std::size_t>(chunk_t2)) *
+            2U;
+
+        std::size_t chunk_bytes = 0;
+        const auto add_bytes    = [&](std::size_t bytes) {
+            chunk_bytes = checked_add_size(chunk_bytes, align_up_bytes(bytes));
+        };
+        add_bytes(h_mel.size() * sizeof(std::uint16_t));
+        add_bytes(h_desc0.size() * sizeof(std::int32_t));
+        add_bytes(h_desc1.size() * sizeof(std::int32_t));
+        add_bytes(h_cu.size() * sizeof(std::int32_t));
+        add_bytes(h_rel_pe.size() * sizeof(std::uint16_t));
+        add_bytes(checked_mul_size(static_cast<std::size_t>(ah),
+                                   static_cast<std::size_t>(window_sz)) *
+                  2U); // d_rel_k
+        add_bytes(sscp0_bytes);
+        add_bytes(sscp1_bytes);
+        add_bytes(checked_mul_size(static_cast<std::size_t>(ah), static_cast<std::size_t>(chunk_t2)) *
+                  2U); // d_h
+        add_bytes(checked_mul_size(static_cast<std::size_t>(ah), static_cast<std::size_t>(chunk_t2)) *
+                  2U); // d_norm
+        add_bytes(checked_mul_size(static_cast<std::size_t>(ah), static_cast<std::size_t>(chunk_t2)) *
+                  2U); // d_branch
+        add_bytes(checked_mul_size(static_cast<std::size_t>(max_scr),
+                                   static_cast<std::size_t>(chunk_t2)) *
+                  2U); // d_scr
+        add_bytes(checked_mul_size(static_cast<std::size_t>(ah), static_cast<std::size_t>(chunk_t2)) *
+                  2U); // d_q
+        add_bytes(checked_mul_size(static_cast<std::size_t>(ah), static_cast<std::size_t>(chunk_t2)) *
+                  2U); // d_k
+        add_bytes(checked_mul_size(static_cast<std::size_t>(ah), static_cast<std::size_t>(chunk_t2)) *
+                  2U); // d_v
+        if (op_ws_bytes > 0) { add_bytes(op_ws_bytes); }
+
+        DeviceBuffer chunk_buf(device_->device(), chunk_bytes);
+        peak_workspace_bytes_ =
+            std::max(peak_workspace_bytes_, workspace_buffer_.size() + chunk_bytes);
+
+        MemoryArena arena(chunk_buf.span());
+        Tensor d_mel    = arena.alloc(DType::BF16, {1, f0, chunk_t0}, kAlign);
+        Tensor d_desc0  = arena.alloc(DType::I32, {4, m_clips}, kAlign);
+        Tensor d_desc1  = arena.alloc(DType::I32, {4, m_clips}, kAlign);
+        Tensor d_cu     = arena.alloc(DType::I32, {m_clips + 1}, kAlign);
+        Tensor d_rel_pe = arena.alloc(DType::BF16, {ah, window_sz}, kAlign);
+        Tensor d_rel_k  = arena.alloc(DType::BF16, {ah, window_sz}, kAlign);
+        Tensor d_sscp0  = arena.alloc(DType::BF16, {c0, f1, chunk_t1}, kAlign);
+        Tensor d_sscp1  = arena.alloc(DType::BF16, {c1, f2, chunk_t2}, kAlign);
+        Tensor d_h      = arena.alloc(DType::BF16, {ah, chunk_t2}, kAlign);
+        Tensor d_norm   = arena.alloc(DType::BF16, {ah, chunk_t2}, kAlign);
+        Tensor d_branch = arena.alloc(DType::BF16, {ah, chunk_t2}, kAlign);
+        MemorySpan scr  = arena.alloc_bytes(
+            checked_mul_size(static_cast<std::size_t>(max_scr), static_cast<std::size_t>(chunk_t2)) *
+                2U,
+            kAlign);
+        Tensor d_q = arena.alloc(DType::BF16, {ad, ahq, chunk_t2}, kAlign);
+        Tensor d_k = arena.alloc(DType::BF16, {ad, ahq, chunk_t2}, kAlign);
+        Tensor d_v = arena.alloc(DType::BF16, {ad, ahq, chunk_t2}, kAlign);
+
+        std::optional<MemoryArena> aud_op_arena;
+        if (op_ws_bytes > 0) { aud_op_arena.emplace(arena.alloc_bytes(op_ws_bytes, kAlign)); }
+        MemoryArena* ws = aud_op_arena ? &(*aud_op_arena) : nullptr;
+
+        copy_bytes(MemorySpan(d_mel.data, h_mel.size() * sizeof(std::uint16_t), device_->device()),
+                   ConstMemorySpan(h_mel.data(), h_mel.size() * sizeof(std::uint16_t), Device::cpu()),
+                   exec);
+        copy_bytes(
+            MemorySpan(d_desc0.data, h_desc0.size() * sizeof(std::int32_t), device_->device()),
+            ConstMemorySpan(h_desc0.data(), h_desc0.size() * sizeof(std::int32_t), Device::cpu()),
+            exec);
+        copy_bytes(
+            MemorySpan(d_desc1.data, h_desc1.size() * sizeof(std::int32_t), device_->device()),
+            ConstMemorySpan(h_desc1.data(), h_desc1.size() * sizeof(std::int32_t), Device::cpu()),
+            exec);
+        copy_bytes(MemorySpan(d_cu.data, h_cu.size() * sizeof(std::int32_t), device_->device()),
+                   ConstMemorySpan(h_cu.data(), h_cu.size() * sizeof(std::int32_t), Device::cpu()),
+                   exec);
+        copy_bytes(
+            MemorySpan(d_rel_pe.data, h_rel_pe.size() * sizeof(std::uint16_t), device_->device()),
+            ConstMemorySpan(h_rel_pe.data(), h_rel_pe.size() * sizeof(std::uint16_t), Device::cpu()),
+            exec);
+
+        // Step A2: 2x Conv2d(3x3, s=2, p=1) + Channel LayerNorm + ReLU -> [C1=32, F2=32, T2]
+        //          which is already [f*32 + c, T2] == [1024, T2] without transpose -> input_proj.
+        ops::audio_sscp_conv2d_layernorm_relu(d_mel, ap.sscp_l0_conv, ap.sscp_l0_norm, d_desc0,
+                                              aeps, d_sscp0, exec);
+        ops::audio_sscp_conv2d_layernorm_relu(d_sscp0, ap.sscp_l1_conv, ap.sscp_l1_norm, d_desc1,
+                                              aeps, d_sscp1, exec);
+        Tensor d_sscp_flat = d_sscp1.reshape({c1 * f2, chunk_t2});
+        run_linear(d_sscp_flat, ap.sscp_input_proj, d_h, ws, exec);
+
+        // Helper for Macaron feed-forward block (FF1 and FF2).
+        auto run_ff = [&](const Tensor& pre_norm, const ops::SingleProjectionWeight& lin1,
+                          const ClipBounds& cb1, const ops::SingleProjectionWeight& lin2,
+                          const ClipBounds& cb2, const Tensor& post_norm) {
+            ops::rmsnorm(d_h, pre_norm, aeps, /*unit_offset=*/false, d_norm, exec);
+            ops::audio_clamp_bf16(d_norm, cb1.input_min, cb1.input_max, d_norm, exec);
+            Tensor d_ff_act(scr.subspan(0, checked_mul_size(static_cast<std::size_t>(ainter),
+                                                            static_cast<std::size_t>(chunk_t2)) *
+                                               2U),
+                            DType::BF16, {ainter, chunk_t2});
+            run_linear(d_norm, lin1, d_ff_act, ws, exec);
+            ops::audio_clamp_bf16(d_ff_act, cb1.output_min, cb1.output_max, d_ff_act, exec);
+            ops::audio_silu_bf16(d_ff_act, d_ff_act, exec);
+            ops::audio_clamp_bf16(d_ff_act, cb2.input_min, cb2.input_max, d_ff_act, exec);
+            run_linear(d_ff_act, lin2, d_branch, ws, exec);
+            ops::audio_clamp_bf16(d_branch, cb2.output_min, cb2.output_max, d_branch, exec);
+            ops::audio_post_rmsnorm_scaled_residual_add(d_h, d_branch, post_norm, aeps, res_w, d_h,
+                                                        exec);
+        };
+
+        // Step A5: 12 Macaron Conformer layers.
+        for (std::uint32_t il = 0; il < ac.num_hidden_layers; ++il) {
+            const auto& layer = ap.layers[il];
+            const auto& cb    = layer.clip_bounds;
+
+            // 1. Half-step FF1.
+            run_ff(layer.ff1_pre_norm, layer.ff1_linear1, cb.at(spec::audio::kClipFf1Linear1),
+                   layer.ff1_linear2, cb.at(spec::audio::kClipFf1Linear2), layer.ff1_post_norm);
+
+            // 2. Causal local relative self-attention.
+            ops::rmsnorm(d_h, layer.attn_pre_norm, aeps, /*unit_offset=*/false, d_norm, exec);
+            const auto& cb_q = cb.at(spec::audio::kClipAttnQuery);
+            const auto& cb_k = cb.at(spec::audio::kClipAttnKey);
+            const auto& cb_v = cb.at(spec::audio::kClipAttnValue);
+            if (layer.qkv_shared_input_clip) {
+                ops::audio_clamp_bf16(d_norm, cb_q.input_min, cb_q.input_max, d_norm, exec);
+                Tensor d_qkv(scr.subspan(0, checked_mul_size(static_cast<std::size_t>(3 * ah),
+                                                             static_cast<std::size_t>(chunk_t2)) *
+                                                2U),
+                             DType::BF16, {3 * ah, chunk_t2});
+                run_linear(d_norm, layer.attn_qkv, d_qkv, ws, exec);
+                ops::audio_qkv_clamp_split(d_qkv, cb_q.output_min, cb_q.output_max,
+                                           cb_k.output_min, cb_k.output_max, cb_v.output_min,
+                                           cb_v.output_max, d_q, d_k, d_v, exec);
+            } else {
+                auto proj_one = [&](const ops::SingleProjectionWeight& w_proj, const ClipBounds& c,
+                                    Tensor& dst_3d) {
+                    Tensor dst_2d = dst_3d.reshape({ah, chunk_t2});
+                    ops::audio_clamp_bf16(d_norm, c.input_min, c.input_max, d_branch, exec);
+                    run_linear(d_branch, w_proj, dst_2d, ws, exec);
+                    ops::audio_clamp_bf16(dst_2d, c.output_min, c.output_max, dst_2d, exec);
+                };
+                proj_one(layer.attn_query, cb_q, d_q);
+                proj_one(layer.attn_key, cb_k, d_k);
+                proj_one(layer.attn_value, cb_v, d_v);
+            }
+
+            run_linear(d_rel_pe, layer.attn_relative_k_proj, d_rel_k, ws, exec);
+            Tensor d_rel_k_3d = d_rel_k.reshape({ad, ahq, window_sz});
+
+            Tensor d_attn_out_3d(
+                scr.subspan(0, checked_mul_size(static_cast<std::size_t>(ah),
+                                                static_cast<std::size_t>(chunk_t2)) *
+                                   2U),
+                DType::BF16, {ad, ahq, chunk_t2});
+            ops::audio_causal_rel_attention(d_q, d_k, d_v, d_rel_k_3d, layer.attn_per_dim_scale,
+                                            d_cu, ac.attention_logit_cap, window_sz, d_attn_out_3d,
+                                            exec);
+
+            const auto& cb_post  = cb.at(spec::audio::kClipAttnPost);
+            Tensor d_attn_out_2d = d_attn_out_3d.reshape({ah, chunk_t2});
+            ops::audio_clamp_bf16(d_attn_out_2d, cb_post.input_min, cb_post.input_max,
+                                  d_attn_out_2d, exec);
+            run_linear(d_attn_out_2d, layer.attn_post, d_branch, ws, exec);
+            ops::audio_clamp_bf16(d_branch, cb_post.output_min, cb_post.output_max, d_branch, exec);
+            ops::audio_post_rmsnorm_scaled_residual_add(d_h, d_branch, layer.attn_post_norm, aeps,
+                                                        1.0F, d_h, exec);
+
+            // 3. Lightweight causal depthwise Conv1d (no post-norm).
+            const auto& cb_lcs = cb.at(spec::audio::kClipLconvStart);
+            const auto& cb_lce = cb.at(spec::audio::kClipLconvEnd);
+            ops::rmsnorm(d_h, layer.lconv_pre_norm, aeps, /*unit_offset=*/false, d_norm, exec);
+            ops::audio_clamp_bf16(d_norm, cb_lcs.input_min, cb_lcs.input_max, d_norm, exec);
+            Tensor d_lc_start(
+                scr.subspan(0, checked_mul_size(static_cast<std::size_t>(2 * ah),
+                                                static_cast<std::size_t>(chunk_t2)) *
+                                   2U),
+                DType::BF16, {2 * ah, chunk_t2});
+            run_linear(d_norm, layer.lconv_linear_start, d_lc_start, ws, exec);
+            ops::audio_clamp_bf16(d_lc_start, cb_lcs.output_min, cb_lcs.output_max, d_lc_start,
+                                  exec);
+            ops::audio_glu_bf16(d_lc_start, d_norm, exec);
+            ops::audio_causal_dwconv1d_bf16(d_norm, layer.lconv_depthwise_conv, d_cu, d_branch,
+                                            exec);
+            ops::rmsnorm(d_branch, layer.lconv_conv_norm, aeps, /*unit_offset=*/false, d_norm,
+                         exec);
+            ops::audio_silu_bf16(d_norm, d_norm, exec);
+            ops::audio_clamp_bf16(d_norm, cb_lce.input_min, cb_lce.input_max, d_norm, exec);
+            run_linear(d_norm, layer.lconv_linear_end, d_branch, ws, exec);
+            ops::audio_clamp_bf16(d_branch, cb_lce.output_min, cb_lce.output_max, d_branch, exec);
+            ops::residual_add(d_branch, d_h, exec);
+
+            // 4. Half-step FF2.
+            run_ff(layer.ff2_pre_norm, layer.ff2_linear1, cb.at(spec::audio::kClipFf2Linear1),
+                   layer.ff2_linear2, cb.at(spec::audio::kClipFf2Linear2), layer.ff2_post_norm);
+
+            // 5. Layer output RMSNorm (no residual skip).
+            ops::rmsnorm(d_h, layer.norm_out, aeps, /*unit_offset=*/false, d_norm, exec);
+            std::swap(d_h, d_norm);
+        }
+
+        // Step A6: output_proj (1024 -> 1536 WITH bias) -> embed_audio unweighted RMSNorm -> 512.
+        Tensor d_out_1536(
+            scr.subspan(0, checked_mul_size(static_cast<std::size_t>(aout),
+                                            static_cast<std::size_t>(chunk_t2)) *
+                               2U),
+            DType::BF16, {aout, chunk_t2});
+        run_linear(d_h, ap.output_proj_weight, d_out_1536, ws, exec);
+        ops::add_bias(ap.output_proj_bias, d_out_1536, exec);
+        ops::audio_unweighted_rmsnorm_bf16(d_out_1536, aeps, d_out_1536, exec);
+        Tensor out_slice = out_embeddings.slice(1, soft_cursor, chunk_t2);
+        run_linear(d_out_1536, ap.embed_audio_proj, out_slice, ws, exec);
+
+        // Synchronize before releasing transient chunk_buf.
+        device_->synchronize();
+
+        clip_cursor = chunk_end;
+        soft_cursor += chunk_t2;
+    }
+}
+
 void Program::run_forward(BufferViews& views, std::int32_t t_cap, std::int32_t /*s_cap*/,
-                          CudaExecutionView exec, const VisionSplice* splice) const {
+                          CudaExecutionView exec, const MultimodalSplice* vision_splice,
+                          const MultimodalSplice* audio_splice) const {
     const auto& c       = params_->config;
     const auto l        = static_cast<std::int32_t>(c.num_hidden_layers);
     const auto h_ple    = static_cast<std::int32_t>(c.hidden_size_per_layer_input);
@@ -620,10 +987,13 @@ void Program::run_forward(BufferViews& views, std::int32_t t_cap, std::int32_t /
     // 1. Input embedding scaled by sqrt(512): x_0 = token_embd[ids] * sqrt(512).
     ops::embedding(views.d_ids, params_->embedding, spec::kEmbeddingScale, views.x, exec);
 
-    // 1.5 Multimodal splice BEFORE per_layer_model_proj (vision embeddings are already in
+    // 1.5 Multimodal splice BEFORE per_layer_model_proj (vision & audio embeddings are already in
     //     post-scaled hidden space — never multiply them by sqrt(512)).
-    if (splice != nullptr && splice->embeddings.ne[1] > 0) {
-        ops::scatter(splice->embeddings, splice->indices, views.x, exec);
+    if (vision_splice != nullptr && vision_splice->embeddings.ne[1] > 0) {
+        ops::scatter(vision_splice->embeddings, vision_splice->indices, views.x, exec);
+    }
+    if (audio_splice != nullptr && audio_splice->embeddings.ne[1] > 0) {
+        ops::scatter(audio_splice->embeddings, audio_splice->indices, views.x, exec);
     }
 
     // 2. Projection-only PLE:
@@ -873,6 +1243,7 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
     std::int64_t total_tokens_64   = 0;
     bool fast_gpu_normalized       = true;
     bool has_vision                = false;
+    bool has_audio                 = false;
     for (const auto& seq : sequences) {
         if (seq.tokens.empty()) {
             throw std::invalid_argument("GemmaEmbedding2 batch contains an empty sequence");
@@ -886,6 +1257,9 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
         if (seq.vision != nullptr && !seq.vision->empty()) {
             has_vision = true;
         }
+        if (seq.audio != nullptr && !seq.audio->empty()) {
+            has_audio = true;
+        }
         total_tokens_64 += static_cast<std::int64_t>(seq.tokens.size());
     }
     if (total_tokens_64 > std::numeric_limits<std::int32_t>::max()) {
@@ -898,7 +1272,7 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
 
     // Prepare vision embeddings & splice indices when the batch contains image/video frames.
     std::optional<DeviceBuffer> vis_splice_buf;
-    std::optional<VisionSplice> vis_splice;
+    std::optional<MultimodalSplice> vis_splice;
     if (has_vision) {
         if (!params_->vision || !params_->config.vision) {
             throw std::invalid_argument("GemmaEmbedding2 vision encoder is not loaded");
@@ -946,15 +1320,75 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
                    ConstMemorySpan(h_splice_indices.data(),
                                    h_splice_indices.size() * sizeof(std::int32_t), Device::cpu()),
                    exec);
-        vis_splice = VisionSplice{d_vis_embeds, d_vis_idx};
+        vis_splice = MultimodalSplice{d_vis_embeds, d_vis_idx};
+    }
+
+    // Prepare audio embeddings & splice indices when the batch contains audio clips.
+    std::optional<DeviceBuffer> aud_splice_buf;
+    std::optional<MultimodalSplice> aud_splice;
+    if (has_audio) {
+        if (!params_->audio || !params_->config.audio) {
+            throw std::invalid_argument("GemmaEmbedding2 audio encoder is not loaded");
+        }
+        std::vector<const PreparedAudioClip*> all_clips;
+        std::vector<std::int32_t> h_splice_indices;
+        std::int32_t seq_offset = 0;
+        std::int32_t total_soft = 0;
+        for (const auto& seq : sequences) {
+            if (seq.audio != nullptr && !seq.audio->empty()) {
+                for (const auto& c : seq.audio->clips) {
+                    all_clips.push_back(&c);
+                    total_soft += c.soft_tokens;
+                }
+                for (const std::int32_t local_pos : seq.audio->splice_token_positions) {
+                    if (local_pos < 0 ||
+                        static_cast<std::size_t>(local_pos) >= seq.tokens.size()) {
+                        throw std::invalid_argument(
+                            "GemmaEmbedding2 audio splice position out of sequence bounds");
+                    }
+                    h_splice_indices.push_back(seq_offset + local_pos);
+                }
+            }
+            seq_offset += static_cast<std::int32_t>(seq.tokens.size());
+        }
+        if (static_cast<std::int32_t>(h_splice_indices.size()) != total_soft) {
+            throw std::invalid_argument(
+                "GemmaEmbedding2 audio splice count disagrees with total soft tokens");
+        }
+        const auto h_text           = static_cast<std::int32_t>(params_->config.hidden_size);
+        const std::size_t emb_bytes =
+            align_up_bytes(checked_mul_size(static_cast<std::size_t>(h_text),
+                                            static_cast<std::size_t>(total_soft)) *
+                           2U);
+        const std::size_t idx_bytes =
+            align_up_bytes(static_cast<std::size_t>(total_soft) * sizeof(std::int32_t));
+        aud_splice_buf.emplace(device_->device(), checked_add_size(emb_bytes, idx_bytes));
+        MemoryArena splice_arena(aud_splice_buf->span());
+        Tensor d_aud_embeds = splice_arena.alloc(DType::BF16, {h_text, total_soft}, kAlign);
+        Tensor d_aud_idx    = splice_arena.alloc(DType::I32, {total_soft}, kAlign);
+
+        encode_audio_clips(all_clips, d_aud_embeds, exec);
+        copy_bytes(MemorySpan(d_aud_idx.data, h_splice_indices.size() * sizeof(std::int32_t),
+                              device_->device()),
+                   ConstMemorySpan(h_splice_indices.data(),
+                                   h_splice_indices.size() * sizeof(std::int32_t), Device::cpu()),
+                   exec);
+        aud_splice = MultimodalSplice{d_aud_embeds, d_aud_idx};
     }
 
     const auto mask_placeholders = [&](std::int32_t* ids_dst, std::int32_t len,
-                                       const PreparedSequenceVision* vis) {
-        if (vis == nullptr || vis->empty()) { return; }
+                                       const PreparedSequenceVision* vis,
+                                       const PreparedSequenceAudio* aud) {
         const std::int32_t pad_id = params_->config.pad_token_id;
-        for (const std::int32_t local_pos : vis->splice_token_positions) {
-            if (local_pos >= 0 && local_pos < len) { ids_dst[local_pos] = pad_id; }
+        if (vis != nullptr && !vis->empty()) {
+            for (const std::int32_t local_pos : vis->splice_token_positions) {
+                if (local_pos >= 0 && local_pos < len) { ids_dst[local_pos] = pad_id; }
+            }
+        }
+        if (aud != nullptr && !aud->empty()) {
+            for (const std::int32_t local_pos : aud->splice_token_positions) {
+                if (local_pos >= 0 && local_pos < len) { ids_dst[local_pos] = pad_id; }
+            }
         }
     };
 
@@ -977,7 +1411,7 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
             const auto len   = static_cast<std::int32_t>(toks.size());
             std::memcpy(h_ids + cursor, toks.data(),
                         static_cast<std::size_t>(len) * sizeof(std::int32_t));
-            mask_placeholders(h_ids + cursor, len, sequences[s].vision);
+            mask_placeholders(h_ids + cursor, len, sequences[s].vision, sequences[s].audio);
             for (std::int32_t p = 0; p < len; ++p) {
                 h_pos[cursor + p] = p;
             }
@@ -1003,11 +1437,12 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
             pinned_scalars_.span().subspan(sizeof(std::int32_t), sizeof(std::int32_t)), exec);
 
         // Text-only batches keep the zero-regression captured CUDA Graph fast path; multimodal
-        // batches execute eagerly on the same preallocated workspace so vision embeddings splice
-        // before PLE.
+        // batches execute eagerly on the same preallocated workspace so vision/audio embeddings
+        // splice before PLE.
         const std::optional<std::size_t> bucket_idx =
-            (!has_vision && options_.use_cuda_graph) ? select_graph_bucket(bucket_caps_, t_real)
-                                                     : std::nullopt;
+            (!has_vision && !has_audio && options_.use_cuda_graph)
+                ? select_graph_bucket(bucket_caps_, t_real)
+                : std::nullopt;
 
         const void* out_fp32_data = nullptr;
         const void* proj_buf_data = nullptr;
@@ -1031,7 +1466,8 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
                 d_ids_base_.slice(0, 0, t_real), d_positions_base_.slice(0, 0, t_real),
                 d_cu_seqlens_base_.slice(0, 0, s_real + 1), d_num_seqs_base_, d_total_tokens_base_);
             run_forward(eager_views, t_real, s_real, exec,
-                        vis_splice ? &(*vis_splice) : nullptr);
+                        vis_splice ? &(*vis_splice) : nullptr,
+                        aud_splice ? &(*aud_splice) : nullptr);
             out_fp32_data         = eager_views.out_fp32.data;
             proj_buf_data         = eager_views.proj_buf.data;
             stats.used_cuda_graph = false;
@@ -1092,7 +1528,7 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
         const auto len   = static_cast<std::int32_t>(toks.size());
         std::memcpy(h_ids.data() + cursor, toks.data(),
                     static_cast<std::size_t>(len) * sizeof(std::int32_t));
-        mask_placeholders(h_ids.data() + cursor, len, sequences[s].vision);
+        mask_placeholders(h_ids.data() + cursor, len, sequences[s].vision, sequences[s].audio);
         for (std::int32_t p = 0; p < len; ++p) {
             h_pos[static_cast<std::size_t>(cursor + p)] = p;
         }
@@ -1117,7 +1553,8 @@ BatchExecutionStats Program::execute_batch(std::span<const EmbeddingBatchSequenc
     auto views = layout_activation_views(eager_buf.span().subspan(eager_meta), t_real, s_real,
                                          eager_op_ws, d_ids, d_positions, d_cu_seqlens, d_num_seqs,
                                          d_total_tokens);
-    run_forward(views, t_real, s_real, exec, vis_splice ? &(*vis_splice) : nullptr);
+    run_forward(views, t_real, s_real, exec, vis_splice ? &(*vis_splice) : nullptr,
+                aud_splice ? &(*aud_splice) : nullptr);
 
     if (fast_gpu_normalized) {
         std::vector<float> host_out(static_cast<std::size_t>(s_real) * native_dim);

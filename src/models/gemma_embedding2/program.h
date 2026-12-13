@@ -4,6 +4,7 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/tensor.h"
+#include "models/gemma_embedding2/audio_preprocess.h"
 #include "models/gemma_embedding2/model.h"
 #include "models/gemma_embedding2/spec.h"
 #include "models/gemma_embedding2/vision_preprocess.h"
@@ -29,6 +30,7 @@ struct EmbeddingBatchSequence {
     bool normalize           = true;
     float* output_dest       = nullptr; // caller-owned buffer of output_dim floats
     const PreparedSequenceVision* vision = nullptr;
+    const PreparedSequenceAudio* audio   = nullptr;
 };
 
 struct BatchExecutionStats {
@@ -151,7 +153,7 @@ private:
         DecodeGraphExecutable executable;
     };
 
-    struct VisionSplice {
+    struct MultimodalSplice {
         Tensor embeddings; // BF16 [text_hidden=512, N_soft_total]
         Tensor indices;    // I32 [N_soft_total]
     };
@@ -162,8 +164,11 @@ private:
                                         Tensor d_num_seqs, Tensor d_total_tokens) const;
     void encode_vision_frames(std::span<const PreparedVisionFrame* const> frames,
                               Tensor& out_embeddings, CudaExecutionView exec);
+    void encode_audio_clips(std::span<const PreparedAudioClip* const> clips,
+                            Tensor& out_embeddings, CudaExecutionView exec);
     void run_forward(BufferViews& views, std::int32_t t_cap, std::int32_t s_cap,
-                     CudaExecutionView exec, const VisionSplice* splice = nullptr) const;
+                     CudaExecutionView exec, const MultimodalSplice* vision_splice = nullptr,
+                     const MultimodalSplice* audio_splice = nullptr) const;
     void capture_buckets(const StartupObserver* observer);
     void unpack_outputs(std::span<const EmbeddingBatchSequence> sequences,
                         bool fast_gpu_normalized, const float* fp32_src,

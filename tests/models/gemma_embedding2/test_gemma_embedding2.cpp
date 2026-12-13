@@ -2,6 +2,7 @@
 #include "models/gemma_embedding2/frontend.h"
 #include "models/gemma_embedding2/program.h"
 #include "models/gemma_embedding2/spec.h"
+#include "models/gemma_embedding2/audio_preprocess.h"
 #include "models/gemma_embedding2/vision_preprocess.h"
 #include "models/registry.h"
 #include "runtime/engine/embedding_core.h"
@@ -917,6 +918,82 @@ void test_vision_preprocess_math() {
     }
 }
 
+void test_audio_preprocess_math() {
+    ge2::AudioConfig ac{};
+    ac.feature_size = 128;
+    const auto cfg  = ge2::parse_audio_processor_config({}, ac);
+
+    // 32,000 samples (2.0s @ 16kHz) -> 199 mel frames (NOT 200!) -> 50 soft tokens.
+    {
+        std::vector<float> pcm(32000, 0.0F);
+        for (std::size_t i = 0; i < pcm.size(); ++i) {
+            pcm[i] = 0.25F * std::sin(2.0F * 3.14159265F * 440.0F * static_cast<float>(i) / 16000.0F);
+        }
+        const auto clip = ge2::extract_log_mel_spectrogram(pcm, cfg);
+        require(clip.feature_size == 128, "audio feature_size == 128");
+        require(clip.mel_frames == 199, "32000 samples -> 199 mel frames (unfold=321)");
+        require(clip.soft_tokens == 50, "199 mel frames -> 50 soft tokens");
+        require(clip.mel_bf16.size() == 199U * 128U, "mel_bf16 size matches");
+    }
+
+    // 32,150 samples (odd length) -> 200 mel frames -> 50 soft tokens.
+    {
+        std::vector<float> pcm(32150, 0.1F);
+        const auto clip = ge2::extract_log_mel_spectrogram(pcm, cfg);
+        require(clip.mel_frames == 200, "32150 samples -> 200 mel frames");
+        require(clip.soft_tokens == 50, "200 mel frames -> 50 soft tokens");
+    }
+
+    // Too short (< 161 samples -> padded < 321) must fail cleanly as InvalidMedia.
+    {
+        std::vector<float> pcm(160, 0.0F);
+        try {
+            (void)ge2::extract_log_mel_spectrogram(pcm, cfg);
+            require(false, "too-short audio must throw");
+        } catch (const RequestError& err) {
+            require(err.kind() == RequestErrorKind::InvalidMedia, "too-short -> InvalidMedia");
+        }
+    }
+
+    // End-to-end WAV decode + log-mel via FFmpeg swresample (16 kHz mono 16-bit PCM WAV).
+    {
+        constexpr std::uint32_t n_samples = 1600; // 0.1s -> 9 mel frames -> 3 soft tokens
+        constexpr std::uint32_t data_size = n_samples * 2U;
+        std::vector<std::uint8_t> wav(44U + data_size, 0);
+        auto put_u32 = [&](std::size_t off, std::uint32_t v) {
+            wav[off + 0] = static_cast<std::uint8_t>(v & 0xFFU);
+            wav[off + 1] = static_cast<std::uint8_t>((v >> 8U) & 0xFFU);
+            wav[off + 2] = static_cast<std::uint8_t>((v >> 16U) & 0xFFU);
+            wav[off + 3] = static_cast<std::uint8_t>((v >> 24U) & 0xFFU);
+        };
+        auto put_u16 = [&](std::size_t off, std::uint16_t v) {
+            wav[off + 0] = static_cast<std::uint8_t>(v & 0xFFU);
+            wav[off + 1] = static_cast<std::uint8_t>((v >> 8U) & 0xFFU);
+        };
+        std::memcpy(wav.data() + 0, "RIFF", 4);
+        put_u32(4, 36U + data_size);
+        std::memcpy(wav.data() + 8, "WAVEfmt ", 8);
+        put_u32(16, 16U);
+        put_u16(20, 1U);     // PCM
+        put_u16(22, 1U);     // mono
+        put_u32(24, 16000U); // sample rate
+        put_u32(28, 32000U); // byte rate
+        put_u16(32, 2U);     // block align
+        put_u16(34, 16U);    // bits per sample
+        std::memcpy(wav.data() + 36, "data", 4);
+        put_u32(40, data_size);
+        for (std::uint32_t i = 0; i < n_samples; ++i) {
+            const auto s = static_cast<std::int16_t>(
+                12000.0 * std::sin(2.0 * 3.14159265 * 440.0 * static_cast<double>(i) / 16000.0));
+            put_u16(44U + i * 2U, static_cast<std::uint16_t>(s));
+        }
+
+        const auto clip = ge2::preprocess_audio_bytes(wav, cfg);
+        require(clip.mel_frames == 9, "1600-sample WAV -> 9 mel frames");
+        require(clip.soft_tokens == 3, "9 mel frames -> 3 soft tokens");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -940,6 +1017,7 @@ int main(int argc, char** argv) {
             test_frontend_wrapping_and_truncation();
             test_embedding_core_coalescing_splitting_and_cancel();
             test_vision_preprocess_math();
+            test_audio_preprocess_math();
             std::cout << "[PASS] GemmaEmbedding2 host unit tests passed\n";
         }
         if (run_gpu) {

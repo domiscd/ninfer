@@ -2709,6 +2709,44 @@ int test_embeddings_playground() {
     f += check(embeddings::batch(batch.dump()).has_value(), "query and 32 passages fit");
     batch["input"].push_back("one too many");
     f += check(!embeddings::batch(batch.dump()), "33 passages exceed the playground limit");
+
+    // Multimodal content-parts batches (image, video, audio data URIs + input_audio + mixed text).
+    const json mm_req = {
+        {"input",
+         json::array(
+             {json::array({{{"type", "text"}, {"text", "Find the matching clip"}},
+                           {{"type", "image_url"},
+                            {"image_url", {{"url", "data:image/png;base64,iVBORw0="}}}}}),
+              "plain text passage",
+              json::array({{{"type", "video_url"},
+                            {"video_url",
+                             {{"url", "data:video/mp4;base64,AAAA"}, {"fps", 1.0}, {"max_frames", 8}}}}}),
+              json::array({{{"type", "audio_url"},
+                            {"audio_url", {{"url", "data:audio/wav;base64,UklGRg=="}}}}}),
+              json::array({{{"type", "input_audio"},
+                            {"input_audio", {{"data", "UklGRg=="}, {"format", "wav"}}}}})})},
+        {"dimensions", 512},
+    };
+    const auto mm_out = embeddings::batch(mm_req.dump());
+    f += check(mm_out.has_value() && json::parse(*mm_out).at("model") == "embeddinggemma-2" &&
+                   json::parse(*mm_out).at("encoding_format") == "float" &&
+                   json::parse(*mm_out).at("input").size() == 5u,
+               "embeddings accepts multimodal inline-data content-parts batches");
+
+    // Playground proxy rejects remote URLs, file:// URIs, wrong MIME families, and malformed parts.
+    for (const auto& bad_mm : {
+             R"({"input":[[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}],"b"]})",
+             R"({"input":[[{"type":"image_url","image_url":{"url":"file:///C:/secret.png"}}],"b"]})",
+             R"({"input":[[{"type":"audio_url","audio_url":{"url":"data:text/html;base64,AAAA"}}],"b"]})",
+             R"({"input":[[{"type":"image_url","image_url":{"url":"data:audio/wav;base64,AAAA"}}],"b"]})",
+             R"({"input":[[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA==","fps":999}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":""}}],"b"]})",
+             R"({"input":[[{"type":"text","text":"   "}],"b"]})",
+             R"({"input":[[],"b"]})",
+         }) {
+        f += check(!embeddings::batch(bad_mm), "embeddings rejects unsafe or invalid multimodal parts");
+    }
+
     SupervisorConfig cfg;
     auto& sc = cfg.sidecars.emplace_back();
     sc.id = embeddings::kSidecar;

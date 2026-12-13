@@ -600,27 +600,79 @@ int test_multimodal_embeddings_wire_and_flags() {
                    "heterogeneous batch media indices align");
     }
 
-    // Clean 400 errors: audio not supported, input+messages mutual exclusion
+    // Audio wire formats: audio_url, input_audio, ST dict audio, interleaved batch
+    {
+        const RequestJson body = {
+            {"model", "embeddinggemma-2"},
+            {"input",
+             RequestJson::array(
+                 {{{"type", "text"}, {"text", "Listen:"}},
+                  {{"type", "audio_url"},
+                   {"audio_url", {{"url", "data:audio/wav;base64,UklGRg=="}}}},
+                  {{"type", "input_audio"},
+                   {"input_audio", {{"data", "UklGRg=="}, {"format", "wav"}}}}})},
+        };
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 1 && req.media_sources.size() == 2,
+                   "audio_url + input_audio parsed");
+        f += check(req.media_sources[0].kind == ninfer::MediaKind::Audio &&
+                       req.media_sources[0].source.kind ==
+                           ninfer::product::media_acquire::SourceKind::Data &&
+                       req.media_sources[1].kind == ninfer::MediaKind::Audio &&
+                       req.media_sources[1].source.kind ==
+                           ninfer::product::media_acquire::SourceKind::Data &&
+                       req.media_sources[1].source.value == "data:audio/wav;base64,UklGRg==",
+                   "audio_url and input_audio normalized to data URIs");
+    }
+    {
+        const RequestJson body = {
+            {"input",
+             {{"text", "Compare <|image|> and <|audio|>"},
+              {"image", "data:image/png;base64,AAAA"},
+              {"audio", "data:audio/wav;base64,UklGRg=="}}},
+        };
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 1 && req.media_sources.size() == 2 &&
+                       req.media_sources[0].kind == ninfer::MediaKind::Image &&
+                       req.media_sources[1].kind == ninfer::MediaKind::Audio,
+                   "ST dict text + image + audio parsed");
+    }
+    {
+        const RequestJson body = {
+            {"input", {{"audio", RequestJson::array({"data:audio/wav;base64,AA==",
+                                                     "file:///C:/tmp/clip%201.wav"})}}},
+        };
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 1 && req.media_sources.size() == 2 &&
+                       req.media_sources[1].source.kind ==
+                           ninfer::product::media_acquire::SourceKind::Path &&
+                       req.media_sources[1].source.value.find("clip 1.wav") != std::string::npos,
+                   "ST dict audio array + file:// URI parsed");
+    }
+
+    // Clean 400 errors: invalid input_audio, input+messages mutual exclusion, security guards
     {
         auto err = expect_api_error(
             [&] {
                 (void)parse_openai_embedding_request(
-                    RequestJson{{"input", RequestJson::array({{{"type", "audio_url"},
-                                                               {"audio_url", {{"url", "data:audio/wav;base64,AA=="}}}}})}},
+                    RequestJson{{"input", RequestJson::array({{{"type", "input_audio"},
+                                                               {"input_audio", {{"format", "wav"}}}}})}},
                     limits);
             },
-            f, "audio_url rejected with 400");
-        f += check(err.status == 400 && err.code == "audio_not_supported",
-                   "audio_url -> 400 audio_not_supported");
+            f, "input_audio without data rejected");
+        f += check(err.status == 400, "input_audio without data -> 400");
 
         err = expect_api_error(
             [&] {
                 (void)parse_openai_embedding_request(
-                    RequestJson{{"input", {{"audio", "data:audio/wav;base64,AA=="}}}}, limits);
+                    RequestJson{{"input", RequestJson::array(
+                                              {{{"type", "audio_url"},
+                                                {"audio_url",
+                                                 {{"url", "file://attacker/share/a.wav"}}}}})}},
+                    limits);
             },
-            f, "ST dict audio rejected with 400");
-        f += check(err.status == 400 && err.code == "audio_not_supported",
-                   "ST audio -> 400 audio_not_supported");
+            f, "audio_url remote file:// rejected");
+        f += check(err.status == 400, "audio_url remote file:// -> 400");
 
         err = expect_api_error(
             [&] {
@@ -684,8 +736,7 @@ int test_multimodal_embeddings_wire_and_flags() {
                     limits);
             },
             f, "system message audio_url rejected");
-        f += check(err.status == 400 && err.code == "audio_not_supported",
-                   "system audio_url -> 400 audio_not_supported");
+        f += check(err.status == 400, "system audio_url -> 400");
 
         err = expect_api_error(
             [&] {

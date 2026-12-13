@@ -354,7 +354,7 @@ private:
                 if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
                     description.embedding_dim   = instance->definition->info().embedding_dim;
                     description.supports_vision = instance->definition->info().supports_vision;
-                    description.supports_audio  = false;
+                    description.supports_audio  = instance->definition->info().supports_audio;
                     startup.ranks               = instance->rank_budgets;
                     description.ranks           = {instance->rank_descriptor};
                 } else {

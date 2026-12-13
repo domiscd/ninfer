@@ -57,6 +57,7 @@ add_library(ninfer_model_control STATIC
   common/speculative/growth.cpp
   common/speculative/lookup.cpp
   common/speculative/round_plan.cpp
+  gemma_embedding2/audio_preprocess.cpp
   gemma_embedding2/frontend.cpp
   gemma_embedding2/vision_preprocess.cpp)
 if(NINFER_ENABLE_INKLING2)

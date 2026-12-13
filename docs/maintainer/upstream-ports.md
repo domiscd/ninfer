@@ -2852,6 +2852,68 @@ Release, Ninja, `embeddinggemma_2_bf16.ninfer`):
       Matryoshka `128/256/512/768`, `base64`, audio rejection, `--no-vision` (`516.9 MiB` weights
       vs `836.9 MiB` with vision; `313.5 MiB` runtime workspace), and text-only `.ninfer` backward
       compatibility all verified.
+- **Multimodal Audio (`gemma4_audio` Conformer + Supervisor Multimodal Embeddings Playground, PR 2 — `feat/embed-multimodal-audio-ui`):**
+  - Source integration:
+    - Media decode (`cmake/Dependencies.cmake`, `src/media/decode/decode.*`): linked LGPL FFmpeg
+      `swresample` into `ninfer::ffmpeg` and added `decode_audio_mono_16k` (WAV/MP3/OGG/FLAC/M4A/Opus/WebM
+      to 16 kHz mono FP32 PCM with bounded input size, duration cap `600 s`, sample cap `9.6M`, and
+      cancellation checkpoints).
+    - Converter (`tools/convert/gemma_embedding2.py`, `tools/convert_gemma_embedding2.py`): extended
+      `--components` to support `audio` (`auto` emits `text,vision,audio` when present; explicit
+      `text,audio` and `text,vision,audio` supported; GGUF text-only unchanged), emitting
+      `components["audio"]` (`gemma4_audio` config, `preprocessor_config.json` resource, and all 752
+      HF BF16/FP32 audio tensors packed into 260 physical tensors including 12 `[10, 4]` FP32 clip-bound
+      tables, `output_proj` weight + bias, and `embed_audio.embedding_projection`; `764` total tensors +
+      `4` resources, `1450.47 MiB` payload on `google/embeddinggemma-2`).
+    - Audio preprocessing & CUDA `gemma4_audio` encoder (`src/models/gemma_embedding2/audio_preprocess.*`,
+      `src/models/gemma_embedding2/{config,definition,model,frontend,program}.*`,
+      `include/ninfer/ops/audio_gemma4.h`, `src/ops/pooling/audio_gemma4.cu`,
+      `src/ops/linear/projection/bf16/bf16_dispatch.cpp`): exact `Gemma4AudioFeatureExtractor` (16 kHz
+      semicausal left-pad `160`, `frame_size_for_unfold=321`, periodic Hann `320`, 512-pt RFFT magnitude,
+      128-bin HTK mel filterbank `0..8000 Hz`, `ln(mel + 0.001)`), 2× SSCP `Conv2d(3×3, s=2, p=1)` +
+      channel `LayerNorm(no bias)` + `ReLU`, 12 Macaron Conformer layers (`H=1024`, 8 heads, all 120
+      `Gemma4ClippableLinear` input/output bounds active, causal local relative attention `0 <= q - k <= 11`
+      with `q_scale`, `k_scale`, softplus `per_dim_scale`, softcap `50.0`, causal depthwise `Conv1d(k=5)`
+      + GLU + SiLU), `output_proj` with bias, `embed_audio` unweighted RMSNorm + `[512, 1536]` projection
+      spliced into `x_0` before PLE (`<boa> + M*<audio> + <eoa>`), preserving the text-only CUDA Graph
+      fast path.
+    - HTTP serving & CLI (`src/serve/openai_embeddings.cpp`, `src/serve/embedding_service.cpp`,
+      `src/runtime/engine/{embedding_core.h,startup.cpp,engine.cpp}`, `src/product/config/schema.cpp`):
+      enabled `audio_url`, `input_audio`, and ST dict `"audio"` with the same RFC 8089 loopback-only
+      `file://` / SSRF / `system`-role guards; auto-loaded optional `audio` component with `--no-audio`
+      opt-out (HTTP 400 `audio_not_supported`) and `/props` `modalities: {vision, video, audio}`.
+    - Supervisor Multimodal Embeddings Playground (`apps/ninfer-supervisor/embeddings_proxy.hpp`,
+      `apps/ninfer-supervisor/dashboard.html`): added `GET /api/embeddings/props`, extended the
+      loopback-only header-gated `POST /api/embeddings` proxy (48 MiB bounded body, inline base64 `data:`
+      URIs only, strict MIME validation, external URLs and `file://` rejected, text-only requests 100%
+      compatible), and added image/video/audio attach & drag-and-drop on query and individual passages
+      with live modality pills, media previews, and ranked cosine similarity across `768/512/256/128` dims.
+  - Windows 11 RTX PRO 6000 Blackwell qualification (`MSVC 19.52` / `CUDA 13.3` / `sm_120a`):
+    - Unit, dashboard, & CUDA op-oracle suites: `tests/convert/test_gemma_embedding2_convert.py` (`6/6`),
+      `tests/test_supervisor_dashboard.py`, `ninfer_supervisor_test`, `ninfer_cli_options_test`,
+      `ninfer_embeddings_http_test`, `ninfer_gemma_embedding2_test --host`,
+      `ninfer_gemma_embedding2_test --gpu`, and `ninfer_embedding_ops_test` (including independent FP64
+      oracles for all `gemma4_audio` ops and `[2048, 1024]`, `[1536, 1024]`, `[512, 1536]` BF16 linears)
+      all PASS.
+    - End-to-end `/v1/embeddings` parity on `embeddinggemma_2_multimodal_bf16.ninfer` (`1.39 GiB` weights,
+      `313.5 MiB` runtime workspace) across all 12 reference cases (`prompt_tokens` exact 12/12):
+      - Text & Image vs HF CPU BF16 oracle: `text_raw = 0.9999602`, `text_query = 0.9999608`,
+        `text_doc = 0.9999384`, `image_only = 0.9999362`, `image_budget_70 = 0.9999395`,
+        `text_plus_image = 0.9999088`.
+      - Audio vs HF oracles: `audio_only` = `0.9995305` vs HF CPU BF16, `0.9997807` vs HF GPU BF16,
+        `0.9996824` vs HF FP32 (exceeding HF's own `BF16 CPU vs FP32 = 0.9991690` and `GPU BF16 vs CPU BF16 = 0.9995127`);
+        `text_plus_audio` = `0.9998164` vs HF CPU BF16 (`0.9999441` vs HF GPU BF16);
+        `audio_odd` (stationary pure sine wave, `32,150` samples) = `0.9986567` vs HF CPU BF16
+        (`0.9978398` vs HF FP32), with bit-exact `mel`/`sscp0`/`sscp1`, `embed_audio` `t=0..2` at
+        `0.99999`, and overall `embed_audio` vs HF FP32 (`0.997619`) matching PyTorch's own
+        `HF GPU BF16 vs HF FP32` (`0.997685`, where both GPU BF16 engines show isolated ~0.97 single-token
+        attention bifurcations on the periodic sine wave).
+      - Video & tri-modal vs bare-`ffmpeg` oracle: `video_only = 0.9973911`, `text_plus_video = 0.9976685`,
+        `interleaved_all = 0.9986995` (715 tokens; governed by the PR 1 `libswscale` mode delta).
+      - Audio wire parity (`input_audio` base64, `audio_url` `data:` & loopback `file://`, ST dict
+        auto-append & manual `<|audio|>`, ST text+audio) all `cos = 1.000000000`; `system`-role audio
+        rejected (HTTP 400); `--no-audio`, `--no-vision`, and backward compatibility on text-only and
+        vision-only `.ninfer` artifacts all verified.
 
 Open hardware qualification: Linux build/qualification and physical RTX 5090 qualification remain
 unverified.

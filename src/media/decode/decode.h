@@ -33,6 +33,8 @@ struct Policy {
     std::uint64_t max_decoded_video_pixels = 128ULL * 1024ULL * 1024ULL;
     int max_video_source_frames            = 100'000;
     double max_video_duration_seconds      = 600.0;
+    double max_audio_duration_seconds      = 600.0;
+    std::uint64_t max_audio_samples        = 600ULL * 16000ULL;
     std::function<void()> checkpoint;
 };
 
@@ -57,6 +59,11 @@ struct ImageDecodeOptions {
     AlphaComposite alpha        = AlphaComposite::Drop;
     bool apply_exif_orientation = true;
     bool repair_jpeg_eoi        = false;
+};
+
+struct Audio {
+    int sample_rate = 0;
+    std::vector<float> pcm;
 };
 
 struct Video {
@@ -108,5 +115,7 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy,
                    const ImageDecodeOptions& options = {});
 Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy,
                    const VideoSelection& selection);
+Audio decode_audio_mono_16k(std::span<const std::uint8_t> bytes, const Policy& policy,
+                            int target_sample_rate = 16000);
 
 } // namespace ninfer::media::decode

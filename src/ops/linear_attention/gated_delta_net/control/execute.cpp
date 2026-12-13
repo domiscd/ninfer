@@ -22,6 +22,11 @@ void execute_projection(const Tensor& x, const Weights& weights, const Tensor& a
                         CudaExecutionView execution) {
     const auto in = inputs(x, weights, a_log, dt_bias);
     switch (weights.geometry.input_rows) {
+#if NINFER_TARGET_RTX5090
+    case 1024:
+        launch_n32_k1024(in, out, execution);
+        return;
+#endif
     case 5120:
         launch_n96_k5120(in, out, plan, scratch, execution);
         return;

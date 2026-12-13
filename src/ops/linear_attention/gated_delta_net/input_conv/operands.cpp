@@ -51,6 +51,10 @@ WeightProfile describe_profile(const ProjectionProfile& weights) {
     const auto& w = weights.first;
     if (!valid_linear_policy(w.policy))
         throw std::invalid_argument("GDN input: invalid activation permission");
+#if NINFER_TARGET_RTX5090
+    if (w.n == 8192 && w.k == 1024 && w.qtype == QType::BF16)
+        return {Format::Bf16, {1024, 2048}, w.policy, w.qtype};
+#endif
     if (w.qtype == QType::Q8_G32_FP16) {
         if (w.n == 12288 && w.k == 2048) return {Format::Q8, {2048, 4096}, w.policy};
         if (w.n == 16384 && w.k == 2560) return {Format::Q8, {2560, 6144}, w.policy};
@@ -81,6 +85,16 @@ WeightOperands describe_weights(const ProjectionWeights& weights) {
 
 void validate_weights(const WeightOperands& weights) {
     switch (weights.format) {
+    case Format::Bf16: {
+        const auto& w = *weights.first;
+        if (w.layout != QuantLayout::Contiguous || w.ndim != 2 || w.shape[0] != w.n ||
+            w.shape[1] != w.k || w.padded_shape[0] != w.n || w.padded_shape[1] != w.k ||
+            w.payload_bytes < std::uint64_t(w.n) * w.k * 2 || !w.qdata ||
+            !common::operand::aligned(w.qdata, 16) || w.group || w.group_size || w.scales ||
+            w.qhigh || w.high_plane_bytes)
+            throw std::invalid_argument("GDN input: invalid BF16 weight storage");
+        break;
+    }
     case Format::Q4Q5:
         validate_rowsplit(*weights.second);
         [[fallthrough]];

@@ -8,14 +8,15 @@ namespace ninfer::test::linear_split {
 #if NINFER_TARGET_RTX5090
 namespace {
 
-Profile inkling_split_profile(int parent_rows, int suffix_begin, std::vector<int> outputs) {
+Profile bf16_split_profile(int parent_rows, int suffix_begin, std::vector<int> outputs,
+                           int input_rows = 2304) {
     std::vector<Region> regions;
     int begin = 0;
     for (int rows : outputs) {
         regions.push_back({begin, rows, 128});
         begin += rows;
     }
-    return {.k                   = 2304,
+    return {.k                   = input_rows,
             .weights             = {{QType::BF16, parent_rows, 503U}},
             .outputs             = std::move(outputs),
             .regions             = std::move(regions),
@@ -24,7 +25,7 @@ Profile inkling_split_profile(int parent_rows, int suffix_begin, std::vector<int
             .zero_workspace      = true};
 }
 
-void add_inkling_split(Suite& suite, const Profile& profile, const std::set<int>& tokens) {
+void add_bf16_split(Suite& suite, const Profile& profile, const std::set<int>& tokens) {
     std::vector<Invocation> calls{{.t = 0, .validate_operands = true},
                                   {.t = 0, .workspace_intervals = true}};
     for (int t : tokens) {
@@ -41,13 +42,13 @@ void add_inkling_split(Suite& suite, const Profile& profile, const std::set<int>
     add_profile(suite, profile, std::move(calls));
 }
 
-void add_inkling_split(Suite& suite, int rows, std::vector<int> outputs,
+void add_bf16_split(Suite& suite, int rows, std::vector<int> outputs,
                        std::initializer_list<int> route_ends) {
     std::set<int> tokens{1, 4, 8, 17, 128, 256, 512, 1023, 1024, 1025, 2048, 4096, 4097};
     for (int end : route_ends)
         for (int t : {end - 1, end, end + 1})
             if (t > 0) tokens.insert(t);
-    add_inkling_split(suite, inkling_split_profile(rows, 0, std::move(outputs)), tokens);
+    add_bf16_split(suite, bf16_split_profile(rows, 0, std::move(outputs)), tokens);
 }
 
 } // namespace
@@ -55,13 +56,16 @@ void add_inkling_split(Suite& suite, int rows, std::vector<int> outputs,
 
 void add_segmented_cases(Suite& suite) {
 #if NINFER_TARGET_RTX5090
-    add_inkling_split(suite, 8576, {1024, 1024, 3072, 3072, 384},
+    const std::set<int> points{1, 2, 7, 8, 9, 10, 11, 12, 128, 255, 256, 257, 4096};
+    add_bf16_split(suite, bf16_split_profile(5120, 0, {2048, 512, 2048, 512}, 1024), points);
+    add_bf16_split(suite, bf16_split_profile(8192, 0, {6144, 2048}, 1024), points);
+    add_bf16_split(suite, 8576, {1024, 1024, 3072, 3072, 384},
                       {1, 16, 64, 96, 128, 160, 240, 320, 336, 400, 512});
-    add_inkling_split(suite, 6528, {3072, 3072, 384},
+    add_bf16_split(suite, 6528, {3072, 3072, 384},
                       {16, 48, 96, 144, 192, 240, 288, 336, 432, 512});
-    add_inkling_split(suite, 5120, {1024, 1024, 3072}, {16, 32, 64, 128, 192, 256, 384});
-    add_inkling_split(suite, 2048, {1024, 1024}, {16, 48, 72, 160, 320, 480, 640, 800, 1040, 2112});
-    add_inkling_split(suite, inkling_split_profile(8576, 2048, {3072, 3072, 384}),
+    add_bf16_split(suite, 5120, {1024, 1024, 3072}, {16, 32, 64, 128, 192, 256, 384});
+    add_bf16_split(suite, 2048, {1024, 1024}, {16, 48, 72, 160, 320, 480, 640, 800, 1040, 2112});
+    add_bf16_split(suite, bf16_split_profile(8576, 2048, {3072, 3072, 384}),
                       {1, 8, 17, 128, 1024});
 #endif
     constexpr ReductionCriterion a16{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};

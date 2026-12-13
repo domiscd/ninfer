@@ -627,6 +627,19 @@ void add_storage_cases(OpSuite& suite, KvCacheStorage storage) {
         add_quantized_causal_cases(suite, storage);
     } else {
         const std::array<int, 7> queries{0, 63, 64, 127, 128, 511, 1023};
+        constexpr Geometry compact{"d256-h8-kv2", 8, 2};
+        add_append_case(suite, compact, storage, {1024, 0, select_context_bucket(1024), 961u},
+                        MappingPattern::Fragmented, queries);
+        add_cached_case(suite, compact, storage, {1, 4095, select_context_bucket(4096), 962u},
+                        MappingPattern::Fragmented);
+        add_batch_case(suite, compact, storage,
+                       {1, {1, 63, 128, 244, 256, 511, 513, 768, 999, 1023, 1024, 1536},
+                        {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0},
+                        {11, 9, 8, 5, 2, 6, 4, 1, 3, 7, 0, 10}, MappingPattern::Fragmented, 964u,
+                        true});
+        add_batch_case(suite, compact, storage,
+                       {1, {0, 127, 128, 129, 257, 511, 1024, 2049}, {1, 1, 1, 0, 1, 1, 1, 1},
+                        {3, 5, 1, 7, 6, 2, 4, 0}, MappingPattern::Fragmented, 963u, true});
         for (const auto& geometry : kGeometries)
             add_append_case(suite, geometry, storage,
                             {1024, 8192, select_context_bucket(9216), 951u},

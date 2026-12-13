@@ -83,9 +83,8 @@ int bf16_a16_conformance() {
 }
 
 #if NINFER_TARGET_RTX5090
-int inkling_bf16_rejections(int k) {
+int bf16_rejections(int n, int k) {
     using namespace ninfer;
-    constexpr int n = 2304;
     int failures    = 0;
     if (ops::linear_add_workspace_capacity_bytes(QType::BF16, n, k, 1,
                                                  std::numeric_limits<int>::max()) != 0) {
@@ -146,10 +145,9 @@ int inkling_bf16_rejections(int k) {
     return failures;
 }
 
-int run_inkling_bf16_add(int k, std::initializer_list<int> boundaries) {
+int run_bf16_add(int n, int k, std::initializer_list<int> boundaries) {
     using namespace ninfer;
     using namespace ninfer::test::linear_add;
-    constexpr int n = 2304;
     std::set<int> points{1, 4, 8, 1023, 1024, 1025, 4096, 4097};
     for (int boundary : boundaries)
         for (int tokens : {boundary - 1, boundary, boundary + 1})
@@ -167,7 +165,7 @@ int run_inkling_bf16_add(int k, std::initializer_list<int> boundaries) {
                       .fixture          = FixturePattern::Hashed,
                       .columns          = Samples::Uniform32,
                       .interval_witness = true}) +
-           inkling_bf16_rejections(k);
+           bf16_rejections(n, k);
 }
 #endif
 
@@ -177,9 +175,11 @@ int main() {
     return ninfer::test::linear_common::run_test_main("BF16_A16 LinearAdd", [] {
         int failures = bf16_a16_conformance();
 #if NINFER_TARGET_RTX5090
-        failures += run_inkling_bf16_add(
-            3072, {1, 8, 16, 64, 128, 224, 256, 288, 448, 512, 576, 672, 896, 1152, 1344});
-        failures += run_inkling_bf16_add(9216, {1,   8,   16,  32,  64,   72,   80,   96,   224,  256, 288,
+        failures += run_bf16_add(1024, 2048, {1, 8, 256});
+        failures += run_bf16_add(1024, 3584, {1, 8, 256});
+        failures += run_bf16_add(
+            2304, 3072, {1, 8, 16, 64, 128, 224, 256, 288, 448, 512, 576, 672, 896, 1152, 1344});
+        failures += run_bf16_add(2304, 9216, {1,   8,   16,  32,  64,   72,   80,   96,   224,  256, 288,
                                                 448, 576, 672, 896, 1152, 1344, 1792, 2304, 3136, 3584});
 #endif
         return failures;

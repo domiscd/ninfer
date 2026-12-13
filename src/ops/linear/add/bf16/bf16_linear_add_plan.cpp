@@ -11,6 +11,10 @@ namespace {
 LinearAddLaunch upstream_bf16_route(std::int32_t output_rows, std::int32_t input_rows,
                                     std::int32_t tokens) {
 #if NINFER_TARGET_RTX5090
+    if (tokens > 0 && output_rows == 1024 && input_rows == 2048)
+        return select_bf16_linear_add_n1024_k2048(tokens);
+    if (tokens > 0 && output_rows == 1024 && input_rows == 3584)
+        return select_bf16_linear_add_n1024_k3584(tokens);
     if (tokens > 0 && output_rows == 2304 && input_rows == 3072)
         return select_bf16_linear_add_n2304_k3072(tokens);
     if (tokens > 0 && output_rows == 2304 && input_rows == 9216)
@@ -25,6 +29,7 @@ LinearAddLaunch upstream_bf16_route(std::int32_t output_rows, std::int32_t input
 
 bool upstream_bf16_shape(std::int32_t output_rows, std::int32_t input_rows) noexcept {
 #if NINFER_TARGET_RTX5090
+    if (output_rows == 1024) return input_rows == 2048 || input_rows == 3584;
     return output_rows == 2304 && (input_rows == 3072 || input_rows == 9216);
 #else
     (void)output_rows;

@@ -35,9 +35,9 @@ inline constexpr std::uint32_t kCausalAttentionMaximumVisibleKeys =
 /**
  * Dense, non-causal single-segment attention.
  *
- * The registered profiles are D in {64,72}, Hq=Hkv=16, scale=1/sqrt(D). q/k/v are BF16 [D,16,T]
+ * The profiles are [D,H]=[64,12], [64,16] and [72,16], scale=1/sqrt(D). q/k/v are BF16 [D,H,T]
  * with contiguous feature and head dimensions; their token stride may be padded. out is contiguous
- * BF16 [D,16,T], with T>0. Every query attends all T keys. q/k/v/out are mutually non-overlapping,
+ * BF16 [D,H,T], with T>0. Every query attends all T keys. q/k/v/out are mutually non-overlapping,
  * inputs are unchanged, out is completely overwritten, and the Op has no persistent state side
  * effect. The single segment needs no transient workspace.
  */
@@ -46,7 +46,7 @@ void softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                        Tensor& out, CudaExecutionView execution);
 
 /**
- * Packed block-diagonal dense attention for the same D64/D72, H16 profiles.
+ * Packed block-diagonal dense attention for the same head profiles as plain attention.
  *
  * cu_seqlens is contiguous device I32 [S+1], starts at 0, ends at T, and is strictly increasing.
  * Each range [cu_seqlens[s],cu_seqlens[s+1]) is an independent non-causal segment; no score crosses
@@ -80,7 +80,7 @@ void packed_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 /**
  * Append K/V for B independent rows and compute causal grouped-query attention.
  *
- * The registered profiles are [D,Hq,Hkv]=[256,24,4] (group 6) and [256,16,2] (group 8), with
+ * The profiles are [D,Hq,Hkv]=[256,24,4], [256,16,2] and [256,8,2] (BF16 cache only), with
  * scale=1/sqrt(256). q/out are contiguous BF16 [D,Hq,W,B], k/v are contiguous BF16
  * [D,Hkv,W,B], positions are contiguous device I32 [W,B], kv_table_rows is contiguous device I32
  * [B], and the cache is BF16, INT8-G64, FP8-E4M3FN-G128/UE8M0, NVFP4-G16, or K8V4. valid_columns is
@@ -123,7 +123,7 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 /**
  * Read-only single-sequence causal attention over an already populated cache.
  *
- * q/out are contiguous BF16 [256,24|16,T], positions is contiguous sequential device I32 [T],
+ * q/out are contiguous BF16 [256,24|16|8,T], positions is contiguous sequential device I32 [T],
  * and cache geometry, visible rows, scale, numerical semantics, bucket, alias, and workspace
  * rules are the same as causal_softmax_attention. The Op accepts no new K/V and leaves every cache
  * byte unchanged; out is completely overwritten.

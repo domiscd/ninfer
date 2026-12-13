@@ -136,6 +136,12 @@ void dispatch(const Tensor& projected, const Tensor& conv_weight,
                                         key, value, publish, stream);
         return;
     }
+    if (projected.ne[0] == 6144 && query.ne[0] == 2048 && key.ne[0] == 2048 &&
+        value.ne[0] == 2048) {
+        launch<6144, 2048, 2048, 2048>(projected, conv_weight, state_read, valid_columns, query,
+                                       key, value, publish, stream);
+        return;
+    }
     if (projected.ne[0] == 8192 && query.ne[0] == 2048 && key.ne[0] == 2048 &&
         value.ne[0] == 4096) {
         launch<8192, 2048, 2048, 4096>(projected, conv_weight, state_read, valid_columns, query,

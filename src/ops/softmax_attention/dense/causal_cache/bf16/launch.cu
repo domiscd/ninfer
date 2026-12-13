@@ -89,6 +89,8 @@ void tiled(const CausalAttentionOperands& p, Bf16KvReadView cache, const Bf16KvC
     };
     if (p.query_heads == 24)
         invoke.template operator()<CausalD256H24Kv4>();
+    else if (p.query_heads == 8)
+        invoke.template operator()<CausalD256H8Kv2>();
     else
         invoke.template operator()<CausalD256H16Kv2>();
 }
@@ -109,6 +111,8 @@ void execute_grouped(const Tensor& q, Input input, const Tensor& positions, floa
     const auto partial = storage.view();
     if (p.query_heads == 24)
         grouped_instance<CausalD256H24Kv4>(p, view, input, plan, partial, stream);
+    else if (p.query_heads == 8)
+        grouped_instance<CausalD256H8Kv2>(p, view, input, plan, partial, stream);
     else
         grouped_instance<CausalD256H16Kv2>(p, view, input, plan, partial, stream);
 }
@@ -189,6 +193,8 @@ void launch_bf16_ragged_short(const CausalShortLaunch& launch) {
     };
     if (p.query_heads == 24)
         geometry.template operator()<CausalD256H24Kv4>();
+    else if (p.query_heads == 8)
+        geometry.template operator()<CausalD256H8Kv2>();
     else
         geometry.template operator()<CausalD256H16Kv2>();
 }
@@ -203,6 +209,8 @@ void launch_bf16_ragged_tiled(const CausalAttentionOperands& p, ConstPagedKVBatc
     };
     if (p.query_heads == 24)
         invoke.template operator()<CausalD256H24Kv4>();
+    else if (p.query_heads == 8)
+        invoke.template operator()<CausalD256H8Kv2>();
     else
         invoke.template operator()<CausalD256H16Kv2>();
 }

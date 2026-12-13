@@ -316,7 +316,7 @@ std::size_t causal_softmax_attention_ragged_workspace_capacity_bytes(
     AttentionHeadGeometry geometry, KvCacheStorage storage, ContextBucketRange buckets,
     int min_tokens, int max_tokens, int min_segments, int max_segments, int sm_count) {
     constexpr const char* op = "causal_softmax_attention ragged workspace";
-    detail::require_causal_geometry(geometry, op);
+    detail::require_causal_geometry(geometry, storage, op);
     buckets.validate(detail::kCausalAttentionMaxBucket, op);
     (void)common::operand::ragged_envelope(min_tokens, max_tokens, min_segments, max_segments, op);
     if (sm_count <= 0) throw std::invalid_argument("causal_softmax_attention: invalid SM count");
@@ -362,7 +362,7 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
 
     const auto device = execution.device();
     operand::ragged_batch(ragged, positions, kv_table_rows, op, device);
-    detail::require_causal_geometry(geometry, op);
+    detail::require_causal_geometry(geometry, cache.storage, op);
     ContextBucketRange{bucket}.validate(detail::kCausalAttentionMaxBucket, op);
     if (!std::isfinite(scale) || std::abs(scale - detail::kCausalExpectedScale) > 1.0e-6f)
         throw std::invalid_argument("causal_softmax_attention: scale must be 1/sqrt(256)");

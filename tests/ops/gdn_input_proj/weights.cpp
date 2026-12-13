@@ -1,10 +1,16 @@
 #include "support.h"
+#include "ops/linear/weights.h"
 
 namespace ninfer::test::gdn_input_conv {
 namespace {
 quantized_weight::PackedWeight make_first(Profile p, bool record) {
     unsigned seed = 0;
     switch (p.format) {
+#if NINFER_TARGET_RTX5090
+    case QType::BF16:
+        return linear_weights::make_bf16_weight(2 * (p.qk_rows + p.value_rows()), p.hidden,
+                                                 record ? 2011U : 2017U);
+#endif
     case QType::Q4_G64_FP16:
         seed = record ? 1401 : 617;
         break;

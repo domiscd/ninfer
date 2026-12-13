@@ -20,7 +20,9 @@ void unique(std::vector<Case>& cases) {
 
 std::vector<Case> projection_cases(Profile p) {
     std::vector<Case> outputs{{1}, {4}, {8}, {64}, {128}};
-    if (p.input_rows == 2560)
+    if (p.input_rows == 1024)
+        boundaries(outputs, {1, 8, 256, 4096});
+    else if (p.input_rows == 2560)
         boundaries(outputs, {8, 192, 448, 896, 1280, 2688, 5120, 7168, 8192});
     else if (p.input_rows == 5120)
         boundaries(outputs, {1, 8, 16, 64, 128, 1024, 2048, 4096});

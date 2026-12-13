@@ -18,6 +18,7 @@ struct Norm {
     Tensor normalized;
 };
 
+void launch_n32_k1024(const Inputs& in, GdnControlOutputs out, CudaExecutionView execution);
 void launch_n96_k5120(const Inputs& in, GdnControlOutputs out, Plan plan, Scratch scratch,
                       CudaExecutionView execution);
 void launch_small_n96_k5120(const Inputs& in, GdnControlOutputs out, Plan plan, Scratch scratch,

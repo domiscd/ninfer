@@ -9,12 +9,11 @@ namespace ninfer::ops::detail {
 // A one-key segment has probability one, independently of Q and K.
 template <int Vector>
 __global__ void noncausal_singleton64_kernel(const __nv_bfloat16* v, std::int64_t stride,
-                                             int tokens, __nv_bfloat16* out) {
-    constexpr int Width = 64 * 16;
+                                             int tokens, int width, __nv_bfloat16* out) {
     for (std::int64_t token = blockIdx.x; token < tokens; token += gridDim.x) {
-        for (int feature = threadIdx.x * Vector; feature < Width; feature += blockDim.x * Vector) {
+        for (int feature = threadIdx.x * Vector; feature < width; feature += blockDim.x * Vector) {
             common::Bf16Vector<Vector>::load(v + token * stride + feature)
-                .store(out + token * Width + feature);
+                .store(out + token * width + feature);
         }
     }
 }
@@ -26,11 +25,11 @@ inline void launch_noncausal_singleton64(const Tensor& v, Tensor& out, cudaStrea
     if ((alignment & 15) == 0)
         noncausal_singleton64_kernel<8>
             <<<blocks, 128, 0, stream>>>(static_cast<const __nv_bfloat16*>(v.data), v.nb[2] / 2,
-                                         v.ne[2], static_cast<__nv_bfloat16*>(out.data));
+                                         v.ne[2], v.ne[1] * 64, static_cast<__nv_bfloat16*>(out.data));
     else
         noncausal_singleton64_kernel<1>
             <<<blocks, 256, 0, stream>>>(static_cast<const __nv_bfloat16*>(v.data), v.nb[2] / 2,
-                                         v.ne[2], static_cast<__nv_bfloat16*>(out.data));
+                                         v.ne[2], v.ne[1] * 64, static_cast<__nv_bfloat16*>(out.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

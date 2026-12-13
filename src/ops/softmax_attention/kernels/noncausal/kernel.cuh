@@ -15,7 +15,7 @@
 
 namespace ninfer::ops::detail {
 
-inline constexpr int kNoncausalAttentionHeads = 16;
+
 
 struct alignas(16) NoncausalAttentionTile {
     std::int32_t q0;
@@ -109,10 +109,11 @@ noncausal_stage_kv(__nv_bfloat16* dst, const __nv_bfloat16* src, int key0, int e
     }
 }
 
-template <bool Full, int D, int Bc>
+template <bool Full, int D, int Bc, bool Compensate>
 __device__ __forceinline__ float2 noncausal_probabilities(const float (&score)[Bc / 8][4],
                                                           float maximum0, float maximum1,
-                                                          unsigned (&fragments)[Bc / 16][4]) {
+                                                          unsigned (&fragments)[Bc / 16][4],
+                                                          unsigned (&residual)[Bc / 16][4]) {
     constexpr float ScaleLog2E =
         (D == 64 ? 0.125F : 0.11785113019775792073F) * 1.4426950408889634074F;
     float sum0 = 0.F, sum1 = 0.F;
@@ -135,11 +136,19 @@ __device__ __forceinline__ float2 noncausal_probabilities(const float (&score)[B
         const int pk                  = nt / 2;
         fragments[pk][nt % 2 * 2]     = common::pack_bf16x2(p00, p01);
         fragments[pk][nt % 2 * 2 + 1] = common::pack_bf16x2(p10, p11);
+        if constexpr (Compensate) {
+            // A rounded BF16 probability can move the final attention result
+            // across a BF16 midpoint. Accumulate its low part with the same V tile.
+            const float2 hi0 = common::bf16x2_bits_to_float2(fragments[pk][nt % 2 * 2]);
+            const float2 hi1 = common::bf16x2_bits_to_float2(fragments[pk][nt % 2 * 2 + 1]);
+            residual[pk][nt % 2 * 2] = common::pack_bf16x2(p00 - hi0.x, p01 - hi0.y);
+            residual[pk][nt % 2 * 2 + 1] = common::pack_bf16x2(p10 - hi1.x, p11 - hi1.y);
+        }
     }
     return {sum0, sum1};
 }
 
-template <int Br, int Bc, int PaddedD, int MinBlocks, int D = 72, bool Aligned = true>
+template <int Br, int Bc, int PaddedD, int MinBlocks, int D, bool Aligned, bool Compensate>
 __launch_bounds__(Br * 2, MinBlocks) __global__ void noncausal_flash_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, const NoncausalAttentionTile* __restrict__ tiles,
@@ -314,15 +323,18 @@ __launch_bounds__(Br * 2, MinBlocks) __global__ void noncausal_flash_kernel(
         const float alpha0  = common::exp2_approx(__fmaf_rn(m0, ScaleLog2E, -m0_l2));
         const float alpha1  = common::exp2_approx(__fmaf_rn(m1, ScaleLog2E, -m1_l2));
 
-        unsigned p_frag[PVKs][4];
+        unsigned p_frag[PVKs][4], residual[PVKs][4];
         float2 block_sum;
         if constexpr (D == 64) {
             if (full_tile)
-                block_sum = noncausal_probabilities<true, D, Bc>(score, m0_l2, m1_l2, p_frag);
+                block_sum = noncausal_probabilities<true, D, Bc, Compensate>(
+                    score, m0_l2, m1_l2, p_frag, residual);
             else
-                block_sum = noncausal_probabilities<false, D, Bc>(score, m0_l2, m1_l2, p_frag);
+                block_sum = noncausal_probabilities<false, D, Bc, Compensate>(
+                    score, m0_l2, m1_l2, p_frag, residual);
         } else {
-            block_sum = noncausal_probabilities<false, D, Bc>(score, m0_l2, m1_l2, p_frag);
+            block_sum = noncausal_probabilities<false, D, Bc, Compensate>(
+                    score, m0_l2, m1_l2, p_frag, residual);
         }
 
         l0 = __fmaf_rn(l0, alpha0, block_sum.x);
@@ -382,13 +394,16 @@ __launch_bounds__(Br * 2, MinBlocks) __global__ void noncausal_flash_kernel(
                                                     static_cast<unsigned>(next_pk * 16 * RowBytes),
                                                 static_cast<unsigned>(next_n2 << 4), v_as, v_r));
             }
-            common::mma_bf16(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3], p_frag[pk][0],
-                             p_frag[pk][1], p_frag[pk][2], p_frag[pk][3], vf[cur][0], vf[cur][1]);
-            if (n2 + 1 < PVNt) {
-                common::mma_bf16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
-                                 p_frag[pk][0], p_frag[pk][1], p_frag[pk][2], p_frag[pk][3],
-                                 vf[cur][2], vf[cur][3]);
-            }
+            const auto accumulate = [&](const unsigned (&p)[4]) {
+                common::mma_bf16(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3], p[0], p[1],
+                                 p[2], p[3], vf[cur][0], vf[cur][1]);
+                if (n2 + 1 < PVNt) {
+                    common::mma_bf16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2],
+                                     acc[n2 + 1][3], p[0], p[1], p[2], p[3], vf[cur][2], vf[cur][3]);
+                }
+            };
+            accumulate(p_frag[pk]);
+            if constexpr (Compensate) accumulate(residual[pk]);
         }
     }
 
@@ -403,7 +418,7 @@ __launch_bounds__(Br * 2, MinBlocks) __global__ void noncausal_flash_kernel(
         const int query1 = query0 + 8;
         if (query0 < tile.end) {
             const std::int64_t offset =
-                (static_cast<std::int64_t>(query0) * kNoncausalAttentionHeads + head) * D + d0;
+                (static_cast<std::int64_t>(query0) * gridDim.y + head) * D + d0;
             if constexpr (Aligned)
                 common::store_vec(&out[offset],
                                   common::pack_bf16x2(acc[n][0] * inv_l0, acc[n][1] * inv_l0));
@@ -414,7 +429,7 @@ __launch_bounds__(Br * 2, MinBlocks) __global__ void noncausal_flash_kernel(
         }
         if (query1 < tile.end) {
             const std::int64_t offset =
-                (static_cast<std::int64_t>(query1) * kNoncausalAttentionHeads + head) * D + d0;
+                (static_cast<std::int64_t>(query1) * gridDim.y + head) * D + d0;
             if constexpr (Aligned)
                 common::store_vec(&out[offset],
                                   common::pack_bf16x2(acc[n][2] * inv_l1, acc[n][3] * inv_l1));
@@ -438,15 +453,25 @@ void launch_flash_instance(const Tensor& q, const Tensor& k, const Tensor& v,
     constexpr int kSmemBytes = (Br + 2 * Bc) * PaddedD * static_cast<int>(sizeof(__nv_bfloat16));
     static_assert(kSmemBytes <= 48 * 1024);
     const dim3 grid(static_cast<unsigned>(query_tiles),
-                    static_cast<unsigned>(kNoncausalAttentionHeads), 1u);
-    noncausal_flash_kernel<Br, Bc, PaddedD, MinBlocks, D, Aligned>
-        <<<grid, kThreads, kSmemBytes, stream>>>(
-            static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
-            static_cast<const __nv_bfloat16*>(v.data), tiles, q.ne[2], uniform_segment_length,
-            static_cast<__nv_bfloat16*>(out.data), stride_elements(q, 0), stride_elements(q, 1),
-            stride_elements(q, 2), stride_elements(k, 0), stride_elements(k, 1),
-            stride_elements(k, 2), stride_elements(v, 0), stride_elements(v, 1),
-            stride_elements(v, 2));
+                    static_cast<unsigned>(q.ne[1]), 1u);
+    const auto launch = [&]<bool Compensate>() {
+        noncausal_flash_kernel<Br, Bc, PaddedD, MinBlocks, D, Aligned, Compensate>
+            <<<grid, kThreads, kSmemBytes, stream>>>(
+                static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
+                static_cast<const __nv_bfloat16*>(v.data), tiles, q.ne[2], uniform_segment_length,
+                static_cast<__nv_bfloat16*>(out.data), stride_elements(q, 0), stride_elements(q, 1),
+                stride_elements(q, 2), stride_elements(k, 0), stride_elements(k, 1),
+                stride_elements(k, 2), stride_elements(v, 0), stride_elements(v, 1),
+                stride_elements(v, 2));
+    };
+    if constexpr (D == 64) {
+        if (q.ne[1] == 12)
+            launch.template operator()<true>();
+        else
+            launch.template operator()<false>();
+    } else {
+        launch.template operator()<false>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

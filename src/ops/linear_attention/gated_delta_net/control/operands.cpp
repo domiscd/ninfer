@@ -60,6 +60,9 @@ Geometry describe_profile(const ProjectionProfile& weights) {
 #if NINFER_TARGET_SPARK
         supported = supported || (a.n == 48 && a.k == 2560);
 #endif
+#if NINFER_TARGET_RTX5090
+        supported = supported || (a.n == 32 && a.k == 1024);
+#endif
         require(a.qtype == QType::BF16 && supported, "unsupported parent geometry");
         return {a.n / 2, a.k};
     }

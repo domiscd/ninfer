@@ -11,7 +11,7 @@ constexpr int kGroupedPrefillMaxWidth = 256;
 
 Bf16KvCausalPlan select_bf16_kv_causal_plan(int heads, int width, int batch, ContextBucket bucket,
                                             int multiprocessor_count) {
-    if (multiprocessor_count <= 0 || (heads != 24 && heads != 16) || width < 1 || batch < 1 ||
+    if (multiprocessor_count <= 0 || (heads != 24 && heads != 16 && heads != 8) || width < 1 || batch < 1 ||
         (batch > 1 && width > 16))
         throw std::invalid_argument("BF16 attention: invalid plan inputs");
     ContextBucketRange{bucket}.validate(kCausalAttentionMaxBucket, "causal_softmax_attention");

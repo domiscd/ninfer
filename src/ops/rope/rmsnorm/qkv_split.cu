@@ -392,4 +392,176 @@ void qkv_rmsnorm_rope_split(const Tensor& projected, const Tensor& positions,
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+// Gemma4 Vision 2D axial RoPE + QK-Norm + unweighted V-Norm:
+//   D = 64, Hq = 12, Hkv = 12 (total 36 heads, projected rows = 2304).
+//   1 CTA = 12 warps (384 threads) per patch token.
+//   Each warp handles head h in [0..11] for Q, K, and V.
+//   Within a warp (32 lanes):
+//     lanes  0..15 hold (d0 = i,      d1 = 16 + i) for X-axis rotation (dims 0..31)
+//     lanes 16..31 hold (d0 = 32 + i, d1 = 48 + i) for Y-axis rotation (dims 32..63)
+//   Zero cross-lane shuffles needed for RoPE!
+template <bool VNorm>
+__launch_bounds__(384) __global__ void qkv_rmsnorm_rope_2d_axial_d64_kernel(
+    const __nv_bfloat16* __restrict__ projected, const std::int32_t* __restrict__ positions_xy,
+    const __nv_bfloat16* __restrict__ q_weight, const __nv_bfloat16* __restrict__ k_weight,
+    float epsilon, const __grid_constant__ RopeInvFreqs<16> inv_freqs,
+    __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out) {
+    constexpr int kD         = 64;
+    constexpr int kH         = 12;
+    constexpr int kTotalRows = 3 * kH * kD; // 2304
+
+    const std::int64_t token = static_cast<std::int64_t>(blockIdx.x);
+    const int tid            = static_cast<int>(threadIdx.x);
+    const int head           = tid >> 5; // 0..11
+    const int lane           = tid & 31; // 0..31
+
+    __shared__ float sin_x[16];
+    __shared__ float cos_x[16];
+    __shared__ float sin_y[16];
+    __shared__ float cos_y[16];
+
+    if (tid < 16) {
+        const double angle =
+            static_cast<double>(positions_xy[token * 2 + 0]) * inv_freqs.value[tid];
+        compute_sincos<false>(angle, sin_x[tid], cos_x[tid]);
+    } else if (tid < 32) {
+        const int k = tid - 16;
+        const double angle =
+            static_cast<double>(positions_xy[token * 2 + 1]) * inv_freqs.value[k];
+        compute_sincos<false>(angle, sin_y[k], cos_y[k]);
+    }
+    __syncthreads();
+
+    const bool is_y = lane >= 16;
+    const int freq  = lane & 15;
+    const int d0    = is_y ? (32 + freq) : freq;
+    const int d1    = d0 + 16;
+    const float s   = is_y ? sin_y[freq] : sin_x[freq];
+    const float c   = is_y ? cos_y[freq] : cos_x[freq];
+
+    const __nv_bfloat16* base = projected + token * kTotalRows;
+
+    // 1. Q head
+    {
+        const __nv_bfloat16* src = base + head * kD;
+        const float x0           = __bfloat162float(src[d0]);
+        const float x1           = __bfloat162float(src[d1]);
+        const float sum          = common::warp_reduce_sum(fmaf(x0, x0, x1 * x1));
+        const float inv =
+            __shfl_sync(common::kFullWarpMask, rsqrtf(sum * (1.0f / 64.0f) + epsilon), 0);
+        const float n0     = x0 * inv * __bfloat162float(q_weight[d0]);
+        const float n1     = x1 * inv * __bfloat162float(q_weight[d1]);
+        __nv_bfloat16* dst = q_out + (token * kH + head) * kD;
+        dst[d0]            = __float2bfloat16_rn(n0 * c - n1 * s);
+        dst[d1]            = __float2bfloat16_rn(n1 * c + n0 * s);
+    }
+
+    // 2. K head
+    {
+        const __nv_bfloat16* src = base + (kH + head) * kD;
+        const float x0           = __bfloat162float(src[d0]);
+        const float x1           = __bfloat162float(src[d1]);
+        const float sum          = common::warp_reduce_sum(fmaf(x0, x0, x1 * x1));
+        const float inv =
+            __shfl_sync(common::kFullWarpMask, rsqrtf(sum * (1.0f / 64.0f) + epsilon), 0);
+        const float n0     = x0 * inv * __bfloat162float(k_weight[d0]);
+        const float n1     = x1 * inv * __bfloat162float(k_weight[d1]);
+        __nv_bfloat16* dst = k_out + (token * kH + head) * kD;
+        dst[d0]            = __float2bfloat16_rn(n0 * c - n1 * s);
+        dst[d1]            = __float2bfloat16_rn(n1 * c + n0 * s);
+    }
+
+    // 3. V head
+    {
+        const __nv_bfloat16* src = base + (2 * kH + head) * kD;
+        __nv_bfloat16* dst       = v_out + (token * kH + head) * kD;
+        if constexpr (!VNorm) {
+            dst[d0] = src[d0];
+            dst[d1] = src[d1];
+        } else {
+            const float x0  = __bfloat162float(src[d0]);
+            const float x1  = __bfloat162float(src[d1]);
+            const float sum = common::warp_reduce_sum(fmaf(x0, x0, x1 * x1));
+            const float inv =
+                __shfl_sync(common::kFullWarpMask, rsqrtf(sum * (1.0f / 64.0f) + epsilon), 0);
+            dst[d0] = __float2bfloat16_rn(x0 * inv);
+            dst[d1] = __float2bfloat16_rn(x1 * inv);
+        }
+    }
+}
+
+} // namespace
+
+void qkv_rmsnorm_rope_2d_axial_split(const Tensor& projected, const Tensor& positions_xy,
+                                     const Tensor& q_norm_weight, const Tensor& k_norm_weight,
+                                     float epsilon, float theta, bool v_norm, Tensor& q, Tensor& k,
+                                     Tensor& v, CudaExecutionView execution) {
+    namespace operand        = common::operand;
+    constexpr const char* op = "qkv_rmsnorm_rope_2d_axial_split";
+    if (!(epsilon > 0.0f) || !std::isfinite(epsilon) || !(theta > 0.0f) || !std::isfinite(theta)) {
+        throw std::invalid_argument(
+            "qkv_rmsnorm_rope_2d_axial_split: epsilon and theta must be positive and finite");
+    }
+
+    const std::int32_t d   = q.ne[0];
+    const std::int32_t hq  = q.ne[1];
+    const std::int32_t p   = q.ne[2];
+    const std::int32_t hkv = k.ne[1];
+    if (d != 64 || hq != 12 || hkv != 12) {
+        throw std::invalid_argument(
+            "qkv_rmsnorm_rope_2d_axial_split: unsupported profile (expected D=64,Hq=12,Hkv=12)");
+    }
+    if (p <= 0) {
+        throw std::invalid_argument("qkv_rmsnorm_rope_2d_axial_split: P must be positive");
+    }
+
+    const Device device          = execution.device();
+    const std::int32_t proj_rows = (hq + 2 * hkv) * d;
+    operand::tensor(projected, DType::BF16, {proj_rows, p}, 16, op, "projected", device);
+    operand::tensor(positions_xy, DType::I32, {2, p}, 4, op, "positions_xy", device);
+    operand::tensor(q_norm_weight, DType::BF16, {d}, 2, op, "q_norm_weight", device);
+    operand::tensor(k_norm_weight, DType::BF16, {d}, 2, op, "k_norm_weight", device);
+    operand::tensor(q, DType::BF16, {d, hq, p}, 16, op, "q", device);
+    operand::tensor(k, DType::BF16, {d, hkv, p}, 16, op, "k", device);
+    operand::tensor(v, DType::BF16, {d, hkv, p}, 16, op, "v", device);
+
+    const std::array<const Tensor*, 3> outputs{&q, &k, &v};
+    const std::array<const Tensor*, 4> inputs{&projected, &positions_xy, &q_norm_weight,
+                                              &k_norm_weight};
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const auto oi = operand::range(*outputs[i], op);
+        for (std::size_t j = i + 1; j < outputs.size(); ++j) {
+            operand::disjoint(oi, operand::range(*outputs[j], op), op);
+        }
+        for (const Tensor* in : inputs) {
+            operand::disjoint(oi, operand::range(*in, op), op);
+        }
+    }
+
+    static const auto kTheta100 = make_inv_freqs<16>(100.0f);
+    const auto freqs            = (theta == 100.0f) ? kTheta100 : make_inv_freqs<16>(theta);
+    const auto stream           = execution.stream();
+    if (v_norm) {
+        qkv_rmsnorm_rope_2d_axial_d64_kernel<true><<<static_cast<unsigned>(p), 384, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(projected.data),
+            static_cast<const std::int32_t*>(positions_xy.data),
+            static_cast<const __nv_bfloat16*>(q_norm_weight.data),
+            static_cast<const __nv_bfloat16*>(k_norm_weight.data), epsilon, freqs,
+            static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+            static_cast<__nv_bfloat16*>(v.data));
+    } else {
+        qkv_rmsnorm_rope_2d_axial_d64_kernel<false><<<static_cast<unsigned>(p), 384, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(projected.data),
+            static_cast<const std::int32_t*>(positions_xy.data),
+            static_cast<const __nv_bfloat16*>(q_norm_weight.data),
+            static_cast<const __nv_bfloat16*>(k_norm_weight.data), epsilon, freqs,
+            static_cast<__nv_bfloat16*>(q.data), static_cast<__nv_bfloat16*>(k.data),
+            static_cast<__nv_bfloat16*>(v.data));
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops

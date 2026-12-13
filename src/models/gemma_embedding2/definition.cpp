@@ -16,14 +16,18 @@ namespace {
 using artifact::ArtifactError;
 
 FrontendResources bind_resources(artifact::Binder& binder, const Config& config) {
-    const auto read_text = [&](std::string_view role) {
-        const auto data = binder.resource_bytes(binder.resource(spec::kComponent, role));
+    const auto read_text = [&](std::string_view component, std::string_view role) {
+        const auto data = binder.resource_bytes(binder.resource(component, role));
         return std::string_view(reinterpret_cast<const char*>(data.data()), data.size());
     };
 
     FrontendResources out;
-    out.tokenizer_json        = read_text(spec::resources::kTokenizerRole);
-    out.tokenizer_config_json = read_text(spec::resources::kTokenizerConfigRole);
+    out.tokenizer_json        = read_text(spec::kComponent, spec::resources::kTokenizerRole);
+    out.tokenizer_config_json = read_text(spec::kComponent, spec::resources::kTokenizerConfigRole);
+    if (config.vision) {
+        out.processor_config_json =
+            read_text(spec::kVisionComponent, spec::vision::resources::kProcessorConfigRole);
+    }
 
     auto tokenizer = std::make_shared<const text::Tokenizer>(
         text::TokenizerResources{out.tokenizer_json, out.tokenizer_config_json});
@@ -37,6 +41,16 @@ FrontendResources bind_resources(artifact::Binder& binder, const Config& config)
         if (!tokenizer->is_valid_token(special)) {
             throw ArtifactError("GemmaEmbedding2 special token id " + std::to_string(special) +
                                 " is outside tokenizer domain");
+        }
+    }
+    if (config.vision) {
+        for (const auto special :
+             {config.vision->boi_token_id, config.vision->eoi_token_id,
+              config.vision->image_token_id, config.vision->video_token_id}) {
+            if (!tokenizer->is_valid_token(special)) {
+                throw ArtifactError("GemmaEmbedding2 vision special token id " +
+                                    std::to_string(special) + " is outside tokenizer domain");
+            }
         }
     }
     out.tokenizer          = std::move(tokenizer);
@@ -121,6 +135,62 @@ ModelWeights bind_weights(Bindings& b, const Config& config, std::vector<float>&
         w.layers.push_back(lw);
     }
 
+    if (config.vision) {
+        namespace vbk = spec::vision::bindings;
+        namespace vuk = spec::vision::uses_inputs;
+        const auto& vc = *config.vision;
+        const auto vh     = std::uint64_t{vc.hidden_size};
+        const auto vinter = std::uint64_t{vc.intermediate_size};
+        const auto vq     = std::uint64_t{vc.num_attention_heads} * vc.head_dim;
+        const auto vd     = std::uint64_t{vc.head_dim};
+        const auto vpf    = std::uint64_t{vc.patch_features()};
+        const auto vpos   = std::uint64_t{vc.position_embedding_size};
+
+        VisionWeights vw{};
+        vw.patch_input_proj = b.parameter(std::string(vbk::kPatchInputProj), {vh, vpf},
+                                          {std::string(vuk::kPatchPixels)}, QType::BF16);
+        vw.patch_pos_table =
+            b.direct(std::string(vbk::kPatchPosTable), {2U, vpos, vh}, QType::BF16);
+        vw.embed_vision_proj = b.parameter(std::string(vbk::kEmbedVisionProj), {h, vh},
+                                           {std::string(vuk::kPooledNorm)}, QType::BF16);
+
+        vw.layers.reserve(vc.num_hidden_layers);
+        for (std::uint32_t i = 0; i < vc.num_hidden_layers; ++i) {
+            const std::string attn_in  = vuk::layer_input(i, vuk::kAttnInput);
+            const std::string attn_out = vuk::layer_input(i, vuk::kAttnOutput);
+            const std::string ffn_in   = vuk::layer_input(i, vuk::kFfnInput);
+            const std::string ffn_act  = vuk::layer_input(i, vuk::kFfnAct);
+
+            VisionLayerWeights vlw{};
+            vlw.attn_input_norm =
+                b.direct(vbk::layer_binding(i, vbk::kAttnInputNorm), {vh}, QType::BF16);
+            vlw.attn_query = b.parameter(vbk::layer_binding(i, vbk::kAttnQuery), {vq, vh},
+                                         {attn_in}, QType::BF16);
+            vlw.attn_key   = b.parameter(vbk::layer_binding(i, vbk::kAttnKey), {vq, vh}, {attn_in},
+                                         QType::BF16);
+            vlw.attn_value = b.parameter(vbk::layer_binding(i, vbk::kAttnValue), {vq, vh},
+                                         {attn_in}, QType::BF16);
+            vlw.attn_q_norm = b.direct(vbk::layer_binding(i, vbk::kAttnQNorm), {vd}, QType::BF16);
+            vlw.attn_k_norm = b.direct(vbk::layer_binding(i, vbk::kAttnKNorm), {vd}, QType::BF16);
+            vlw.attn_output = b.parameter(vbk::layer_binding(i, vbk::kAttnOutput), {vh, vq},
+                                          {attn_out}, QType::BF16);
+            vlw.attn_post_norm =
+                b.direct(vbk::layer_binding(i, vbk::kAttnPostNorm), {vh}, QType::BF16);
+            vlw.ffn_input_norm =
+                b.direct(vbk::layer_binding(i, vbk::kFfnInputNorm), {vh}, QType::BF16);
+            vlw.ffn_gate = b.parameter(vbk::layer_binding(i, vbk::kFfnGate), {vinter, vh}, {ffn_in},
+                                       QType::BF16);
+            vlw.ffn_up   = b.parameter(vbk::layer_binding(i, vbk::kFfnUp), {vinter, vh}, {ffn_in},
+                                       QType::BF16);
+            vlw.ffn_down = b.parameter(vbk::layer_binding(i, vbk::kFfnDown), {vh, vinter},
+                                       {ffn_act}, QType::BF16);
+            vlw.ffn_post_norm =
+                b.direct(vbk::layer_binding(i, vbk::kFfnPostNorm), {vh}, QType::BF16);
+            vw.layers.push_back(vlw);
+        }
+        w.vision = std::move(vw);
+    }
+
     return w;
 }
 
@@ -173,14 +243,20 @@ std::span<const float> ModelDefinition::layer_output_scales() const noexcept {
     return impl_->layer_output_scales;
 }
 
+std::size_t ModelDefinition::expected_physical_objects() const noexcept {
+    return spec::kTotalPhysicalTensorObjects +
+           (impl_->config.vision ? spec::kVisionPhysicalTensorObjects : 0U);
+}
+
 ops::WeightInput ModelDefinition::input(WeightId id) const {
     return weight_input(impl_->descriptions, id);
 }
 
-std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& reader) {
+std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& reader,
+                                                       DefinitionOptions options) {
     auto out         = std::make_unique<ModelDefinition::Impl>();
     out->artifact_id = reader.artifact_id();
-    out->config      = parse_config(reader.directory());
+    out->config      = parse_config(reader.directory(), options.load_vision);
 
     artifact::Binder binder(reader);
     out->resources = bind_resources(binder, out->config);
@@ -196,6 +272,7 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
     out->info.native_context    = out->config.trained_context_length;
     out->info.position_capacity = out->config.max_position_embeddings;
     out->info.embedding_dim     = out->config.output_dim;
+    out->info.supports_vision   = out->config.vision.has_value();
 
     out->parents.resize(reader.directory().objects.size());
     out->references.reserve(pending.size());
@@ -221,15 +298,19 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
         out->references.push_back(std::move(parameter.reference));
     }
 
-    if (out->descriptions.size() != spec::kTotalLogicalParameters) {
-        throw ArtifactError("GemmaEmbedding2 expected " +
-                            std::to_string(spec::kTotalLogicalParameters) +
+    const std::size_t expected_logical =
+        spec::kTotalLogicalParameters +
+        (out->config.vision ? spec::kVisionLogicalParameters : 0U);
+    const std::size_t expected_physical =
+        spec::kTotalPhysicalTensorObjects +
+        (out->config.vision ? spec::kVisionPhysicalTensorObjects : 0U);
+    if (out->descriptions.size() != expected_logical) {
+        throw ArtifactError("GemmaEmbedding2 expected " + std::to_string(expected_logical) +
                             " logical parameters, bound " +
                             std::to_string(out->descriptions.size()));
     }
-    if (unique_tensor_objects.size() != spec::kTotalPhysicalTensorObjects) {
-        throw ArtifactError("GemmaEmbedding2 expected " +
-                            std::to_string(spec::kTotalPhysicalTensorObjects) +
+    if (unique_tensor_objects.size() != expected_physical) {
+        throw ArtifactError("GemmaEmbedding2 expected " + std::to_string(expected_physical) +
                             " physical tensor objects, resolved " +
                             std::to_string(unique_tensor_objects.size()));
     }
@@ -257,6 +338,33 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
         } catch (const std::exception& error) {
             throw ArtifactError("GemmaEmbedding2 layer " + std::to_string(i) +
                                 " packed FFN gate+up binding invalid: " + error.what());
+        }
+    }
+    if (out->weights.vision) {
+        const auto& vw = *out->weights.vision;
+        for (std::uint32_t i = 0; i < vw.layers.size(); ++i) {
+            const auto& vlw = vw.layers[i];
+            try {
+                const std::array qkv{
+                    weight_input(out->descriptions, vlw.attn_query),
+                    weight_input(out->descriptions, vlw.attn_key),
+                    weight_input(out->descriptions, vlw.attn_value),
+                };
+                (void)ops::describe_linear_weight(qkv);
+            } catch (const std::exception& error) {
+                throw ArtifactError("GemmaEmbedding2 vision layer " + std::to_string(i) +
+                                    " packed QKV binding invalid: " + error.what());
+            }
+            try {
+                const std::array gate_up{
+                    weight_input(out->descriptions, vlw.ffn_gate),
+                    weight_input(out->descriptions, vlw.ffn_up),
+                };
+                (void)ops::describe_linear_weight(gate_up);
+            } catch (const std::exception& error) {
+                throw ArtifactError("GemmaEmbedding2 vision layer " + std::to_string(i) +
+                                    " packed FFN gate+up binding invalid: " + error.what());
+            }
         }
     }
 

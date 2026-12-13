@@ -4,6 +4,7 @@
 
 #include "ninfer/engine.h"
 #include "product/config/options.h"
+#include "serve/openai_embeddings.h"
 #include "serve/request.h"
 
 #include <nlohmann/json.hpp>
@@ -92,9 +93,22 @@ public:
     [[nodiscard]] std::uint32_t native_output_dim() const {
         return engine_->description().embedding_dim;
     }
+    [[nodiscard]] bool supports_vision() const {
+        return engine_->description().supports_vision;
+    }
+    [[nodiscard]] bool supports_audio() const {
+        return engine_->description().supports_audio;
+    }
     [[nodiscard]] ninfer::PleResidencyStatus ple_residency_status() const {
         return engine_->ple_residency_status();
     }
+
+    // Resolves any media_sources on an OpenAIEmbeddingRequest via product::media_acquire and
+    // populates OwnedMedia::bytes in-place, enforcing vision capability, loopback-only local file
+    // policy, and aggregate byte budget.
+    void acquire_media(OpenAIEmbeddingRequest& request,
+                       const std::function<bool()>& is_cancelled = {},
+                       bool allow_local_files = false) const;
 
     // Executes one embedding batch against the Engine and translates Engine errors into the HTTP
     // ApiException contract.

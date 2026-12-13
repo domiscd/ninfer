@@ -2,6 +2,7 @@
 #include "models/gemma_embedding2/frontend.h"
 #include "models/gemma_embedding2/program.h"
 #include "models/gemma_embedding2/spec.h"
+#include "models/gemma_embedding2/vision_preprocess.h"
 #include "models/registry.h"
 #include "runtime/engine/embedding_core.h"
 #include "text/tokenizer.h"
@@ -848,6 +849,74 @@ int run_gpu_test() {
 }
 #endif
 
+void test_vision_preprocess_math() {
+    // 320x240 image at default 280 soft tokens -> 912x672, 57x42 patches, 266 soft tokens
+    {
+        const auto g = ge2::compute_vision_resize_size(240, 320, 280);
+        require(g.target_height == 672 && g.target_width == 912, "320x240@280 target size");
+        require(g.patch_height == 42 && g.patch_width == 57, "320x240@280 patch grid");
+        require(g.patch_count == 2394 && g.soft_tokens == 266, "320x240@280 counts");
+    }
+    // 320x240 image at 70 soft tokens -> 432x336, 27x21 patches, 63 soft tokens
+    {
+        const auto g = ge2::compute_vision_resize_size(240, 320, 70);
+        require(g.target_height == 336 && g.target_width == 432, "320x240@70 target size");
+        require(g.patch_height == 21 && g.patch_width == 27, "320x240@70 patch grid");
+        require(g.patch_count == 567 && g.soft_tokens == 63, "320x240@70 counts");
+    }
+    // 240x160 video frame at 140 soft tokens -> 672x432, 42x27 patches, 126 soft tokens
+    {
+        const auto g = ge2::compute_vision_resize_size(160, 240, 140);
+        require(g.target_height == 432 && g.target_width == 672, "240x160@140 target size");
+        require(g.patch_height == 27 && g.patch_width == 42, "240x160@140 patch grid");
+        require(g.patch_count == 1134 && g.soft_tokens == 126, "240x160@140 counts");
+    }
+    // Extreme aspect ratio clamping (10x2000)
+    {
+        const auto g = ge2::compute_vision_resize_size(10, 2000, 70);
+        require(g.target_height == 48 && g.target_width == 70 * 48, "extreme wide aspect clamp");
+    }
+    // Video frame sampling: 3s @ 10fps -> 1fps -> [0, 10, 20]
+    {
+        const auto idx = ge2::sample_video_frame_indices(30, 10.0, 3.0, 1.0, 32, "uniform");
+        require(idx == std::vector<int>({0, 10, 20}), "3s@10fps -> [0, 10, 20]");
+    }
+    // Video overflow uniform vs truncate (> 32 frames)
+    {
+        const auto uni = ge2::sample_video_frame_indices(1000, 10.0, 100.0, 1.0, 32, "uniform");
+        require(uni.size() == 32 && uni.front() == 0 && uni.back() == 990,
+                "100s uniform overflow to 32 frames");
+        const auto trn = ge2::sample_video_frame_indices(1000, 10.0, 100.0, 1.0, 32, "truncate");
+        require(trn.size() == 32 && trn.front() == 0 && trn.back() == 310,
+                "100s truncate overflow to 32 frames");
+        // Extreme duration * target_fps: must stay O(max_frames) with zero int overflow / OOM.
+        const auto huge = ge2::sample_video_frame_indices(30, 10.0, 3.0, 1.0e9, 32, "uniform");
+        require(huge.size() == 32 && huge.front() == 0 && huge.back() == 29,
+                "extreme target_fps stays O(max_frames) and in [0, total_frames-1]");
+    }
+    // Preprocess synthetic RGB frame: verifies (x, y) order & [-1, 1] BF16 rescaling
+    {
+        media::decode::Image img;
+        img.width  = 96;
+        img.height = 48;
+        img.rgb.assign(static_cast<std::size_t>(img.width * img.height * 3), 255U);
+        ge2::VisionProcessorConfig cfg{};
+        const auto frame = ge2::preprocess_rgb_frame(std::move(img), 70, cfg);
+        require(frame.patch_width > 0 && frame.patch_height > 0 &&
+                    frame.patch_count == frame.patch_width * frame.patch_height &&
+                    frame.soft_tokens * 9 == frame.patch_count,
+                "preprocessed frame grid invariant");
+        // First patch has (px=0, py=0), second has (px=1, py=0), row 1 col 0 has (px=0, py=1).
+        require(frame.positions_xy[0] == 0 && frame.positions_xy[1] == 0, "pos(0) == (0,0)");
+        require(frame.positions_xy[2] == 1 && frame.positions_xy[3] == 0, "pos(1) == (1,0)");
+        const std::size_t row1 = static_cast<std::size_t>(frame.patch_width) * 2U;
+        require(frame.positions_xy[row1] == 0 && frame.positions_xy[row1 + 1] == 1,
+                "pos(pw) == (0,1)");
+        // u8=255 -> 2*(1.0 - 0.5) = +1.0 -> BF16 0x3F80
+        require(frame.patches_bf16[0] == 0x3F80U, "u8=255 rescales to BF16 +1.0");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -870,6 +939,7 @@ int main(int argc, char** argv) {
             test_graph_bucket_ladder();
             test_frontend_wrapping_and_truncation();
             test_embedding_core_coalescing_splitting_and_cancel();
+            test_vision_preprocess_math();
             std::cout << "[PASS] GemmaEmbedding2 host unit tests passed\n";
         }
         if (run_gpu) {

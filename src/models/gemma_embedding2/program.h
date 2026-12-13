@@ -6,6 +6,7 @@
 #include "core/tensor.h"
 #include "models/gemma_embedding2/model.h"
 #include "models/gemma_embedding2/spec.h"
+#include "models/gemma_embedding2/vision_preprocess.h"
 #include "ninfer/observability/resources.h"
 #include "ninfer/ops/bidirectional_attention.h"
 #include "ninfer/ops/ragged.h"
@@ -27,6 +28,7 @@ struct EmbeddingBatchSequence {
     std::uint32_t output_dim = 0; // in [1, config.output_dim]
     bool normalize           = true;
     float* output_dest       = nullptr; // caller-owned buffer of output_dim floats
+    const PreparedSequenceVision* vision = nullptr;
 };
 
 struct BatchExecutionStats {
@@ -149,12 +151,19 @@ private:
         DecodeGraphExecutable executable;
     };
 
+    struct VisionSplice {
+        Tensor embeddings; // BF16 [text_hidden=512, N_soft_total]
+        Tensor indices;    // I32 [N_soft_total]
+    };
+
     BufferViews layout_activation_views(MemorySpan activation_region, std::int32_t t_cap,
                                         std::int32_t s_cap, std::size_t op_workspace_bytes,
                                         Tensor d_ids, Tensor d_positions, Tensor d_cu_seqlens,
                                         Tensor d_num_seqs, Tensor d_total_tokens) const;
+    void encode_vision_frames(std::span<const PreparedVisionFrame* const> frames,
+                              Tensor& out_embeddings, CudaExecutionView exec);
     void run_forward(BufferViews& views, std::int32_t t_cap, std::int32_t s_cap,
-                     CudaExecutionView exec) const;
+                     CudaExecutionView exec, const VisionSplice* splice = nullptr) const;
     void capture_buckets(const StartupObserver* observer);
     void unpack_outputs(std::span<const EmbeddingBatchSequence> sequences,
                         bool fast_gpu_normalized, const float* fp32_src,

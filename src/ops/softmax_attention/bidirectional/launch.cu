@@ -15,11 +15,13 @@ void launch_profile(const Tensor& q, const Tensor& k, const Tensor& v,
     constexpr int kBr       = kTileRows; // 32
     constexpr int kBc       = 32;
     constexpr int kWarpsQ   = kBr / 16;
-    constexpr int kWarpsD   = D / 128;
+    constexpr int kDChunk   = D < 128 ? D : 128;
+    constexpr int kWarpsD   = D / kDChunk;
     constexpr int kThreads  = kWarpsQ * kWarpsD * 32;
     constexpr int kSmemBytes =
         (kBr + kBc) * D * static_cast<int>(sizeof(__nv_bfloat16)) +
-        kWarpsQ * kWarpsD * (kBc / 8) * 4 * 32 * static_cast<int>(sizeof(float));
+        (kWarpsD > 1 ? kWarpsQ * kWarpsD * (kBc / 8) * 4 * 32 * static_cast<int>(sizeof(float))
+                     : 0);
 
     constexpr auto kernel = bidirectional_flash_kernel<D, Hq, Hkv, kBr, kBc>;
     if constexpr (kSmemBytes > 48 * 1024) {
@@ -59,6 +61,10 @@ void launch_bidirectional_attention(const Tensor& q, const Tensor& k, const Tens
                                     const BidirectionalAttentionPlan& plan, float scale,
                                     std::int32_t half_window, Tensor& out, cudaStream_t stream) {
     const auto g = plan.geometry;
+    if (g.head_dim == 64 && g.query_heads == 12 && g.kv_heads == 12) {
+        launch_profile<64, 12, 12>(q, k, v, plan, scale, half_window, out, stream);
+        return;
+    }
     if (g.head_dim == 256 && g.query_heads == 4 && g.kv_heads == 2) {
         launch_profile<256, 4, 2>(q, k, v, plan, scale, half_window, out, stream);
         return;

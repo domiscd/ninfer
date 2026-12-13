@@ -2809,6 +2809,49 @@ Release, Ninja, `embeddinggemma_2_bf16.ninfer`):
     - Sustained `8t x batch 8` (`~314` tok): NInfer **`618.0k tok/s`** (`1,968 docs/s`,
       `p50=29.0 ms`) vs vLLM `156.2k tok/s` (`497 docs/s`, `p50=119.2 ms`, **`3.96x`**, `4.14x`
       with `base64`).
+- **Multimodal Vision (`gemma4_vision` Image + Video, PR 1 — `feat/embed-multimodal-vision`):**
+  - Source integration:
+    - Converter (`tools/convert/gemma_embedding2.py`): `--components` (`auto` default, `text`,
+      `text,vision`) emits `components["vision"]` with `gemma4_vision` config,
+      `processor_config.json`, and 211 logical BF16 vision bindings packed into 163 physical BF16
+      tensors (`504` total tensors + `3` resources, `867.56 MiB` payload on `google/embeddinggemma-2`,
+      with text-only `.ninfer` and GGUF text-only conversion remaining backward-compatible).
+    - Vision preprocessing (`src/models/gemma_embedding2/vision_preprocess.*`, `frontend.*`):
+      exact `Gemma4ImageProcessor` aspect-ratio resize (`patch_size=16`, `pooling_kernel_size=3`,
+      `max_soft_tokens` in `70..1120`, default `280` image / `140` video) and
+      `EmbeddingGemma2VideoProcessor` frame sampling (`fps=1`, `max_frames=32`, `uniform`/`truncate`)
+      via `ninfer::media::decode`, expanding `<boi> + N*<image>/<video> + <eoi>` with no inter-frame
+      separator.
+    - CUDA `gemma4_vision` encoder & multimodal splice (`src/models/gemma_embedding2/program.*`,
+      `src/ops/pooling/vision_gemma4.cu`, `src/ops/rope/rmsnorm/qkv_split.cu`,
+      `src/ops/softmax_attention/bidirectional/`, `src/ops/linear/projection/bf16/`,
+      `src/ops/linear/geglu/`): 16-layer BF16/FP32 ViT with 2D axial RoPE (`theta=100.0`), D=64
+      12-head bidirectional attention (`scale=1.0`), fused `[6144, 768]` GeGLU, 3×3 spatial pool +
+      `sqrt(768)` + unweighted RMSNorm + `[512, 768]` projection, chunked to cap transient vision
+      workspace, and spliced into `x_0` prior to `per_layer_model_proj` while keeping the text-only
+      CUDA Graph fast path unchanged.
+    - Auto-loaded optional `vision` component (`--no-vision` opt-out, `--no-audio` reserved) and
+      dual multimodal `POST /v1/embeddings` wire format (OpenAI/vLLM `messages` & content-parts
+      arrays + Sentence-Transformers dicts + heterogeneous batches, media acquisition in
+      `EmbeddingService` via `ninfer::product::media_acquire::acquire_bytes`, HTTP 400
+      `audio_not_supported` for audio).
+  - Windows 11 RTX PRO 6000 Blackwell qualification (`MSVC 19.52` / `CUDA 13.3` / `sm_120a`):
+    - Unit & CUDA op-oracle suites: `tests/convert/test_gemma_embedding2_convert.py` (`3/3`),
+      `ninfer_cli_options_test`, `ninfer_embeddings_http_test`, `ninfer_gemma_embedding2_host_test`,
+      `ninfer_gemma_embedding2_gpu_test`, and `ninfer_embedding_ops_test` (including independent
+      FP64 oracles for all 6 vision ops) all PASS.
+    - End-to-end `/v1/embeddings` parity vs HF BF16 CPU oracle (`transformers 5.19.0`, synthetic
+      320×240 PNG and 3s 240×160 10fps MP4):
+      `text_raw = 0.9999602`, `text_query = 0.9999608`, `text_doc = 0.9999384`,
+      `image_only = 0.9999362`, `image_budget_70 = 0.9999395`, `text_plus_image = 0.9999088`;
+      against the same-SWS (`bilinear+full_chroma_int+accurate_rnd`) decoded frames,
+      `video_only = 0.9999550`, `text_plus_video = 0.9998952`,
+      `interleaved_text_image_video = 0.9999407` (against bare `ffmpeg` default fast-chroma YUV→RGB,
+      video cosine is `0.99739–0.99767`, matching HF's own `0.99742` delta between the two
+      `libswscale` modes). Both wire formats, `file://` & `data:` URIs, heterogeneous batches,
+      Matryoshka `128/256/512/768`, `base64`, audio rejection, `--no-vision` (`516.9 MiB` weights
+      vs `836.9 MiB` with vision; `313.5 MiB` runtime workspace), and text-only `.ninfer` backward
+      compatibility all verified.
 
 Open hardware qualification: Linux build/qualification and physical RTX 5090 qualification remain
 unverified.

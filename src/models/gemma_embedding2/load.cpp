@@ -34,11 +34,12 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
     }
 
     auto storage = artifact::plan_materialization(reader, requests);
-    if (storage.device_objects.size() != spec::kTotalPhysicalTensorObjects) {
+    const std::size_t expected_objects = definition->expected_physical_objects();
+    if (storage.device_objects.size() != expected_objects) {
         throw artifact::ArtifactError("GemmaEmbedding2 planned " +
                                       std::to_string(storage.device_objects.size()) +
                                       " device objects, expected " +
-                                      std::to_string(spec::kTotalPhysicalTensorObjects));
+                                      std::to_string(expected_objects));
     }
     return {reader, std::move(definition), std::move(storage), std::move(devices)};
 }

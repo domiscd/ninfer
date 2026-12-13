@@ -45,11 +45,16 @@ def main(argv: list[str] | None = None) -> None:
         help="public model name saved in artifact metadata (default: %(default)s)",
     )
     parser.add_argument(
+        "--components",
+        default="auto",
+        help="comma-separated components to materialize: auto (default: text + vision if present), text, or text,vision",
+    )
+    parser.add_argument(
         "--resource",
         action="append",
         default=[],
         metavar="ROLE=PATH",
-        help="override embedded resource (tokenizer.json or tokenizer_config.json)",
+        help="override embedded resource (tokenizer.json, tokenizer_config.json, or processor_config.json)",
     )
     parser.add_argument(
         "--max-file-bytes",
@@ -83,6 +88,7 @@ def main(argv: list[str] | None = None) -> None:
         args.model,
         args.out,
         name=args.name,
+        components=args.components,
         resource_overrides=overrides or None,
         max_file_bytes=args.max_file_bytes,
         overwrite=args.overwrite,

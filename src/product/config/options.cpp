@@ -391,7 +391,11 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
             engine.chat_template_path = path();
             break;
         case Field::Vision:
-            engine.enable_vision = boolean();
+            engine.enable_vision           = boolean();
+            engine.embedding.enable_vision = boolean();
+            break;
+        case Field::Audio:
+            engine.embedding.enable_audio = boolean();
             break;
         case Field::VisionMemoryBudget:
             engine.vision_memory_budget_bytes = u64();

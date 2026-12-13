@@ -162,8 +162,10 @@ public:
             throw RequestError(RequestErrorKind::Unavailable, "embedding engine is unavailable");
         }
 
-        // Tokenize and validate on the caller thread so concurrent callers run in parallel.
-        auto prepared      = instance_.frontend.prepare(request);
+        // Tokenize and preprocess media on the caller thread so concurrent callers run in parallel.
+        PreparationControl prep_ctrl{};
+        prep_ctrl.cancellation = cancellation;
+        auto prepared      = instance_.frontend.prepare(request, prep_ctrl);
         const auto t_token = Clock::now();
         if (cancellation.requested()) {
             throw RequestError(RequestErrorKind::Cancelled, "embedding request cancelled");
@@ -171,6 +173,7 @@ public:
 
         auto pending              = std::make_shared<PendingRequest>();
         pending->sequences        = std::move(prepared.sequences);
+        pending->sequence_vision  = std::move(prepared.sequence_vision);
         pending->input_tokens     = std::move(prepared.input_tokens);
         pending->total_tokens     = prepared.total_tokens;
         pending->dimensions       = prepared.dimensions;
@@ -254,6 +257,7 @@ public:
 private:
     struct PendingRequest {
         std::vector<std::vector<TokenId>> sequences;
+        std::vector<models::gemma_embedding2::PreparedSequenceVision> sequence_vision;
         std::vector<std::uint32_t> input_tokens;
         std::uint64_t total_tokens = 0;
         std::uint32_t dimensions   = 0;
@@ -534,12 +538,18 @@ private:
             seq_views.reserve(batch.size());
             for (const auto& item : batch) {
                 auto& req = *item.request;
+                const models::gemma_embedding2::PreparedSequenceVision* vis_ptr =
+                    (item.sequence_index < req.sequence_vision.size() &&
+                     !req.sequence_vision[item.sequence_index].empty())
+                        ? &req.sequence_vision[item.sequence_index]
+                        : nullptr;
                 seq_views.push_back({
                     std::span<const TokenId>(req.sequences[item.sequence_index]),
                     req.dimensions,
                     req.normalize,
                     req.embeddings.data() +
                         item.sequence_index * static_cast<std::size_t>(req.dimensions),
+                    vis_ptr,
                 });
             }
 

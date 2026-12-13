@@ -79,7 +79,22 @@ ConstructedModel build_embedding_model(const artifact::Reader& reader, EngineOpt
     }
 
     StartupPhaseScope plan_phase(options.startup_observer, StartupPhase::TargetPlan);
-    auto definition = models::gemma_embedding2::read_definition(reader);
+    const bool artifact_has_vision =
+        reader.directory().components.contains(models::gemma_embedding2::spec::kVisionComponent);
+    const bool load_vision = options.embedding.enable_vision.value_or(artifact_has_vision);
+    if (load_vision && !artifact_has_vision) {
+        throw std::invalid_argument(
+            "GemmaEmbedding2 artifact does not contain a vision component (--vision requested)");
+    }
+    if (options.embedding.enable_audio.value_or(false)) {
+        throw std::invalid_argument(
+            "GemmaEmbedding2 audio component loading is not yet supported");
+    }
+    options.enable_vision           = load_vision;
+    options.embedding.enable_vision = load_vision;
+
+    auto definition = models::gemma_embedding2::read_definition(
+        reader, models::gemma_embedding2::DefinitionOptions{.load_vision = load_vision});
     const auto& cfg = definition->config();
     const std::uint32_t min_ctx = std::max<std::uint32_t>(1U, cfg.min_wrapped_tokens());
     if (options.max_context < min_ctx || options.max_context > cfg.max_position_embeddings) {
@@ -226,7 +241,9 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     case EnginePurpose::Embedding:
         options.max_concurrency = 1;
         options.speculative     = {};
-        options.enable_vision   = false;
+        if (options.enable_vision && !options.embedding.enable_vision) {
+            options.embedding.enable_vision = true;
+        }
         options.context_cache   = ContextCacheOptions{.enabled = false, .host_capacity_bytes = 0};
         if (options.embedding.max_batch_tokens == 0) {
             throw std::invalid_argument("Engine embedding.max_batch_tokens must be positive");

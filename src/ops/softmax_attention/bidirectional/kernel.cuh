@@ -84,23 +84,23 @@ __device__ __forceinline__ void stage_matrix_cp_async(__nv_bfloat16* __restrict_
 }
 
 // Blackwell sm_120a BF16 MMA bidirectional varlen FlashAttention kernel with optional symmetric SWA.
-// WarpsQ = Br / 16 = 2 warps over query rows; WarpsD = D / 128 (2 for D=256, 4 for D=512).
-// Each warp owns 16 query rows and 128 D-dimensions -> 64 FP32 accumulator registers (zero spills).
+// WarpsQ = Br / 16 = 2 warps over query rows; WarpsD = D / min(D, 128) (1 for D=64, 2 for D=256, 4 for D=512).
+// Each warp owns 16 query rows and min(D, 128) D-dimensions (zero register spills).
 template <int D, int Hq, int Hkv, int Br = 32, int Bc = 32>
-__launch_bounds__((Br / 16) * (D / 128) * 32) __global__
+__launch_bounds__((Br / 16) * (D / (D < 128 ? D : 128)) * 32) __global__
     void bidirectional_flash_kernel(const __nv_bfloat16* __restrict__ q,
                                     const __nv_bfloat16* __restrict__ k,
                                     const __nv_bfloat16* __restrict__ v,
                                     const TileDescriptor* __restrict__ tiles, float scale,
                                     std::int32_t half_window, __nv_bfloat16* __restrict__ out) {
-    static_assert(D == 256 || D == 512);
+    static_assert(D == 64 || D == 256 || D == 512);
     static_assert(Br == 32 && Bc == 32);
     static_assert(Hq % Hkv == 0);
 
     constexpr int kWarpsQ     = Br / 16;   // 2
-    constexpr int kDChunk     = 128;
-    constexpr int kWarpsD     = D / kDChunk; // 2 (D=256) or 4 (D=512)
-    constexpr int kThreads    = kWarpsQ * kWarpsD * 32; // 128 or 256
+    constexpr int kDChunk     = D < 128 ? D : 128;
+    constexpr int kWarpsD     = D / kDChunk; // 1 (D=64), 2 (D=256), or 4 (D=512)
+    constexpr int kThreads    = kWarpsQ * kWarpsD * 32; // 64, 128, or 256
     constexpr int kQKNt       = Bc / 8;     // 4
     constexpr int kQKKs       = kDChunk / 16; // 8
     constexpr int kPVNt       = kDChunk / 8;  // 16
@@ -245,35 +245,42 @@ __launch_bounds__((Br / 16) * (D / 128) * 32) __global__
             }
         }
 
-        // 3. Publish partial QK^T scores to bank-conflict-free lane-major buffer.
-        constexpr int kWarpScoreFloats = kQKNt * 4 * 32; // 16 * 32 = 512 floats
-        float* s_mine = s_s + (wq * kWarpsD + wd) * kWarpScoreFloats;
+        // 3. Publish partial QK^T scores when D is split across WarpsD warps, then kick off V load.
+        if constexpr (kWarpsD > 1) {
+            constexpr int kWarpScoreFloats = kQKNt * 4 * 32; // 16 * 32 = 512 floats
+            float* s_mine = s_s + (wq * kWarpsD + wd) * kWarpScoreFloats;
 #pragma unroll
-        for (int nt = 0; nt < kQKNt; ++nt) {
+            for (int nt = 0; nt < kQKNt; ++nt) {
 #pragma unroll
-            for (int item = 0; item < 4; ++item) {
-                s_mine[(nt * 4 + item) * 32 + lane] = score[nt][item];
-            }
-        }
-        __syncthreads();
-
-        // 4. Immediately kick off async V load into kv_s while reducing scores & running softmax!
-        stage_matrix_cp_async<Bc, kThreads, D>(kv_s, v, key0, k_end, kv_head, Hkv, tid);
-        common::cp_commit();
-
-        // 5. Sum partial QK^T scores across all WarpsD warps for this wq.
-#pragma unroll
-        for (int nt = 0; nt < kQKNt; ++nt) {
-#pragma unroll
-            for (int item = 0; item < 4; ++item) {
-                float total = 0.0f;
-#pragma unroll
-                for (int w = 0; w < kWarpsD; ++w) {
-                    total += s_s[(wq * kWarpsD + w) * kWarpScoreFloats + (nt * 4 + item) * 32 +
-                                 lane];
+                for (int item = 0; item < 4; ++item) {
+                    s_mine[(nt * 4 + item) * 32 + lane] = score[nt][item];
                 }
-                score[nt][item] = total;
             }
+            __syncthreads();
+
+            // 4. Immediately kick off async V load into kv_s while reducing scores & running softmax!
+            stage_matrix_cp_async<Bc, kThreads, D>(kv_s, v, key0, k_end, kv_head, Hkv, tid);
+            common::cp_commit();
+
+            // 5. Sum partial QK^T scores across all WarpsD warps for this wq.
+#pragma unroll
+            for (int nt = 0; nt < kQKNt; ++nt) {
+#pragma unroll
+                for (int item = 0; item < 4; ++item) {
+                    float total = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < kWarpsD; ++w) {
+                        total += s_s[(wq * kWarpsD + w) * kWarpScoreFloats + (nt * 4 + item) * 32 +
+                                     lane];
+                    }
+                    score[nt][item] = total;
+                }
+            }
+        } else {
+            // Ensure both Q-warps finished reading K from kv_s before overwriting kv_s with V.
+            __syncthreads();
+            stage_matrix_cp_async<Bc, kThreads, D>(kv_s, v, key0, k_end, kv_head, Hkv, tid);
+            common::cp_commit();
         }
 
         // 6. Apply exact segment & symmetric SWA mask (|q - k| <= half_window) + online softmax.

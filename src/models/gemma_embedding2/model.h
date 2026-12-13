@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -60,6 +61,26 @@ struct LayerParameters {
     float layer_output_scale = 1.0F;
 };
 
+struct VisionLayerParameters {
+    Tensor attn_input_norm;
+    ops::SingleProjectionWeight attn_qkv;
+    Tensor attn_q_norm;
+    Tensor attn_k_norm;
+    ops::SingleProjectionWeight attn_output;
+    Tensor attn_post_norm;
+    Tensor ffn_input_norm;
+    ops::SingleProjectionWeight ffn_gate_up;
+    ops::SingleProjectionWeight ffn_down;
+    Tensor ffn_post_norm;
+};
+
+struct VisionParameters {
+    ops::SingleProjectionWeight patch_input_proj;
+    Tensor patch_pos_table; // BF16 [768, 10240, 2] (row-major [2, 10240, 768])
+    ops::SingleProjectionWeight embed_vision_proj;
+    std::vector<VisionLayerParameters> layers;
+};
+
 struct Parameters {
     explicit Parameters(const ModelShard& model);
 
@@ -73,6 +94,7 @@ struct Parameters {
     Tensor final_norm;
     ops::SingleProjectionWeight output_proj;
     std::vector<LayerParameters> layers;
+    std::optional<VisionParameters> vision;
 };
 
 } // namespace ninfer::models::gemma_embedding2

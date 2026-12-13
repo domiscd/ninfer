@@ -1,4 +1,5 @@
 #include "models/gemma_embedding2/frontend.h"
+#include "models/gemma_embedding2/spec.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -20,6 +21,10 @@ Frontend::Frontend(std::shared_ptr<const ModelDefinition> definition, std::uint3
     : Frontend(definition ? definition->resources().tokenizer : nullptr,
                definition ? definition->config() : Config{}, max_context) {
     definition_ = std::move(definition);
+    if (definition_ && config_.vision) {
+        vision_processor_ = parse_vision_processor_config(
+            definition_->resources().processor_config_json, *config_.vision);
+    }
 }
 
 Frontend::Frontend(std::shared_ptr<const text::Tokenizer> tokenizer, Config config,
@@ -41,6 +46,176 @@ Frontend::Frontend(std::shared_ptr<const text::Tokenizer> tokenizer, Config conf
                                     ") exceeds max_position_embeddings (" +
                                     std::to_string(config_.max_position_embeddings) + ")");
     }
+    if (config_.vision) {
+        vision_processor_ = parse_vision_processor_config({}, *config_.vision);
+    }
+}
+
+std::pair<std::vector<TokenId>, PreparedSequenceVision>
+Frontend::encode_multimodal_input(const MultimodalEmbeddingInput& input, bool truncate,
+                                  const PreparationControl& control) const {
+    if (input.parts.empty()) {
+        throw std::invalid_argument("multimodal embedding input must contain at least one part");
+    }
+
+    bool has_vision_media = false;
+    bool has_manual_placeholder = false;
+    for (const auto& part : input.parts) {
+        if (part.kind == MessagePartKind::Media) {
+            if (part.media.kind == MediaKind::Audio) {
+                throw RequestError(RequestErrorKind::InvalidMedia,
+                                   "audio embeddings are not supported yet");
+            }
+            has_vision_media = true;
+        } else {
+            if (part.text.find(spec::vision::kImagePlaceholder) != std::string::npos ||
+                part.text.find(spec::vision::kVideoPlaceholder) != std::string::npos) {
+                has_manual_placeholder = true;
+            }
+            if (part.text.find(spec::vision::kAudioPlaceholder) != std::string::npos) {
+                throw RequestError(RequestErrorKind::InvalidMedia,
+                                   "audio embeddings are not supported yet");
+            }
+        }
+    }
+
+    if (has_vision_media && (!config_.vision || !vision_processor_)) {
+        throw RequestError(
+            RequestErrorKind::InvalidMedia,
+            "vision encoder is not loaded (start without --no-vision on a multimodal artifact)");
+    }
+
+    std::vector<TokenId> out;
+    PreparedSequenceVision seq_vis;
+
+    if (config_.add_bos_token) { out.push_back(config_.bos_token_id); }
+
+    auto append_text_segment = [&](std::string_view text) {
+        if (text.empty()) { return; }
+        text::EncodeOptions opts;
+        opts.parse_added_tokens = true;
+        const std::vector<int> raw = tokenizer_->encode(text, opts);
+        for (const int id : raw) {
+            if (id < 0 || static_cast<std::uint32_t>(id) >= config_.vocab_size) {
+                throw std::runtime_error("GemmaEmbedding2 tokenizer emitted out-of-range token id");
+            }
+            out.push_back(static_cast<TokenId>(id));
+        }
+    };
+
+    auto append_image_part = [&](const EmbeddingPart& part) {
+        const auto& vc   = *config_.vision;
+        const auto mst   = part.max_soft_tokens ? part.max_soft_tokens : input.max_soft_tokens;
+        auto frame       = preprocess_image_bytes(part.media.bytes, *vision_processor_, mst, control);
+        out.push_back(vc.boi_token_id);
+        for (std::int32_t i = 0; i < frame.soft_tokens; ++i) {
+            seq_vis.splice_token_positions.push_back(static_cast<std::int32_t>(out.size()));
+            out.push_back(vc.image_token_id);
+        }
+        out.push_back(vc.eoi_token_id);
+        seq_vis.frames.push_back(std::move(frame));
+    };
+
+    auto append_video_part = [&](const EmbeddingPart& part) {
+        const auto& vc   = *config_.vision;
+        const auto mst   = part.max_soft_tokens ? part.max_soft_tokens : input.max_soft_tokens;
+        const auto fps   = part.video_fps ? part.video_fps : input.video_fps;
+        const auto mfrm  = part.video_max_frames ? part.video_max_frames : input.video_max_frames;
+        auto frames =
+            preprocess_video_bytes(part.media.bytes, *vision_processor_, mst, fps, mfrm, control);
+        // Video frames expand as consecutive (<boi> + N*<video> + <eoi>) blocks with NO separator.
+        for (auto& frame : frames) {
+            out.push_back(vc.boi_token_id);
+            for (std::int32_t i = 0; i < frame.soft_tokens; ++i) {
+                seq_vis.splice_token_positions.push_back(static_cast<std::int32_t>(out.size()));
+                out.push_back(vc.video_token_id);
+            }
+            out.push_back(vc.eoi_token_id);
+            seq_vis.frames.push_back(std::move(frame));
+        }
+    };
+
+    if (has_vision_media && has_manual_placeholder) {
+        std::vector<const EmbeddingPart*> images;
+        std::vector<const EmbeddingPart*> videos;
+        for (const auto& part : input.parts) {
+            if (part.kind == MessagePartKind::Media) {
+                if (part.media.kind == MediaKind::Image) {
+                    images.push_back(&part);
+                } else if (part.media.kind == MediaKind::Video) {
+                    videos.push_back(&part);
+                }
+            }
+        }
+        std::size_t img_idx = 0;
+        std::size_t vid_idx = 0;
+
+        for (const auto& part : input.parts) {
+            if (part.kind != MessagePartKind::Text) { continue; }
+            std::string_view rem = part.text;
+            while (!rem.empty()) {
+                const std::size_t ipos = rem.find(spec::vision::kImagePlaceholder);
+                const std::size_t vpos = rem.find(spec::vision::kVideoPlaceholder);
+                const std::size_t next = std::min(ipos, vpos);
+                if (next == std::string_view::npos) {
+                    append_text_segment(rem);
+                    break;
+                }
+                append_text_segment(rem.substr(0, next));
+                if (next == ipos) {
+                    if (img_idx >= images.size()) {
+                        throw RequestError(
+                            RequestErrorKind::InvalidMedia,
+                            "more <|image|> placeholders than image items provided");
+                    }
+                    append_image_part(*images[img_idx++]);
+                    rem.remove_prefix(next + spec::vision::kImagePlaceholder.size());
+                } else {
+                    if (vid_idx >= videos.size()) {
+                        throw RequestError(
+                            RequestErrorKind::InvalidMedia,
+                            "more <|video|> placeholders than video items provided");
+                    }
+                    append_video_part(*videos[vid_idx++]);
+                    rem.remove_prefix(next + spec::vision::kVideoPlaceholder.size());
+                }
+            }
+        }
+        if (img_idx != images.size()) {
+            throw RequestError(RequestErrorKind::InvalidMedia,
+                               "image item count exceeds <|image|> placeholder count");
+        }
+        if (vid_idx != videos.size()) {
+            throw RequestError(RequestErrorKind::InvalidMedia,
+                               "video item count exceeds <|video|> placeholder count");
+        }
+    } else {
+        for (const auto& part : input.parts) {
+            if (part.kind == MessagePartKind::Text) {
+                append_text_segment(part.text);
+            } else if (part.media.kind == MediaKind::Image) {
+                append_image_part(part);
+            } else if (part.media.kind == MediaKind::Video) {
+                append_video_part(part);
+            }
+        }
+    }
+
+    if (config_.add_eos_token) { out.push_back(config_.eos_token_id); }
+    if (out.empty()) {
+        throw std::invalid_argument("multimodal embedding input produced zero tokens");
+    }
+    if (out.size() > max_context_) {
+        if (!truncate || !seq_vis.empty()) {
+            throw RequestError(RequestErrorKind::ContextLengthExceeded,
+                               overflow_message(out.size(), max_context_));
+        }
+        // Text-only multimodal parts: safe to truncate preserving trailing EOS.
+        const std::size_t keep = max_context_ - (config_.add_eos_token ? 1U : 0U);
+        out.resize(keep);
+        if (config_.add_eos_token) { out.push_back(config_.eos_token_id); }
+    }
+    return {std::move(out), std::move(seq_vis)};
 }
 
 std::vector<TokenId> Frontend::encode_input(const EmbeddingInput& input, bool truncate) const {
@@ -82,6 +257,10 @@ std::vector<TokenId> Frontend::encode_input(const EmbeddingInput& input, bool tr
         return out;
     }
 
+    if (const auto* mm_ptr = std::get_if<MultimodalEmbeddingInput>(&input)) {
+        return encode_multimodal_input(*mm_ptr, truncate, {}).first;
+    }
+
     const auto& tokens = std::get<std::vector<TokenId>>(input);
     if (tokens.empty()) {
         throw std::invalid_argument("embedding token input must not be empty");
@@ -104,7 +283,8 @@ std::vector<TokenId> Frontend::encode_input(const EmbeddingInput& input, bool tr
     return tokens;
 }
 
-PreparedEmbeddingRequest Frontend::prepare(const EmbeddingRequest& request) const {
+PreparedEmbeddingRequest Frontend::prepare(const EmbeddingRequest& request,
+                                           const PreparationControl& control) const {
     if (request.inputs.empty()) {
         throw std::invalid_argument("embedding request inputs must not be empty");
     }
@@ -124,14 +304,25 @@ PreparedEmbeddingRequest Frontend::prepare(const EmbeddingRequest& request) cons
     out.dimensions = resolved_dim;
     out.normalize  = request.normalize;
     out.sequences.reserve(request.inputs.size());
+    out.sequence_vision.reserve(request.inputs.size());
     out.input_tokens.reserve(request.inputs.size());
 
     for (const auto& item : request.inputs) {
-        auto ids = encode_input(item, request.truncate);
-        const auto count = static_cast<std::uint32_t>(ids.size());
-        out.input_tokens.push_back(count);
-        out.total_tokens += count;
-        out.sequences.push_back(std::move(ids));
+        if (const auto* mm_ptr = std::get_if<MultimodalEmbeddingInput>(&item)) {
+            auto [ids, vis]  = encode_multimodal_input(*mm_ptr, request.truncate, control);
+            const auto count = static_cast<std::uint32_t>(ids.size());
+            out.input_tokens.push_back(count);
+            out.total_tokens += count;
+            out.sequences.push_back(std::move(ids));
+            out.sequence_vision.push_back(std::move(vis));
+        } else {
+            auto ids         = encode_input(item, request.truncate);
+            const auto count = static_cast<std::uint32_t>(ids.size());
+            out.input_tokens.push_back(count);
+            out.total_tokens += count;
+            out.sequences.push_back(std::move(ids));
+            out.sequence_vision.emplace_back();
+        }
     }
     return out;
 }

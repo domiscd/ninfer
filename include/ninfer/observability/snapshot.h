@@ -204,6 +204,9 @@ struct EngineDescription {
     std::uint32_t native_context = 0, position_capacity = 0;
     // Native embedding output dimension for EnginePurpose::Embedding models (0 otherwise).
     std::uint32_t embedding_dim = 0;
+    // Loaded multimodal component capabilities (e.g. GemmaEmbedding2 optional vision/audio).
+    bool supports_vision = false;
+    bool supports_audio  = false;
     std::optional<float> yarn_factor;
     std::vector<ContextPoolCapacity> context_pools;
     std::uint64_t context_token_capacity_estimate = 0;

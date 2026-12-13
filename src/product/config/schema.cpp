@@ -14,7 +14,11 @@ constexpr FieldSpec kFields[] = {
     {Field::ModelPath, "model.path", "", "", "FILE", "Model artifact (.ninfer).", Scope::Common},
     {Field::ChatTemplate, "model.chat_template", "--chat-template", "", "FILE",
      "Chat template override; empty uses the artifact."},
-    {Field::Vision, "model.vision", "--vision", "--no-vision", "", "Load Vision resources."},
+    {Field::Vision, "model.vision", "--vision", "--no-vision", "",
+     "Load Vision resources (auto-loaded on multimodal embedding models unless --no-vision).",
+     Scope::Common},
+    {Field::Audio, "model.audio", "--audio", "--no-audio", "",
+     "Load Audio resources (reserved for multimodal audio encoders).", Scope::Common},
     {Field::DesktopReserve, "engine.desktop_reserve", "--desktop-reserve", "", "SIZE",
      "Device memory kept free for the desktop (8GiB).", Scope::Common, ConfigurationUnit::Bytes},
     {Field::ClampConcurrency, "engine.clamp_concurrency_to_pool", "--clamp-concurrency-to-pool",
@@ -381,6 +385,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     }
     switch (field) {
     case Field::Vision:
+    case Field::Audio:
     case Field::GpuTiming:
     case Field::CudaGraph:
     case Field::PrefixReuse:

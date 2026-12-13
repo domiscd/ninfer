@@ -352,9 +352,11 @@ private:
             [&](const auto& instance) {
                 using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
                 if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
-                    description.embedding_dim = instance->definition->info().embedding_dim;
-                    startup.ranks             = instance->rank_budgets;
-                    description.ranks         = {instance->rank_descriptor};
+                    description.embedding_dim   = instance->definition->info().embedding_dim;
+                    description.supports_vision = instance->definition->info().supports_vision;
+                    description.supports_audio  = false;
+                    startup.ranks               = instance->rank_budgets;
+                    description.ranks           = {instance->rank_descriptor};
                 } else {
                     description.context_token_capacity_estimate =
                         runtime::estimate_context_token_capacity(instance->context_capacities);

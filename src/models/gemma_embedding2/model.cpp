@@ -85,6 +85,45 @@ Parameters::Parameters(const ModelShard& source)
         lp.layer_output_scale = scales[i];
         layers.push_back(std::move(lp));
     }
+
+    if (w.vision && config.vision) {
+        const auto& vw = *w.vision;
+        VisionParameters vp{};
+        vp.patch_input_proj  = prepare_single(source, vw.patch_input_proj);
+        vp.patch_pos_table   = prepare_tensor(source, vw.patch_pos_table);
+        vp.embed_vision_proj = prepare_single(source, vw.embed_vision_proj);
+        vp.layers.reserve(vw.layers.size());
+        for (std::uint32_t i = 0; i < vw.layers.size(); ++i) {
+            const auto& vlw     = vw.layers[i];
+            const std::string p = "vision/layers/" + std::to_string(i);
+            VisionLayerParameters vlp{};
+            vlp.attn_input_norm = prepare_tensor(source, vlw.attn_input_norm);
+            vlp.attn_qkv        = with_context(p + "/attention/qkv", [&] {
+                const std::array qkv{
+                    source.input(vlw.attn_query),
+                    source.input(vlw.attn_key),
+                    source.input(vlw.attn_value),
+                };
+                return ops::prepare_linear_weight(qkv);
+            });
+            vlp.attn_q_norm    = prepare_tensor(source, vlw.attn_q_norm);
+            vlp.attn_k_norm    = prepare_tensor(source, vlw.attn_k_norm);
+            vlp.attn_output    = prepare_single(source, vlw.attn_output);
+            vlp.attn_post_norm = prepare_tensor(source, vlw.attn_post_norm);
+            vlp.ffn_input_norm = prepare_tensor(source, vlw.ffn_input_norm);
+            vlp.ffn_gate_up    = with_context(p + "/ffn/gate_up", [&] {
+                const std::array gate_up{
+                    source.input(vlw.ffn_gate),
+                    source.input(vlw.ffn_up),
+                };
+                return ops::prepare_linear_weight(gate_up);
+            });
+            vlp.ffn_down      = prepare_single(source, vlw.ffn_down);
+            vlp.ffn_post_norm = prepare_tensor(source, vlw.ffn_post_norm);
+            vp.layers.push_back(std::move(vlp));
+        }
+        vision = std::move(vp);
+    }
 }
 
 } // namespace ninfer::models::gemma_embedding2

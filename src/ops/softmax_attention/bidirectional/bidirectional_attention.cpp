@@ -20,7 +20,7 @@ void require_registered_geometry(AttentionHeadGeometry g, const char* op) {
     if (!detail::bidirectional::is_registered_geometry(g)) {
         throw std::invalid_argument(
             std::string(op) +
-            ": unsupported geometry (registered: D=256,Hq=4,Hkv=2 and D=512,Hq=4,Hkv=1)");
+            ": unsupported geometry (registered: D=64,Hq=12,Hkv=12; D=256,Hq=4,Hkv=2; D=512,Hq=4,Hkv=1)");
     }
 }
 
@@ -62,7 +62,8 @@ void require_plan_storage(const BidirectionalAttentionPlan& plan, Device device,
 namespace detail::bidirectional {
 
 bool is_registered_geometry(AttentionHeadGeometry g) noexcept {
-    return (g.head_dim == 256 && g.query_heads == 4 && g.kv_heads == 2) ||
+    return (g.head_dim == 64 && g.query_heads == 12 && g.kv_heads == 12) ||
+           (g.head_dim == 256 && g.query_heads == 4 && g.kv_heads == 2) ||
            (g.head_dim == 512 && g.query_heads == 4 && g.kv_heads == 1);
 }
 

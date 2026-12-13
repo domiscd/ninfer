@@ -48,7 +48,13 @@ struct EmbeddingOptions {
     // the Eager path with the same kernels.
     std::uint32_t max_batch_tokens = 8192;
     // Maximum packed sequences per micro-batch (S_cap = min(T_cap, max_batch_seqs)).
-    std::uint32_t max_batch_seqs   = 256;
+    std::uint32_t max_batch_seqs = 256;
+    // Optional multimodal component loading:
+    //   nullopt = auto-load when component is present in the .ninfer artifact
+    //   true    = require component (fail startup if missing)
+    //   false   = disable component even if present in artifact (--no-vision / --no-audio)
+    std::optional<bool> enable_vision;
+    std::optional<bool> enable_audio;
 };
 
 
@@ -635,6 +641,7 @@ struct RequestOptions {
 enum class MediaKind : std::uint8_t {
     Image,
     Video,
+    Audio,
 };
 
 enum class ImageResizePolicy : std::uint8_t {
@@ -1163,10 +1170,29 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-// One item to embed: either raw UTF-8 text (tokenized by the model's Frontend, adding any
-// model-required BOS/EOS tokens) or pre-tokenized token IDs (validated against vocab_size and
-// passed as-is without injecting additional special tokens).
-using EmbeddingInput = std::variant<std::string, std::vector<TokenId>>;
+// One multimodal embedding part: either UTF-8 text or owned encoded media bytes.
+// Per-part overrides (max_soft_tokens, video_fps, video_max_frames) take precedence over the
+// enclosing MultimodalEmbeddingInput overrides and processor defaults.
+struct EmbeddingPart {
+    MessagePartKind kind = MessagePartKind::Text;
+    std::string text;
+    OwnedMedia media;
+    std::optional<std::uint32_t> max_soft_tokens;
+    std::optional<double> video_fps;
+    std::optional<std::uint32_t> video_max_frames;
+};
+
+struct MultimodalEmbeddingInput {
+    std::vector<EmbeddingPart> parts;
+    std::optional<std::uint32_t> max_soft_tokens;
+    std::optional<double> video_fps;
+    std::optional<std::uint32_t> video_max_frames;
+};
+
+// One item to embed: raw UTF-8 text, pre-tokenized token IDs, or an ordered sequence of
+// text + media parts (image / video / audio).
+using EmbeddingInput =
+    std::variant<std::string, std::vector<TokenId>, MultimodalEmbeddingInput>;
 
 struct EmbeddingRequest {
     // Non-empty list of inputs to embed in request order.

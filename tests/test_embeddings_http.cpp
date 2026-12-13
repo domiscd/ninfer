@@ -449,6 +449,265 @@ int test_detect_artifact_purpose() {
     return f;
 }
 
+int test_multimodal_embeddings_wire_and_flags() {
+    using namespace ninfer::serve;
+    int f = 0;
+    const EmbeddingValidationLimits limits{.native_output_dim = 768};
+
+    // CLI flags: auto-load default (nullopt), --no-vision (false), --vision (true), --no-audio (false)
+    {
+        std::vector<std::string> args = {"ninfer-serve", "model.ninfer"};
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        const auto opts =
+            ninfer::product::parse_serve_options(static_cast<int>(argv.size()), argv.data());
+        f += check(!opts.launch.engine.embedding.enable_vision.has_value(),
+                   "default embedding.enable_vision is unset (auto-load)");
+        f += check(!opts.launch.engine.embedding.enable_audio.has_value(),
+                   "default embedding.enable_audio is unset");
+    }
+    {
+        std::vector<std::string> args = {"ninfer-serve", "model.ninfer", "--no-vision",
+                                         "--no-audio"};
+        std::vector<char*> argv;
+        for (auto& a : args) argv.push_back(a.data());
+        const auto opts =
+            ninfer::product::parse_serve_options(static_cast<int>(argv.size()), argv.data());
+        f += check(opts.launch.engine.embedding.enable_vision.has_value() &&
+                       !*opts.launch.engine.embedding.enable_vision,
+                   "--no-vision sets embedding.enable_vision=false");
+        f += check(opts.launch.engine.embedding.enable_audio.has_value() &&
+                       !*opts.launch.engine.embedding.enable_audio,
+                   "--no-audio sets embedding.enable_audio=false");
+    }
+
+    // OpenAI/vLLM content-parts single item (text + image_url + video_url)
+    {
+        const RequestJson body = {
+            {"model", "embeddinggemma-2"},
+            {"input",
+             RequestJson::array(
+                 {{{"type", "text"}, {"text", "Describe:"}},
+                  {{"type", "image_url"},
+                   {"image_url", {{"url", "data:image/png;base64,iVBORw0="}, {"max_soft_tokens", 70}}}},
+                  {{"type", "video_url"},
+                   {"video_url",
+                    {{"url", "file:///C:/tmp/my%20clip.mp4"}, {"fps", 2.0}, {"max_frames", 16}}}}})},
+        };
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 1, "content-parts -> 1 input");
+        f += check(req.media_sources.size() == 2, "content-parts -> 2 media sources");
+        f += check(req.media_sources[0].kind == ninfer::MediaKind::Image &&
+                       req.media_sources[0].source.kind ==
+                           ninfer::product::media_acquire::SourceKind::Data,
+                   "image_url data URI parsed");
+        f += check(req.media_sources[1].kind == ninfer::MediaKind::Video &&
+                       req.media_sources[1].source.kind ==
+                           ninfer::product::media_acquire::SourceKind::Path &&
+                       req.media_sources[1].source.value.find("my clip.mp4") != std::string::npos,
+                   "video_url file:// URI decoded");
+        const auto& mm = std::get<ninfer::MultimodalEmbeddingInput>(req.engine_request.inputs[0]);
+        f += check(mm.parts.size() == 3 && mm.parts[1].max_soft_tokens == 70 &&
+                       mm.parts[2].video_fps == 2.0 && mm.parts[2].video_max_frames == 16,
+                   "per-part max_soft_tokens/fps/max_frames preserved");
+    }
+
+    // OpenAI/vLLM batch of content-parts arrays
+    {
+        const RequestJson body = {
+            {"input",
+             RequestJson::array(
+                 {RequestJson::array({{{"type", "image_url"},
+                                       {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}}),
+                  RequestJson::array({{{"type", "text"}, {"text", "hi"}}})})},
+        };
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 2 && req.media_sources.size() == 1 &&
+                       req.media_sources[0].input_index == 0,
+                   "batch of content-part arrays parsed");
+    }
+
+    // OpenAI/vLLM top-level messages array
+    {
+        const RequestJson body = {
+            {"messages",
+             RequestJson::array(
+                 {{{"role", "system"}, {"content", "Prefix: "}},
+                  {{"role", "user"},
+                   {"content",
+                    RequestJson::array(
+                        {{{"type", "text"}, {"text", "Look:"}},
+                         {{"type", "image_url"},
+                          {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}})}}})},
+        };
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 1 && req.media_sources.size() == 1,
+                   "messages -> 1 multimodal input");
+        const auto& mm = std::get<ninfer::MultimodalEmbeddingInput>(req.engine_request.inputs[0]);
+        f += check(mm.parts.size() == 3 && mm.parts[0].text == "Prefix: " &&
+                       mm.parts[1].text == "Look:",
+                   "messages places system text before user parts");
+    }
+
+    // Sentence-Transformers dict (single + batch + multi-image space separator)
+    {
+        const RequestJson body = {
+            {"input",
+             {{"text", "Compare <|image|> and <|video|>"},
+              {"image", "data:image/png;base64,AAAA"},
+              {"video", "data:video/mp4;base64,BBBB"},
+              {"max_soft_tokens", 140}}},
+        };
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 1 && req.media_sources.size() == 2,
+                   "ST dict single parsed");
+        const auto& mm = std::get<ninfer::MultimodalEmbeddingInput>(req.engine_request.inputs[0]);
+        f += check(mm.max_soft_tokens == 140 && mm.parts.size() == 3, "ST dict parts & budget");
+    }
+    {
+        const RequestJson body = {
+            {"input",
+             RequestJson::array(
+                 {{{"image", RequestJson::array({"data:image/png;base64,AA==",
+                                                 "data:image/png;base64,BB=="})}},
+                  {{"text", "second"}}})},
+        };
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 2 && req.media_sources.size() == 2,
+                   "ST dict batch parsed");
+        const auto& mm0 = std::get<ninfer::MultimodalEmbeddingInput>(req.engine_request.inputs[0]);
+        f += check(mm0.parts.size() == 3 && mm0.parts[1].kind == ninfer::MessagePartKind::Text &&
+                       mm0.parts[1].text == " ",
+                   "ST media-only multi-item inserts space separator");
+    }
+
+    // Heterogeneous multimodal batch: string + OpenAI parts array + ST dict
+    {
+        const RequestJson body = {
+            {"input",
+             RequestJson::array(
+                 {"plain query",
+                  RequestJson::array({{{"type", "image_url"},
+                                       {"image_url", {{"url", "data:image/png;base64,AA=="}}}}}),
+                  RequestJson{{"text", "clip: <|video|>"},
+                              {"video", "data:video/mp4;base64,AA=="}}})}};
+        const auto req = parse_openai_embedding_request(body, limits);
+        f += check(req.engine_request.inputs.size() == 3 && req.media_sources.size() == 2,
+                   "heterogeneous batch parsed");
+        f += check(std::holds_alternative<std::string>(req.engine_request.inputs[0]) &&
+                       req.media_sources[0].input_index == 1 &&
+                       req.media_sources[1].input_index == 2,
+                   "heterogeneous batch media indices align");
+    }
+
+    // Clean 400 errors: audio not supported, input+messages mutual exclusion
+    {
+        auto err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{{"input", RequestJson::array({{{"type", "audio_url"},
+                                                               {"audio_url", {{"url", "data:audio/wav;base64,AA=="}}}}})}},
+                    limits);
+            },
+            f, "audio_url rejected with 400");
+        f += check(err.status == 400 && err.code == "audio_not_supported",
+                   "audio_url -> 400 audio_not_supported");
+
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{{"input", {{"audio", "data:audio/wav;base64,AA=="}}}}, limits);
+            },
+            f, "ST dict audio rejected with 400");
+        f += check(err.status == 400 && err.code == "audio_not_supported",
+                   "ST audio -> 400 audio_not_supported");
+
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{{"input", "hi"},
+                                {"messages", RequestJson::array({{{"role", "user"}, {"content", "hi"}}})}},
+                    limits);
+            },
+            f, "input + messages rejected");
+        f += check(err.status == 400, "input + messages -> 400");
+
+        // Security & edge-case regressions: UNC/remote file://, NUL byte, unbounded fps, system parts
+        for (const char* bad_file : {
+                 "file://attacker/share/x.png",
+                 "file:////10.0.0.1/share/x.png",
+                 "file:///%2f%2f10.0.0.1/share/x.png",
+                 "file:///%5c%5c10.0.0.1/share/x.png",
+                 "file:///C:/tmp/a%00b.png",
+             }) {
+            const std::string lbl_rej = std::string("bad file URI rejected: ") + bad_file;
+            const std::string lbl_400 = std::string("bad file URI -> 400: ") + bad_file;
+            err = expect_api_error(
+                [&] {
+                    (void)parse_openai_embedding_request(
+                        RequestJson{{"input", RequestJson::array(
+                                                  {{{"type", "image_url"},
+                                                    {"image_url", {{"url", bad_file}}}}})}},
+                        limits);
+                },
+                f, lbl_rej.c_str());
+            f += check(err.status == 400, lbl_400.c_str());
+        }
+
+        // Unbounded video fps rejected (> 120)
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{
+                        {"input", RequestJson::array(
+                                      {{{"type", "video_url"},
+                                        {"video_url",
+                                         {{"url", "data:video/mp4;base64,AA=="}, {"fps", 1e9}}}}})}},
+                    limits);
+            },
+            f, "unbounded fps rejected");
+        f += check(err.status == 400, "fps=1e9 -> 400");
+
+        // System message non-text & audio parts rejected
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{
+                        {"messages",
+                         RequestJson::array(
+                             {{{"role", "system"},
+                               {"content",
+                                RequestJson::array(
+                                    {{{"type", "audio_url"},
+                                      {"audio_url", {{"url", "data:audio/wav;base64,AAAA"}}}}})}},
+                              {{"role", "user"}, {"content", "hello"}}})}},
+                    limits);
+            },
+            f, "system message audio_url rejected");
+        f += check(err.status == 400 && err.code == "audio_not_supported",
+                   "system audio_url -> 400 audio_not_supported");
+
+        err = expect_api_error(
+            [&] {
+                (void)parse_openai_embedding_request(
+                    RequestJson{
+                        {"messages",
+                         RequestJson::array(
+                             {{{"role", "system"},
+                               {"content",
+                                RequestJson::array(
+                                    {{{"type", "image_url"},
+                                      {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}})}},
+                              {{"role", "user"}, {"content", "hello"}}})}},
+                    limits);
+            },
+            f, "system message image_url rejected");
+        f += check(err.status == 400, "system image_url -> 400");
+    }
+
+    return f;
+}
+
 } // namespace
 
 int main() {
@@ -458,6 +717,7 @@ int main() {
     failures += test_openai_embeddings_serialization_and_base64();
     failures += test_ollama_embed_contract();
     failures += test_detect_artifact_purpose();
+    failures += test_multimodal_embeddings_wire_and_flags();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

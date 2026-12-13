@@ -8,6 +8,7 @@
 #include "ninfer/ops/residual_add_rmsnorm.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/rmsnorm_rope.h"
+#include "ninfer/ops/vision_gemma4.h"
 
 #include "core/buffer.h"
 #include "core/weight.h"
@@ -1537,6 +1538,397 @@ void run_microbenchmarks() {
     cudaEventDestroy(ev1);
 }
 
+// ============================================================================
+// 11. Gemma4 Vision Ops (2D axial RoPE QKV split, D=64 bidirectional attention,
+//     2D pos embed, 3x3 spatial pool + RMSNorm, [512,768] linear, [6144,768] GeGLU)
+// ============================================================================
+int test_gemma4_vision_ops() {
+    int failures = 0;
+    auto exec    = cuda_environment().default_execution;
+    auto dev     = exec.device();
+
+    // 11a. qkv_rmsnorm_rope_2d_axial_split (D=64, Hq=12, Hkv=12, theta=100.0)
+    {
+        constexpr std::int32_t kD   = 64;
+        constexpr std::int32_t kH   = 12;
+        constexpr std::int32_t kP   = 37;
+        constexpr float kTheta      = 100.0f;
+        const std::int32_t proj_rows = 3 * kH * kD;
+
+        std::vector<float> proj_h(static_cast<std::size_t>(proj_rows) * kP);
+        std::vector<float> qw_h(kD), kw_h(kD);
+        fill_uniform(proj_h, 701, -2.0f, 2.0f);
+        fill_uniform(qw_h, 702, -5.0f, 15.0f);
+        fill_uniform(kw_h, 703, -5.0f, 15.0f);
+        round_to_bf16(proj_h);
+        round_to_bf16(qw_h);
+        round_to_bf16(kw_h);
+
+        std::vector<std::int32_t> pos_xy_h(static_cast<std::size_t>(kP) * 2U);
+        for (std::int32_t p = 0; p < kP; ++p) {
+            pos_xy_h[static_cast<std::size_t>(p) * 2U + 0U] = p % 9; // x
+            pos_xy_h[static_cast<std::size_t>(p) * 2U + 1U] = p / 9; // y
+        }
+
+        std::vector<double> q_ref(static_cast<std::size_t>(kD) * kH * kP);
+        std::vector<double> k_ref(static_cast<std::size_t>(kD) * kH * kP);
+        std::vector<double> v_ref(static_cast<std::size_t>(kD) * kH * kP);
+        double inv_freq[16];
+        for (int i = 0; i < 16; ++i) {
+            inv_freq[i] = std::pow(static_cast<double>(kTheta), -2.0 * static_cast<double>(i) / 32.0);
+        }
+
+        for (std::int32_t p = 0; p < kP; ++p) {
+            const double px = static_cast<double>(pos_xy_h[static_cast<std::size_t>(p) * 2U + 0U]);
+            const double py = static_cast<double>(pos_xy_h[static_cast<std::size_t>(p) * 2U + 1U]);
+            auto eval_qk = [&](int head_offset, const std::vector<float>& w, std::vector<double>& dst) {
+                for (int h = 0; h < kH; ++h) {
+                    const std::size_t src_base =
+                        static_cast<std::size_t>(p) * proj_rows +
+                        static_cast<std::size_t>(head_offset + h) * kD;
+                    double sq = 0.0;
+                    for (int d = 0; d < kD; ++d) {
+                        const double v = static_cast<double>(proj_h[src_base + d]);
+                        sq += v * v;
+                    }
+                    const double inv = 1.0 / std::sqrt(sq / kD + static_cast<double>(kRmsEps));
+                    double n[kD];
+                    for (int d = 0; d < kD; ++d) {
+                        n[d] = static_cast<double>(proj_h[src_base + d]) * inv * static_cast<double>(w[d]);
+                    }
+                    const std::size_t dst_base = (static_cast<std::size_t>(p) * kH + h) * kD;
+                    for (int i = 0; i < 16; ++i) {
+                        const double cx = std::cos(px * inv_freq[i]);
+                        const double sx = std::sin(px * inv_freq[i]);
+                        dst[dst_base + i]      = n[i] * cx - n[i + 16] * sx;
+                        dst[dst_base + i + 16] = n[i + 16] * cx + n[i] * sx;
+
+                        const double cy = std::cos(py * inv_freq[i]);
+                        const double sy = std::sin(py * inv_freq[i]);
+                        dst[dst_base + 32 + i] = n[32 + i] * cy - n[48 + i] * sy;
+                        dst[dst_base + 48 + i] = n[48 + i] * cy + n[32 + i] * sy;
+                    }
+                }
+            };
+            eval_qk(0, qw_h, q_ref);
+            eval_qk(kH, kw_h, k_ref);
+            for (int h = 0; h < kH; ++h) {
+                const std::size_t src_base =
+                    static_cast<std::size_t>(p) * proj_rows + static_cast<std::size_t>(2 * kH + h) * kD;
+                double sq = 0.0;
+                for (int d = 0; d < kD; ++d) {
+                    const double v = static_cast<double>(proj_h[src_base + d]);
+                    sq += v * v;
+                }
+                const double inv = 1.0 / std::sqrt(sq / kD + static_cast<double>(kRmsEps));
+                const std::size_t dst_base = (static_cast<std::size_t>(p) * kH + h) * kD;
+                for (int d = 0; d < kD; ++d) {
+                    v_ref[dst_base + d] = static_cast<double>(proj_h[src_base + d]) * inv;
+                }
+            }
+        }
+
+        DeviceBuffer d_proj = to_device_bf16(proj_h);
+        DeviceBuffer d_qw   = to_device_bf16(qw_h);
+        DeviceBuffer d_kw   = to_device_bf16(kw_h);
+        DeviceBuffer d_pos(dev, pos_xy_h.size() * sizeof(std::int32_t));
+        CUDA_CHECK(cudaMemcpy(d_pos.data(), pos_xy_h.data(), d_pos.size(), cudaMemcpyHostToDevice));
+        DeviceBuffer d_q(dev, q_ref.size() * 2U);
+        DeviceBuffer d_k(dev, k_ref.size() * 2U);
+        DeviceBuffer d_v(dev, v_ref.size() * 2U);
+
+        Tensor proj_t(d_proj.span(), DType::BF16, {proj_rows, kP});
+        Tensor pos_t(d_pos.span(), DType::I32, {2, kP});
+        Tensor qw_t(d_qw.span(), DType::BF16, {kD});
+        Tensor kw_t(d_kw.span(), DType::BF16, {kD});
+        Tensor q_t(d_q.span(), DType::BF16, {kD, kH, kP});
+        Tensor k_t(d_k.span(), DType::BF16, {kD, kH, kP});
+        Tensor v_t(d_v.span(), DType::BF16, {kD, kH, kP});
+
+        ops::qkv_rmsnorm_rope_2d_axial_split(proj_t, pos_t, qw_t, kw_t, kRmsEps, kTheta, true,
+                                             q_t, k_t, v_t, exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+        const auto check_buf = [&](const DeviceBuffer& db, const std::vector<double>& ref,
+                                   const char* name) {
+            const auto got = from_device_bf16(db, ref.size());
+            const auto s   = compute_summary(got, ref);
+            if (s.rel_l2 > 1e-2) {
+                std::cerr << "FAIL vision 2d axial " << name << " rel_l2=" << s.rel_l2
+                          << " max_abs=" << s.max_abs << "\n";
+                ++failures;
+            }
+        };
+        check_buf(d_q, q_ref, "Q");
+        check_buf(d_k, k_ref, "K");
+        check_buf(d_v, v_ref, "V");
+    }
+
+    // 11b. bidirectional_attention D=64, Hq=12, Hkv=12, scale=1.0 on 2-frame ragged batch
+    {
+        constexpr std::int32_t kD   = 64;
+        constexpr std::int32_t kH   = 12;
+        const std::vector<std::int32_t> cu_h{0, 45, 99};
+        const std::int32_t t_real = 99;
+        const std::int32_t s_real = 2;
+
+        std::vector<float> q_h(static_cast<std::size_t>(kD) * kH * t_real);
+        std::vector<float> k_h(q_h.size()), v_h(q_h.size());
+        fill_uniform(q_h, 711, -0.5f, 0.5f);
+        fill_uniform(k_h, 712, -0.5f, 0.5f);
+        fill_uniform(v_h, 713, -1.0f, 1.0f);
+        round_to_bf16(q_h);
+        round_to_bf16(k_h);
+        round_to_bf16(v_h);
+
+        std::vector<double> ref(q_h.size(), 0.0);
+        for (std::int32_t seg = 0; seg < s_real; ++seg) {
+            const std::int32_t b = cu_h[seg];
+            const std::int32_t e = cu_h[seg + 1];
+            for (std::int32_t h = 0; h < kH; ++h) {
+                for (std::int32_t qi = b; qi < e; ++qi) {
+                    std::vector<double> scores(static_cast<std::size_t>(e - b));
+                    double max_s = -1e30;
+                    for (std::int32_t ki = b; ki < e; ++ki) {
+                        double dot = 0.0;
+                        for (std::int32_t d = 0; d < kD; ++d) {
+                            dot += static_cast<double>(q_h[(static_cast<std::size_t>(qi) * kH + h) * kD + d]) *
+                                   static_cast<double>(k_h[(static_cast<std::size_t>(ki) * kH + h) * kD + d]);
+                        }
+                        scores[static_cast<std::size_t>(ki - b)] = dot;
+                        max_s = std::max(max_s, dot);
+                    }
+                    double sum_e = 0.0;
+                    for (double& s : scores) {
+                        s = std::exp(s - max_s);
+                        sum_e += s;
+                    }
+                    for (std::int32_t d = 0; d < kD; ++d) {
+                        double acc = 0.0;
+                        for (std::int32_t ki = b; ki < e; ++ki) {
+                            acc += (scores[static_cast<std::size_t>(ki - b)] / sum_e) *
+                                   static_cast<double>(v_h[(static_cast<std::size_t>(ki) * kH + h) * kD + d]);
+                        }
+                        ref[(static_cast<std::size_t>(qi) * kH + h) * kD + d] = acc;
+                    }
+                }
+            }
+        }
+
+        DeviceBuffer d_q = to_device_bf16(q_h);
+        DeviceBuffer d_k = to_device_bf16(k_h);
+        DeviceBuffer d_v = to_device_bf16(v_h);
+        DeviceBuffer d_o(dev, q_h.size() * 2U);
+        DeviceBuffer d_cu(dev, cu_h.size() * sizeof(std::int32_t));
+        DeviceBuffer d_ns(dev, sizeof(std::int32_t));
+        DeviceBuffer d_tt(dev, sizeof(std::int32_t));
+        CUDA_CHECK(cudaMemcpy(d_cu.data(), cu_h.data(), d_cu.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ns.data(), &s_real, sizeof(s_real), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_tt.data(), &t_real, sizeof(t_real), cudaMemcpyHostToDevice));
+
+        const ops::AttentionHeadGeometry geom{.head_dim = kD, .query_heads = kH, .kv_heads = kH};
+        const std::size_t pbytes = ops::bidirectional_attention_plan_bytes(geom, t_real, s_real);
+        DeviceBuffer d_plan(dev, pbytes);
+        ops::BidirectionalAttentionPlan plan{geom, t_real, s_real, d_plan.span()};
+        ops::DeviceRaggedBatch batch{
+            Tensor(d_cu.span(), DType::I32, {s_real + 1}),
+            Tensor(d_ns.span(), DType::I32, {1}),
+            Tensor(d_tt.span(), DType::I32, {1}),
+        };
+        ops::prepare_bidirectional_attention_plan(batch, plan, exec);
+        Tensor q_t(d_q.span(), DType::BF16, {kD, kH, t_real});
+        Tensor k_t(d_k.span(), DType::BF16, {kD, kH, t_real});
+        Tensor v_t(d_v.span(), DType::BF16, {kD, kH, t_real});
+        Tensor o_t(d_o.span(), DType::BF16, {kD, kH, t_real});
+        ops::bidirectional_attention(q_t, k_t, v_t, plan, 1.0f, ops::kBidirectionalFullWindow, o_t,
+                                     exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+        const auto got = from_device_bf16(d_o, ref.size());
+        const auto s   = compute_summary(got, ref);
+        if (s.rel_l2 > 1e-2) {
+            std::cerr << "FAIL vision bidir_attn D=64 rel_l2=" << s.rel_l2
+                      << " max_abs=" << s.max_abs << "\n";
+            ++failures;
+        }
+    }
+
+    // 11c. add_2d_position_embedding + vision_spatial_pool_3x3_rmsnorm (H=768, 2 frames)
+    {
+        constexpr std::int32_t kH      = 768;
+        constexpr std::int32_t kMaxPos = 64;
+        // Frame 0: pw=6, ph=3 (18 patches -> 2 soft); Frame 1: pw=3, ph=6 (18 patches -> 2 soft)
+        constexpr std::int32_t kP    = 36;
+        constexpr std::int32_t kSoft = 4;
+        const float kScale           = std::sqrt(768.0f);
+
+        std::vector<float> h_in(static_cast<std::size_t>(kH) * kP);
+        std::vector<float> tbl_h(static_cast<std::size_t>(kH) * kMaxPos * 2U);
+        fill_uniform(h_in, 721, -2.0f, 2.0f);
+        fill_uniform(tbl_h, 722, -0.5f, 0.5f);
+        round_to_bf16(h_in);
+        round_to_bf16(tbl_h);
+
+        std::vector<std::int32_t> pos_xy_h(static_cast<std::size_t>(kP) * 2U);
+        for (int p = 0; p < 18; ++p) {
+            pos_xy_h[static_cast<std::size_t>(p) * 2U + 0U] = p % 6;
+            pos_xy_h[static_cast<std::size_t>(p) * 2U + 1U] = p / 6;
+        }
+        for (int p = 0; p < 18; ++p) {
+            pos_xy_h[static_cast<std::size_t>(18 + p) * 2U + 0U] = p % 3;
+            pos_xy_h[static_cast<std::size_t>(18 + p) * 2U + 1U] = p / 3;
+        }
+
+        // Reference after add_2d_position_embedding
+        std::vector<float> h_after = h_in;
+        for (int p = 0; p < kP; ++p) {
+            const int px = pos_xy_h[static_cast<std::size_t>(p) * 2U + 0U];
+            const int py = pos_xy_h[static_cast<std::size_t>(p) * 2U + 1U];
+            for (int d = 0; d < kH; ++d) {
+                float psum = tbl_h[static_cast<std::size_t>(px) * kH + d] +
+                             tbl_h[static_cast<std::size_t>(kMaxPos + py) * kH + d];
+                psum = bf16_to_f32(f32_to_bf16(psum));
+                h_after[static_cast<std::size_t>(p) * kH + d] += psum;
+            }
+        }
+        round_to_bf16(h_after);
+
+        // Reference after 3x3 spatial pool + sqrt(768) + unweighted RMSNorm
+        const std::vector<std::int32_t> grids_h{0, 6, 3, 0, 18, 3, 6, 2};
+        std::vector<double> pool_ref(static_cast<std::size_t>(kH) * kSoft, 0.0);
+        for (int g = 0; g < 2; ++g) {
+            const int poff = grids_h[g * 4 + 0];
+            const int pw   = grids_h[g * 4 + 1];
+            const int ph   = grids_h[g * 4 + 2];
+            const int soff = grids_h[g * 4 + 3];
+            const int gw   = pw / 3;
+            const int gh   = ph / 3;
+            for (int oy = 0; oy < gh; ++oy) {
+                for (int ox = 0; ox < gw; ++ox) {
+                    const int s = soff + oy * gw + ox;
+                    std::vector<float> scl(kH);
+                    double sq = 0.0;
+                    for (int d = 0; d < kH; ++d) {
+                        double acc = 0.0;
+                        for (int dy = 0; dy < 3; ++dy) {
+                            for (int dx = 0; dx < 3; ++dx) {
+                                acc += h_after[static_cast<std::size_t>(poff + (3 * oy + dy) * pw +
+                                                                        3 * ox + dx) *
+                                                   kH +
+                                               d];
+                            }
+                        }
+                        float avg = bf16_to_f32(f32_to_bf16(static_cast<float>(acc / 9.0)));
+                        float sc  = bf16_to_f32(f32_to_bf16(avg * kScale));
+                        scl[d] = sc;
+                        sq += static_cast<double>(sc) * static_cast<double>(sc);
+                    }
+                    const double inv = 1.0 / std::sqrt(sq / kH + static_cast<double>(kRmsEps));
+                    for (int d = 0; d < kH; ++d) {
+                        pool_ref[static_cast<std::size_t>(s) * kH + d] =
+                            static_cast<double>(scl[d]) * inv;
+                    }
+                }
+            }
+        }
+
+        DeviceBuffer d_h   = to_device_bf16(h_in);
+        DeviceBuffer d_tbl = to_device_bf16(tbl_h);
+        DeviceBuffer d_pos(dev, pos_xy_h.size() * sizeof(std::int32_t));
+        DeviceBuffer d_grd(dev, grids_h.size() * sizeof(std::int32_t));
+        DeviceBuffer d_out(dev, static_cast<std::size_t>(kH) * kSoft * 2U);
+        CUDA_CHECK(cudaMemcpy(d_pos.data(), pos_xy_h.data(), d_pos.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_grd.data(), grids_h.data(), d_grd.size(), cudaMemcpyHostToDevice));
+
+        Tensor h_t(d_h.span(), DType::BF16, {kH, kP});
+        Tensor tbl_t(d_tbl.span(), DType::BF16, {kH, kMaxPos, 2});
+        Tensor pos_t(d_pos.span(), DType::I32, {2, kP});
+        Tensor grd_t(d_grd.span(), DType::I32, {4, 2});
+        Tensor out_t(d_out.span(), DType::BF16, {kH, kSoft});
+
+        ops::add_2d_position_embedding(h_t, tbl_t, pos_t, exec);
+        ops::vision_spatial_pool_3x3_rmsnorm(h_t, grd_t, kScale, kRmsEps, out_t, exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+        const auto got = from_device_bf16(d_out, pool_ref.size());
+        const auto s   = compute_summary(got, pool_ref);
+        if (s.rel_l2 > 1e-2) {
+            std::cerr << "FAIL vision pos_embed+pool_rmsnorm rel_l2=" << s.rel_l2
+                      << " max_abs=" << s.max_abs << "\n";
+            ++failures;
+        }
+    }
+
+    // 11d. BF16 linear [512, 768] and fused GeGLU [6144, 768]
+    {
+        constexpr std::int32_t kT = 63;
+        std::vector<float> x_h(static_cast<std::size_t>(768) * kT);
+        std::vector<float> w_lin(static_cast<std::size_t>(512) * 768);
+        std::vector<float> w_gu(static_cast<std::size_t>(6144) * 768);
+        fill_uniform(x_h, 731, -0.5f, 0.5f);
+        fill_uniform(w_lin, 732, -0.25f, 0.25f);
+        fill_uniform(w_gu, 733, -0.25f, 0.25f);
+        round_to_bf16(x_h);
+        round_to_bf16(w_lin);
+        round_to_bf16(w_gu);
+
+        std::vector<double> lin_ref(static_cast<std::size_t>(512) * kT, 0.0);
+        for (int t = 0; t < kT; ++t) {
+            for (int n = 0; n < 512; ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < 768; ++k) {
+                    acc += static_cast<double>(w_lin[static_cast<std::size_t>(n) * 768 + k]) *
+                           static_cast<double>(x_h[static_cast<std::size_t>(t) * 768 + k]);
+                }
+                lin_ref[static_cast<std::size_t>(t) * 512 + n] = acc;
+            }
+        }
+        std::vector<double> geglu_ref(static_cast<std::size_t>(3072) * kT, 0.0);
+        for (int t = 0; t < kT; ++t) {
+            for (int m = 0; m < 3072; ++m) {
+                double g = 0.0, u = 0.0;
+                for (int k = 0; k < 768; ++k) {
+                    const double xv = static_cast<double>(x_h[static_cast<std::size_t>(t) * 768 + k]);
+                    g += static_cast<double>(w_gu[static_cast<std::size_t>(m) * 768 + k]) * xv;
+                    u += static_cast<double>(w_gu[static_cast<std::size_t>(3072 + m) * 768 + k]) * xv;
+                }
+                geglu_ref[static_cast<std::size_t>(t) * 3072 + m] =
+                    gelu_oracle(g, ops::GeluMode::Tanh) * u;
+            }
+        }
+
+        DeviceBuffer d_x    = to_device_bf16(x_h);
+        DeviceBuffer d_wlin = to_device_bf16(w_lin);
+        DeviceBuffer d_wgu  = to_device_bf16(w_gu);
+        DeviceBuffer d_ylin(dev, lin_ref.size() * 2U);
+        DeviceBuffer d_ygu(dev, geglu_ref.size() * 2U);
+        Tensor x_t(d_x.span(), DType::BF16, {768, kT});
+        Tensor ylin_t(d_ylin.span(), DType::BF16, {512, kT});
+        Tensor ygu_t(d_ygu.span(), DType::BF16, {3072, kT});
+        ops::linear(x_t, make_bf16_weight(d_wlin, 512, 768), ylin_t, exec);
+        ops::linear_geglu(x_t, make_bf16_weight(d_wgu, 6144, 768), ygu_t, exec);
+        CUDA_CHECK(cudaStreamSynchronize(exec.stream()));
+
+        const auto gl = from_device_bf16(d_ylin, lin_ref.size());
+        const auto sl = compute_summary(gl, lin_ref);
+        if (sl.rel_l2 > 1e-2) {
+            std::cerr << "FAIL vision linear [512,768] rel_l2=" << sl.rel_l2 << "\n";
+            ++failures;
+        }
+        const auto gg = from_device_bf16(d_ygu, geglu_ref.size());
+        const auto sg = compute_summary(gg, geglu_ref);
+        if (sg.rel_l2 > 1e-2) {
+            std::cerr << "FAIL vision linear_geglu [6144,768] rel_l2=" << sg.rel_l2 << "\n";
+            ++failures;
+        }
+    }
+
+    if (failures == 0) {
+        std::cout << "[PASS] gemma4_vision ops (2D axial RoPE, D=64 bidir attn, 2D pos+pool+rms, [512,768], GeGLU [6144,768])\n";
+    }
+    return failures;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1571,6 +1963,8 @@ int main(int argc, char** argv) {
         failures += test_bidirectional_attention();
         std::cout << std::flush;
         failures += test_cuda_graph_replay();
+        std::cout << std::flush;
+        failures += test_gemma4_vision_ops();
         std::cout << std::flush;
 
         if (do_bench && failures == 0) { run_microbenchmarks(); }

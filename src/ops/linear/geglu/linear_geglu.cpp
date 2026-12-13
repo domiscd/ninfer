@@ -55,6 +55,10 @@ void execute_geglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         detail::launch_bf16_geglu_n4096_k512(x, w, out, execution.stream());
         return;
     }
+    if (w.n == 6144 && w.k == 768) {
+        detail::launch_bf16_geglu_n6144_k768(x, w, out, execution.stream());
+        return;
+    }
 #endif
     throw std::invalid_argument("linear_geglu: unsupported BF16 shape on this target");
 }
@@ -68,7 +72,10 @@ void validate_geglu_geometry(QType qtype, std::int32_t gate_up_rows, std::int32_
         throw std::invalid_argument("linear_geglu: unsupported weight format");
     }
 #if NINFER_TARGET_RTX5090
-    if (gate_up_rows == 4096 && input_rows == 512) { return; }
+    if ((gate_up_rows == 4096 && input_rows == 512) ||
+        (gate_up_rows == 6144 && input_rows == 768)) {
+        return;
+    }
 #endif
     throw std::invalid_argument("linear_geglu: unsupported shape");
 }

@@ -133,4 +133,22 @@ void qkv_rmsnorm_rope_split(const Tensor& projected, const Tensor& positions,
                             float theta, bool v_norm, Tensor& q, Tensor& k, Tensor& v,
                             CudaExecutionView execution);
 
+/**
+ * Split a packed QKV projection for a 2D axial vision encoder (gemma4_vision) and apply:
+ *   - Direct-gain per-head RMSNorm + 2D axial split-half RoPE (X on dims 0..31 pairing i with i+16,
+ *     Y on dims 32..63 pairing 32+i with 48+i) to Q and K.
+ *   - Optional unweighted per-head RMSNorm to V.
+ *
+ * Registered profile: D=64, Hq=12, Hkv=12 at any P > 0.
+ *   - projected:     contiguous, 16-byte-aligned Device BF16 [2304, P] ([Q; K; V])
+ *   - positions_xy:  contiguous, 4-byte-aligned Device I32 [2, P] ([2*p] = x, [2*p+1] = y)
+ *   - q_norm_weight: contiguous Device BF16 [64] direct gain (NOT 1 + w)
+ *   - k_norm_weight: contiguous Device BF16 [64] direct gain (NOT 1 + w)
+ *   - q, k, v:       contiguous, 16-byte-aligned Device BF16 [64, 12, P]
+ */
+void qkv_rmsnorm_rope_2d_axial_split(const Tensor& projected, const Tensor& positions_xy,
+                                     const Tensor& q_norm_weight, const Tensor& k_norm_weight,
+                                     float epsilon, float theta, bool v_norm, Tensor& q, Tensor& k,
+                                     Tensor& v, CudaExecutionView execution);
+
 } // namespace ninfer::ops

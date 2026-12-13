@@ -212,8 +212,86 @@ Config parse_text_config(const artifact::Json& json) {
     }
 }
 
-Config parse_config(const artifact::Directory& directory) {
-    return parse_text_config(directory.component(spec::kComponent).config);
+VisionConfig parse_vision_config(const artifact::Json& json, std::uint32_t vocab_size,
+                                 std::uint32_t text_hidden_size) {
+    namespace vk = spec::vision::config_keys;
+
+    if (!json.is_object()) {
+        throw ArtifactError("GemmaEmbedding2 vision config must be a JSON object");
+    }
+
+    try {
+        if (string_field(json, vk::kModelType) != spec::kVisionModelType) {
+            throw ArtifactError("GemmaEmbedding2 vision model_type must be \"gemma4_vision\"");
+        }
+        if (json.contains(std::string(vk::kRopeType)) &&
+            string_field(json, vk::kRopeType) != "axial") {
+            throw ArtifactError("GemmaEmbedding2 vision rope_type must be \"axial\"");
+        }
+
+        VisionConfig out{};
+        out.hidden_size             = uint32_field(json, vk::kHiddenSize);
+        out.intermediate_size       = uint32_field(json, vk::kIntermediateSize);
+        out.num_hidden_layers       = uint32_field(json, vk::kNumHiddenLayers);
+        out.num_attention_heads     = uint32_field(json, vk::kNumAttentionHeads);
+        out.num_key_value_heads     = uint32_field(json, vk::kNumKeyValueHeads);
+        out.head_dim                = uint32_field(json, vk::kHeadDim);
+        out.patch_size              = uint32_field(json, vk::kPatchSize);
+        out.pooling_kernel_size     = uint32_field(json, vk::kPoolingKernelSize);
+        out.position_embedding_size = uint32_field(json, vk::kPositionEmbeddingSize);
+        out.default_output_length   = uint32_field(json, vk::kDefaultOutputLength);
+        out.video_default_output_length =
+            json.contains(std::string(vk::kVideoDefaultOutputLength))
+                ? uint32_field(json, vk::kVideoDefaultOutputLength)
+                : spec::vision::kDefaultVideoSoftTokens;
+        out.rope_theta       = positive_float_field(json, vk::kRopeTheta);
+        out.attention_scale  = positive_float_field(json, vk::kAttentionScale);
+        out.rms_norm_eps     = positive_float_field(json, vk::kRmsNormEps);
+        out.text_hidden_size = uint32_field(json, vk::kTextHiddenSize);
+        out.boi_token_id     = int32_nonnegative_field(json, vk::kBoiTokenId);
+        out.eoi_token_id     = int32_nonnegative_field(json, vk::kEoiTokenId);
+        out.image_token_id   = int32_nonnegative_field(json, vk::kImageTokenId);
+        out.video_token_id   = int32_nonnegative_field(json, vk::kVideoTokenId);
+
+        require_exact_u32(out.hidden_size, spec::vision::kHiddenSize, vk::kHiddenSize);
+        require_exact_u32(out.intermediate_size, spec::vision::kIntermediateSize,
+                          vk::kIntermediateSize);
+        require_exact_u32(out.num_hidden_layers, spec::vision::kNumHiddenLayers,
+                          vk::kNumHiddenLayers);
+        require_exact_u32(out.num_attention_heads, spec::vision::kNumAttentionHeads,
+                          vk::kNumAttentionHeads);
+        require_exact_u32(out.num_key_value_heads, spec::vision::kNumKeyValueHeads,
+                          vk::kNumKeyValueHeads);
+        require_exact_u32(out.head_dim, spec::vision::kHeadDim, vk::kHeadDim);
+        require_exact_u32(out.patch_size, spec::vision::kPatchSize, vk::kPatchSize);
+        require_exact_u32(out.pooling_kernel_size, spec::vision::kPoolingKernelSize,
+                          vk::kPoolingKernelSize);
+        const std::uint32_t min_pos_size = spec::vision::kMaxSoftTokens * out.pooling_kernel_size;
+        if (out.position_embedding_size < min_pos_size) {
+            throw ArtifactError("GemmaEmbedding2 vision " + std::string(vk::kPositionEmbeddingSize) +
+                                " (" + std::to_string(out.position_embedding_size) +
+                                ") must be at least " + std::to_string(min_pos_size));
+        }
+        require_exact_u32(out.text_hidden_size, text_hidden_size, vk::kTextHiddenSize);
+
+        require_token_in_vocab(out.boi_token_id, vocab_size, vk::kBoiTokenId);
+        require_token_in_vocab(out.eoi_token_id, vocab_size, vk::kEoiTokenId);
+        require_token_in_vocab(out.image_token_id, vocab_size, vk::kImageTokenId);
+        require_token_in_vocab(out.video_token_id, vocab_size, vk::kVideoTokenId);
+
+        return out;
+    } catch (const Json::exception& error) {
+        throw ArtifactError(std::string("invalid GemmaEmbedding2 vision config: ") + error.what());
+    }
+}
+
+Config parse_config(const artifact::Directory& directory, bool load_vision) {
+    Config out = parse_text_config(directory.component(spec::kComponent).config);
+    if (load_vision && directory.components.contains(spec::kVisionComponent)) {
+        out.vision = parse_vision_config(directory.component(spec::kVisionComponent).config,
+                                         out.vocab_size, out.hidden_size);
+    }
+    return out;
 }
 
 } // namespace ninfer::models::gemma_embedding2

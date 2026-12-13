@@ -12,9 +12,11 @@ namespace ninfer::models::gemma_embedding2::spec {
 // Architecture & V3 Component Identity
 // ============================================================================
 
-inline constexpr std::string_view kArchitecture = "GemmaEmbedding2";
-inline constexpr std::string_view kModelType    = "gemma_embedding2";
-inline constexpr std::string_view kComponent    = "text";
+inline constexpr std::string_view kArchitecture     = "GemmaEmbedding2";
+inline constexpr std::string_view kModelType        = "gemma_embedding2";
+inline constexpr std::string_view kComponent        = "text";
+inline constexpr std::string_view kVisionComponent  = "vision";
+inline constexpr std::string_view kVisionModelType  = "gemma4_vision";
 
 // ============================================================================
 // Canonical Mathematical Constants (google/embeddinggemma-2, verified in #508)
@@ -89,12 +91,128 @@ inline constexpr std::array<std::int32_t, 9> kDefaultGraphBuckets{
     32, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
 };
 
-// Exact tensor counts for the 24-layer text encoder (audio/vision towers excluded at conversion):
-//   5 non-layer + 17 * 24 per-layer = 413 logical parameters.
-//   With QKV packed into 1 parent and FFN gate+up packed into 1 parent per layer:
-//   5 non-layer + 14 * 24 per-layer = 341 physical tensor objects.
-inline constexpr std::size_t kTotalLogicalParameters     = 413;
-inline constexpr std::size_t kTotalPhysicalTensorObjects = 341;
+// Exact tensor counts:
+//   Text encoder (24 layers):
+//     5 non-layer + 17 * 24 per-layer = 413 logical parameters.
+//     With QKV packed into 1 parent and FFN gate+up packed into 1 parent per layer:
+//     5 non-layer + 14 * 24 per-layer = 341 physical tensor objects.
+//   Optional Vision encoder (16 layers gemma4_vision + embed_vision):
+//     3 non-layer + 13 * 16 per-layer = 211 logical parameters.
+//     With QKV packed into 1 parent and FFN gate+up packed into 1 parent per layer:
+//     3 non-layer + 10 * 16 per-layer = 163 physical BF16 tensor objects.
+inline constexpr std::size_t kTotalLogicalParameters        = 413;
+inline constexpr std::size_t kTotalPhysicalTensorObjects    = 341;
+inline constexpr std::size_t kVisionLogicalParameters       = 211;
+inline constexpr std::size_t kVisionPhysicalTensorObjects   = 163;
+
+namespace vision {
+
+inline constexpr std::uint32_t kHiddenSize               = 768;
+inline constexpr std::uint32_t kIntermediateSize         = 3072;
+inline constexpr std::uint32_t kNumHiddenLayers          = 16;
+inline constexpr std::uint32_t kNumAttentionHeads        = 12;
+inline constexpr std::uint32_t kNumKeyValueHeads         = 12;
+inline constexpr std::uint32_t kHeadDim                  = 64;
+inline constexpr std::uint32_t kPatchSize                = 16;
+inline constexpr std::uint32_t kPatchFeatures            = kPatchSize * kPatchSize * 3U; // 768
+inline constexpr std::uint32_t kPoolingKernelSize        = 3;
+inline constexpr std::uint32_t kPositionEmbeddingSize    = 10240;
+inline constexpr std::uint32_t kDefaultImageSoftTokens   = 280;
+inline constexpr std::uint32_t kDefaultVideoSoftTokens   = 140;
+inline constexpr std::uint32_t kMinSoftTokens            = 70;
+inline constexpr std::uint32_t kMaxSoftTokens            = 1120;
+inline constexpr double kMaxVideoFps                     = 120.0;
+inline constexpr std::uint32_t kMaxVideoFrames           = 256;
+inline constexpr float kRopeTheta                        = 100.0F;
+inline constexpr float kAttentionScale                   = 1.0F;
+inline constexpr float kRmsNormEps                       = 1.0e-6F;
+inline constexpr float kPoolScale                        = 27.712812921102035F; // sqrt(768.0)
+
+inline constexpr std::int32_t kBoiTokenId   = 255999;
+inline constexpr std::int32_t kEoiTokenId   = 258882;
+inline constexpr std::int32_t kImageTokenId = 258880;
+inline constexpr std::int32_t kVideoTokenId = 258884;
+
+inline constexpr std::string_view kImagePlaceholder = "<|image|>";
+inline constexpr std::string_view kVideoPlaceholder = "<|video|>";
+inline constexpr std::string_view kAudioPlaceholder = "<|audio|>";
+
+namespace config_keys {
+inline constexpr std::string_view kModelType                = "model_type";
+inline constexpr std::string_view kHiddenSize               = "hidden_size";
+inline constexpr std::string_view kIntermediateSize         = "intermediate_size";
+inline constexpr std::string_view kNumHiddenLayers          = "num_hidden_layers";
+inline constexpr std::string_view kNumAttentionHeads        = "num_attention_heads";
+inline constexpr std::string_view kNumKeyValueHeads         = "num_key_value_heads";
+inline constexpr std::string_view kHeadDim                  = "head_dim";
+inline constexpr std::string_view kPatchSize                = "patch_size";
+inline constexpr std::string_view kPoolingKernelSize        = "pooling_kernel_size";
+inline constexpr std::string_view kPositionEmbeddingSize    = "position_embedding_size";
+inline constexpr std::string_view kDefaultOutputLength      = "default_output_length";
+inline constexpr std::string_view kVideoDefaultOutputLength = "video_default_output_length";
+inline constexpr std::string_view kRopeTheta                = "rope_theta";
+inline constexpr std::string_view kRopeType                 = "rope_type";
+inline constexpr std::string_view kAttentionScale           = "attention_scale";
+inline constexpr std::string_view kRmsNormEps               = "rms_norm_eps";
+inline constexpr std::string_view kTextHiddenSize           = "text_hidden_size";
+inline constexpr std::string_view kBoiTokenId               = "boi_token_id";
+inline constexpr std::string_view kEoiTokenId               = "eoi_token_id";
+inline constexpr std::string_view kImageTokenId             = "image_token_id";
+inline constexpr std::string_view kVideoTokenId             = "video_token_id";
+} // namespace config_keys
+
+namespace resources {
+inline constexpr std::string_view kProcessorConfigRole     = "processor_config.json";
+inline constexpr std::string_view kProcessorConfigObjectId = "r.processor_config";
+} // namespace resources
+
+namespace bindings {
+inline constexpr std::string_view kPatchInputProj = "vision/patch_embedder/input_proj";
+inline constexpr std::string_view kPatchPosTable  = "vision/patch_embedder/position_embedding_table";
+inline constexpr std::string_view kEmbedVisionProj = "vision/embed_vision/embedding_projection";
+
+inline constexpr std::string_view kAttnInputNorm = "attention/input_norm";
+inline constexpr std::string_view kAttnQuery     = "attention/query";
+inline constexpr std::string_view kAttnKey       = "attention/key";
+inline constexpr std::string_view kAttnValue     = "attention/value";
+inline constexpr std::string_view kAttnQNorm     = "attention/q_norm";
+inline constexpr std::string_view kAttnKNorm     = "attention/k_norm";
+inline constexpr std::string_view kAttnOutput    = "attention/output";
+inline constexpr std::string_view kAttnPostNorm  = "attention/post_norm";
+inline constexpr std::string_view kFfnInputNorm  = "ffn/input_norm";
+inline constexpr std::string_view kFfnGate       = "ffn/gate";
+inline constexpr std::string_view kFfnUp         = "ffn/up";
+inline constexpr std::string_view kFfnDown       = "ffn/down";
+inline constexpr std::string_view kFfnPostNorm   = "ffn/post_norm";
+
+[[nodiscard]] inline std::string layer_binding(std::uint32_t layer, std::string_view suffix) {
+    std::string out = "vision/layers/";
+    out += std::to_string(layer);
+    out.push_back('/');
+    out.append(suffix);
+    return out;
+}
+} // namespace bindings
+
+namespace uses_inputs {
+inline constexpr std::string_view kPatchPixels = "vision/patch_pixels";
+inline constexpr std::string_view kPooledNorm  = "vision/pooled_norm";
+
+inline constexpr std::string_view kAttnInput  = "attention_input";
+inline constexpr std::string_view kAttnOutput = "attention_output";
+inline constexpr std::string_view kFfnInput   = "ffn_input";
+inline constexpr std::string_view kFfnAct     = "ffn_act";
+
+[[nodiscard]] inline std::string layer_input(std::uint32_t layer, std::string_view suffix) {
+    std::string out = "vision/layers/";
+    out += std::to_string(layer);
+    out.push_back('/');
+    out.append(suffix);
+    return out;
+}
+} // namespace uses_inputs
+
+} // namespace vision
 
 [[nodiscard]] constexpr bool is_full_attention_layer(std::uint32_t layer_index) noexcept {
     return (layer_index % kFullAttentionInterval) == (kFullAttentionInterval - 1);

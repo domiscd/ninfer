@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -36,6 +37,29 @@ struct LayerWeights {
     WeightId layer_output_scale;
 };
 
+struct VisionLayerWeights {
+    WeightId attn_input_norm;
+    WeightId attn_query;
+    WeightId attn_key;
+    WeightId attn_value;
+    WeightId attn_q_norm;
+    WeightId attn_k_norm;
+    WeightId attn_output;
+    WeightId attn_post_norm;
+    WeightId ffn_input_norm;
+    WeightId ffn_gate;
+    WeightId ffn_up;
+    WeightId ffn_down;
+    WeightId ffn_post_norm;
+};
+
+struct VisionWeights {
+    WeightId patch_input_proj;
+    WeightId patch_pos_table;
+    WeightId embed_vision_proj;
+    std::vector<VisionLayerWeights> layers;
+};
+
 struct ModelWeights {
     WeightId embedding;
     WeightId per_layer_model_proj;
@@ -43,13 +67,19 @@ struct ModelWeights {
     WeightId final_norm;
     WeightId output_proj;
     std::vector<LayerWeights> layers;
+    std::optional<VisionWeights> vision;
 };
 
 struct FrontendResources {
     std::string_view tokenizer_json;
     std::string_view tokenizer_config_json;
+    std::string_view processor_config_json; // nonempty when vision is loaded
     std::shared_ptr<const text::Tokenizer> tokenizer;
     std::uint32_t public_token_count = 0;
+};
+
+struct DefinitionOptions {
+    bool load_vision = true;
 };
 
 struct InstanceInfo {
@@ -57,6 +87,7 @@ struct InstanceInfo {
     std::uint32_t native_context    = 0;
     std::uint32_t position_capacity = 0;
     std::uint32_t embedding_dim     = 0;
+    bool supports_vision            = false;
 };
 
 class ModelDefinition {
@@ -75,16 +106,19 @@ public:
     [[nodiscard]] const artifact::ParameterReference& parameter(WeightId id) const;
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept;
     [[nodiscard]] std::span<const float> layer_output_scales() const noexcept;
+    [[nodiscard]] std::size_t expected_physical_objects() const noexcept;
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
 
 private:
     struct Impl;
     explicit ModelDefinition(std::unique_ptr<Impl> impl);
-    friend std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& reader);
+    friend std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& reader,
+                                                                  DefinitionOptions options);
 
     std::unique_ptr<Impl> impl_;
 };
 
-[[nodiscard]] std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& reader);
+[[nodiscard]] std::shared_ptr<const ModelDefinition>
+read_definition(const artifact::Reader& reader, DefinitionOptions options = {});
 
 } // namespace ninfer::models::gemma_embedding2

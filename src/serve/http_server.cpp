@@ -1489,6 +1489,10 @@ void HttpServer::attach_embedding_service(EmbeddingService& service, LoadCause c
              std::filesystem::path(options_.launch.engine.artifact_path).filename().string()},
             {"purpose", "embedding"},
             {"embedding_dim", service.native_output_dim()},
+            {"modalities",
+             {{"vision", service.supports_vision()},
+              {"video", service.supports_vision()},
+              {"audio", service.supports_audio()}}},
             {"default_generation_settings", {{"n_ctx", engine.max_context}}},
             {"total_slots", 1},
             {"role", "model"}}.dump();
@@ -1535,8 +1539,11 @@ void HttpServer::handle_openai_embeddings(const httplib::Request& req, httplib::
         const std::string& public_model =
             request.model.empty() ? served_model_names_.id
                                   : resolve_openai_model(request.model, served_model_names_);
-        const ninfer::EmbeddingResult result = embedding_service_->embed(
-            std::move(request.engine_request), [&req] { return client_disconnected(req); });
+        const auto cancelled = [&req] { return client_disconnected(req); };
+        embedding_service_->acquire_media(request, cancelled,
+                                          is_loopback_remote_addr(req.remote_addr));
+        const ninfer::EmbeddingResult result =
+            embedding_service_->embed(std::move(request.engine_request), cancelled);
         res.set_content(
             make_openai_embedding_response(public_model, result, request.encoding_format),
             "application/json");

@@ -2,16 +2,18 @@
 
 Supports both:
   1. Official HuggingFace `google/embeddinggemma-2` checkpoints (safetensors + config.json +
-     tokenizer.json + tokenizer_config.json; only `language_model.*` text encoder tensors are
-     materialized, excluding audio/vision towers).
+     tokenizer.json + tokenizer_config.json + optional vision tower + processor_config.json).
   2. Local GGUF v3 text checkpoints (`general.architecture == "gemma-embedding2"`, e.g. Ollama's
      `embeddinggemma-2` blob or `ggml-org/embeddinggemma-2-GGUF`), deterministically synthesizing
      canonical `tokenizer.json` and `tokenizer_config.json` from `tokenizer.ggml.*` metadata.
 
 Emits a v3 `.ninfer` artifact matching `src/models/gemma_embedding2/spec.h` byte-for-byte:
-  - 341 physical tensor objects (317 BF16 + 24 FP32 `layer_output_scale`) + 2 resources
-  - 413 logical bindings (packed `w.l{i}.attn.qkv` and `w.l{i}.ffn.gate_up`)
-  - 218 `uses` entries with `activation_policy = "A16Only"`
+  - Text component: 341 physical tensor objects (317 BF16 + 24 FP32 `layer_output_scale`) +
+    2 resources, 413 logical bindings (packed `w.l{i}.attn.qkv` and `w.l{i}.ffn.gate_up`),
+    218 `uses` entries with `activation_policy = "A16Only"`.
+  - Optional Vision component (`gemma4_vision` + `embed_vision`): 163 physical BF16 tensor
+    objects + 1 resource (`processor_config.json`), 211 logical bindings (packed
+    `w.v{i}.attn.qkv` and `w.v{i}.ffn.gate_up`), 114 `uses` entries with `A16Only`.
 """
 
 from __future__ import annotations
@@ -40,11 +42,17 @@ from .sources.safetensors import SafetensorsSource, tensor_source
 ARCHITECTURE = "GemmaEmbedding2"
 MODEL_TYPE = "gemma_embedding2"
 COMPONENT = "text"
+VISION_COMPONENT = "vision"
+VISION_MODEL_TYPE = "gemma4_vision"
 
 TOKENIZER_ROLE = "tokenizer.json"
 TOKENIZER_CONFIG_ROLE = "tokenizer_config.json"
+PROCESSOR_CONFIG_ROLE = "processor_config.json"
 TOKENIZER_OBJECT_ID = "r.tokenizer"
 TOKENIZER_CONFIG_OBJECT_ID = "r.tokenizer_config"
+PROCESSOR_CONFIG_OBJECT_ID = "r.processor_config"
+
+SUPPORTED_COMPONENTS = (COMPONENT, VISION_COMPONENT)
 
 METASPACE = "\u2581"  # U+2581 LOWER ONE EIGHTH BLOCK
 TRAINED_CONTEXT_LENGTH = 8192
@@ -378,6 +386,116 @@ def config_from_hf(source_config: Mapping[str, object]) -> dict:
     }
 
 
+def vision_config_from_hf(
+    source_config: Mapping[str, object],
+    text_config: Mapping[str, object],
+    processor_config: Mapping[str, object] | None = None,
+) -> dict:
+    """Parse and validate canonical `gemma4_vision` config from HF `config.json`."""
+    raw = source_config.get("vision_config")
+    if not isinstance(raw, Mapping):
+        raise ValueError("HF config.json missing vision_config object")
+
+    model_type = raw.get("model_type")
+    if model_type != VISION_MODEL_TYPE:
+        raise ValueError(
+            f"expected vision_config.model_type={VISION_MODEL_TYPE!r}, got {model_type!r}"
+        )
+    expect_value(raw, "attention_bias", False, "gemma4_vision")
+    if "hidden_activation" in raw:
+        expect_value(raw, "hidden_activation", "gelu_pytorch_tanh", "gemma4_vision")
+    if raw.get("standardize", False) is not False:
+        raise ValueError("gemma4_vision requires standardize=False")
+    if raw.get("use_clipped_linears", False) is not False:
+        raise ValueError("gemma4_vision requires use_clipped_linears=False")
+
+    hidden = positive_integer(raw.get("hidden_size"), "gemma4_vision.hidden_size")
+    intermediate = positive_integer(
+        raw.get("intermediate_size"), "gemma4_vision.intermediate_size"
+    )
+    num_layers = positive_integer(
+        raw.get("num_hidden_layers"), "gemma4_vision.num_hidden_layers"
+    )
+    num_heads = positive_integer(
+        raw.get("num_attention_heads"), "gemma4_vision.num_attention_heads"
+    )
+    kv_heads = positive_integer(
+        raw.get("num_key_value_heads", num_heads), "gemma4_vision.num_key_value_heads"
+    )
+    head_dim = positive_integer(raw.get("head_dim"), "gemma4_vision.head_dim")
+    if num_heads != kv_heads:
+        raise ValueError("gemma4_vision requires num_key_value_heads == num_attention_heads")
+    if num_heads * head_dim != hidden:
+        raise ValueError("gemma4_vision requires num_attention_heads * head_dim == hidden_size")
+
+    patch_size = positive_integer(raw.get("patch_size"), "gemma4_vision.patch_size")
+    pooling_kernel = positive_integer(
+        raw.get("pooling_kernel_size"), "gemma4_vision.pooling_kernel_size"
+    )
+    pos_emb_size = positive_integer(
+        raw.get("position_embedding_size"), "gemma4_vision.position_embedding_size"
+    )
+    default_output_length = positive_integer(
+        raw.get(
+            "default_output_length",
+            source_config.get("vision_soft_tokens_per_image", 280),
+        ),
+        "gemma4_vision.default_output_length",
+    )
+    video_default_output_length = 140
+    if isinstance(processor_config, Mapping):
+        vp = processor_config.get("video_processor")
+        if isinstance(vp, Mapping) and "max_soft_tokens" in vp:
+            video_default_output_length = positive_integer(
+                vp["max_soft_tokens"], "video_processor.max_soft_tokens"
+            )
+
+    rope_params = raw.get("rope_parameters", {})
+    if not isinstance(rope_params, Mapping):
+        raise ValueError("gemma4_vision.rope_parameters must be an object")
+    rope_type = str(rope_params.get("rope_type", "axial"))
+    if rope_type != "axial":
+        raise ValueError(f"gemma4_vision requires axial RoPE, got {rope_type!r}")
+    rope_theta = positive_float(
+        rope_params.get("rope_theta", 100.0), "gemma4_vision.rope_theta"
+    )
+    rms_norm_eps = _snap_f32_eps(
+        positive_float(raw.get("rms_norm_eps", 1e-6), "gemma4_vision.rms_norm_eps")
+    )
+
+    boi_id = int(source_config.get("boi_token_id", 255999))
+    eoi_id = int(source_config.get("eoi_token_id", 258882))
+    image_id = int(source_config.get("image_token_id", 258880))
+    video_id = int(source_config.get("video_token_id", 258884))
+
+    return {
+        "model_type": VISION_MODEL_TYPE,
+        "hidden_size": hidden,
+        "intermediate_size": intermediate,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": num_heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
+        "patch_size": patch_size,
+        "pooling_kernel_size": pooling_kernel,
+        "position_embedding_size": pos_emb_size,
+        "default_output_length": default_output_length,
+        "video_default_output_length": video_default_output_length,
+        "rope_theta": rope_theta,
+        "rope_type": rope_type,
+        "attention_scale": ATTENTION_SCALE,
+        "rms_norm_eps": rms_norm_eps,
+        "hidden_activation": "gelu_pytorch_tanh",
+        "standardize": False,
+        "use_clipped_linears": False,
+        "text_hidden_size": int(text_config["hidden_size"]),
+        "boi_token_id": boi_id,
+        "eoi_token_id": eoi_id,
+        "image_token_id": image_id,
+        "video_token_id": video_id,
+    }
+
+
 def synthesize_tokenizer_resources_from_gguf(
     kv: Mapping[str, object],
 ) -> tuple[bytes, bytes]:
@@ -549,9 +667,12 @@ def _load_or_synthesize_resources(
     default_tok_cfg_bytes: bytes | None,
     model_dir: Path | None,
     resource_overrides: Mapping[str, str | Path | bytes] | None,
+    include_vision: bool = False,
 ) -> tuple[dict[str, bytes], int, tuple[int, ...]]:
     overrides = {} if resource_overrides is None else dict(resource_overrides)
     allowed = {TOKENIZER_ROLE, TOKENIZER_CONFIG_ROLE}
+    if include_vision:
+        allowed.add(PROCESSOR_CONFIG_ROLE)
     extra = set(overrides) - allowed
     if extra:
         raise ValueError(f"unsupported resource override roles: {sorted(extra)}")
@@ -565,7 +686,7 @@ def _load_or_synthesize_resources(
         elif model_dir is not None and (model_dir / role).is_file():
             data = (model_dir / role).read_bytes()
         else:
-            raise FileNotFoundError(f"missing required tokenizer resource {role!r}")
+            raise FileNotFoundError(f"missing required resource {role!r}")
         if not data:
             raise ValueError(f"resource {role!r} is empty")
         return data
@@ -582,11 +703,17 @@ def _load_or_synthesize_resources(
         raise ValueError(
             f"tokenizer domain size {count} disagrees with config vocab_size {vocab_size}"
         )
-    return (
-        {TOKENIZER_OBJECT_ID: tok_bytes, TOKENIZER_CONFIG_OBJECT_ID: tok_cfg_bytes},
-        count,
-        special,
-    )
+    out = {
+        TOKENIZER_OBJECT_ID: tok_bytes,
+        TOKENIZER_CONFIG_OBJECT_ID: tok_cfg_bytes,
+    }
+    if include_vision:
+        proc_bytes = resolve(PROCESSOR_CONFIG_ROLE, None)
+        proc_json = json.loads(proc_bytes.decode("utf-8"))
+        if not isinstance(proc_json, dict):
+            raise ValueError("processor_config.json resource must contain a JSON object")
+        out[PROCESSOR_CONFIG_OBJECT_ID] = proc_bytes
+    return out, count, special
 
 
 def _build_plan(
@@ -594,8 +721,11 @@ def _build_plan(
     resolve_tensor: Callable[[str, tuple[int, ...], torch.dtype], LogicalSource],
     resources: dict[str, bytes],
     provenance: dict,
+    *,
+    vision_config: dict | None = None,
+    resolve_vision_tensor: Callable[[str, tuple[int, ...], torch.dtype], LogicalSource] | None = None,
 ) -> PreparedGemmaEmbedding2:
-    """Build exact 341 physical tensor specs, 413 logical bindings, and 218 A16Only uses."""
+    """Build physical tensor specs, logical bindings, and A16Only uses for text (+ optional vision)."""
     v = config["vocab_size"]
     h = config["hidden_size"]
     inter = config["intermediate_size"]
@@ -815,6 +945,182 @@ def _build_plan(
         }
     }
 
+    if vision_config is not None:
+        if resolve_vision_tensor is None:
+            raise ValueError("vision_config requires resolve_vision_tensor")
+        vh = vision_config["hidden_size"]
+        vinter = vision_config["intermediate_size"]
+        vlayers = vision_config["num_hidden_layers"]
+        vhq = vision_config["num_attention_heads"]
+        vd = vision_config["head_dim"]
+        vpos = vision_config["position_embedding_size"]
+        vpatch = vision_config["patch_size"]
+        vpatch_in = vpatch * vpatch * 3
+
+        def add_v_single(
+            obj_id: str,
+            binding_name: str,
+            logical_key: str,
+            shape: tuple[int, ...],
+            *,
+            use_input: str | None = None,
+        ) -> None:
+            src = resolve_vision_tensor(logical_key, shape, torch.bfloat16)
+            spec = TensorSpec(obj_id, shape, "bf16", "contiguous_le_v1")
+            jobs.append(PhysicalWriteJob(spec, src, (binding_name,), (src.label,)))
+            bindings[binding_name] = {"object": obj_id}
+            if use_input is not None:
+                uses.append(
+                    {
+                        "parameter": binding_name,
+                        "input": use_input,
+                        "activation_policy": "A16Only",
+                    }
+                )
+
+        def add_v_packed(
+            obj_id: str,
+            parts: list[tuple[str, str, tuple[int, ...]]],
+            use_input: str,
+        ) -> None:
+            sources: list[LogicalSource] = []
+            total_rows = 0
+            cols = parts[0][2][1]
+            for _, logical_key, part_shape in parts:
+                if len(part_shape) != 2 or part_shape[1] != cols:
+                    raise ValueError(
+                        f"{obj_id}: incompatible packed vision part shape {part_shape}"
+                    )
+                sources.append(resolve_vision_tensor(logical_key, part_shape, torch.bfloat16))
+                total_rows += part_shape[0]
+            packed_shape = (total_rows, cols)
+            packed_src = concat_sources(sources, label=obj_id)
+            spec = TensorSpec(obj_id, packed_shape, "bf16", "contiguous_le_v1")
+            jobs.append(
+                PhysicalWriteJob(
+                    spec,
+                    packed_src,
+                    tuple(b for b, _, _ in parts),
+                    tuple(s.label for s in sources),
+                )
+            )
+            cursor = 0
+            for binding_name, _, part_shape in parts:
+                elems = prod(part_shape)
+                bindings[binding_name] = {
+                    "parts": [{"object": obj_id, "range": [cursor, cursor + elems]}]
+                }
+                uses.append(
+                    {
+                        "parameter": binding_name,
+                        "input": use_input,
+                        "activation_policy": "A16Only",
+                    }
+                )
+                cursor += elems
+
+        # 3 non-layer vision parameters -> 3 physical BF16 objects
+        add_v_single(
+            "w.vision.patch_embedder.input_proj",
+            "vision/patch_embedder/input_proj",
+            "patch_input_proj",
+            (vh, vpatch_in),
+            use_input="vision/patch_pixels",
+        )
+        add_v_single(
+            "w.vision.patch_embedder.position_embedding_table",
+            "vision/patch_embedder/position_embedding_table",
+            "patch_pos_table",
+            (2, vpos, vh),
+        )
+        add_v_single(
+            "w.vision.embed_vision.embedding_projection",
+            "vision/embed_vision/embedding_projection",
+            "embed_vision_proj",
+            (h, vh),
+            use_input="vision/pooled_norm",
+        )
+
+        # 16 layers x (13 logical parameters -> 10 physical BF16 objects)
+        vq_rows = vhq * vd
+        for il in range(vlayers):
+            bp = f"vision/layers/{il}/"
+            op = f"w.v{il}."
+            add_v_single(
+                op + "attn.input_norm",
+                bp + "attention/input_norm",
+                f"v{il}.attn_input_norm",
+                (vh,),
+            )
+            add_v_packed(
+                op + "attn.qkv",
+                [
+                    (bp + "attention/query", f"v{il}.attn_query", (vq_rows, vh)),
+                    (bp + "attention/key", f"v{il}.attn_key", (vq_rows, vh)),
+                    (bp + "attention/value", f"v{il}.attn_value", (vq_rows, vh)),
+                ],
+                use_input=bp + "attention_input",
+            )
+            add_v_single(
+                op + "attn.q_norm",
+                bp + "attention/q_norm",
+                f"v{il}.attn_q_norm",
+                (vd,),
+            )
+            add_v_single(
+                op + "attn.k_norm",
+                bp + "attention/k_norm",
+                f"v{il}.attn_k_norm",
+                (vd,),
+            )
+            add_v_single(
+                op + "attn.output",
+                bp + "attention/output",
+                f"v{il}.attn_output",
+                (vh, vq_rows),
+                use_input=bp + "attention_output",
+            )
+            add_v_single(
+                op + "attn.post_norm",
+                bp + "attention/post_norm",
+                f"v{il}.attn_post_norm",
+                (vh,),
+            )
+            add_v_single(
+                op + "ffn.input_norm",
+                bp + "ffn/input_norm",
+                f"v{il}.ffn_input_norm",
+                (vh,),
+            )
+            add_v_packed(
+                op + "ffn.gate_up",
+                [
+                    (bp + "ffn/gate", f"v{il}.ffn_gate", (vinter, vh)),
+                    (bp + "ffn/up", f"v{il}.ffn_up", (vinter, vh)),
+                ],
+                use_input=bp + "ffn_input",
+            )
+            add_v_single(
+                op + "ffn.down",
+                bp + "ffn/down",
+                f"v{il}.ffn_down",
+                (vh, vinter),
+                use_input=bp + "ffn_act",
+            )
+            add_v_single(
+                op + "ffn.post_norm",
+                bp + "ffn/post_norm",
+                f"v{il}.ffn_post_norm",
+                (vh,),
+            )
+
+        components[VISION_COMPONENT] = {
+            "config": vision_config,
+            "resources": {
+                PROCESSOR_CONFIG_ROLE: PROCESSOR_CONFIG_OBJECT_ID,
+            },
+        }
+
     return PreparedGemmaEmbedding2(
         config=config,
         components=components,
@@ -894,11 +1200,73 @@ def _hf_tensor_name(prefix: str, logical_key: str) -> str:
     return f"{prefix}layers.{il}.{layer_map[suffix]}"
 
 
+def _hf_vision_tensor_name(logical_key: str) -> str:
+    non_layer = {
+        "patch_input_proj": "vision_tower.patch_embedder.input_proj.weight",
+        "patch_pos_table": "vision_tower.patch_embedder.position_embedding_table",
+        "embed_vision_proj": "embed_vision.embedding_projection.weight",
+    }
+    if logical_key in non_layer:
+        return non_layer[logical_key]
+    layer_tag, suffix = logical_key.split(".", 1)
+    il = int(layer_tag[1:])
+    layer_map = {
+        "attn_input_norm": "input_layernorm.weight",
+        "attn_query": "self_attn.q_proj.linear.weight",
+        "attn_key": "self_attn.k_proj.linear.weight",
+        "attn_value": "self_attn.v_proj.linear.weight",
+        "attn_q_norm": "self_attn.q_norm.weight",
+        "attn_k_norm": "self_attn.k_norm.weight",
+        "attn_output": "self_attn.o_proj.linear.weight",
+        "attn_post_norm": "post_attention_layernorm.weight",
+        "ffn_input_norm": "pre_feedforward_layernorm.weight",
+        "ffn_gate": "mlp.gate_proj.linear.weight",
+        "ffn_up": "mlp.up_proj.linear.weight",
+        "ffn_down": "mlp.down_proj.linear.weight",
+        "ffn_post_norm": "post_feedforward_layernorm.weight",
+    }
+    return f"vision_tower.encoder.layers.{il}.{layer_map[suffix]}"
+
+
+def _normalize_components(components: tuple[str, ...] | list[str] | str | None) -> tuple[str, ...] | None:
+    if components is None:
+        return None
+    if isinstance(components, str):
+        raw = [part.strip().lower() for part in components.split(",") if part.strip()]
+        if raw == ["auto"]:
+            return None
+    else:
+        raw = [str(part).strip().lower() for part in components if str(part).strip()]
+    if not raw:
+        raise ValueError("components must not be empty")
+    unknown = [c for c in raw if c not in SUPPORTED_COMPONENTS]
+    if unknown:
+        raise ValueError(
+            f"unsupported components {unknown!r} (supported: {', '.join(SUPPORTED_COMPONENTS)})"
+        )
+    if COMPONENT not in raw:
+        raise ValueError("components must include 'text'")
+    ordered = tuple(c for c in SUPPORTED_COMPONENTS if c in raw)
+    return ordered
+
+
+def _hf_has_vision(store: SafetensorsSource) -> bool:
+    return (
+        isinstance(store.config.get("vision_config"), Mapping)
+        and store.has("vision_tower.patch_embedder.input_proj.weight")
+        and store.has("embed_vision.embedding_projection.weight")
+    )
+
+
 def prepare_from_gguf(
     store: GgufSource,
     *,
+    components: tuple[str, ...] | list[str] | str | None = None,
     resource_overrides: Mapping[str, str | Path | bytes] | None = None,
 ) -> PreparedGemmaEmbedding2:
+    requested = _normalize_components(components)
+    if requested is not None and VISION_COMPONENT in requested:
+        raise ValueError("GGUF sources contain text weights only; cannot include 'vision' component")
     config = config_from_gguf(store.kv)
     default_tok, default_tok_cfg = synthesize_tokenizer_resources_from_gguf(store.kv)
     resources, _, _ = _load_or_synthesize_resources(
@@ -907,6 +1275,7 @@ def prepare_from_gguf(
         default_tok_cfg_bytes=default_tok_cfg,
         model_dir=None,
         resource_overrides=resource_overrides,
+        include_vision=False,
     )
 
     consumed: set[str] = set()
@@ -920,6 +1289,7 @@ def prepare_from_gguf(
         "converter": "ninfer-v3-gemma-embedding2",
         "source_kind": "gguf",
         "source_path": str(store.path),
+        "components": [COMPONENT],
         "gguf_architecture": store.kv.get("general.architecture"),
         "gguf_file_type": store.kv.get("general.file_type"),
         "tokenizer_source": (
@@ -939,8 +1309,20 @@ def prepare_from_gguf(
 def prepare_from_safetensors(
     store: SafetensorsSource,
     *,
+    components: tuple[str, ...] | list[str] | str | None = None,
     resource_overrides: Mapping[str, str | Path | bytes] | None = None,
 ) -> PreparedGemmaEmbedding2:
+    requested = _normalize_components(components)
+    has_vision = _hf_has_vision(store)
+    if requested is None:
+        include_vision = has_vision
+    else:
+        include_vision = VISION_COMPONENT in requested
+        if include_vision and not has_vision:
+            raise ValueError(
+                f"{store.path}: 'vision' component requested, but checkpoint lacks vision_config or vision weights"
+            )
+
     config = config_from_hf(store.config)
     resources, _, _ = _load_or_synthesize_resources(
         vocab_size=config["vocab_size"],
@@ -948,7 +1330,13 @@ def prepare_from_safetensors(
         default_tok_cfg_bytes=None,
         model_dir=store.root,
         resource_overrides=resource_overrides,
+        include_vision=include_vision,
     )
+
+    vision_cfg: dict | None = None
+    if include_vision:
+        proc_json = json.loads(resources[PROCESSOR_CONFIG_OBJECT_ID].decode("utf-8"))
+        vision_cfg = vision_config_from_hf(store.config, config, proc_json)
 
     if store.has("language_model.embed_tokens.weight"):
         prefix = "language_model."
@@ -959,16 +1347,18 @@ def prepare_from_safetensors(
             f"{store.path}: missing 'language_model.embed_tokens.weight' or 'embed_tokens.weight'"
         )
 
-    consumed: set[str] = set()
+    consumed_text: set[str] = set()
+    consumed_vision: set[str] = set()
 
-    def resolve(logical_key: str, shape: tuple[int, ...], torch_dt: torch.dtype) -> LogicalSource:
-        hf_name = _hf_tensor_name(prefix, logical_key)
+    def _resolve_hf(
+        hf_name: str, shape: tuple[int, ...], torch_dt: torch.dtype, bucket: set[str]
+    ) -> LogicalSource:
         info = store.describe(hf_name)
         if info.dtype not in ("BF16", "F32", "F16"):
             raise ValueError(
                 f"{hf_name}: unsupported source dtype {info.dtype} (expected BF16/F32/F16)"
             )
-        consumed.add(hf_name)
+        bucket.add(hf_name)
         base_src = tensor_source(store, hf_name, shape)
 
         def read_cast(begin: int, end: int) -> torch.Tensor:
@@ -977,24 +1367,54 @@ def prepare_from_safetensors(
 
         return LogicalSource(shape, base_src.label, read_cast)
 
+    def resolve_text(logical_key: str, shape: tuple[int, ...], torch_dt: torch.dtype) -> LogicalSource:
+        return _resolve_hf(_hf_tensor_name(prefix, logical_key), shape, torch_dt, consumed_text)
+
+    def resolve_vision(logical_key: str, shape: tuple[int, ...], torch_dt: torch.dtype) -> LogicalSource:
+        return _resolve_hf(_hf_vision_tensor_name(logical_key), shape, torch_dt, consumed_vision)
+
+    selected_components = [COMPONENT] + ([VISION_COMPONENT] if include_vision else [])
     provenance = {
         "converter": "ninfer-v3-gemma-embedding2",
         "source_kind": "safetensors",
         "source_path": str(store.path),
+        "components": selected_components,
         "tensor_prefix": prefix,
         "tokenizer_source": "override" if resource_overrides else "hf_checkpoint",
     }
-    plan = _build_plan(config, resolve, resources, provenance)
+    plan = _build_plan(
+        config,
+        resolve_text,
+        resources,
+        provenance,
+        vision_config=vision_cfg,
+        resolve_vision_tensor=resolve_vision if include_vision else None,
+    )
 
     if prefix:
         text_tensors = {n for n in store.weight_map if n.startswith(prefix)}
     else:
-        text_tensors = set(store.weight_map)
-    unconsumed = sorted(text_tensors - consumed)
-    if unconsumed:
+        text_tensors = {
+            n
+            for n in store.weight_map
+            if not n.startswith(("vision_tower.", "embed_vision.", "audio_tower.", "embed_audio."))
+        }
+    unconsumed_text = sorted(text_tensors - consumed_text)
+    if unconsumed_text:
         raise ValueError(
-            f"HF safetensors source contains {len(unconsumed)} unconsumed text tensors: {unconsumed[:5]}"
+            f"HF safetensors source contains {len(unconsumed_text)} unconsumed text tensors: {unconsumed_text[:5]}"
         )
+    if include_vision:
+        vision_tensors = {
+            n
+            for n in store.weight_map
+            if n.startswith(("vision_tower.", "embed_vision."))
+        }
+        unconsumed_vision = sorted(vision_tensors - consumed_vision)
+        if unconsumed_vision:
+            raise ValueError(
+                f"HF safetensors source contains {len(unconsumed_vision)} unconsumed vision tensors: {unconsumed_vision[:5]}"
+            )
     return plan
 
 
@@ -1015,6 +1435,7 @@ def convert_gemma_embedding2(
     output: str | Path,
     *,
     name: str | None = None,
+    components: tuple[str, ...] | list[str] | str | None = None,
     resource_overrides: Mapping[str, str | Path | bytes] | None = None,
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     overwrite: bool = False,
@@ -1036,7 +1457,9 @@ def convert_gemma_embedding2(
     start = time.perf_counter()
     if is_gguf_file(source_path):
         with GgufSource(source_path) as store:
-            plan = prepare_from_gguf(store, resource_overrides=resource_overrides)
+            plan = prepare_from_gguf(
+                store, components=components, resource_overrides=resource_overrides
+            )
             return _emit_artifact(
                 plan,
                 out_path,
@@ -1048,7 +1471,9 @@ def convert_gemma_embedding2(
             )
 
     with SafetensorsSource(source_path) as store:
-        plan = prepare_from_safetensors(store, resource_overrides=resource_overrides)
+        plan = prepare_from_safetensors(
+            store, components=components, resource_overrides=resource_overrides
+        )
         return _emit_artifact(
             plan,
             out_path,

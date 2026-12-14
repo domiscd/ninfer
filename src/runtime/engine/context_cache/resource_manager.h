@@ -1123,6 +1123,95 @@ public:
         return price_context_transfer_requirements(costs_, work);
     }
 
+    [[nodiscard]] bool try_proactive_demote(Session& session) {
+        if constexpr (requires(const Session& s) {
+                          s.has_host_context();
+                          s.device_needs_proactive_demote();
+                      }) {
+            if (!session.has_host_context() || session.has_context_operation() ||
+                !session.device_needs_proactive_demote())
+                return false;
+            prune(session);
+            constexpr std::size_t kMaxProbeHandles        = 16;
+            constexpr std::size_t kMaxProactiveBatchBytes = 64ULL << 20;
+            constexpr std::size_t kMaxSinglePlanBytes     = 96ULL << 20;
+
+            struct ColdEntry {
+                Handle handle;
+                std::uint64_t age;
+            };
+
+            std::vector<ColdEntry> coldest;
+            coldest.reserve(kMaxProbeHandles + 1);
+            const auto is_cold_eligible = [&](Handle h) {
+                if (!session.valid_checkpoint(h)) return false;
+                const auto found = references_.find(h);
+                if (found == references_.end() || !found->second.waiting.empty()) return false;
+                for (const auto owner_id : found->second.owners) {
+                    const auto* owner = find_owner(owner_id);
+                    if (owner && owner->priority.at(request_epoch_).reused()) return false;
+                }
+                for (const auto sid : found->second.shared) {
+                    const auto it = shared_lookup_.find(sid);
+                    if (it != shared_lookup_.end() &&
+                        it->second->priority.at(request_epoch_).reused())
+                        return false;
+                }
+                return true;
+            };
+            const auto consider = [&](Handle h, std::uint64_t age) {
+                if (!is_cold_eligible(h)) return;
+                for (const auto& e : coldest)
+                    if (e.handle == h) return;
+                if (coldest.size() < kMaxProbeHandles || age < coldest.back().age) {
+                    coldest.push_back({h, age});
+                    std::sort(coldest.begin(), coldest.end(),
+                              [](const ColdEntry& a, const ColdEntry& b) { return a.age < b.age; });
+                    if (coldest.size() > kMaxProbeHandles) coldest.pop_back();
+                }
+            };
+            for (const auto& owner : owners_) {
+                if (owner.priority.at(request_epoch_).reused()) continue;
+                for (const auto& pt : owner.points) consider(pt.handle, owner.retained_at);
+            }
+            for (const auto& sh : shared_) {
+                if (sh.priority.at(request_epoch_).reused()) continue;
+                consider(sh.handle, sh.retained_at);
+            }
+            if (coldest.empty()) return false;
+            std::vector<Handle> allowed;
+            allowed.reserve(coldest.size());
+            for (const auto& e : coldest) allowed.push_back(e.handle);
+            auto plans = session.plan_reclaim(allowed, {}, {});
+            if (plans.demotions.empty()) return false;
+            std::stable_sort(
+                plans.demotions.begin(), plans.demotions.end(),
+                [](const auto& a, const auto& b) { return a.host_bytes < b.host_bytes; });
+            using Demotion = typename decltype(plans.demotions)::value_type;
+            std::optional<Demotion> batch;
+            for (const auto& plan : plans.demotions) {
+                if (plan.host_bytes > kMaxSinglePlanBytes) continue;
+                if (!session.can_place_host(session.demotion_host_requirements(plan))) continue;
+                if (!batch) {
+                    batch = plan;
+                    if (batch->host_bytes >= kMaxProactiveBatchBytes) break;
+                    continue;
+                }
+                if (batch->host_bytes == 0 && plan.host_bytes > 0) break;
+                if (batch->host_bytes + plan.host_bytes > kMaxProactiveBatchBytes) break;
+                const std::array parts{*batch, plan};
+                auto combined = session.combine_demotions(parts);
+                if (!session.can_place_host(session.demotion_host_requirements(combined))) break;
+                batch = std::move(combined);
+            }
+            if (!batch) return false;
+            const auto started = session.start_demote(*batch, {});
+            counters_.record_start(started);
+            return started == ContextStart::Started;
+        }
+        return false;
+    }
+
     [[nodiscard]] std::optional<ReclaimActionQuote>
     quote_capture(Session& session, const CaptureCostQuote& capture, const ReclaimCursor& cursor,
                   std::span<const Handle> removed = {}) const {

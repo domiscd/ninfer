@@ -244,6 +244,13 @@ public:
         return rev;
     }
 
+    [[nodiscard]] bool has_host_context() const noexcept {
+        for (const auto& rank : spec_.ranks)
+            if (rank.host_bytes != 0) return true;
+        return false;
+    }
+
+    [[nodiscard]] bool device_needs_proactive_demote() const noexcept;
     [[nodiscard]] ContextAssessment assess(const ContextDemand&,
                                            const ContextReleaseSet& = {}) const;
     [[nodiscard]] ContextReserveResult reserve(const ContextDemand&);

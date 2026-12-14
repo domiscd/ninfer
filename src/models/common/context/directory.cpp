@@ -504,6 +504,26 @@ ContextAssessment ContextDirectory::assess(const ContextDemand& demand,
     return assess_impl(demand, released, nullptr);
 }
 
+bool ContextDirectory::device_needs_proactive_demote() const noexcept {
+    if (!has_host_context() || failed_ || maintenance_active_ || maintenance_requested_)
+        return false;
+    for (const auto& rank : spec_.ranks) {
+        if (!rank.device_bytes || !rank.host_bytes) continue;
+        const auto dev  = records_.pool({rank.rank, ContextMemory::Device}).usage();
+        const auto host = records_.pool({rank.rank, ContextMemory::Host}).usage();
+        if (!dev.block_bytes || dev.capacity_bytes < 8ULL * dev.block_bytes) continue;
+        const auto host_free     = host.free_block_bytes + host.free_class_bytes;
+        const auto min_host_free = std::max<std::size_t>(
+            host.block_bytes, std::min<std::size_t>(host.capacity_bytes / 10U, 16ULL << 20));
+        if (host_free < min_host_free) continue;
+        const auto dev_free = dev.free_block_bytes + dev.free_class_bytes;
+        const auto low_watermark =
+            std::max<std::size_t>(dev.capacity_bytes / 20U, 2ULL * dev.block_bytes);
+        if (dev_free < low_watermark) return true;
+    }
+    return false;
+}
+
 ContextAssessment ContextDirectory::assess_impl(const ContextDemand& demand,
                                                 const ContextReleaseSet& released,
                                                 OptionalAdmissionWork* immediate,

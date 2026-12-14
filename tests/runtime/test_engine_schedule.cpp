@@ -548,6 +548,8 @@ struct MockSession {
     std::atomic<std::size_t> device_capacity{64};
     std::atomic<std::size_t> host_capacity{0};
     std::atomic<bool> stepped_demotions{false};
+    std::atomic<bool> proactive_demote_enabled{false};
+    std::atomic<std::size_t> proactive_demote_threshold{0};
     std::uint32_t prefill_chunk = 512;
     std::chrono::milliseconds prepare_capture_delay{0};
     std::chrono::milliseconds start_prefill_delay{0};
@@ -749,6 +751,17 @@ struct MockSession {
     }
     [[nodiscard]] MockDemand host_demand(const HostRequirement& req) const noexcept {
         return {.host_bytes = req.bytes};
+    }
+    [[nodiscard]] bool has_host_context() const noexcept {
+        return host_capacity.load(std::memory_order_relaxed) > 0;
+    }
+    [[nodiscard]] bool device_needs_proactive_demote() const noexcept {
+        if (!proactive_demote_enabled.load(std::memory_order_relaxed) || !has_host_context())
+            return false;
+        const std::size_t cap = device_capacity.load(std::memory_order_relaxed);
+        const std::size_t occ = occupied_device();
+        const std::size_t free = cap > occ ? cap - occ : 0;
+        return free <= proactive_demote_threshold.load(std::memory_order_relaxed);
     }
     [[nodiscard]] bool can_place_host(const HostRequirement& req,
                                       const MockUsage& = {}) const noexcept {
@@ -1990,6 +2003,41 @@ void test_yielded_admission_interruption_and_idle_non_spin() {
     }
 }
 
+// 7) Compute-shadow proactive demotion: when Device free space drops below the proactive
+//    watermark during active decode, try_proactive_demote demotes cold-only checkpoints in the
+//    compute shadow without touching reused checkpoints.
+void test_compute_shadow_proactive_demote() {
+    EngineFixture fx([](MockSession& s) { s.device_capacity.store(64); });
+    // Create 1 hot (reused) checkpoint and 4 cold checkpoints.
+    const Key hot_key = make_seq(40, 900);
+    fx.run(MockPreparedPrompt{.tokens = hot_key}, 1);
+    fx.run(MockPreparedPrompt{.tokens = hot_key}, 1); // marks hot_key reused
+    for (std::uint32_t i = 1; i <= 4; ++i) {
+        fx.run(MockPreparedPrompt{.tokens = make_seq(40, 900 + i)}, 1);
+    }
+    const std::size_t occ_before = fx.instance.session->occupied_device();
+    require(occ_before >= 5, "7 expected >= 5 occupied checkpoints before proactive demote");
+
+    fx.instance.session->device_capacity.store(occ_before + 4);
+    fx.instance.session->host_capacity.store(64);
+    fx.instance.session->stepped_demotions.store(true);
+    fx.instance.session->proactive_demote_enabled.store(true);
+    fx.instance.session->proactive_demote_threshold.store(4);
+    fx.instance.session->decode_step_delay_ms.store(2);
+
+    const auto r = fx.run(MockPreparedPrompt{.tokens = make_seq(32, 950)}, 6, false);
+    require(r.generated_token_ids.size() == 6, "7 decode request did not complete cleanly");
+
+    const auto work = fx.core->snapshot().runtime.host_work;
+    require(work.start_demote_started >= 1,
+            "7 compute-shadow proactive demotion did not start any demotion");
+    require(fx.instance.session->occupied_device() < occ_before,
+            "7 proactive demotion did not free cold checkpoints from Device");
+    // Reused hot_key must still be present (cold-only invariant).
+    const auto r_hot = fx.run(MockPreparedPrompt{.tokens = hot_key}, 1, false);
+    require(r_hot.generated_token_ids.size() == 1, "7 hot follow-up failed");
+}
+
 } // namespace
 
 int main() {
@@ -2000,6 +2048,7 @@ int main() {
         test_explicit_single_token_branch_skips_leaves();
         test_bounded_admission_reclaim_yields_to_active_decode();
         test_yielded_admission_interruption_and_idle_non_spin();
+        test_compute_shadow_proactive_demote();
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

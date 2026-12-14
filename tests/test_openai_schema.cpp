@@ -861,8 +861,12 @@ int test_reasoning_and_extensions() {
               "top-level reasoning_effort=high conflicts with template reasoning_effort=off");
     body                     = base_request();
     body["reasoning_effort"] = "off";
+    failures += check(semantics(parse(body).generation).reasoning_effort ==
+                          ninfer::ReasoningEffort::None,
+                      "top-level reasoning_effort=off maps to none for Qwen4 compatibility");
+    body["reasoning_effort"] = "invalid_level";
     failures += check(api_error([&] { (void)parse(body); }).param == "reasoning_effort",
-                      "top-level OpenAI reasoning_effort keeps strict protocol vocabulary");
+                      "unrecognized top-level reasoning_effort is rejected");
     body                         = base_request();
     body["chat_template_kwargs"] = Json{{"future", 1}};
     failures +=

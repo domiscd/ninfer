@@ -447,6 +447,14 @@ int ragged_prepare(bool kv_only, KvCacheStorage storage, int kv_heads, bool pref
             ops::qsa_prepare_update(projected, f.parameters, alias, rope_positions, f.before,
                                     f.cache, after, query, index_query, arena, execution);
         });
+        auto empty_segment                   = batch;
+        auto offsets                         = ragged.prefix;
+        offsets[1]                           = 0;
+        empty_segment.ragged.host_cu_seqlens = offsets;
+        failures += rejects("packed prepare has an empty segment", [&] {
+            ops::qsa_prepare_update(projected, f.parameters, empty_segment, rope_positions,
+                                    f.before, f.cache, after, query, index_query, arena, execution);
+        });
         failures += arena.peak_used() != prefix;
         ops::qsa_prepare_update(projected, f.parameters, batch, rope_positions, f.before, f.cache,
                                 after, query, index_query, arena, execution);
@@ -627,9 +635,100 @@ int run(DeviceContext& device, int t, int b, int axes, int alias, int layout, in
     return failures;
 }
 
+int rectangular_update(DeviceContext& device, KvCacheStorage storage, int query_heads) {
+    int errors = 0;
+    for (int tokens : {1, 9}) {
+        Fixture f(tokens, 4, 3, 0, 0, 0, storage, 2, query_heads);
+        // Translate the page table into the last M1 pages without allocating unused KV.
+        constexpr int shift = 1048576 - 64;
+        f.base_origin       = 61 - tokens; // The last live row ends at M1.
+        Buffer<std::int64_t> tables(DType::I64, {16384, f.B + 1});
+        for (bool kv_only : {false, true})
+            for (bool inplace : {false, true}) {
+                f.reset(0);
+                f.kv_only = kv_only;
+                for (int b = 0; b < f.B; ++b) {
+                    f.offsets.at(b) = 0;
+                    f.slots.at(b)   = f.B - b; // A zero-length update copies the incoming state.
+                    f.bases[b] += shift;
+                    for (int t = 0; t < f.valid.at(b); ++t) f.positions.at(t, b) += shift;
+                }
+                // Exercise both empty accepted rows and inactive rows with invalid offsets.
+                std::vector<int> active(f.B, 1);
+                if (kv_only) {
+                    active[0]     = 0;
+                    f.slots.at(0) = -1;
+                }
+                auto mask         = to_device_i32(active);
+                const Tensor live = kv_only ? Tensor(mask.span(), DType::I32, {f.B}) : Tensor{};
+                f.upload();
+                std::fill(tables.host.begin(), tables.host.end(), -1);
+                for (int b = 0; b <= f.B; ++b)
+                    for (int i = 0; i < f.page_offsets.view.ne[0] && shift / 64 + i < 16384; ++i)
+                        tables.at(shift / 64 + i, b) = f.page_offsets.at(i, b);
+                tables.upload();
+                for (auto* plane :
+                     {&f.cache.main.k_pages, &f.cache.main.v_pages, &f.cache.main.k_scale_pages,
+                      &f.cache.main.v_scale_pages, &f.cache.index.keys})
+                    if (plane->data()) plane->records.page_offsets = tables.view;
+                auto base = to_device_i32(f.bases);
+                Buffer<std::uint16_t> raw(DType::BF16, {128, 3, f.B + 2});
+                Buffer<int> rho(DType::I32, {3, f.B + 2});
+                auto after = f.before;
+                if (!inplace) {
+                    after.raw_keys.records.storage   = raw.device->span();
+                    after.first_rope.records.storage = rho.device->span();
+                }
+                const auto reset_destination = [&] {
+                    raw.upload();
+                    rho.upload();
+                    f.tail.upload();
+                    f.first.upload();
+                };
+                reset_destination();
+                f.launch(device.execution_view());
+                ops::qsa_tail_extract(f.before,
+                                      {f.records.view, f.record_rope.view,
+                                       Tensor(base.span(), DType::I32, {f.B}), f.valid.view},
+                                      f.valid.view, after, live, device.execution_view());
+                device.synchronize();
+                const auto words  = (inplace ? f.tail : raw).download();
+                const auto coords = (inplace ? f.first : rho).download();
+                const auto k = f.keys.download(), v = f.values.download(),
+                           ks = f.key_scales.download(), vs = f.value_scales.download();
+                const auto ik = f.compressed.download(), q = f.out_q.download(),
+                           iq = f.out_iq.download();
+                f.upload();
+                reset_destination();
+                if (kv_only)
+                    ops::qsa_prepare_kv_update(
+                        {f.projected.key, f.projected.value, f.projected.index_key},
+                        f.parameters.kv, f.batch, f.rope.view, f.before, f.cache, after,
+                        device.execution_view(), live);
+                else
+                    ops::qsa_prepare_update(f.projected, f.parameters, f.batch, f.rope.view,
+                                            f.before, f.cache, after, f.query_output, f.iq_output,
+                                            device.execution_view());
+                device.synchronize();
+                errors +=
+                    verify_exact("updated raw tail", (inplace ? f.tail : raw).download(), words) +
+                    verify_exact("updated first coordinate", (inplace ? f.first : rho).download(),
+                                 coords) +
+                    verify_exact("updated K", f.keys.download(), k) +
+                    verify_exact("updated V", f.values.download(), v) +
+                    verify_exact("updated K scales", f.key_scales.download(), ks) +
+                    verify_exact("updated V scales", f.value_scales.download(), vs) +
+                    verify_exact("updated pooled index keys", f.compressed.download(), ik) +
+                    verify_exact("updated Q", f.out_q.download(), q) +
+                    verify_exact("updated index Q", f.out_iq.download(), iq);
+            }
+    }
+    return errors;
+}
+
 int continuation(DeviceContext& device, KvCacheStorage storage = KvCacheStorage::BFloat16,
-                 int kv_heads = 2, bool kv_only = false, int query_heads = 0) {
-    Fixture f(4, 1, 3, 0, 2, 0, storage, kv_heads, query_heads);
+                 int kv_heads = 2, bool kv_only = false) {
+    Fixture f(4, 1, 3, 0, 2, 0, storage, kv_heads);
     f.kv_only     = kv_only;
     f.base_origin = 6;
     f.reset(0, true);
@@ -668,8 +767,8 @@ int continuation(DeviceContext& device, KvCacheStorage storage = KvCacheStorage:
 }
 
 int chunking(DeviceContext& device, KvCacheStorage storage = KvCacheStorage::BFloat16,
-             int kv_heads = 2, bool kv_only = false, int query_heads = 0) {
-    Fixture f(9, 1, 3, 3, 2, 0, storage, kv_heads, query_heads);
+             int kv_heads = 2, bool kv_only = false) {
+    Fixture f(9, 1, 3, 3, 2, 0, storage, kv_heads);
     f.kv_only     = kv_only;
     f.base_origin = 63;
     f.reset(0, true);
@@ -774,11 +873,10 @@ int coordinate_handoff(DeviceContext& device) {
 }
 
 int norm_alignment_and_phase(DeviceContext& device,
-                             KvCacheStorage storage = KvCacheStorage::BFloat16, int kv_heads = 2,
-                             int query_heads = 0) {
+                             KvCacheStorage storage = KvCacheStorage::BFloat16, int kv_heads = 2) {
     int failures = 0;
     for (int tokens : {129, 321}) {
-        Fixture f(tokens, 1, 1, 3, 1, 0, storage, kv_heads, query_heads);
+        Fixture f(tokens, 1, 1, 3, 1, 0, storage, kv_heads);
         Buffer<std::uint16_t> wq(DType::BF16, {257}), wiq(DType::BF16, {129}),
             wk(DType::BF16, {257});
         std::copy(f.wq.host.begin(), f.wq.host.end(), wq.host.begin() + 1);
@@ -855,10 +953,14 @@ int validation(DeviceContext& device) {
     f.cache                 = saved;
     const auto projected    = f.projected;
     f.projected.query.ne[1] = 12;
-    failures += rejects("query/key head ratio 12/2", [&] { f.launch(device.execution_view()); });
-    f.projected.query.ne[1] = 8;
-    failures += rejects("query/key head ratio 8/2", [&] { f.launch(device.execution_view()); });
-    f.projected          = projected;
+    failures += rejects("query/key head ratio", [&] { f.launch(device.execution_view()); });
+    f.projected = projected;
+#if NINFER_TARGET_RTX5090
+    for (const auto [query_heads, kv_heads] : {std::pair{16, 4}, std::pair{24, 1}}) {
+        Fixture invalid(1, 1, 1, 0, 0, 0, KvCacheStorage::BFloat16, kv_heads, query_heads);
+        failures += rejects("unregistered heads", [&] { invalid.launch(device.execution_view()); });
+    }
+#endif
     f.cache.main.storage = KvCacheStorage::Int8Group64;
     failures += rejects("storage/plane mismatch", [&] { f.launch(device.execution_view()); });
     f.cache = saved;
@@ -878,8 +980,8 @@ int validation(DeviceContext& device) {
 }
 
 int exact_key_encoding(DeviceContext& device, KvCacheStorage storage, bool kv_only = false,
-                       int kv_heads = 2, int query_heads = 0) {
-    Fixture f(16, 1, 1, 3, 1, 0, storage, kv_heads, query_heads);
+                       int kv_heads = 2) {
+    Fixture f(16, 1, 1, 3, 1, 0, storage, kv_heads);
     f.kv_only     = kv_only;
     f.base_origin = 64;
     f.reset(0, true);
@@ -923,8 +1025,8 @@ int exact_key_encoding(DeviceContext& device, KvCacheStorage storage, bool kv_on
 }
 
 int scale_edges(DeviceContext& device, KvCacheStorage storage, bool kv_only = false,
-                int kv_heads = 2, int query_heads = 0) {
-    Fixture f(8, 1, 1, 0, 1, 0, storage, kv_heads, query_heads);
+                int kv_heads = 2) {
+    Fixture f(8, 1, 1, 0, 1, 0, storage, kv_heads);
     f.kv_only = kv_only;
     constexpr float amplitudes[]{0, 0x1p-30F, 0x1p-18F, 0x1p-10F, 1.0625F, 6.375F, 3072, 65536};
     constexpr float values[]{0, 0.25F, 0.75F, 1.25F, 1.75F, 2.5F, 3.5F, 6};
@@ -947,6 +1049,13 @@ int main(int argc, char** argv) {
     for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                          KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
                          KvCacheStorage::Fp8KeyNvfp4Value}) {
+        suite.add(std::string("qsa_prepare/") + kv_cache_storage_name(storage) +
+                      "/rectangular_update",
+                  [=] {
+                      return rectangular_update(cuda_environment().context, storage,
+                                                NINFER_TARGET_RTX5090 ? 16 : 24);
+                  },
+                  {{"format", kv_cache_storage_name(storage)}, {"suite", "update"}});
         suite.add(std::string("qsa_prepare/") + kv_cache_storage_name(storage) + "/concurrency/b17",
                   [=] {
                       return run(cuda_environment().context, 4, 17, 3, 0, 1, 0, storage, 2, false,
@@ -955,6 +1064,32 @@ int main(int argc, char** argv) {
                   {{"format", kv_cache_storage_name(storage)},
                    {"execution", "graph"},
                    {"suite", "concurrency"}});
+    }
+    for (const auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
+                               KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
+                               KvCacheStorage::Fp8KeyNvfp4Value}) {
+        const std::string format = kv_cache_storage_name(storage);
+        const auto label         = "qsa_prepare_h16_2/" + format;
+        if (NINFER_TARGET_SPARK && (storage == KvCacheStorage::BFloat16 ||
+                                    storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0))
+            suite.add(label + "/rectangular_update",
+                      [=] { return rectangular_update(cuda_environment().context, storage, 16); },
+                      {{"format", format}, {"suite", "update"}});
+        for (const auto [tokens, batch, axes, alias, layout] :
+             {std::array{1, 1, 1, 0, 0}, std::array{2, 2, 3, 3, 2}, std::array{4, 4, 3, 1, 1},
+              std::array{8, 8, 1, 2, 0}, std::array{16, 8, 3, 0, 2}, std::array{64, 2, 1, 3, 1},
+              std::array{256, 1, 3, 0, 0}, std::array{1024, 1, 1, 3, 1},
+              std::array{2048, 1, 1, 0, 0}}) {
+            const auto name = label + "/t" + std::to_string(tokens) + "/b" + std::to_string(batch);
+            suite.add(name,
+                      [=] {
+                          return run(cuda_environment().context, tokens, batch, axes, alias, layout,
+                                     0, storage, 2, false, tokens <= 16, 16);
+                      },
+                      {{"format", format}});
+        }
+        suite.add(label + "/ragged", [=] { return ragged_prepare(false, storage, 2, true, 16); },
+                  {{"format", format}});
     }
     suite.add("qsa_prepare/bf16/ragged/graph_a1", ragged_prepare_graph,
               {{"format", "bf16"}, {"execution", "graph"}});
@@ -1091,61 +1226,6 @@ int main(int argc, char** argv) {
               [] {
                   return norm_alignment_and_phase(cuda_environment().context,
                                                   KvCacheStorage::BFloat16, 1);
-              },
-              {{"format", "bf16"}});
-
-    // 16Q / 2KV (ratio=8) geometry across BF16, FP8, K8V4, INT8, and NVFP4.
-    for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4m3fnGroup128Ue8m0,
-                         KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Int8Group64,
-                         KvCacheStorage::Nvfp4Group16}) {
-        const std::string format = kv_cache_storage_name(storage);
-        const std::string prefix = "qsa_prepare/" + format + "/h16_2";
-        for (auto [t, b] : {std::pair{1, 1}, {6, 4}, {17, 8}, {255, 1}, {256, 1}, {257, 1},
-                            {321, 1}, {1024, 1}})
-            suite.add(prefix + "/t" + std::to_string(t) + "/b" + std::to_string(b),
-                      [=] {
-                          return run(cuda_environment().context, t, b, b == 1 ? 1 : 3, t % 4, t % 3,
-                                     0, storage, 2, false, t == 1 && b == 1, 16);
-                      },
-                      {{"format", format}, {"execution", "graph"}});
-        suite.add(prefix + "/ragged",
-                  [=] {
-                      return ragged_prepare(false, storage, 2, storage == KvCacheStorage::BFloat16,
-                                            16);
-                  },
-                  {{"format", format}});
-        suite.add(prefix + "/continuation",
-                  [=] { return continuation(cuda_environment().context, storage, 2, false, 16); },
-                  {{"format", format}});
-        suite.add(prefix + "/chunking",
-                  [=] { return chunking(cuda_environment().context, storage, 2, false, 16); },
-                  {{"format", format}});
-        suite.add(prefix + "/norm_alignment",
-                  [=] {
-                      return norm_alignment_and_phase(cuda_environment().context, storage, 2, 16);
-                  },
-                  {{"format", format}});
-        if (storage != KvCacheStorage::BFloat16) {
-            suite.add(prefix + "/key_encoding",
-                      [=] {
-                          return exact_key_encoding(cuda_environment().context, storage, false, 2,
-                                                    16);
-                      },
-                      {{"format", format}});
-            suite.add(prefix + "/scale_edges",
-                      [=] { return scale_edges(cuda_environment().context, storage, false, 2, 16); },
-                      {{"format", format}});
-        }
-    }
-    suite.add("qsa_prepare/bf16/h16_2/contract",
-              [] {
-                  Fixture f(1, 1, 1, 0, 0, 0, KvCacheStorage::BFloat16, 1, 12);
-                  auto e         = cuda_environment().context.execution_view();
-                  const auto q   = f.projected.query;
-                  f.projected.query.ne[1] = 16;
-                  int failures = rejects("invalid 16/1 geometry", [&] { f.launch(e); });
-                  f.projected.query = q;
-                  return failures;
               },
               {{"format", "bf16"}});
 

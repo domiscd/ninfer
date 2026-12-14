@@ -1,12 +1,21 @@
 #pragma once
 
-#include "core/pdl.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/kernel.cuh"
 
 namespace ninfer::ops::detail::qsa {
 
-// The six-head geometry occupies the eight-column side of both MMA contractions.
-// QK is K*Q^T and PV is V^T*P: all eight key groups of a warp cooperate on two heads.
+// QK is K*Q^T and PV is V^T*P. The eight MMA columns are query heads.
+template <class Geometry>
+struct SparseGqaCompactHeads {
+    static constexpr int columns = 8;
+    static constexpr int packets = (Geometry::ratio + columns - 1) / columns;
+    static_assert(Geometry::ratio % packets == 0);
+    static constexpr int heads_per_packet = Geometry::ratio / packets;
+
+    template <int Warps>
+    static constexpr int queries = Warps / packets;
+};
+
 __device__ __forceinline__ float sparse_gqa_key_max(float x) {
 #pragma unroll
     for (int delta = 4; delta <= 16; delta *= 2)
@@ -60,31 +69,20 @@ compact_probabilities(float (&score)[Tiles][4], OnlineSoftmaxRow (&state)[2], fl
     state[1].accumulate(alpha[1], tile_sum[1]);
 }
 
-template <int Ratio>
-inline constexpr int kCompactPacketHeads = Ratio == 8 ? 8 : 6;
-
-template <int Ratio>
-inline constexpr int kCompactHeadPackets = Ratio / kCompactPacketHeads<Ratio>;
-
 template <KvCacheStorage Storage, int N, int Warps, bool Vector, SparseGqaLoad Load, bool Prefix,
-          bool DelaySoftmax = false, bool WarpAddresses = false, int QueryHeads, int KvHeads,
-          bool Ragged>
+          bool DelaySoftmax = false, bool WarpAddresses = false, class Geometry, bool Ragged>
 __device__ __forceinline__ void
-sparse_gqa_compact(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& a,
+sparse_gqa_compact(const SparseGqaKernelArguments<Geometry, Ragged>& a,
                    SparseGqaStorage<Storage, N, Warps, Load, SparseGqaWarpSplit::Sequence, 8>& s,
                    std::int64_t first, int head, int split,
-                   int packed = Prefix
-                                    ? Warps /
-                                          kCompactHeadPackets<HeadGeometry<QueryHeads, KvHeads>::ratio>
-                                    : 1) {
-    constexpr int Ratio       = HeadGeometry<QueryHeads, KvHeads>::ratio;
-    constexpr int PaddedHeads = 8;
-    constexpr int PacketHeads = kCompactPacketHeads<Ratio>;
-    constexpr int HeadPackets = kCompactHeadPackets<Ratio>;
-    constexpr int SequenceWarps = Warps / HeadPackets;
+                   int packed = Prefix ? SparseGqaCompactHeads<Geometry>::template queries<Warps>
+                                       : 1) {
+    using Heads               = SparseGqaCompactHeads<Geometry>;
+    constexpr int PaddedHeads = Heads::columns, HeadPackets = Heads::packets;
+    constexpr int PacketHeads   = Heads::heads_per_packet,
+                  SequenceWarps = Heads::template queries<Warps>;
     // Keep two-head decoded fragments inside the five-CTA register budget.
-    constexpr int NaturalPrefetch = KvHeads == 2 && HeadPackets == 2 &&
-                                            Load == SparseGqaLoad::Reused &&
+    constexpr int NaturalPrefetch = Geometry::ratio == 12 && Load == SparseGqaLoad::Reused &&
                                             (Storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
                                              Storage == KvCacheStorage::Fp8KeyNvfp4Value)
                                         ? 1
@@ -92,8 +90,6 @@ sparse_gqa_compact(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& 
                                                                                 : 4;
     constexpr int Queries = Prefix ? SequenceWarps : 1, NK = Prefix ? N : N / SequenceWarps,
                   Tiles = NK / 16;
-    static_assert(KvHeads == 2 || KvHeads == 4);
-    static_assert(Ratio % PacketHeads == 0 && (PacketHeads == 6 || PacketHeads == 8));
     static_assert(Warps % HeadPackets == 0);
     static_assert(NK % 16 == 0 && (!Prefix || Warps <= N));
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -213,8 +209,8 @@ sparse_gqa_compact(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& 
             common::cp_commit();
         }
         if constexpr ((Warps == 1 && !quant_reuse) || DelaySoftmax)
-            compact_probabilities(score, state, alpha, pf,
-                                  k0 + (Prefix ? 0 : (warp / HeadPackets) * NK), position);
+            compact_probabilities(score, state, alpha, pf, k0 + (warp / HeadPackets) * NK,
+                                  position);
 #pragma unroll
         for (int n = 0; n < 16; ++n) {
 #pragma unroll
@@ -339,17 +335,16 @@ sparse_gqa_compact(const SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged>& 
 }
 
 template <KvCacheStorage Storage, int N, int Warps, bool Vector, SparseGqaLoad Load,
-          bool Prefix = false, bool DelaySoftmax = false, int QueryHeads, int KvHeads,
-          int MinBlocks = 1, bool WarpAddresses = false, bool Ragged>
+          bool Prefix = false, bool DelaySoftmax = false, class Geometry, int MinBlocks = 1,
+          bool WarpAddresses = false, bool Ragged>
 __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_compact_kernel(
-    const __grid_constant__ SparseGqaKernelArguments<QueryHeads, KvHeads, Ragged> a,
-    int slab_queries) {
+    const __grid_constant__ SparseGqaKernelArguments<Geometry, Ragged> a, int slab_queries) {
     extern __shared__ __align__(16) unsigned char smem[];
     auto& s = *reinterpret_cast<
         SparseGqaStorage<Storage, N, Warps, Load, SparseGqaWarpSplit::Sequence, 8>*>(smem);
     const auto group =
         std::int64_t(a.group_query(Prefix ? blockIdx.x : sparse_gqa_group_block(a, blockIdx.x)));
-    constexpr int Queries = Warps / kCompactHeadPackets<HeadGeometry<QueryHeads, KvHeads>::ratio>;
+    constexpr int Queries = SparseGqaCompactHeads<Geometry>::template queries<Warps>;
     auto first            = a.begin + group * (Prefix ? Queries : 1);
     int packed            = Prefix ? Queries : 1;
     if constexpr (Prefix) {
@@ -361,30 +356,19 @@ __launch_bounds__(Warps * 32, MinBlocks) __global__ void sparse_gqa_compact_kern
     }
     const int head = a.group_head(Prefix ? blockIdx.x : sparse_gqa_group_block(a, blockIdx.x));
     if constexpr (Prefix) {
-        const auto limit = Ragged ? a.packet_end(first, packed)
-                                  : min(first + packed, std::int64_t(a.tokens) * a.batch);
-        const int end    = int(limit > first ? limit - first : 0);
-        for (int offset = 0; offset < end;) {
-            int sub_len = 1;
-            while (offset + sub_len < end &&
-                   a.same_segment(first + offset, first + offset + sub_len + 1))
-                ++sub_len;
-            if (sparse_gqa_all_selected<Queries>(a, first + offset, sub_len)) {
-                sparse_gqa_compact<Storage, N, Warps, Vector, Load, true, DelaySoftmax,
-                                   WarpAddresses>(a, s, first + offset, head, blockIdx.y, sub_len);
-                if (offset + sub_len < end) sparse_gqa_sync<Warps>();
-            } else {
-                for (int i = 0; i < sub_len; ++i) {
-                    sparse_gqa_compact<Storage, N, Warps, Vector, Load, false, DelaySoftmax,
-                                       WarpAddresses>(a, s, first + offset + i, head, blockIdx.y);
-                    sparse_gqa_sync<Warps>();
-                }
+        if (sparse_gqa_all_selected<Queries>(a, first, packed))
+            sparse_gqa_compact<Storage, N, Warps, Vector, Load, true, DelaySoftmax, WarpAddresses>(
+                a, s, first, head, blockIdx.y, packed);
+        else {
+            const auto total = std::int64_t(a.tokens) * a.batch;
+            for (int i = 0; i < packed && first + i < total; ++i) {
+                sparse_gqa_compact<Storage, N, Warps, Vector, Load, false, DelaySoftmax,
+                                   WarpAddresses>(a, s, first + i, head, blockIdx.y);
+                sparse_gqa_sync<Warps>();
             }
-            offset += sub_len;
         }
     } else
         sparse_gqa_compact<Storage, N, Warps, Vector, Load, false, DelaySoftmax, WarpAddresses>(
             a, s, first, head, sparse_gqa_split(a, blockIdx.x, blockIdx.y));
-    if (threadIdx.x == 0) pdl::trigger_dependents();
 }
 } // namespace ninfer::ops::detail::qsa

@@ -5,6 +5,7 @@
 #include "cuda_fixture.h"
 #include "core/buffer.h"
 #include "core/device.h"
+#include "ninfer/ops/gdn_input_conv.h"
 #include "ninfer/ops/gdn_input_proj.h"
 
 #include "ops/input_projection_test_common.h"
@@ -1461,7 +1462,8 @@ int run_fp8(QType format, std::int32_t kHidden) {
                                  std::vector<std::int32_t> valid_columns, std::uint32_t seed) {
         const std::vector<float> conv_weight = make_conv_weight(kChannels, seed);
         const bool uses_a8 =
-            width * batch >= 17 && !((kHidden == 2560 || kHidden == 2048) && width <= 6);
+            kHidden == 2048 ? (width * batch > 24 && !(batch == 1 && width <= 6))
+                            : (width * batch >= 17 && !(kHidden == 2560 && width <= 6));
         const std::size_t workspace_bytes =
             ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                 ops::SingleProjectionWeight{parent.view(), ops::LinearPolicy::AllowA8}, batch,
@@ -1503,7 +1505,8 @@ int run_fp8(QType format, std::int32_t kHidden) {
         "FP8 AllowA8", kHidden, kValueRows, fp8_a8,
         [&](std::int32_t width, std::int32_t batch) -> const ReductionCriterion& {
             const bool uses_a8 =
-            width * batch >= 17 && !((kHidden == 2560 || kHidden == 2048) && width <= 6);
+            kHidden == 2048 ? (width * batch > 24 && !(batch == 1 && width <= 6))
+                            : (width * batch >= 17 && !(kHidden == 2560 && width <= 6));
             return uses_a8 ? kFp8GdnInputProjConvSnapshotA8Tolerance
                            : kFp8GdnInputProjConvSnapshotA16Tolerance;
         },
@@ -1660,7 +1663,252 @@ int run_quantized() {
     failures += run_fp8(QType::FP8_E4M3FN_ROW_BF16, 5120);
     failures += run_fp8(QType::FP8_E4M3FN_ROW_FP32, 2560);
     failures += run_fp8(QType::FP8_E4M3FN_ROW_FP32, 2048);
+    failures += run_fp8(QType::FP8_E4M3FN_ROW_BF16, 2048);
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_snapshot\n";
+    return failures == 0 ? 0 : 1;
+}
+
+int run_control_case(const DevicePackedWeight& parent, const direct_bf16_weight::DeviceWeight& ctrl,
+                     ops::LinearPolicy policy, int width, int batch,
+                     const std::vector<std::int32_t>& valid_columns, bool capture_graph,
+                     std::uint32_t seed) {
+    constexpr std::int32_t kHidden    = 2048;
+    constexpr std::int32_t kValueRows = 4096;
+    constexpr std::int32_t kChannels  = kQueryRows + kKeyRows + kValueRows;
+    constexpr std::int32_t kHeads     = 32;
+    const std::int32_t columns        = width * batch;
+    const bool is_update              = (width == 1);
+
+    const std::vector<float> activation = make_bf16_activation(kHidden, columns, seed + 1U);
+    const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
+    const std::vector<float> conv_weight             = make_conv_weight(kChannels, seed + 2U);
+    const std::vector<std::uint16_t> conv_bits       = bf16_bits(conv_weight);
+    std::vector<float> a_log_host(kHeads), dt_bias_host(kHeads);
+    for (int h = 0; h < kHeads; ++h) {
+        a_log_host[h]   = -1.2F + 0.07F * static_cast<float>((h * 7 + seed) % 31);
+        dt_bias_host[h] = -0.5F + 0.05F * static_cast<float>((h * 11 + seed) % 23);
+    }
+
+    const std::int32_t slots = batch + 2;
+    const std::vector<std::uint16_t> state_before =
+        bf16_bits(make_bf16_activation(kChannels * 3, slots, seed + 5U));
+    std::vector<std::int64_t> src_offsets(batch);
+    std::vector<std::int64_t> dst_offsets(batch);
+    const std::int64_t slot_bytes = static_cast<std::int64_t>(3) * kChannels * sizeof(std::uint16_t);
+    for (int b = 0; b < batch; ++b) {
+        src_offsets[b] = static_cast<std::int64_t>(b) * slot_bytes;
+        dst_offsets[b] = static_cast<std::int64_t>(b + 1) * slot_bytes;
+    }
+
+    auto& env = ninfer::test::cuda_environment();
+    DeviceBuffer x_buf      = to_device(activation_bits);
+    DeviceBuffer conv_buf   = to_device(conv_bits);
+    DeviceBuffer a_log_buf  = to_device(a_log_host);
+    DeviceBuffer dt_buf     = to_device(dt_bias_host);
+    DeviceBuffer src_st_buf = to_device(state_before);
+    DeviceBuffer dst_st_buf = to_device(state_before);
+    DeviceBuffer src_off_b  = to_device(src_offsets);
+    DeviceBuffer dst_off_b  = to_device(dst_offsets);
+
+    Tensor x(x_buf.span(), DType::BF16, {kHidden, width, batch});
+    Tensor conv(conv_buf.span(), DType::BF16, {kChannels, 4});
+    Tensor a_log(a_log_buf.span(), DType::FP32, {kHeads});
+    Tensor dt_bias(dt_buf.span(), DType::FP32, {kHeads});
+    Tensor src_state_t(src_st_buf.span(), DType::BF16, {kChannels, 3, slots});
+    Tensor dst_state_t(dst_st_buf.span(), DType::BF16, {kChannels, 3, slots});
+    Tensor src_off_t(src_off_b.span(), DType::I64, {batch});
+    Tensor dst_off_t(dst_off_b.span(), DType::I64, {batch});
+    const ConstStateFieldView source_view = dense_record_field(src_state_t, 2, src_off_t);
+    const StateFieldView dest_view        = dense_record_field(dst_state_t, 2, dst_off_t);
+
+    DeviceBuffer valid_buf =
+        to_device(valid_columns.empty() ? std::vector<std::int32_t>{0} : valid_columns);
+    Tensor valid_t =
+        valid_columns.empty() ? Tensor{} : Tensor(valid_buf.span(), DType::I32, {batch});
+
+    GuardedBf16Tensor query(kQueryRows, columns);
+    GuardedBf16Tensor key(kKeyRows, columns);
+    GuardedBf16Tensor value(kValueRows, columns);
+    GuardedBf16Tensor z(kValueRows, columns);
+    GuardedBf16Tensor record_t(kChannels, columns);
+    DeviceBuffer g_buf(env.context.device(), static_cast<std::size_t>(kHeads) * columns * sizeof(float));
+    DeviceBuffer beta_buf(env.context.device(), static_cast<std::size_t>(kHeads) * columns * sizeof(float));
+    Tensor g_t(g_buf.span(), DType::FP32, {kHeads, columns});
+    Tensor beta_t(beta_buf.span(), DType::FP32, {kHeads, columns});
+
+    const ops::ProjectionWeights in_weights   = ops::SingleProjectionWeight{parent.view(), policy};
+    const ops::ProjectionWeights ctrl_weights = ops::SingleProjectionWeight{ctrl.view(), ops::LinearPolicy::A16Only};
+    const std::size_t capacity = ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+        ops::projection_profile(in_weights), ops::projection_profile(ctrl_weights), batch, width, width);
+    DeviceBuffer ws_buf(env.context.device(), std::max<std::size_t>(256, capacity));
+    MemoryArena workspace(ws_buf.span());
+
+    const auto invoke = [&](CudaExecutionView exec) {
+        Tensor q_t   = query.tensor().view({kQueryRows, width, batch});
+        Tensor k_t   = key.tensor().view({kKeyRows, width, batch});
+        Tensor v_t   = value.tensor().view({kValueRows, width, batch});
+        Tensor z_t   = z.tensor().view({kValueRows, width, batch});
+        Tensor rec_v = record_t.tensor().view({kChannels, width, batch});
+        ops::GdnConvDestination dst =
+            is_update ? ops::GdnConvDestination{dest_view} : ops::GdnConvDestination{rec_v};
+        ops::gdn_input_proj_conv_control(
+            x, in_weights, conv, source_view, dst, valid_t, {q_t, k_t, v_t, z_t},
+            {ctrl_weights, a_log, dt_bias, {g_t, beta_t}}, workspace, exec);
+    };
+
+    if (capture_graph) {
+        cudaStream_t cap_stream = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
+        const CudaExecutionView cap_exec = env.context.execution_view(cap_stream);
+        cudaGraph_t graph    = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
+        invoke(cap_exec);
+        CUDA_CHECK(cudaStreamEndCapture(cap_stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphLaunch(exec, cap_stream));
+        CUDA_CHECK(cudaStreamSynchronize(cap_stream));
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaStreamDestroy(cap_stream));
+    } else {
+        invoke(env.default_execution);
+        cuda_synchronize();
+    }
+
+    int failures = 0;
+    const bool uses_a8 =
+        policy == ops::LinearPolicy::AllowA8 && columns > 24 && !(batch == 1 && width <= 6);
+    const ReductionCriterion& crit =
+        uses_a8 ? kFp8GdnInputProjConvSnapshotA8Tolerance : kFp8GdnInputProjConvSnapshotA16Tolerance;
+    const std::string tag = std::string("control ") + (is_update ? "update" : "record") +
+                            " B=" + std::to_string(batch) + " W=" + std::to_string(width) +
+                            (capture_graph ? " graph" : " eager");
+
+    std::vector<float> g_f32 = from_device<float>(g_buf, static_cast<std::size_t>(kHeads) * columns);
+    std::vector<float> b_f32 = from_device<float>(beta_buf, static_cast<std::size_t>(kHeads) * columns);
+    std::vector<double> g_actual(g_f32.begin(), g_f32.end());
+    std::vector<double> beta_actual(b_f32.begin(), b_f32.end());
+    std::vector<double> g_ref(g_actual.size());
+    std::vector<double> beta_ref(beta_actual.size());
+    for (int c = 0; c < columns; ++c) {
+        const std::span<const float> x_col(activation.data() + static_cast<std::size_t>(c) * kHidden, kHidden);
+        for (int h = 0; h < kHeads; ++h) {
+            const double a_dot = direct_bf16_weight::dot_fp64(ctrl.host, h, x_col);
+            const double b_dot = direct_bf16_weight::dot_fp64(ctrl.host, kHeads + h, x_col);
+            const double arg   = a_dot + static_cast<double>(dt_bias_host[h]);
+            const double sp    = arg > 20.0 ? arg : std::log1p(std::exp(arg));
+            g_ref[static_cast<std::size_t>(c) * kHeads + h] =
+                -std::exp(static_cast<double>(a_log_host[h])) * sp;
+            beta_ref[static_cast<std::size_t>(c) * kHeads + h] = 1.0 / (1.0 + std::exp(-b_dot));
+        }
+    }
+    constexpr ReductionCriterion kControlTol{2.0e-3, 2.0e-3, 4.0e-3};
+    failures += compare(tag + " g", g_actual, g_ref, kControlTol);
+    failures += compare(tag + " beta", beta_actual, beta_ref, kControlTol);
+
+    const std::vector<double> q_vals   = query.values();
+    const std::vector<double> k_vals   = key.values();
+    const std::vector<double> v_vals   = value.values();
+    const std::vector<double> z_vals   = z.values();
+    const std::vector<double> rec_vals = is_update ? std::vector<double>{} : record_t.values();
+    std::vector<std::uint16_t> dst_state_after =
+        is_update ? from_device<std::uint16_t>(dst_st_buf, state_before.size())
+                  : std::vector<std::uint16_t>{};
+
+    std::vector<double> q_act, k_act, v_act, z_act, st_act;
+    std::vector<double> q_ref, k_ref, v_ref, z_ref, st_ref;
+    constexpr std::array<int, 4> kSampleRows{0, 17, 1023, 2047};
+    for (int b = 0; b < batch; ++b) {
+        const int valid_w        = valid_columns.empty() ? width : valid_columns[b];
+        const std::size_t s_base = static_cast<std::size_t>(b) * 3 * kChannels;
+        const std::size_t d_base = static_cast<std::size_t>(b + 1) * 3 * kChannels;
+        for (int base_offset : {0, kQueryRows, kQueryRows + kKeyRows}) {
+            for (int r_local : kSampleRows) {
+                const int row = base_offset + r_local;
+                double s0     = static_cast<double>(bf16_to_f32(state_before[s_base + row]));
+                double s1     = static_cast<double>(bf16_to_f32(state_before[s_base + kChannels + row]));
+                double s2     = static_cast<double>(bf16_to_f32(state_before[s_base + 2 * kChannels + row]));
+                const double w0 = conv_weight[row];
+                const double w1 = conv_weight[kChannels + row];
+                const double w2 = conv_weight[2 * kChannels + row];
+                const double w3 = conv_weight[3 * kChannels + row];
+                for (int t = 0; t < valid_w; ++t) {
+                    const int col = b * width + t;
+                    const double p = quantized_weight::dot_fp64(
+                        parent.host, row, activation.data() + static_cast<std::size_t>(col) * kHidden, kHidden);
+                    const double pre = s0 * w0 + s1 * w1 + s2 * w2 + p * w3;
+                    const double out = pre / (1.0 + std::exp(-pre));
+                    if (base_offset == 0) {
+                        q_act.push_back(q_vals[static_cast<std::size_t>(col) * kQueryRows + r_local]);
+                        q_ref.push_back(out);
+                    } else if (base_offset == kQueryRows) {
+                        k_act.push_back(k_vals[static_cast<std::size_t>(col) * kKeyRows + r_local]);
+                        k_ref.push_back(out);
+                    } else {
+                        v_act.push_back(v_vals[static_cast<std::size_t>(col) * kValueRows + r_local]);
+                        v_ref.push_back(out);
+                    }
+                    if (!is_update) {
+                        st_act.push_back(rec_vals[static_cast<std::size_t>(col) * kChannels + row]);
+                        st_ref.push_back(p);
+                    }
+                    s0 = s1;
+                    s1 = s2;
+                    s2 = p;
+                }
+                if (is_update && valid_w > 0) {
+                    st_act.push_back(bf16_to_f32(dst_state_after[d_base + row]));
+                    st_act.push_back(bf16_to_f32(dst_state_after[d_base + kChannels + row]));
+                    st_act.push_back(bf16_to_f32(dst_state_after[d_base + 2 * kChannels + row]));
+                    st_ref.push_back(s0);
+                    st_ref.push_back(s1);
+                    st_ref.push_back(s2);
+                }
+            }
+        }
+        for (int t = 0; t < valid_w; ++t) {
+            const int col = b * width + t;
+            for (int r_local : kSampleRows) {
+                z_act.push_back(z_vals[static_cast<std::size_t>(col) * kValueRows + r_local]);
+                z_ref.push_back(quantized_weight::dot_fp64(
+                    parent.host, kChannels + r_local,
+                    activation.data() + static_cast<std::size_t>(col) * kHidden, kHidden));
+            }
+        }
+    }
+    failures += compare(tag + " query", q_act, q_ref, crit);
+    failures += compare(tag + " key", k_act, k_ref, crit);
+    failures += compare(tag + " value", v_act, v_ref, crit);
+    failures += compare(tag + " z", z_act, z_ref, crit);
+    failures += compare(tag + " state/record", st_act, st_ref, crit);
+    failures += query.verify_guards(tag + " query");
+    failures += key.verify_guards(tag + " key");
+    failures += value.verify_guards(tag + " value");
+    failures += z.verify_guards(tag + " z");
+    if (!is_update) failures += record_t.verify_guards(tag + " record");
+    return failures;
+}
+
+int run_control() {
+    direct_bf16_weight::DeviceWeight ctrl(direct_bf16_weight::make_patterned(64, 2048, 701U));
+    int failures = 0;
+    for (QType format : {QType::FP8_E4M3FN_ROW_FP32, QType::FP8_E4M3FN_ROW_BF16}) {
+        DevicePackedWeight parent(quantized_weight::make_patterned_weight(format, 12288, 2048, 929U));
+        for (auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
+            failures += run_control_case(parent, ctrl, policy, 1, 1, {}, false, 3001U);
+            failures += run_control_case(parent, ctrl, policy, 1, 1, {}, true, 3002U);
+            failures += run_control_case(parent, ctrl, policy, 1, 8, {1, 0, 1, 1, 0, 1, 1, 1}, false, 3003U);
+            for (int w : {2, 3, 4, 5, 6, 8}) {
+                failures += run_control_case(parent, ctrl, policy, w, 1, {}, w == 6, 3010U + w);
+            }
+            failures += run_control_case(parent, ctrl, policy, 6, 1, {4}, false, 3020U);
+            failures += run_control_case(parent, ctrl, policy, 6, 8, {6, 5, 4, 3, 2, 1, 0, 6}, false, 3021U);
+        }
+        failures += parent.verify_preserved("control parent weight");
+    }
+    failures += ctrl.verify_preserved("control BF16 weight");
+    std::cout << (failures == 0 ? "OK" : "FAIL") << " gdn_input_proj_conv_control\n";
     return failures == 0 ? 0 : 1;
 }
 
@@ -1672,5 +1920,6 @@ int main(int argc, char** argv) {
     suite.add("gdn_input_snapshot/bf16", run_bf16, {{"format", "bf16"}});
 #endif
     suite.add("gdn_input_snapshot/quantized", run_quantized, {{"format", "quantized"}});
+    suite.add("gdn_input_snapshot/control", run_control, {{"format", "control"}});
     return suite.main(argc, argv);
 }

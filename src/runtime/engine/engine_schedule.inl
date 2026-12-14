@@ -1252,9 +1252,14 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
         execution_decisions_[lane].reset();
         return ResidentReservation::Ready;
     }
-    auto& decision  = execution_decisions_[lane];
+    const bool non_owner =
+        scheduler_.progress_owner() && scheduler_.progress_owner() != request->id;
+    const ReclaimRights rights{
+        non_owner ? ReclaimPurpose::OptionalWrite : ReclaimPurpose::Execution, request->id};
+    auto& decision = execution_decisions_[lane];
     if (decision && (decision->unit.sequence != unit.sequence || decision->unit.kind != unit.kind ||
-                     decision->unit.tokens != unit.tokens))
+                     decision->unit.tokens != unit.tokens ||
+                     decision->reclaim.rights.purpose != rights.purpose))
         decision.reset();
     typename ResourceManagement::ScopedEvaluation eval_scope;
     for (;;) {
@@ -1268,24 +1273,25 @@ EngineCore<Instance>::reserve_resident_unit(std::uint32_t lane, ExecutionUnit un
         if (result.status == UnitReservationStatus::ExecutionUnavailable ||
             instance_.session->has_context_operation())
             return ResidentReservation::Unavailable;
-        // Only the turn owner may change capacity ownership under pressure.
-        if (scheduler_.progress_owner() && scheduler_.progress_owner() != request->id) {
-            scheduler_.require_progress(request->id);
-            return ResidentReservation::Unavailable;
-        }
         const auto reclaim_started = Clock::now();
         if (!decision)
             decision.emplace(ExecutionDecision{
-                unit,
-                resources_.begin_reclaim(*instance_.session, std::nullopt,
-                                         ReclaimRights{ReclaimPurpose::Execution, request->id})});
+                unit, resources_.begin_reclaim(*instance_.session, std::nullopt, rights)});
         eval_scope.bind(&decision->reclaim);
         const auto reclaimed = reclaim(result.assessment, false, {}, &decision->reclaim);
         record_detail(&RuntimeHostWorkStats::reclaim_exec_ns,
                       &RuntimeHostWorkStats::reclaim_exec_invocations, reclaim_started);
-        if (reclaimed == ReclaimProgress::Transferring || reclaimed == ReclaimProgress::Deferred)
-            return ResidentReservation::Pending;
+        if (reclaimed == ReclaimProgress::Transferring) return ResidentReservation::Pending;
+        if (reclaimed == ReclaimProgress::Deferred)
+            return non_owner ? ResidentReservation::Unavailable : ResidentReservation::Pending;
         if (reclaimed == ReclaimProgress::Changed || reclaimed == ReclaimProgress::Retry) continue;
+        // Only the turn owner may preempt residents or revoke paused snapshots under pressure.
+        if (non_owner) {
+            eval_scope.reset();
+            decision.reset();
+            scheduler_.require_progress(request->id);
+            return ResidentReservation::Unavailable;
+        }
         if (request->recovery_pending)
             throw std::logic_error("protected recovery exceeded its Native reservation");
         scheduler_.require_progress(request->id);
@@ -1368,17 +1374,27 @@ void EngineCore<Instance>::reserve_resident_units() {
         if (priority == a || priority == b) return priority == a;
         return slots_[a]->id < slots_[b]->id;
     });
+    bool allow_reclaim = true;
     for (const auto lane : candidates) {
+        if (!owner && scheduler_.progress_owner()) return;
         auto unit = execution_unit(*slots_[lane]);
         if (lane == primary) unit.tokens = selected.grants.front().max_tokens;
-        const auto result = reserve_resident_unit(lane, unit);
-        if (result == ResidentReservation::Pending ||
-            (priority == lane && result != ResidentReservation::Ready))
-            return;
+        const auto result = reserve_resident_unit(lane, unit, allow_reclaim);
+        if (result == ResidentReservation::Pending) {
+            if (owner || scheduler_.progress_owner() || priority == lane) return;
+            // Do not stall other ready decode/control lanes behind one lane's background
+            // context transfer; permit remaining lanes that fit without reclaim.
+            allow_reclaim = false;
+            if (lane == primary) prefill_excluded_[lane] = true;
+            continue;
+        }
+        if (priority == lane && result != ResidentReservation::Ready) return;
         if (lane == primary && result == ResidentReservation::Unavailable)
             prefill_excluded_[lane] = true;
     }
-    if (!primary || !prefill_excluded_[*primary]) return;
+    if (!allow_reclaim || !primary || !prefill_excluded_[*primary] ||
+        (!owner && scheduler_.progress_owner()))
+        return;
     // Protect the first available fallback before fresh admissions.
     while (true) {
         build_prefill_membership(policy);
@@ -1654,6 +1670,34 @@ template <class Instance>
             break;
         case CycleStep::Boundary:
             break;
+        }
+    }
+    if constexpr (requires(const typename ModelContract::Session& s) {
+                      s.device_needs_proactive_demote();
+                  }) {
+        if (submitted && compute_ && !instance_.session->has_context_operation() &&
+            !scheduler_.progress_owner() && paused_.empty() && !context_owner_ && !materializing_ &&
+            !admission_decision_ && instance_.session->device_needs_proactive_demote()) {
+            bool busy = false;
+            for (const auto& req : slots_) {
+                if (req && (req->capture_pending || req->terminal_reason || req->terminal_error ||
+                            req->cancelled.load(std::memory_order_acquire))) {
+                    busy = true;
+                    break;
+                }
+            }
+            if (!busy) {
+                std::lock_guard lock(queue_mutex_);
+                busy = !pending_.empty();
+            }
+            if (!busy) {
+                const auto previous_work = active_exposure_set();
+                set_host_work_class(HostWorkClass::Control);
+                auto boundary = begin_host_phase();
+                (void)resources_.try_proactive_demote(*instance_.session);
+                finish_engine_phase(boundary, EngineHostPhase::Boundary);
+                if (previous_work) restore_host_work_class(*previous_work);
+            }
         }
     }
     return submitted;

@@ -461,6 +461,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         }
     }
     prepared.thinking_budget     = request_options.execution.thinking.budget;
+    prepared.thinking_loop_guard = request_options.execution.thinking.loop_guard;
     prepared.reasoning_effort    = semantics.reasoning_effort;
     prepared.preserve_thinking   = semantics.preserve_thinking ? semantics.preserve_thinking
                                                                : semantics.defaults.preserve_thinking;
@@ -500,7 +501,10 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
         ninfer::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         prepared.enable_thinking = prompt.summary().thinking_enabled;
-        if (!prepared.enable_thinking) { prepared.thinking_budget.reset(); }
+        if (!prepared.enable_thinking) {
+            prepared.thinking_budget.reset();
+            prepared.thinking_loop_guard = false;
+        }
         prepared.prompt_tokens           = static_cast<int>(prompt.summary().prompt_tokens);
         prepared.preparation             = prompt.preparation_stats();
         prepared.service_prepare_seconds = std::max(
@@ -601,6 +605,7 @@ PreparedRequest GenerationService::submit_prepared_prompt(
         }
     }
     prepared.thinking_budget     = request_options.execution.thinking.budget;
+    prepared.thinking_loop_guard = request_options.execution.thinking.loop_guard;
     prepared.reasoning_effort    = semantics.reasoning_effort;
     prepared.preserve_thinking   = semantics.preserve_thinking ? semantics.preserve_thinking
                                                                : semantics.defaults.preserve_thinking;
@@ -608,7 +613,10 @@ PreparedRequest GenerationService::submit_prepared_prompt(
     try {
         check_preparation_control(prepared.lifetime->deadline, is_cancelled);
         prepared.enable_thinking = prompt.summary().thinking_enabled;
-        if (!prepared.enable_thinking) { prepared.thinking_budget.reset(); }
+        if (!prepared.enable_thinking) {
+            prepared.thinking_budget.reset();
+            prepared.thinking_loop_guard = false;
+        }
         prepared.prompt_tokens           = static_cast<int>(prompt.summary().prompt_tokens);
         prepared.preparation             = prompt.preparation_stats();
         prepared.service_prepare_seconds = std::max(

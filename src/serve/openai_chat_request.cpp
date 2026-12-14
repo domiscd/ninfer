@@ -814,12 +814,16 @@ void parse_template_options(const Json& body, GenerationRequest& output) {
 void parse_thinking_budget(const Json& body, GenerationRequest& output) {
     // llama.cpp's reasoning budget: -1 leaves reasoning unbounded, a positive count ends it there.
     const std::optional<int> budget = optional_int(body, "thinking_budget_tokens");
-    if (!budget || *budget == -1) { return; }
-    if (*budget <= 0) {
-        bad_request("thinking_budget_tokens must be a positive integer, or -1 for no budget",
-                    "thinking_budget_tokens");
+    if (budget && *budget != -1) {
+        if (*budget <= 0) {
+            bad_request("thinking_budget_tokens must be a positive integer, or -1 for no budget",
+                        "thinking_budget_tokens");
+        }
+        output.thinking_budget = static_cast<std::uint32_t>(*budget);
     }
-    output.thinking_budget = static_cast<std::uint32_t>(*budget);
+    if (const std::optional<bool> guard = get_optional_bool(body, "thinking_loop_guard")) {
+        output.thinking_loop_guard = *guard;
+    }
 }
 
 void parse_reasoning_effort(const Json& body, GenerationRequest& output) {

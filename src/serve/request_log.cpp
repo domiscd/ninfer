@@ -77,6 +77,18 @@ const char* finish_reason_name(ninfer::FinishReason reason) {
     return "unknown";
 }
 
+const char* thinking_control_reason_name(ninfer::ThinkingControlReason reason) {
+    switch (reason) {
+    case ninfer::ThinkingControlReason::None:
+        return "none";
+    case ninfer::ThinkingControlReason::Budget:
+        return "budget";
+    case ninfer::ThinkingControlReason::LoopGuard:
+        return "loop_guard";
+    }
+    return "unknown";
+}
+
 Json tool_call_parse_json(const ninfer::ToolCallParseDiagnostics& diagnostics) {
     return Json{{"marker_seen", diagnostics.marker_seen},
                 {"structured_call_count", diagnostics.structured_call_count},
@@ -245,6 +257,7 @@ Json request_json(const RequestLogContext& context) {
              {"has_tool_history", context.has_tool_history},
              {"enable_thinking", context.enable_thinking},
              {"thinking_budget", std::move(thinking_budget)},
+             {"thinking_loop_guard", context.thinking_loop_guard},
              {"requested_reasoning_effort",
               requested_reasoning_effort_json(context.requested_reasoning_effort)},
              {"preserve_thinking",
@@ -721,6 +734,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
          {"model_thinking_tokens", outcome.stats.thinking.model_thinking_tokens},
          {"thinking_control_tokens", outcome.stats.thinking.injected_tokens},
          {"thinking_control_applied", outcome.stats.thinking.applied},
+         {"thinking_control_reason", thinking_control_reason_name(outcome.stats.thinking.reason)},
          {"tool_call_count",
           std::count_if(outcome.tool_calls.begin(), outcome.tool_calls.end(),
                         [](const auto& call) { return call.status == ToolCallStatus::Complete; })},

@@ -176,6 +176,7 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
         if (context.thinking_budget) {
             out << ", budget " << product::format_pretty_count(*context.thinking_budget);
         }
+        if (context.thinking_loop_guard) { out << ", loop guard"; }
     } else {
         out << "off";
     }

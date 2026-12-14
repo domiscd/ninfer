@@ -47,6 +47,7 @@ struct RequestLogContext {
     bool has_tool_history = false;
     bool enable_thinking  = true;
     std::optional<std::uint32_t> thinking_budget;
+    bool thinking_loop_guard = false;
     std::optional<RequestedReasoningEffort> requested_reasoning_effort;
     std::optional<bool> preserve_thinking;
     bool preserve_thinking_semantic_change = false;

@@ -3037,8 +3037,9 @@ Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge
   `saved->frontier` when pausing `qwen3_5` mid-replay so subsequent resume coverage includes the
   next unit beyond `replay_target`.
 - **`9ac6919c6` (`src/serve/translate.cpp`, `tests/test_openai_schema.cpp`)**: Accept
-  `chat_template_kwargs.reasoning_effort = "off"` as `RequestedReasoningEffort::None` while keeping
-  top-level OpenAI `reasoning_effort` strictly validated.
+  `chat_template_kwargs.reasoning_effort = "off"` as `RequestedReasoningEffort::None`, while
+  retaining the fork's deliberate `d3fe5784a` top-level `reasoning_effort = "off"` synonym for
+  Qwen4 clients and rejecting unrecognized values.
 - **`508943439` (`src/runtime/engine/engine_schedule.inl`)**: Allow non-owner resident units to
   reclaim cold cache via `ReclaimPurpose::OptionalWrite` under pressure instead of blocking behind
   `progress_owner()`, while keeping resident preemption and snapshot revocation restricted to the

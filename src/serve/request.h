@@ -218,6 +218,7 @@ struct GenerationRequest {
     std::uint32_t max_tokens             = 0; // resolved budget; zero means immediate output limit
     std::optional<bool> enable_thinking;      // unset => use the server default
     std::optional<std::uint32_t> thinking_budget;
+    bool thinking_loop_guard = false;
     std::optional<RequestedReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;

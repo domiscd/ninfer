@@ -2386,8 +2386,10 @@ int test_thinking_budget_control(const Frontend& frontend) {
                           channel_text(control_output, ninfer::OutputChannel::Content).empty(),
                       "thinking control was truncated by caller stops or published to content");
     const ninfer::ThinkingBudgetStats stats = session.thinking_stats();
-    failures += check(stats.configured_budget == 2 && stats.model_thinking_tokens == 2 &&
+    failures += check(stats.configured_budget == 2 && !stats.loop_guard_enabled &&
+                          stats.model_thinking_tokens == 2 &&
                           stats.injected_tokens == control.size() && stats.applied &&
+                          stats.reason == ninfer::ThinkingControlReason::Budget &&
                           session.pending_control_tokens().empty() &&
                           session.model_token_budget_remaining(17) == 17,
                       "thinking control accounting or post-close license is incorrect");
@@ -2410,7 +2412,9 @@ int test_thinking_budget_control(const Frontend& frontend) {
                       "natural thinking close at the budget boundary requested control");
     (void)natural_session.commit_preview();
     failures += check(natural_session.pending_control_tokens().empty() &&
-                          !natural_session.thinking_stats().applied,
+                          !natural_session.thinking_stats().applied &&
+                          natural_session.thinking_stats().reason ==
+                              ninfer::ThinkingControlReason::None,
                       "natural thinking close left control armed");
 
     auto terminal_prompt  = thinking_prompt(frontend);
@@ -2451,6 +2455,342 @@ int test_thinking_budget_control(const Frontend& frontend) {
     const auto raw_output = raw_session.commit_preview();
     failures += check(channel_text(raw_output, ninfer::OutputChannel::Content) == kThinkingControl,
                       "raw output did not preserve the inserted control representation");
+    return failures;
+}
+
+int test_thinking_loop_guard(const Frontend& frontend) {
+    int failures = 0;
+
+    auto feed_tokens = [&](ninfer::models::frontend::OutputSession& session,
+                           const std::vector<ninfer::TokenId>& tokens, std::uint32_t& budget_rem,
+                           std::size_t chunk_size,
+                           ninfer::runtime::OutputDecision& last_decision) -> std::size_t {
+        std::size_t consumed = 0;
+        while (consumed < tokens.size()) {
+            const std::size_t n = std::min(chunk_size, tokens.size() - consumed);
+            last_decision       = session.preview_model(
+                std::span<const ninfer::TokenId>(tokens.data() + consumed, n), budget_rem,
+                ninfer::FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            budget_rem -= last_decision.accepted_tokens;
+            consumed += last_decision.accepted_tokens;
+            if (last_decision.finished() ||
+                last_decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl) {
+                break;
+            }
+        }
+        return consumed;
+    };
+
+    // 1. Repeated complete "\n\n" prose frames (>=80B) with whitespace differences trigger Signal 1
+    //    precisely at the 3rd frame delimiter (even when whitespace breaks any 64-token exact span).
+    {
+        auto prompt = thinking_prompt(frontend);
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.loop_guard = true});
+        const std::string frame_a =
+            "Plan step review: verify the scheduler reservation boundary before applying any state "
+            "transition to the active queue.\n\n";
+        const std::string frame_a_ws1 =
+            "Plan  step review:  verify the  scheduler reservation  boundary before  applying any  "
+            "state transition  to the  active queue.\n\n";
+        const std::string frame_a_ws2 =
+            "Plan\tstep review:\tverify the\tscheduler reservation\tboundary before\tapplying any\t"
+            "state transition\tto the\tactive queue.\n\n";
+        std::vector<ninfer::TokenId> toks;
+        for (const std::string& f : {frame_a, frame_a_ws1, frame_a_ws2}) {
+            auto t = frontend.tokenize_text(f);
+            toks.insert(toks.end(), t.begin(), t.end());
+        }
+        std::uint32_t rem = 4096;
+        ninfer::runtime::OutputDecision dec{};
+        const std::size_t consumed = feed_tokens(session, toks, rem, 3, dec);
+        failures += check(consumed == toks.size() && !dec.finished() &&
+                              dec.continuation ==
+                                  ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                          "repeated prose frame did not trigger loop guard on 3rd occurrence");
+        failures += check(session.model_token_budget_remaining(rem) == 0,
+                          "loop guard pending control did not clamp model token budget to 0");
+        const std::vector<ninfer::TokenId> ctrl(session.pending_control_tokens().begin(),
+                                                session.pending_control_tokens().end());
+        failures += check(!ctrl.empty(), "loop guard did not expose canonical closing tokens");
+        const auto cdec = session.preview_control(ctrl, rem);
+        failures += check(cdec.accepted_tokens == ctrl.size() && !cdec.finished(),
+                          "loop guard control span was not accepted");
+        (void)session.commit_preview();
+        rem -= cdec.accepted_tokens;
+        const auto stats = session.thinking_stats();
+        failures += check(stats.loop_guard_enabled && stats.applied &&
+                              stats.reason == ninfer::ThinkingControlReason::LoopGuard &&
+                              stats.injected_tokens == ctrl.size() &&
+                              session.pending_control_tokens().empty() &&
+                              session.model_token_budget_remaining(rem) == rem,
+                          "loop guard telemetry or post-close state is incorrect");
+        // Post-close tokens enter Content and never re-trigger even if repeated.
+        const auto post_toks = frontend.tokenize_text(frame_a + frame_a + frame_a);
+        const auto pdec      = session.preview_model(post_toks, rem, ninfer::FinishReason::OutputLimit);
+        failures += check(!pdec.finished() &&
+                              pdec.continuation == ninfer::runtime::ContinuationAction::Decode,
+                          "loop guard re-triggered after reasoning closed");
+        const auto pout = session.commit_preview();
+        failures += check(!channel_text(pout, ninfer::OutputChannel::Content).empty(),
+                          "post-close output did not enter content channel");
+    }
+
+    // 2. Repeated XML <tool_call>...</tool_call> frames inside reasoning trigger loop guard and
+    //    NEVER promote reasoning XML into executable tool calls.
+    {
+        ninfer::PromptInput input;
+        input.messages.push_back(ninfer::ChatMessage{
+            .role = ninfer::ChatRole::User, .parts = {ninfer::MessagePart{.text = "plan"}}});
+        input.options.enable_thinking = true;
+        input.options.tool_jsons.push_back(
+            R"json({"type":"function","function":{"name":"update_plan","parameters":{"type":"object","properties":{"step":{"type":"string"}},"required":["step"]}}})json");
+        auto prompt = frontend.prepare(std::move(input));
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.loop_guard = true}, std::nullopt,
+            ninfer::ToolChoice{ninfer::ToolChoiceMode::Auto});
+        const std::string xml_block =
+            "<tool_call>\n<function=update_plan>\n<parameter=step>\n"
+            "Verify every constraint across all twelve engine subsystems before editing code."
+            "\n</parameter>\n</function>\n</tool_call>";
+        std::vector<ninfer::TokenId> toks;
+        for (int i = 0; i < 3; ++i) {
+            auto t = frontend.tokenize_text(xml_block);
+            toks.insert(toks.end(), t.begin(), t.end());
+        }
+        std::uint32_t rem = 4096;
+        ninfer::runtime::OutputDecision dec{};
+        (void)feed_tokens(session, toks, rem, 4, dec);
+        failures += check(dec.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                          "repeated XML tool_call frames in reasoning did not trigger loop guard");
+        failures += check(session.take_tool_calls().empty(),
+                          "loop guard promoted reasoning XML into executable tool calls");
+    }
+
+    // 3. Unframed changing-counter loop ("Attempt 1/2/3" + repeated >=64-token body, NO "\n\n")
+    //    is caught by the content-defined 64-token rolling window.
+    {
+        auto prompt = thinking_prompt(frontend);
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.loop_guard = true});
+        // Byte-level synthetic tokenizer maps each ASCII char to 1 token (>80 distinct tokens).
+        const std::string repeated_body =
+            "check_alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa_lambda_mu_nu_xi_"
+            "omicron_pi_rho_sigma_tau_upsilon_phi_chi_psi_omega_end ";
+        std::vector<ninfer::TokenId> toks;
+        for (int attempt = 1; attempt <= 4; ++attempt) {
+            auto t = frontend.tokenize_text("Attempt " + std::to_string(attempt) + ": " +
+                                            repeated_body);
+            toks.insert(toks.end(), t.begin(), t.end());
+        }
+        std::uint32_t rem = 4096;
+        ninfer::runtime::OutputDecision dec{};
+        const std::size_t consumed = feed_tokens(session, toks, rem, 5, dec);
+        failures += check(consumed < toks.size() &&
+                              dec.continuation ==
+                                  ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                          "unframed changing-counter loop was not caught by rolling token window");
+    }
+
+    // 4. Negative test: distinct cases/arguments ("Case 1..5" with distinct bodies/paths) must NOT trigger.
+    {
+        auto prompt = thinking_prompt(frontend);
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.loop_guard = true});
+        std::vector<ninfer::TokenId> toks;
+        for (int idx = 1; idx <= 5; ++idx) {
+            const std::string distinct_frame =
+                "Case " + std::to_string(idx) + ": inspect file src/module_" +
+                std::to_string(idx) + "/handler_" + std::to_string(idx * 17) +
+                ".cpp lines " + std::to_string(idx * 100) + ".." + std::to_string(idx * 100 + 40) +
+                " for distinct boundary condition #" + std::to_string(idx * 97) + ".\n\n";
+            auto t = frontend.tokenize_text(distinct_frame);
+            toks.insert(toks.end(), t.begin(), t.end());
+        }
+        std::uint32_t rem = 4096;
+        ninfer::runtime::OutputDecision dec{};
+        const std::size_t consumed = feed_tokens(session, toks, rem, 4, dec);
+        failures += check(consumed == toks.size() && !dec.finished() &&
+                              dec.continuation == ninfer::runtime::ContinuationAction::Decode,
+                          "loop guard false-triggered on distinct numbered cases/arguments");
+    }
+
+    // 5. Transactional MTP rollback (discard_preview leaves committed state clean) and mid-batch truncation.
+    {
+        auto prompt = thinking_prompt(frontend);
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.loop_guard = true});
+        // Vary internal whitespace across the 3 copies so Signal 1 fires precisely on the final '\n'.
+        const std::string frame1 =
+            "Check repeated reasoning frame with enough bytes to exceed the eighty-byte minimum "
+            "threshold cleanly.\n\n";
+        const std::string frame2 =
+            "Check  repeated reasoning  frame with  enough bytes  to exceed  the eighty-byte  "
+            "minimum threshold  cleanly.\n\n";
+        const std::string frame3 =
+            "Check\trepeated reasoning\tframe with\tenough bytes\tto exceed\tthe eighty-byte\t"
+            "minimum threshold\tcleanly.\n\n";
+        const auto f1 = frontend.tokenize_text(frame1);
+        const auto f2 = frontend.tokenize_text(frame2);
+        const auto f3 = frontend.tokenize_text(frame3);
+        std::uint32_t rem = 4096;
+        ninfer::runtime::OutputDecision dec{};
+        // Commit 2 occurrences.
+        (void)feed_tokens(session, f1, rem, 8, dec);
+        (void)feed_tokens(session, f2, rem, 8, dec);
+        failures += check(dec.continuation == ninfer::runtime::ContinuationAction::Decode,
+                          "loop guard triggered early on 2nd occurrence");
+
+        // Feed all but the final '\n' of the 3rd occurrence, then preview [final '\n', 'e', 'x', 't', 'r', 'a'].
+        const std::vector<ninfer::TokenId> prefix(f3.begin(), f3.end() - 1);
+        (void)feed_tokens(session, prefix, rem, 8, dec);
+        failures += check(dec.continuation == ninfer::runtime::ContinuationAction::Decode,
+                          "loop guard triggered before frame delimiter completed");
+
+        std::vector<ninfer::TokenId> trigger_batch{f3.back()};
+        const auto trailing = frontend.tokenize_text("extra");
+        trigger_batch.insert(trigger_batch.end(), trailing.begin(), trailing.end());
+
+        const auto spec_dec =
+            session.preview_model(trigger_batch, rem, ninfer::FinishReason::OutputLimit);
+        failures += check(spec_dec.accepted_tokens == 1 &&
+                              spec_dec.continuation ==
+                                  ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                          "mid-batch loop trigger did not truncate trailing speculative tokens");
+        // Discard speculative preview!
+        session.discard_preview();
+        failures += check(session.pending_control_tokens().empty() &&
+                              session.model_token_budget_remaining(rem) == rem,
+                          "discard_preview did not clear pending loop-guard control");
+
+        // Now feed a non-delimiting continuation so the 3rd frame differs — must NOT trigger.
+        const auto diverge = frontend.tokenize_text(" unique_suffix_breaks_repeat\n\n");
+        const auto div_dec = session.preview_model(diverge, rem, ninfer::FinishReason::OutputLimit);
+        failures += check(div_dec.continuation == ninfer::runtime::ContinuationAction::Decode,
+                          "discarded speculative preview polluted committed loop-guard state");
+        (void)session.commit_preview();
+        rem -= div_dec.accepted_tokens;
+
+        // Now feed the actual 3rd identical frame in a batch with trailing tokens and commit.
+        std::vector<ninfer::TokenId> commit_batch = f3;
+        commit_batch.insert(commit_batch.end(), trailing.begin(), trailing.end());
+        const auto trig_dec =
+            session.preview_model(commit_batch, rem, ninfer::FinishReason::OutputLimit);
+        failures += check(trig_dec.accepted_tokens == f3.size() &&
+                              trig_dec.continuation ==
+                                  ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                          "committed mid-batch trigger did not truncate at exact frame end");
+        (void)session.commit_preview();
+    }
+
+    // 6. Composability with thinking_budget_tokens (budget wins when earlier; loop guard wins when earlier).
+    {
+        auto prompt = thinking_prompt(frontend);
+        auto budget_first = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.budget = 2, .loop_guard = true});
+        const auto bdec = budget_first.preview_model(std::array<ninfer::TokenId, 2>{0, 0}, 64,
+                                                     ninfer::FinishReason::OutputLimit);
+        failures += check(bdec.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                          "composed budget+loop_guard did not trigger at budget");
+        (void)budget_first.commit_preview();
+        const std::vector<ninfer::TokenId> ctrl(budget_first.pending_control_tokens().begin(),
+                                                budget_first.pending_control_tokens().end());
+        (void)budget_first.preview_control(ctrl, 62);
+        (void)budget_first.commit_preview();
+        failures += check(budget_first.thinking_stats().reason ==
+                              ninfer::ThinkingControlReason::Budget,
+                          "budget-first trigger reported wrong control reason");
+    }
+    {
+        auto prompt = thinking_prompt(frontend);
+        auto loop_first = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.budget = 10000, .loop_guard = true});
+        const std::string frame =
+            "Composed test repeated paragraph exceeding eighty normalized bytes so frame guard "
+            "fires before budget.\n\n";
+        std::vector<ninfer::TokenId> toks;
+        for (int i = 0; i < 3; ++i) {
+            auto t = frontend.tokenize_text(frame);
+            toks.insert(toks.end(), t.begin(), t.end());
+        }
+        std::uint32_t rem = 4096;
+        ninfer::runtime::OutputDecision dec{};
+        (void)feed_tokens(loop_first, toks, rem, 8, dec);
+        failures += check(dec.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+                          "composed budget+loop_guard did not trigger on loop before budget");
+        const std::vector<ninfer::TokenId> ctrl(loop_first.pending_control_tokens().begin(),
+                                                loop_first.pending_control_tokens().end());
+        (void)loop_first.preview_control(ctrl, rem);
+        (void)loop_first.commit_preview();
+        failures += check(loop_first.thinking_stats().reason ==
+                              ninfer::ThinkingControlReason::LoopGuard,
+                          "loop-first trigger reported wrong control reason");
+    }
+
+    // 7. Insufficient remaining capacity: skips partial control injection and finishes with OutputLimit.
+    {
+        auto prompt = thinking_prompt(frontend);
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.loop_guard = true});
+        // Vary whitespace so Signal 1 fires precisely at the end of toks (leaving rem == 1 < control+1).
+        const std::string f1 =
+            "Tight capacity repeated paragraph exceeding eighty normalized bytes so loop guard "
+            "hits near output limit.\n\n";
+        const std::string f2 =
+            "Tight  capacity repeated  paragraph exceeding  eighty normalized  bytes so  loop "
+            "guard hits  near output  limit.\n\n";
+        const std::string f3 =
+            "Tight\tcapacity repeated\tparagraph exceeding\teighty normalized\tbytes so\tloop "
+            "guard hits\tnear output\tlimit.\n\n";
+        std::vector<ninfer::TokenId> toks;
+        for (const std::string& f : {f1, f2, f3}) {
+            auto t = frontend.tokenize_text(f);
+            toks.insert(toks.end(), t.begin(), t.end());
+        }
+        // Leave only 1 token after the 3rd frame (< control_tokens.size() + 1).
+        std::uint32_t rem = static_cast<std::uint32_t>(toks.size() + 1U);
+        ninfer::runtime::OutputDecision dec{};
+        const std::size_t consumed = feed_tokens(session, toks, rem, 8, dec);
+        failures += check(consumed == toks.size() && !dec.finished() &&
+                              dec.continuation == ninfer::runtime::ContinuationAction::Decode &&
+                              session.pending_control_tokens().empty(),
+                          "loop guard injected control when remaining capacity was insufficient");
+        const auto last = session.preview_model(std::array<ninfer::TokenId, 1>{0}, rem,
+                                                ninfer::FinishReason::OutputLimit);
+        failures += check(last.finish_reason == ninfer::FinishReason::OutputLimit,
+                          "tight-capacity loop guard did not finish with OutputLimit");
+        (void)session.commit_preview();
+    }
+
+    // 8. Disabled thinking: loop_guard is a no-op even on repeated blocks.
+    {
+        ninfer::PromptInput input;
+        input.messages.push_back(ninfer::ChatMessage{
+            .role = ninfer::ChatRole::User, .parts = {ninfer::MessagePart{.text = "hi"}}});
+        input.options.enable_thinking = false;
+        auto prompt  = frontend.prepare(std::move(input));
+        auto session = frontend.make_output_session(
+            prompt, {}, {}, ninfer::ThinkingControlOptions{.loop_guard = true});
+        const std::string frame =
+            "Repeated ordinary content block exceeding eighty normalized bytes while thinking is "
+            "explicitly disabled.\n\n";
+        std::vector<ninfer::TokenId> toks;
+        for (int i = 0; i < 4; ++i) {
+            auto t = frontend.tokenize_text(frame);
+            toks.insert(toks.end(), t.begin(), t.end());
+        }
+        std::uint32_t rem = 4096;
+        ninfer::runtime::OutputDecision dec{};
+        const std::size_t consumed = feed_tokens(session, toks, rem, 8, dec);
+        failures += check(consumed == toks.size() && !dec.finished() &&
+                              dec.continuation == ninfer::runtime::ContinuationAction::Decode &&
+                              !session.thinking_stats().loop_guard_enabled &&
+                              session.thinking_stats().reason ==
+                                  ninfer::ThinkingControlReason::None,
+                          "loop guard activated when thinking was disabled");
+    }
+
     return failures;
 }
 
@@ -3254,6 +3594,7 @@ int main() {
     failures += test_reasoning_split(frontend);
     failures += test_thinking_accounting(frontend);
     failures += test_thinking_budget_control(frontend);
+    failures += test_thinking_loop_guard(frontend);
     failures += test_constrained_thinking_control(frontend);
     failures += test_qwen4_special_framing_and_tight_think();
     failures += test_utf8_and_hidden_eos(frontend);

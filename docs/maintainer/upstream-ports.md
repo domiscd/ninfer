@@ -3028,3 +3028,72 @@ Added in fork converter tooling (`tools/convert/methods.py`, `tools/convert/offi
 - **Verification status**: Source integration, CPU unit/oracle/dry-run tests, and real-config plan
   validation complete; end-to-end GPU conversion and live RTX PRO 6000 / RTX 5090 quality and
   throughput qualification remain pending.
+
+### Selective upstream Qwen4 kernel port (Option B, PR 2 — QSA & GDN `input_conv_control`)
+
+Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge-base. Audit
+confirmed `ple_gate_conv_add`, `hc_combine_norm_mix`, and `gated_rmsnorm_linear` were already
+present on `workstation`; PR 2 ports the two highest-leverage missing upstream kernel families:
+
+- **QSA indexer, sparse GQA & fused prepare (`include/ninfer/ops/qsa.h`,
+  `src/ops/softmax_attention/qsa/`, `src/models/qwen4_exp/execution/qsa.cpp`,
+  `tests/ops/softmax_attention/qsa/`, `bench/ops/softmax_attention/qsa/`)**:
+  - Ported upstream `block_union.cu`, `split_d.cu`, `score_simt.cuh` + `radix.cuh` +
+    `partition_score.cuh` + `finish.cuh`, 256-slot CUDA graph patching, and fused
+    `qsa_prepare_update` / `qsa_prepare_kv_update`.
+  - Wired `qsa_prepare_update` and `qsa_prepare_kv_update` into `qwen4_exp/execution/qsa.cpp`,
+    removing the separate per-layer `qsa_tail_extract` launches and scratch record buffers.
+  - Restored MSVC `#if defined(_MSC_VER)` guards in `tests/ops/softmax_attention/qsa/cache_reference.h`
+    and `sparse_gqa_fixture.h` (replacing GCC `_Float16`).
+- **GDN fused `gdn_input_proj_conv_control` & FP8 `[12288, 2048]` window/prefill routes
+  (`include/ninfer/ops/gdn_input_conv.h`, `include/ninfer/ops/gdn_input_proj.h`,
+  `src/ops/linear_attention/gated_delta_net/input_conv/`, `control/operands.{h,cpp}`,
+  `src/models/qwen4_exp/execution/{gdn,workspace}.cpp`, `tests/ops/gdn_input_proj/test_snapshot.cpp`,
+  `bench/ops/gdn_input_proj/`)**:
+  - Ported upstream `gdn_input_proj_conv_control`, `fp8/conv_control.cuh` (`T=1..4`),
+    `fp8/conv_window.cuh` (`T=5..6` MMA window), `kernels/projected_conv_pairs.cuh`, and
+    `fp8/rtx5090/` TMA A8/sliced-K A16 schedules; wired `gdn_input_proj_conv_control` into
+    `qwen4_exp/execution/{gdn,workspace}.cpp` (fusing 30 per-step `gdn_control_proj` launches into
+    the GDN input-conv kernel at `B=1, T=1..6`).
+  - **Fork compatibility adaptations**:
+    - Parameterized `gdn_fp8_n12288_k2048` (`conv_control.cuh`, `conv_window.cuh`,
+      `convolution_n12288_k2048.cu`, and RTX 5090 / Spark A16 & A8 projections) on row-scale type
+      (`float` vs `__nv_bfloat16`) so both upstream `FP8_E4M3FN_ROW_BF16` and the fork's live
+      Qwen4 `FP8_E4M3FN_ROW_FP32` artifacts use the full fused kernel path.
+    - Preserved LightOnOCR `BF16 [8192, 1024]` (`Format::Bf16`, `6144`-channel `projected_conv.cu`)
+      and Qwen3.8-Flash-Next `FP8_E4M3FN_ROW_FP32 [16384, 2560]` (`fp8/k2560_fp32.{h,cu}` with its
+      `columns <= 32 || tokens <= 6` A16 guard).
+  - Added `gdn_input_snapshot/control` FP64 oracle coverage in `tests/ops/gdn_input_proj/test_snapshot.cpp`
+    for both `FP8_E4M3FN_ROW_FP32` and `FP8_E4M3FN_ROW_BF16` (update + record `T=1..8`, `B=1/B=8`,
+    ragged `valid_columns`, and CUDA graph capture).
+- **Deferred to follow-up**: upstream GDN chunked recurrence (`65676ce0d`) and MoE 8192-slice
+  (`f7afbbb3d`, requires auditing `int16_t smem_ranks` in `h2048_wide.cuh` before enabling).
+- **Verification status** (Windows 11, MSVC 14.52 + 14.44 STL, CUDA 13.3, Release, Ninja, RTX PRO
+  6000 Blackwell Workstation Edition):
+  - **QSA FP64 oracles (1,533/1,533 PASS, 0 skipped)**: `ninfer_qsa_prepare_test` (417/417),
+    `ninfer_qsa_tail_extract_test` (25/25), `ninfer_qsa_indexer_test` (103/103),
+    `ninfer_qsa_sparse_gqa_test` (988/988).
+  - **GDN FP64 oracles (100% PASS)**: `ninfer_gdn_control_proj_test` (OK),
+    `ninfer_gdn_input_proj_conv_record_test` (456/456), `ninfer_gdn_input_proj_conv_snapshot_test`
+    (all BF16/quantized + new `gdn_input_snapshot/control` cases PASS).
+  - **Model & serve build/tests**: `ninfer_model_execution`, `ninfer_engine`, `ninfer_serve` link
+    cleanly; `ninfer_openai_schema_test`, `ninfer_qwen4_exp_loading_test`, and
+    `ninfer_qwen4_exp_graph_kernels_test` PASS. (`ninfer_qwen4_exp_state_test --host` fails in
+    unrelated `controls()` with pre-existing `tensor dimensions must be positive`; end-to-end live
+    serving A/B and RTX 5090 / Linux qualification remain pending.)
+  - **Paired PRO 6000 Op microbenchmarks (graph, cold)** — Op-level only, not end-to-end serving:
+    - QSA `16Q/2KV` FP8 KV (`idx + gqa` combined per layer): Prefill `T=4096 B=1` `1.40×–1.78×`
+      (`L=16K` `1915.2→1074.7 us`, `L=64K` `2532.3→1526.3 us`, `L=128K` `3234.1→2139.9 us`,
+      `L=256K` `5079.4→3641.0 us`); Decode `1.18×–1.75×` (`B=1 T=1 L=64K` `46.8→32.9 us`,
+      `B=1 T=1 L=256K` `63.0→36.5 us`, `B=8 T=6 L=64K` `131.6→75.2 us`, `B=8 T=6 L=256K`
+      `223.1→153.9 us`, `B=8 T=8 L=64K` `111.6→87.5 us`, `B=8 T=8 L=256K` `201.9→171.8 us`).
+      Exception: raw `gqa-decode` alone at `B=8 T=8` moved `+1.8 us` (`L=64K` `58.1→59.9 us`) and
+      `+4.0 us` (`L=256K` `53.6→57.6 us`), more than offset by `idx-decode` dropping `53.4→27.6 us`
+      and `148.4→114.3 us`.
+    - GDN `fp8_fp32 [12288, 2048] allow-a8` (`input_conv + control` baseline vs fused
+      `gdn_input_proj_conv_control`): Prefill `snapshot` `B=1` `T=512` `181.2→68.7 us` (`2.64×`),
+      `T=2048` `883.1→220.1 us` (`4.01×`), `T=4096` `2301.6→515.8 us` (`4.46×`); Decode/MTP
+      `B=1 T=1` `26.69→19.68 us` (`1.36×`), `B=8 T=1` `27.04→25.31 us` (`1.07×`), `B=1 T=4`
+      `30.21→21.44 us` (`1.41×`), `B=1 T=6` `35.84→23.46 us` (`1.53×`), `B=1 T=8`
+      `26.47→26.21 us` (`1.01×`), `B=8 T=4` `~29.3→29.02 us` (`1.01×`), `B=8 T=6`
+      `41.15→27.84 us` (`1.48×`), `B=8 T=8` `32.73→29.57 us` (`1.11×`).

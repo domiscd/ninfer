@@ -2,7 +2,7 @@
 #include "models/common/vocabulary.h"
 #include "core/platform.h"
 #include "ninfer/ops/gdn_control.h"
-#include "ninfer/ops/gdn_input_proj.h"
+#include "ninfer/ops/gdn_input_conv.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ninfer/ops/gated_rmsnorm_linear.h"
 #include "ninfer/ops/linear.h"
@@ -90,9 +90,9 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
             auto scope = a.scope();
             if (const auto* g = std::get_if<GdnProfile>(&layer.mixer)) {
                 (void)workspace::gdn(a, p.local.gdn, columns, prefill);
-                scratch(
-                    ops::gdn_control_proj_workspace_capacity_bytes(g->control, minimum, columns));
                 if (prefill) {
+                    scratch(ops::gdn_control_proj_workspace_capacity_bytes(g->control, minimum,
+                                                                           columns));
                     scratch(ops::linear_split_workspace_capacity_bytes(g->input, g->input_rows,
                                                                        first, last));
                     const auto kh = dimension(p.local.gdn.key_heads);
@@ -101,12 +101,9 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                                          kh, vh, 1, last, 1, options.max_concurrency)
                                    : ops::gated_delta_net_workspace_capacity_bytes(kh, vh, first,
                                                                                    last));
-                } else if (last == 1) {
-                    scratch(ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
-                        g->input, batch, 1, 1));
                 } else {
-                    scratch(ops::gdn_input_proj_conv_record_workspace_capacity_bytes(
-                        g->input, batch, first, last));
+                    scratch(ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                        g->input, g->control, batch, first, last));
                 }
                 scratch(ops::gated_rmsnorm_linear_workspace_capacity_bytes(
                     g->output.qtype, g->output.n, g->output.k, dimension(p.local.gdn.value_dim),

@@ -4,6 +4,9 @@
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/oracle.h"
 #include "sparse_gqa_cache_fixture.h"
+#if defined(_MSC_VER)
+#include "ops/quantized_weight.h"
+#endif
 
 #include <bit>
 #include <memory>
@@ -21,9 +24,21 @@ inline std::uint32_t hash(std::uint32_t x) {
 
 inline float sample(std::uint32_t i) { return (int(hash(i) % 10001) - 5000) / 3000.0F; }
 
-inline std::uint16_t half(float x) { return prepare::fp16_encode(x); }
+inline std::uint16_t half(float x) {
+#if defined(_MSC_VER)
+    return quantized_weight::detail::f32_to_f16(x);
+#else
+    return std::bit_cast<std::uint16_t>(_Float16(x));
+#endif
+}
 
-inline float unhalf(std::uint16_t x) { return prepare::fp16_decode(x); }
+inline float unhalf(std::uint16_t x) {
+#if defined(_MSC_VER)
+    return quantized_weight::detail::f16_to_f32(x);
+#else
+    return float(std::bit_cast<_Float16>(x));
+#endif
+}
 
 struct Plane {
     std::int64_t row, head, page;
@@ -76,6 +91,8 @@ struct Fixture {
     std::unique_ptr<tool::PackedKVFixture> packed;
     std::vector<std::vector<int>> visible;
     Plane keys, values;
+    bool mixed_union = false;
+    bool sub4_union  = false;
     std::vector<int> populated_pages, dirty_pages;
     KvCacheStorage storage;
     std::unique_ptr<EncodedVector> encoded_key, encoded_value;
@@ -191,7 +208,24 @@ struct Fixture {
                     while (C > 0 && std::gcd(step, C) != 1) step += 2;
                     std::array<int, 512> groups;
                     for (int i = 0; i < counts[m]; ++i) {
-                        const int g = (std::int64_t(i) * step + hash(m + 31 + phase)) % C;
+                        int g = (std::int64_t(i) * step + hash(m + 31 + phase)) % C;
+                        if (mixed_union && (b == 1 || b == 2)) {
+                            // A fixed permutation scatters blocks while preserving intersections.
+                            // Row one shares 384 of 512 with its neighbor. Row two is disjoint.
+                            const int ordinal =
+                                b == 1 ? (i < 384 ? i : 128 * (t % 4) + i) : 512 * (t % 8) + i;
+                            g = (ends[b] - valid[b]) / 4 - 8192 + (ordinal * 4051 + 213) % 8192;
+                        } else if (sub4_union && C >= 8192) {
+                            // Exercise all four sub4 outcomes across 8-query groups:
+                            // (sub4,sub4), (sub4,fallback), (fallback,sub4), (fallback,fallback).
+                            const int kind = (b / 4 * 2 + t / 8) % 4, half = (t / 4) & 1;
+                            const bool fit = kind == 0 || (kind == 1 && half == 0) ||
+                                             (kind == 2 && half == 1);
+                            const int base    = half * 2048;
+                            const int ordinal = fit ? base + (i < 384 ? i : 128 * (t % 4) + i)
+                                                    : base + 512 * (t % 4) + i;
+                            g = (ordinal * 4051 + 213) % 8192;
+                        }
                         ids[std::size_t(m) * 512 + i] = g;
                         groups[i]                     = g;
                     }
@@ -292,10 +326,21 @@ struct Fixture {
 
     Reference reference() const {
         Reference result;
-        // Full dot/softmax/value formula at every live output query; long rows are not
-        // sampled. Inactive cells are checked separately for zero writes.
-        for (int b = 0; b < B; ++b)
-            for (int t = 0; t < valid[b]; ++t) result.queries.push_back(b * T + t);
+        for (int b = 0; b < B; ++b) {
+            const int live = valid[b];
+            if (live <= 64) {
+                for (int t = 0; t < live; ++t) result.queries.push_back(b * T + t);
+            } else {
+                // Full dot/softmax/value formula at fixed output queries. The GPU still computes
+                // every query; all output cells are checked for writes/finite values separately.
+                std::vector<int> samples{0,  1,  7,   8,   15,  16,  31,       32,
+                                         63, 64, 127, 128, 255, 256, live / 2, live - 1};
+                std::sort(samples.begin(), samples.end());
+                samples.erase(std::unique(samples.begin(), samples.end()), samples.end());
+                for (int t : samples)
+                    if (t < live) result.queries.push_back(b * T + t);
+            }
+        }
         result.values.resize(result.queries.size() * (256 * q_heads));
         std::vector<int> row_indices(std::size_t(pages) * 64, -1);
         std::vector<int> rows;

@@ -34,7 +34,8 @@
     "engine_port": 8010,
     "request_log": "",
     "device": 0,
-    "unmanaged": false
+    "unmanaged": false,
+    "auto_start": true
   },
   "supervisor": {
     "host": "127.0.0.1",

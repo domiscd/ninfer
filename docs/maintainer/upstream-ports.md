@@ -2727,6 +2727,10 @@ co-residency on top of `workstation` (`60df4c307`):
     default `true`, Matryoshka `dimensions`), `--max-batch-tokens`, generation/embedding endpoint
     isolation (HTTP 400 cross-route rejection), Supervisor `sidecars[]` co-residency management
     with validated sidecar IDs / port-collision guards / readiness gating, and `ninfer_bench_embed`.
+  - Added engine `auto_start` (default `true`). With `false` the supervisor brings up its
+    `sidecars[]` and leaves the engine stopped until the dashboard or `POST /api/start` starts it.
+    This lets a 32 GiB card keep embedding and OCR sidecars resident at full budget instead of
+    the engine planning into disk PLE and bounded expert offload behind them.
 
 Windows RTX PRO 6000 Blackwell qualification (Windows 11, MSVC 19.51, CUDA 13.3 `sm_120a`,
 Release, Ninja, `embeddinggemma_2_bf16.ninfer`):

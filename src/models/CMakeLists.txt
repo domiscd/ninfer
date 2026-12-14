@@ -39,6 +39,7 @@ add_library(ninfer_model_control STATIC
   common/frontend/prompt.cpp
   common/frontend/output_resources.cpp
   common/frontend/output_session.cpp
+  common/frontend/reasoning_loop_guard.cpp
   common/frontend/tools.cpp
   common/frontend/image_transform.cpp
   common/frontend/media_cache.cpp

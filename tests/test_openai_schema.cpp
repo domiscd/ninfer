@@ -1251,6 +1251,39 @@ int test_llamacpp_web_ui_surface() {
     failures += check(api_error([&] { (void)parse(budgeted); }).param == "thinking_budget_tokens",
                       "a zero thinking budget is rejected");
 
+    Json guarded = base_request();
+    failures += check(!parse(guarded).generation.thinking_loop_guard,
+                      "thinking_loop_guard defaults to false");
+    guarded["thinking_loop_guard"] = nullptr;
+    failures += check(!parse(guarded).generation.thinking_loop_guard,
+                      "null thinking_loop_guard leaves loop guard disabled");
+    guarded["thinking_loop_guard"] = true;
+    const auto parsed_guarded      = parse(guarded);
+    failures += check(parsed_guarded.generation.thinking_loop_guard,
+                      "thinking_loop_guard=true reaches GenerationRequest");
+    {
+        ninfer::product::ServeOptions server;
+        const auto enabled_sem =
+            resolve_prompt_semantics(parsed_guarded.generation, server, ninfer::PromptCapabilities{});
+        const auto enabled_opts =
+            to_request_options(parsed_guarded.generation, server, enabled_sem, true);
+        failures += check(enabled_opts.execution.thinking.loop_guard,
+                          "thinking_loop_guard forwards to Engine options when thinking is enabled");
+
+        Json disabled_think               = guarded;
+        disabled_think["enable_thinking"] = false;
+        const auto parsed_disabled        = parse(disabled_think);
+        const auto disabled_sem =
+            resolve_prompt_semantics(parsed_disabled.generation, server, ninfer::PromptCapabilities{});
+        const auto disabled_opts =
+            to_request_options(parsed_disabled.generation, server, disabled_sem, true);
+        failures += check(!disabled_opts.execution.thinking.loop_guard,
+                          "thinking_loop_guard is suppressed when thinking is disabled");
+    }
+    guarded["thinking_loop_guard"] = "yes";
+    failures += check(api_error([&] { (void)parse(guarded); }).param == "thinking_loop_guard",
+                      "non-boolean thinking_loop_guard is rejected");
+
     const Json props = Json::parse(make_llamacpp_props({.model_alias   = "qwen3.8-27b",
                                                         .model_path    = "qwen3_8_27b.ninfer",
                                                         .n_ctx         = 131072,

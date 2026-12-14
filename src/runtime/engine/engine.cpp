@@ -842,6 +842,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         immediate.result.finish_reason = FinishReason::OutputLimit;
         immediate.result.stats.thinking.configured_budget =
             resolved_options.execution.thinking.budget;
+        immediate.result.stats.thinking.loop_guard_enabled =
+            resolved_options.execution.thinking.loop_guard && prompt_summary.thinking_enabled;
         immediate.result.stats.timings.prepare_seconds = prepare_seconds;
         immediate.result.stats.timings.total_seconds   = prepare_seconds;
         prompt.impl_.reset();

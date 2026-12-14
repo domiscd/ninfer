@@ -250,8 +250,9 @@ The endpoint supports:
 - function tools, optional `strict:true` argument schemas, `tool_choice` `auto`/`none`/`required`,
   named selection, `allowed_tools`, and `parallel_tool_calls`; assistant tool-call history,
   tool-result messages, and legacy function-call history;
-- the top-level `reasoning_effort` field, and llama.cpp's `thinking_budget_tokens` (a positive
-  reasoning budget, or `-1` for none) for requests that think;
+- the top-level `reasoning_effort` field, llama.cpp's `thinking_budget_tokens` (a positive
+  reasoning budget, or `-1` for none), and opt-in `thinking_loop_guard` (boolean, default `false`)
+  for requests that think;
 - `enable_thinking` and `preserve_thinking`, either at top level or in
   `chat_template_kwargs`;
 - Assistant `reasoning_content` and `reasoning` history aliases.
@@ -730,6 +731,19 @@ capacity extends past the cap but cannot fit the complete tokenizer-derived cont
 post-close model token, preparation is rejected with HTTP 400 code
 `thinking_budget_capacity_insufficient` rather than partially inserting control. The server does
 not promise that the model will emit nonempty content or a tool call after the marker.
+
+For Chat Completions, top-level `thinking_loop_guard: true` (default `false`) enables an opt-in
+bounded per-request reasoning loop detector while thinking remains open. It tracks repeated
+whitespace-normalized complete frames (`\n\n` or `</tool_call>`, at least 80 bytes, preserving
+digits and arguments verbatim) and shift-invariant 64-token rolling windows on committed tokens
+only, discarding speculative previews. When a repetition threshold is reached and enough output
+budget remains for the complete canonical closing sequence plus one post-close model token, Engine
+injects the same canonical closing sequence via target control without promoting reasoning XML into
+executable calls; if remaining capacity is insufficient, generation terminates normally at the
+output/context limit instead of inserting partial control. `thinking_loop_guard` composes with
+`thinking_budget_tokens` (whichever fires first closes reasoning), is ignored when thinking is
+disabled, and records `thinking_control_reason` (`"none"`, `"budget"`, or `"loop_guard"`) alongside
+`thinking_control_applied` in request logs.
 
 For Chat Completions, top-level `reasoning_effort` and `chat_template_kwargs.reasoning_effort` name
 the same option and must agree. `reasoning_effort: "none"` requests disabled thinking with any

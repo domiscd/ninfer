@@ -1,4 +1,5 @@
 #include "models/common/frontend/output_session.h"
+#include "models/common/frontend/reasoning_loop_guard.h"
 #include "text/tokenizer.h"
 #include "text/grammar.h"
 #include "text/unicode.h"
@@ -130,12 +131,15 @@ struct DecoderState {
 
 struct SemanticThinkingState {
     std::optional<std::uint32_t> budget;
+    bool loop_guard = false;
     std::string close_pending;
-    std::uint32_t model_thinking_tokens = 0;
-    std::uint32_t injected_tokens       = 0;
-    bool in_reasoning                   = false;
-    bool control_pending                = false;
-    bool applied                        = false;
+    std::uint32_t model_thinking_tokens  = 0;
+    std::uint32_t injected_tokens        = 0;
+    bool in_reasoning                    = false;
+    bool control_pending                 = false;
+    bool applied                         = false;
+    ThinkingControlReason pending_reason = ThinkingControlReason::None;
+    ThinkingControlReason applied_reason = ThinkingControlReason::None;
     std::string_view reasoning_close;
     std::string_view content_open;
 };
@@ -448,14 +452,19 @@ public:
         if (options.thinking.budget && *options.thinking.budget == 0)
             throw std::invalid_argument("thinking budget must be positive");
         if (structured) {
-            if (options.thinking.budget &&
-                (structured->in_reasoning() || structured->may_enter_reasoning()) &&
+            const bool may_think = structured->in_reasoning() || structured->may_enter_reasoning();
+            if (options.thinking.budget && may_think &&
                 (!thinking_control_tokens || thinking_control_tokens->empty()))
                 throw std::invalid_argument("thinking budget requires model control tokens");
+            if (options.thinking.loop_guard && may_think &&
+                (!thinking_control_tokens || thinking_control_tokens->empty()))
+                throw std::invalid_argument("thinking loop guard requires model control tokens");
             saw_content           = options.has_content_prefix;
             state.in_reasoning    = structured->in_reasoning();
             semantic.budget       = options.thinking.budget;
+            semantic.loop_guard   = options.thinking.loop_guard && may_think;
             semantic.in_reasoning = structured->in_reasoning();
+            if (semantic.loop_guard) { loop_guard = ReasoningLoopGuard(true); }
             return;
         }
         if (options.starts_in_reasoning && (!reasoning || reasoning->close.empty()))
@@ -463,6 +472,9 @@ public:
         if (options.starts_in_reasoning && options.thinking.budget &&
             (!thinking_control_tokens || thinking_control_tokens->empty()))
             throw std::invalid_argument("thinking budget requires model control tokens");
+        if (options.starts_in_reasoning && options.thinking.loop_guard &&
+            (!thinking_control_tokens || thinking_control_tokens->empty()))
+            throw std::invalid_argument("thinking loop guard requires model control tokens");
         saw_content           = options.has_content_prefix;
         state.in_reasoning    = split_reasoning;
         state.reasoning_close = reasoning ? std::string_view(reasoning->close) : std::string_view{};
@@ -470,9 +482,11 @@ public:
             reasoning ? std::string_view(reasoning->content_open) : std::string_view{};
         state.strip_after_reasoning = reasoning && reasoning->strip_content_leading;
         semantic.budget             = options.thinking.budget;
+        semantic.loop_guard         = options.thinking.loop_guard && options.starts_in_reasoning;
         semantic.reasoning_close    = state.reasoning_close;
         semantic.content_open       = state.content_open;
         semantic.in_reasoning       = options.starts_in_reasoning;
+        if (semantic.loop_guard) { loop_guard = ReasoningLoopGuard(true); }
     }
 
     std::shared_ptr<const text::Tokenizer> tokenizer;
@@ -486,6 +500,7 @@ public:
     DecoderState preview_state;
     SemanticThinkingState semantic;
     SemanticThinkingState preview_semantic;
+    ReasoningLoopGuard loop_guard;
     DecodedOutput preview_output;
     PublishedOutput preview_events;
     std::unique_ptr<BodyDecoder> body;
@@ -564,6 +579,7 @@ std::uint32_t OutputSession::grammar_masks(std::span<const TokenId> drafts,
 void OutputSession::discard_preview() {
     if (impl_->grammar) { impl_->grammar->discard(); }
     if (impl_->structured) { impl_->structured->discard_preview(); }
+    impl_->loop_guard.discard_preview();
     impl_->preview_ready = false;
     impl_->preview_output.clear();
     impl_->preview_events.clear();
@@ -593,15 +609,20 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
     impl_->preview_semantic = impl_->semantic;
     impl_->preview_output.clear();
     impl_->preview_events.clear();
+    impl_->loop_guard.begin_preview();
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation =
                                   runtime::ContinuationAction::Decode) {
-        if (reason != FinishReason::None) { impl_->preview_semantic.control_pending = false; }
+        if (reason != FinishReason::None) {
+            impl_->preview_semantic.control_pending = false;
+            impl_->preview_semantic.pending_reason  = ThinkingControlReason::None;
+        }
         try {
             impl_->accept_grammar(tokens.first(count));
         } catch (...) {
             if (impl_->structured) { impl_->structured->discard_preview(); }
+            impl_->loop_guard.discard_preview();
             throw;
         }
         impl_->preview_finish_reason = reason;
@@ -645,6 +666,10 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 }
                 impl_->preview_state.in_reasoning    = step.in_reasoning_after;
                 impl_->preview_semantic.in_reasoning = step.in_reasoning_after;
+                const bool loop_triggered =
+                    step.count_reasoning_token && impl_->preview_semantic.in_reasoning &&
+                    !impl_->preview_semantic.applied &&
+                    impl_->loop_guard.preview_token(token, decoded.bytes);
 
                 StopEventMatch match;
                 feed_structured_events(impl_->preview_state, std::move(step.events), impl_->policy,
@@ -666,10 +691,15 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                     return complete(count, FinishReason::StopToken);
                 }
 
-                if (impl_->preview_semantic.in_reasoning && impl_->preview_semantic.budget &&
+                const bool budget_hit =
+                    impl_->preview_semantic.in_reasoning && impl_->preview_semantic.budget &&
                     !impl_->preview_semantic.applied &&
                     impl_->preview_semantic.model_thinking_tokens ==
-                        *impl_->preview_semantic.budget) {
+                        *impl_->preview_semantic.budget;
+                const bool loop_hit =
+                    impl_->preview_semantic.in_reasoning && !impl_->preview_semantic.applied &&
+                    loop_triggered;
+                if (budget_hit || loop_hit) {
                     if (count == total_budget_remaining) {
                         auto tail = impl_->structured->preview_finish(limit_reason);
                         terminalize_structured(impl_->preview_state, std::move(tail), impl_->policy,
@@ -677,9 +707,16 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                         impl_->preview_semantic.in_reasoning = false;
                         return complete(count, limit_reason);
                     }
+                    const std::size_t required =
+                        impl_->thinking_control_tokens
+                            ? (impl_->thinking_control_tokens->size() + (budget_hit ? 0U : 1U))
+                            : std::numeric_limits<std::size_t>::max();
                     if (impl_->thinking_control_tokens &&
-                        total_budget_remaining - count >= impl_->thinking_control_tokens->size()) {
+                        total_budget_remaining - count >= required) {
                         impl_->preview_semantic.control_pending = true;
+                        impl_->preview_semantic.pending_reason =
+                            budget_hit ? ThinkingControlReason::Budget
+                                       : ThinkingControlReason::LoopGuard;
                         return complete(count, FinishReason::None,
                                         runtime::ContinuationAction::ApplyTargetControl);
                     }
@@ -697,6 +734,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             return complete(count, FinishReason::None);
         } catch (...) {
             impl_->structured->discard_preview();
+            impl_->loop_guard.discard_preview();
             throw;
         }
     }
@@ -707,13 +745,18 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const ninfer::text::DecodedTokenView decoded = impl_->tokenizer->decoded_token(token);
 
         if (impl_->preview_state.in_reasoning) { ++impl_->preview_state.reasoning_tokens; }
+        bool loop_triggered = false;
         if (impl_->preview_semantic.in_reasoning) {
             ++impl_->preview_semantic.model_thinking_tokens;
             if (impl_->preview_semantic.budget &&
                 impl_->preview_semantic.model_thinking_tokens > *impl_->preview_semantic.budget) {
+                impl_->loop_guard.discard_preview();
                 throw std::logic_error("model output exceeded the licensed thinking budget");
             }
             feed_semantic_thinking(impl_->preview_semantic, decoded.bytes);
+            if (impl_->preview_semantic.in_reasoning && !impl_->preview_semantic.applied) {
+                loop_triggered = impl_->loop_guard.preview_token(token, decoded.bytes);
+            }
         }
 
         const bool stop_token =
@@ -748,6 +791,31 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
             return complete(count, FinishReason::StopToken);
         }
+
+        const bool budget_hit =
+            impl_->preview_semantic.in_reasoning && impl_->preview_semantic.budget &&
+            !impl_->preview_semantic.applied &&
+            impl_->preview_semantic.model_thinking_tokens == *impl_->preview_semantic.budget;
+        const bool loop_hit =
+            impl_->preview_semantic.in_reasoning && !impl_->preview_semantic.applied &&
+            loop_triggered;
+        if (budget_hit || loop_hit) {
+            if (count == total_budget_remaining) {
+                terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+                return complete(count, limit_reason);
+            }
+            const std::size_t required =
+                impl_->thinking_control_tokens
+                    ? (impl_->thinking_control_tokens->size() + (budget_hit ? 0U : 1U))
+                    : std::numeric_limits<std::size_t>::max();
+            if (impl_->thinking_control_tokens && total_budget_remaining - count >= required) {
+                impl_->preview_semantic.control_pending = true;
+                impl_->preview_semantic.pending_reason =
+                    budget_hit ? ThinkingControlReason::Budget : ThinkingControlReason::LoopGuard;
+                return complete(count, FinishReason::None,
+                                runtime::ContinuationAction::ApplyTargetControl);
+            }
+        }
     }
 
     const auto count = static_cast<std::uint32_t>(tokens.size());
@@ -755,24 +823,17 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
         return complete(count, limit_reason);
     }
-    if (impl_->preview_semantic.in_reasoning && impl_->preview_semantic.budget &&
-        impl_->preview_semantic.model_thinking_tokens == *impl_->preview_semantic.budget) {
-        impl_->preview_semantic.control_pending = true;
-        return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
-    }
     return complete(count, FinishReason::None);
 }
 
 std::uint32_t
 OutputSession::model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept {
-    if (impl_ == nullptr || !impl_->semantic.budget || !impl_->semantic.in_reasoning ||
-        impl_->semantic.applied) {
+    if (impl_ == nullptr || !impl_->semantic.in_reasoning || impl_->semantic.applied) {
         return total_budget_remaining;
     }
-    if (impl_->semantic.control_pending ||
-        impl_->semantic.model_thinking_tokens >= *impl_->semantic.budget) {
-        return 0;
-    }
+    if (impl_->semantic.control_pending) { return 0; }
+    if (!impl_->semantic.budget) { return total_budget_remaining; }
+    if (impl_->semantic.model_thinking_tokens >= *impl_->semantic.budget) { return 0; }
     return std::min(total_budget_remaining,
                     *impl_->semantic.budget - impl_->semantic.model_thinking_tokens);
 }
@@ -822,6 +883,8 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
             }
             impl_->preview_semantic.control_pending = false;
             impl_->preview_semantic.applied         = true;
+            impl_->preview_semantic.applied_reason  = impl_->preview_semantic.pending_reason;
+            impl_->preview_semantic.pending_reason  = ThinkingControlReason::None;
             impl_->preview_semantic.injected_tokens = static_cast<std::uint32_t>(tokens.size());
             impl_->accept_grammar(tokens);
             impl_->preview_finish_reason = FinishReason::None;
@@ -853,6 +916,8 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     }
     impl_->preview_semantic.control_pending = false;
     impl_->preview_semantic.applied         = true;
+    impl_->preview_semantic.applied_reason  = impl_->preview_semantic.pending_reason;
+    impl_->preview_semantic.pending_reason  = ThinkingControlReason::None;
     impl_->preview_semantic.injected_tokens = static_cast<std::uint32_t>(tokens.size());
     impl_->accept_grammar(tokens);
     impl_->preview_finish_reason = FinishReason::None;
@@ -892,6 +957,7 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     impl_->preview_state                    = impl_->state;
     impl_->preview_semantic                 = impl_->semantic;
     impl_->preview_semantic.control_pending = false;
+    impl_->preview_semantic.pending_reason  = ThinkingControlReason::None;
     impl_->preview_output.clear();
     impl_->preview_events.clear();
     if (impl_->structured) {
@@ -918,6 +984,11 @@ PublishedOutput OutputSession::commit_preview() {
     using std::swap;
     swap(impl_->state, impl_->preview_state);
     swap(impl_->semantic, impl_->preview_semantic);
+    impl_->loop_guard.commit_preview();
+    if (!impl_->semantic.in_reasoning &&
+        !(impl_->structured && impl_->structured->may_enter_reasoning())) {
+        impl_->loop_guard.reset();
+    }
     impl_->preview_ready = false;
     if (impl_->grammar) impl_->grammar->confirm();
 
@@ -979,9 +1050,11 @@ ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
     if (impl_ == nullptr) { return {}; }
     return ThinkingBudgetStats{
         .configured_budget     = impl_->semantic.budget,
+        .loop_guard_enabled    = impl_->semantic.loop_guard,
         .model_thinking_tokens = impl_->semantic.model_thinking_tokens,
         .injected_tokens       = impl_->semantic.injected_tokens,
         .applied               = impl_->semantic.applied,
+        .reason                = impl_->semantic.applied_reason,
     };
 }
 

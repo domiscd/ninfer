@@ -390,6 +390,7 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
         options.execution.thinking.budget = request.thinking_budget
                                                 ? request.thinking_budget
                                                 : server.launch.generation.thinking_budget;
+        options.execution.thinking.loop_guard = request.thinking_loop_guard;
     }
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.raw                     = false;

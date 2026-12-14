@@ -69,6 +69,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.has_tool_history                   = request.has_tool_history();
     context.enable_thinking                    = prepared.enable_thinking;
     context.thinking_budget                    = prepared.thinking_budget;
+    context.thinking_loop_guard                = prepared.thinking_loop_guard;
     context.requested_reasoning_effort =
         prepared.reasoning_effort ? parse_requested_reasoning_effort(
                                         ninfer::reasoning_effort_name(*prepared.reasoning_effort))

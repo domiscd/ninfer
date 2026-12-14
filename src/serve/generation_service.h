@@ -116,6 +116,7 @@ struct PreparedRequest {
     int prompt_tokens    = 0;
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;
+    bool thinking_loop_guard = false;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     // Prompt positions the request asked logprobs for, to label the readout in the outcome.

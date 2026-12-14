@@ -413,6 +413,19 @@ int main() {
                       "resolved thinking mode missing");
     failures += check(started.at("request").at("thinking_budget") == 256,
                       "resolved thinking budget missing");
+    failures += check(started.at("request").at("thinking_loop_guard") == false,
+                      "default thinking loop guard flag should be false");
+    {
+        RequestLogContext guarded_context   = context;
+        guarded_context.thinking_loop_guard = true;
+        const Json guarded_started =
+            Json::parse(format_request_start_json("serve-test", 2001, guarded_context));
+        failures += check(guarded_started.at("request").at("thinking_loop_guard") == true,
+                          "thinking loop guard flag missing from start record");
+        failures += check(render_request_start(guarded_context).message.find(", loop guard") !=
+                              std::string::npos,
+                          "operational log missing loop guard indicator");
+    }
     failures += check(started.at("request").at("requested_reasoning_effort") == "xhigh" &&
                           !started.at("request").contains("resolved_reasoning_effort"),
                       "requested and resolved reasoning effort are not distinguished");
@@ -599,9 +612,11 @@ int main() {
                                .host_to_device_bytes = 2097152,
     };
     outcome.stats.thinking = ninfer::ThinkingBudgetStats{.configured_budget     = 256,
+                                                         .loop_guard_enabled    = true,
                                                          .model_thinking_tokens = 256,
                                                          .injected_tokens       = 19,
-                                                         .applied               = true};
+                                                         .applied               = true,
+                                                         .reason = ninfer::ThinkingControlReason::Budget};
 
     const Json done = Json::parse(format_request_done_json("serve-test", 3000, context, outcome));
     failures += check(done.at("request").at("request_id") == 7 &&
@@ -649,8 +664,17 @@ int main() {
     failures += check(done.at("result").at("thinking_budget") == 256 &&
                           done.at("result").at("model_thinking_tokens") == 256 &&
                           done.at("result").at("thinking_control_tokens") == 19 &&
-                          done.at("result").at("thinking_control_applied") == true,
+                          done.at("result").at("thinking_control_applied") == true &&
+                          done.at("result").at("thinking_control_reason") == "budget",
                       "thinking-control result accounting missing");
+    {
+        auto loop_outcome                    = outcome;
+        loop_outcome.stats.thinking.reason   = ninfer::ThinkingControlReason::LoopGuard;
+        const Json loop_done                 = Json::parse(
+            format_request_done_json("serve-test", 3001, context, loop_outcome));
+        failures += check(loop_done.at("result").at("thinking_control_reason") == "loop_guard",
+                          "loop_guard thinking control reason not logged");
+    }
     failures +=
         check(done.at("result").at("tool_call_parse").at("marker_seen") == false &&
                   done.at("result").at("tool_call_parse").at("structured_call_count") == 0 &&

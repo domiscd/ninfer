@@ -387,6 +387,10 @@ struct ThinkingControlOptions {
     // Omitted means unlimited. Injected target-control tokens consume the total output budget but
     // not this model-origin budget.
     std::optional<std::uint32_t> budget;
+    // Opt-in bounded reasoning loop guard. When enabled and thinking remains open, triggers the
+    // same canonical closing sequence via ApplyTargetControl if repeated frames or rolling token
+    // windows reach the repetition threshold. Composable with budget (whichever fires first wins).
+    bool loop_guard = false;
 };
 
 // Opt-in per-token log probabilities. They are read from the target model's logits before any

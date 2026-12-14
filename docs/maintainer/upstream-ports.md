@@ -3129,3 +3129,73 @@ present on `workstation`; PR 2 ports the two highest-leverage missing upstream k
       `30.21→21.44 us` (`1.41×`), `B=1 T=6` `35.84→23.46 us` (`1.53×`), `B=1 T=8`
       `26.47→26.21 us` (`1.01×`), `B=8 T=4` `~29.3→29.02 us` (`1.01×`), `B=8 T=6`
       `41.15→27.84 us` (`1.48×`), `B=8 T=8` `32.73→29.57 us` (`1.11×`).
+
+### Selective upstream GDN recurrence, FP8 linear/quant, RMSNorm & MoE 8192-slice port (Option B, PR 3 — `65676ce0d`, `47230d439`, `7596432bc`, `f7afbbb3d`)
+
+Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge-base:
+
+- **GDN register-direct chunked recurrence & `qkh-dedup` prepare (`65676ce0d`,
+  `src/ops/linear_attention/gated_delta_net/recurrence/`, `sources.cmake`,
+  `tests/ops/linear_attention/gated_delta_net/test_recurrence.cpp`)**:
+  - Replaced the fork's Wave 3 `kChunkSize=64` chunked path with upstream's `kChunkSize=16`
+    register-direct TF32 MMA recurrence (`chunk_recurrence.cuh`), `qkh-dedup` prepare
+    (`chunk_prepare.cuh`), SM-aware ragged value-tile selector, and `T>=4` (`B>=8: T>=6`) chunked
+    threshold after paired PRO 6000 A/B showed `1.29×–1.84×` speedup and `-31.5%` smaller
+    workspace (`76.5 → 52.4 MB` at `T=4096`).
+  - Moved self-contained `prepare.cu` and `recurrence.cu` to `ninfer_ops_non_rdc`, reducing whole-TU
+    register pressure and avoiding Windows `nvlink` RDC commit OOMs.
+- **Vectorized FP8 A8 activation quantization (`47230d439`,
+  `src/ops/linear/kernels/fp8/fp8_a8.cu`)**:
+  - Upgraded from scalar 32-bit/16-bit pair loads/stores to 128-bit `uint4` loads + 64-bit `uint2`
+    stores (`kVec8` for all Qwen4 widths `2048`/`4096`/`8192`), while preserving
+    `Fp8Activation2560Geometry` for Qwen3.8-Flash-Next using `Threads=128` (`uint2`/`uint32_t`).
+- **RMSNorm `D2048Vector` & `D8192Vector` (`7596432bc`,
+  `src/ops/normalization/rmsnorm/{dispatch.cpp,launch.cu,launch.h}`)**:
+  - Added whole-row-in-registers 128-bit `NormVector` CTA launches (`256T` for `d=2048`, `512T` for
+    `d=8192`) on RTX 5090 / PRO 6000.
+- **Qwen4 FP8 linear & split schedules (`7596432bc`, `src/ops/linear/kernels/fp8/split_k_gemv.cuh`,
+  `projection/fp8/shapes/n2048_k4096.cu`, `projection/fp8/shapes/n2048_k2048.cu`,
+  `split/fp8/shapes/n12288_k2048.cu`)**:
+  - Added `Scale`-parameterized `split_k_gemv.cuh` for `T=1` (`[2048, 4096]` FP32-scale and
+    `[2048, 2048]` BF16-scale) and upstream TMA A8 schedules (`Tma32x32`, `Tma64x64`, `Tma64x128`,
+    `Tma256x128`, `Tma128x256RowFast`).
+  - **Fork invariance adaptation**: `[2048, 4096]` FP32-scale keeps non-split `Tma128x128` /
+    `Tma256x128` / `Tma128x256` instead of `TmaSplitKSchedule` (`Split170`), because dynamic split-K
+    broke bit-exact `T=289..8192` chunk invariance in `ninfer_linear_fp8_fp32_test`.
+  - Retained fork `n248320_k2048.cu` LM head untouched (already at `1,612–1,621 GB/s` = 96.3–96.8%
+    of sustained DRAM read roofline on PRO 6000 at `T=1..48`).
+- **MoE `h2048_i512_e256_k8` NVFP4 single-pass 8192-token slice (`f7afbbb3d`,
+  `topk_softmax_swiglu_moe/dispatch.h`, `topk_softmax_swiglu_moe/.../h2048_i512_e256_k8/dispatch.cpp`,
+  `routed_swiglu/.../h2048_i512_e256_k8/dispatch.cpp`, `tests/ops/moe/test_block_scaled.cpp`)**:
+  - Verified `h2048_wide.cuh` `int16_t smem_ranks` is bounded per-tile (`kHistogramAssignments <= 32767`)
+    and `launch_group_tiles` falls back cleanly if cooperative occupancy is exceeded; enabled
+    `all_slice_tokens = masked_slice_tokens = 8192` and added explicit `M=8192` and `M=8200` FP64
+    oracle cases.
+- **Explicitly skipped from upstream**: `1de1376c2` MoE (fork Wave 2/3 PRO 6000 engine is already
+  ahead and carries CPU offload + LoRA overlays), `8c7f058ac` HC / `7596432bc` PLE (already fused &
+  Wave 2/3 tuned on `workstation`), `532b73aa3` Q4 `linear_topk` (FP8 `output_head` used on PRO
+  6000 Turbo artifacts).
+- **Verification status** (Windows 11, MSVC 14.52 + 14.44 STL, CUDA 13.3, Release, Ninja, RTX PRO
+  6000 Blackwell Workstation Edition):
+  - **All 7 independent FP64 oracle suites PASS (0 failures, 0 skipped)**:
+    `ninfer_gated_delta_net_test` (438/438, 47.3s), `ninfer_rmsnorm_test` (OK),
+    `ninfer_linear_fp8_a16_test` (OK), `ninfer_linear_fp8_a8_test` (OK),
+    `ninfer_linear_fp8_fp32_test` (OK, bit-exact `T=289..8192` invariance),
+    `ninfer_linear_split_two_output_test` (OK), `ninfer_moe_block_scaled_test` (all 7 format/geometry
+    sub-suites including new `M=8192`/`M=8200` cases PASS).
+  - **Paired PRO 6000 Op microbenchmarks (`graph`, `cold`)** — Op-level only, not end-to-end serving:
+    - GDN recurrence (`16Q/32V`, FP32 state, 30 layers): `T=4` `8.93→8.99 us` (flat), `T=6`
+      `11.26→8.70 us` (`1.29×`), `T=8` `13.25→8.51 us` (`1.56×`), `T=64` `16.80→10.56 us`
+      (`1.59×`), `T=512` `43.49→23.68 us` (`1.84×`), `T=2048` `132.77→76.51 us` (`1.74×`), `T=4096`
+      `259.01→145.34 us` (`1.78×`, `-3.41 ms/chunk`, workspace `76.5→52.4 MB`), ragged `4×1024`
+      `217.63→133.76 us` (`1.63×`, `-2.52 ms/chunk`).
+    - RMSNorm (`heads=1`): `d=2048` `T=1/6/48` `3.81/3.30/3.46→2.94/2.94/2.91 us` (`1.12×–1.29×`),
+      `T=512` `4.86→5.06 us` (`+0.19 us`), `T=4096` `15.14→15.04 us`; `d=8192` `T=1`
+      `4.80→3.33 us` (`1.44×`), `T=512` `10.94→9.15 us` (`1.20×`), `T=4096` `54.18→54.02 us`.
+    - FP8 Linear & `fp8_a8.cu`: `[2048, 2048]` A8 `T=4096` `76.74→70.94 us` (`1.08×`, `484.3` vs
+      `447.8 TFLOP/s`); `[248320, 2048]` A8 `T=4096` (isolating `fp8_a8.cu`) `7164.2→6966.0 us`
+      (`-198 us` median, `-68 us` min).
+    - MoE `h2048` NVFP4 + FP8 shared: `M=4096` flat (`748.2→745.2 us`, `313.6 MiB`), `M=8192`
+      `1780.7→1248.4 us` (`1.43×` median / `1.19×` min `1474.0→1236.7 us`, `378.5 TFLOP/s`,
+      workspace `313.6→627.2 MiB`).
+  - End-to-end live serving A/B and RTX 5090 / Linux qualification remain pending.

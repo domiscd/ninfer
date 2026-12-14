@@ -988,7 +988,8 @@ int affine_cases(Fixture& f, CudaExecutionView execution) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::Write, false);
         }
-        for (int m : {1, 3, 4, 8, 16, 17, 24, 50, 64, 128, 129, 400, 1024, 2048, 4096}) {
+        for (int m : {1, 3, 4, 8, 16, 17, 24, 50, 64, 128, 129, 400, 1024, 2048, 4096, 8192,
+                      8200}) {
             failures += run(f, execution, m, ops::ExpertSubsetKind::All, true, true, DType::BF16,
                             ops::MoeEpilogue::Write, true);
         }

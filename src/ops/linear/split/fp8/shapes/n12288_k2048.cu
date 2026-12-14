@@ -15,10 +15,11 @@ using Fp8SplitOutput = LinearBf16SegmentedOutput<8192, 4096>;
 using Gemv = Fp8A16GemvSchedule<4, 4, 16, 4, Fp8CodeCache::Default, 1, 1>;
 using Sliced16 =
     Fp8A16SlicedKMmaSchedule<4, 16, 7, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 1>;
-using Tma64x128  = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 1>;
-using Tma192x128 = Fp8A8TmaMmaSchedule<192, 128, 128, 3, 4, 2, 1>;
-using MidBulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
-using Bulk    = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>;
+using Tma32x128         = Fp8A8TmaMmaSchedule<32, 128, 128, 1, 4, 2, 2>;
+using Tma128x128        = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
+using Tma256x128        = Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>;
+using Tma128x256        = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>;
+using Tma128x256RowFast = Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1, Fp8MmaRaster::RowFast>;
 
 Fp8SplitOutput gdn_output(Tensor& qkv, Tensor& z) {
     return {static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};
@@ -70,12 +71,17 @@ void launch_a8(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
         else
             launch_fp8_a8_mma<S>(operands, output, LinearIdentityEpilogue{}, stream);
     };
-    if (x.ne[1] <= 32) return launch.template operator()<Fp8A8T32R32K128>();
-    if (x.ne[1] <= 64) return launch.template operator()<Fp8A8T64R128K256>();
-    if (x.ne[1] <= 128) return launch.template operator()<Tma64x128>();
-    if (x.ne[1] <= 192) return launch.template operator()<Tma192x128>();
-    if (x.ne[1] > 384 && x.ne[1] <= 512) return launch.template operator()<MidBulk>();
-    launch.template operator()<Bulk>();
+    const int tokens = x.ne[1];
+    if (tokens <= 32) return launch.template operator()<Fp8A8T32R128K128>();
+    if (tokens <= 64) return launch.template operator()<Tma32x128>();
+    if (tokens <= 128) return launch.template operator()<Tma128x128>();
+    if (tokens <= 192) return launch.template operator()<Fp8A8T64R128K128>();
+    if (tokens <= 256) return launch.template operator()<Tma256x128>();
+    if (tokens <= 384) return launch.template operator()<Tma128x256>();
+    if (tokens <= 640) return launch.template operator()<Tma128x128>();
+    if (tokens <= 896) return launch.template operator()<Tma256x128>();
+    if (tokens <= 1792) return launch.template operator()<Tma128x128>();
+    launch.template operator()<Tma128x256RowFast>();
 }
 
 std::size_t capacity(LinearPolicy policy, std::int32_t first, std::int32_t last) {

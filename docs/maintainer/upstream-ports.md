@@ -3029,6 +3029,38 @@ Added in fork converter tooling (`tools/convert/methods.py`, `tools/convert/offi
   validation complete; end-to-end GPU conversion and live RTX PRO 6000 / RTX 5090 quality and
   throughput qualification remain pending.
 
+### Selective upstream runtime & serving port (Option B, PR 1 — `716484630`, `508943439`, `9ac6919c6`, `2e8058461` overlap)
+
+Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge-base:
+
+- **`716484630` (`src/models/qwen3_5/session/pause.cpp`)**: Reset `execution_frontier` to
+  `saved->frontier` when pausing `qwen3_5` mid-replay so subsequent resume coverage includes the
+  next unit beyond `replay_target`.
+- **`9ac6919c6` (`src/serve/translate.cpp`, `tests/test_openai_schema.cpp`)**: Accept
+  `chat_template_kwargs.reasoning_effort = "off"` as `RequestedReasoningEffort::None` while keeping
+  top-level OpenAI `reasoning_effort` strictly validated.
+- **`508943439` (`src/runtime/engine/engine_schedule.inl`)**: Allow non-owner resident units to
+  reclaim cold cache via `ReclaimPurpose::OptionalWrite` under pressure instead of blocking behind
+  `progress_owner()`, while keeping resident preemption and snapshot revocation restricted to the
+  progress owner.
+- **`2e8058461` compute/context overlap (`src/models/common/context/directory.{h,cpp}`, model
+  sessions, `src/runtime/engine/context_cache/resource_manager.h`,
+  `src/runtime/engine/engine_schedule.inl`)**:
+  - Decouple ready decode/control lanes from a single `Pending` lane in `reserve_resident_units()`
+    by falling through with `allow_reclaim = false` when no `progress_owner` is active.
+  - Add bounded cold-only proactive demotion (`device_needs_proactive_demote()` +
+    `ResourceManager::try_proactive_demote()`) in the compute shadow at the end of `advance_cycle()`,
+    attributed to `HostWorkClass::Control` and recorded in `start_demote_*` counters (uses
+    `ModelContract::Session` in the `requires` constraint so it instantiates across all EngineCore
+    model contracts).
+- **Verification status**: Windows 11 (MSVC 14.52 + 14.44 STL, CUDA 13.3, Release, Ninja) —
+  `ninfer_engine_schedule_test` (including new compute-shadow proactive demotion test),
+  `ninfer_context_pool_test`, and `ninfer_scheduler_test` PASS (`ok`); all 7 modified C++
+  translation units (`pause.cpp`, `translate.cpp`, `directory.cpp`, `qwen4_exp/session/context.cpp`,
+  `qwen3_5/session/session.cpp`, `inkling2/session/checkpoints.cpp`, `test_openai_schema.cpp`)
+  compile cleanly. Full `ninfer_openai_schema_test` link/run and live PRO 6000 / RTX 5090 serving
+  qualification run alongside Option B PR 2.
+
 ### Selective upstream Qwen4 kernel port (Option B, PR 2 — QSA & GDN `input_conv_control`)
 
 Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge-base. Audit

@@ -1,55 +1,61 @@
 #include "ops/softmax_attention/qsa/indexer/plan.h"
 
-#include <cuda_runtime.h>
-
-#include <array>
-#include <atomic>
-
 namespace ninfer::ops::detail::qsa {
-namespace {
-constexpr int kLargeL2ThresholdBytes = 112 << 20;
 
-int current_device_l2_bytes() {
-    int device = 0;
-    if (cudaGetDevice(&device) != cudaSuccess || device < 0) return 0;
-    static std::array<std::atomic<int>, 32> cached{};
-    if (device < int(cached.size())) {
-        const int value = cached[device].load(std::memory_order_relaxed);
-        if (value > 0) return value;
-    }
-    int l2_bytes = 0;
-    if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, device) != cudaSuccess ||
-        l2_bytes <= 0)
-        return 0;
-    if (device < int(cached.size())) cached[device].store(l2_bytes, std::memory_order_relaxed);
-    return l2_bytes;
+namespace {
+constexpr int kPrefillScoreBudget = 32 * 1024 * 1024;
+constexpr int kGraphScoreBudget   = 32 * 1024 * 1024;
+
+int graph_score_slots(int columns) {
+    return std::min(kIndexerGraphPatchMaxSlots, kGraphScoreBudget / int(columns * sizeof(float)));
 }
 } // namespace
 
-int indexer_window_capacity(int) {
-    return current_device_l2_bytes() >= kLargeL2ThresholdBytes ? kIndexerLargeL2WindowQueries
-                                                               : kIndexerMaxWindowQueries;
+int indexer_workspace_breakpoint(int batch, ContextBucket bucket) {
+    return graph_score_slots(context_bucket_tokens(bucket) / 4) / batch;
 }
 
-IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, int sms, bool) {
-    const int slots = width * batch;
-    if (plan.partitions == 0) return {0, 0, indexer_workers(2, sms, slots)};
-    const int tile = width <= 4  ? 4
-                   : width <= 8  ? 8
-                   : width <= 16 ? 16
-                   : width <= 32 ? 32
-                   : width <= 64 ? 64
-                                 : 128;
-    const int stages = tile >= 32 ? 2 : 1;
-    const auto tasks =
-        std::int64_t(batch) * ((width + tile - 1) / tile) * (plan.columns / kIndexerKeyTile);
-    const int score_waves = tile == 128 ? 1
-                          : tile == 64  ? 2
-                          : width <= 2 || width > 32 || batch > 8 ? 4
-                                                                  : 2;
-    const int select_waves = width > 32 ? 4 : 2;
-    return {tile, indexer_workers(score_waves, sms, tasks),
-            indexer_workers(select_waves, sms, std::int64_t(slots) * plan.partitions), stages};
+IndexerPlan select_indexer_plan(int tokens, int batch, ContextBucket bucket) {
+    const auto slots  = std::int64_t(tokens) * batch;
+    const int columns = context_bucket_tokens(bucket) / 4;
+    const int parts   = columns <= kIndexerSelected ? 0 : std::max(1, columns / kIndexerPartition);
+    const int patch_nodes = slots <= kIndexerGraphPatchMaxSlots ? 3 : 0;
+    if (!parts) return {tokens, 0, columns, 0, batch, false, patch_nodes};
+
+    const int capacity = patch_nodes
+                             ? int(slots)
+                             : std::min(4096, kPrefillScoreBudget / int(columns * sizeof(float)));
+    const int rows     = std::min(batch, capacity);
+    const int width    = std::min(tokens, capacity / rows);
+    const bool on_chip = patch_nodes && slots > graph_score_slots(columns);
+    return {width, rows * width, columns, parts, rows, on_chip, patch_nodes};
+}
+
+IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, int sms, bool,
+                                        int max_query_span) {
+    const auto slots = std::int64_t(width) * batch;
+    if (!plan.partitions) return {0, 0, indexer_workers(2, sms, slots)};
+    const int span = std::min(width, max_query_span);
+    // Narrow query groups reuse little key data across MMA rows. Stripe the long
+    // history across SMs before selecting from the window's FP32 scores.
+    if (plan.window_queries <= 4 && plan.columns > kIndexerPartition && span <= 2) {
+        const auto tiles = slots * (plan.columns / kIndexerKeyTile);
+        return {1, indexer_workers(4, sms, tiles), int(slots * plan.partitions), 2,
+                IndexerScore::Simt16};
+    }
+    if (plan.partition_scores_on_chip) {
+        const int blocks = span >= 32 ? 8 : 1;
+        const int tile   = blocks * 4;
+        return {tile, ((width + tile - 1) / tile) * batch * plan.partitions * blocks, int(slots),
+                2};
+    }
+    const int tile   = span <= 4 ? 4 : span <= 8 ? 8 : span <= 16 ? 16 : 32;
+    const int groups = ((width + tile - 1) / tile) * batch;
+    // One key stripe per worker. A stripe reuses the query fragments across key tiles.
+    const auto tiles  = std::int64_t(groups) * (plan.columns / kIndexerStageKeys<kIndexHeadDim>);
+    const int workers = indexer_workers(4, sms, tiles);
+    const int stripes = (workers + groups - 1) / groups;
+    return {tile, stripes * groups, int(slots * plan.partitions), 2};
 }
 
 } // namespace ninfer::ops::detail::qsa

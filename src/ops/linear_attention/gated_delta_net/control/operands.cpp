@@ -130,6 +130,13 @@ void validate_control(const Tensor& a, const Tensor& b, const Tensor& a_log, con
     vector(dt_bias, DType::FP32, 48, a.ne[1] != 0);
 }
 
+common::operand::Range weight_storage(const Weight& weight) {
+    return common::operand::range(
+        weight.qdata,
+        common::operand::bytes(std::uint64_t(weight.n) * weight.k, dtype_size(DType::BF16), kOp),
+        kOp);
+}
+
 void validate_storage(const Weights* weights, std::span<const Tensor* const> tensors,
                       CudaExecutionView execution, MemorySpan scratch) {
     std::array<common::operand::Range, 11> ranges{};

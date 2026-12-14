@@ -404,6 +404,8 @@ public:
     [[nodiscard]] std::size_t checkpoint_extent() const noexcept;
     [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept;
     [[nodiscard]] std::uint64_t context_residency_revision() const noexcept;
+    [[nodiscard]] bool has_host_context() const noexcept;
+    [[nodiscard]] bool device_needs_proactive_demote() const noexcept;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
         checkpoint_restore_requirements(CheckpointHandle) const;
     [[nodiscard]] bool valid_checkpoint(CheckpointHandle checkpoint) const noexcept;

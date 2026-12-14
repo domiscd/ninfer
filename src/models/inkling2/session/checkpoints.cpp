@@ -358,6 +358,12 @@ std::uint64_t Session::checkpoint_catalog_revision() const noexcept {
     return impl_->checkpoints.revision();
 }
 
+bool Session::has_host_context() const noexcept { return impl_->directory.has_host_context(); }
+
+bool Session::device_needs_proactive_demote() const noexcept {
+    return impl_->directory.device_needs_proactive_demote();
+}
+
 std::vector<runtime::ContextTransferRequirement>
 Session::checkpoint_restore_requirements(CheckpointHandle h) const {
     return impl_->checkpoints.at(h).snapshot.restore_requirements(impl_->directory);

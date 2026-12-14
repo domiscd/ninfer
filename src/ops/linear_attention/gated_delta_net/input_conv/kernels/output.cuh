@@ -19,9 +19,9 @@ struct GdnConvGeometry {
 // Format-neutral output policy for a single-parent [query,key,value,z] contraction. The
 // contraction owns the represented projected values; this adapter owns only the final GDN
 // convolution/state semantics and the physical split between Q/K/V and Z.
-template <class Geometry, int Tokens, class Publish, bool RoundHistory = false>
+template <class Geometry, int Tokens, class Publish>
 struct GdnConvOutput {
-    GdnConvEpilogue<Publish, RoundHistory> conv;
+    GdnConvEpilogue<Publish> conv;
     __nv_bfloat16* z;
 
     __device__ __forceinline__ void store_row(std::int32_t parent_row,
@@ -46,8 +46,8 @@ struct GdnConvOutput {
     }
 };
 
-template <class Geometry, int Tokens, bool RoundHistory = false, class Publish>
-GdnConvOutput<Geometry, Tokens, Publish, RoundHistory>
+template <class Geometry, int Tokens, class Publish>
+GdnConvOutput<Geometry, Tokens, Publish>
 make_gdn_conv_output(const Tensor& conv_weight, const ConstStateFieldView& conv_states,
                      const Tensor& valid_columns, Tensor& query, Tensor& key, Tensor& value,
                      Tensor& z, Publish publish) {

@@ -2,6 +2,8 @@
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
 #include <algorithm>
 
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/n12288_k2048.h"
+
 namespace ninfer::ops::detail::gdn_input {
 
 ProjectionPlan select_projection_plan(const WeightProfile& weights, std::int32_t columns) {
@@ -12,12 +14,11 @@ ProjectionPlan select_projection_plan(const WeightProfile& weights, std::int32_t
 }
 
 ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
-    ConvPlan plan{select_projection_plan(weights, batch.columns())};
-    // The FP32-scale parent's short A8 contraction loses too much precision for
-    // convolution/state publication. Keep represented BF16 activations for short windows
-    // (decode and verification widths at any batch) and small aggregates.
     if (weights.format == Format::Fp8 &&
-        (weights.geometry.input_rows == 2560 || weights.geometry.input_rows == 2048) &&
+        weights.geometry.input_rows == gdn_fp8_n12288_k2048::kInputRows)
+        return gdn_fp8_n12288_k2048::select_conv_plan(weights.policy, batch);
+    ConvPlan plan{select_projection_plan(weights, batch.columns())};
+    if (weights.format == Format::Fp8 && weights.geometry.input_rows == 2560 &&
         (batch.columns() <= 32 || batch.tokens <= 6))
         plan.projection.compute = Compute::A16;
     switch (weights.format) {
@@ -29,22 +30,9 @@ ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
         break;
     case Format::Q8:
         return select_q8_conv_plan(weights, batch);
-    case Format::Fp8: {
-        // The fused A16 kernels cover B=1 (W<=8 for K=5120/2048, W<=6 for K=2560) and, for the
-        // FP32-scale 2048/2560 profiles, B<=8 with W<=6; K=2048 B=5..8 W=8 with AllowA8 fuses
-        // directly into the 192-CTA A8 MMA epilogue.
-        const int b1_max_tokens =
-            (weights.geometry.input_rows == 5120 || weights.geometry.input_rows == 2048) ? 8 : 6;
-        if ((batch.rows == 1 && batch.tokens <= b1_max_tokens) ||
-            ((weights.geometry.input_rows == 2560 || weights.geometry.input_rows == 2048) &&
-             batch.rows <= 8 && batch.tokens <= 6)) {
-            plan.kernel = ConvKernel::Fp8Fused;
-        } else if (weights.geometry.input_rows == 2048 && batch.rows >= 5 && batch.rows <= 8 &&
-                   batch.tokens == 8 && plan.projection.compute == Compute::A8) {
-            plan.kernel = ConvKernel::Fp8FusedA8;
-        }
+    case Format::Fp8:
+        if (batch.rows == 1 && batch.tokens <= 3) plan.kernel = ConvKernel::Fp8Fused;
         break;
-    }
     case Format::Nvfp4:
         if (batch.rows == 1) {
             if (batch.tokens == 1)
@@ -56,8 +44,7 @@ ConvPlan select_conv_plan(const WeightProfile& weights, Batch batch) {
         }
         break;
     }
-    if (!plan.materialized() && plan.kernel != ConvKernel::Fp8FusedA8)
-        plan.projection.compute = Compute::A16;
+    if (!plan.materialized()) plan.projection.compute = Compute::A16;
     return plan;
 }
 
@@ -67,13 +54,18 @@ std::size_t convolution_capacity(const WeightProfile& weights, Publication publi
     const auto at = [&](std::int32_t tokens) {
         const auto plan = select_conv_plan(weights, {tokens, batch});
         return workspace_bytes(weights, plan.projection, tokens * batch,
-                               publication == Publication::Snapshot && plan.materialized());
+                               publication != Publication::Record && plan.materialized());
     };
     std::size_t capacity = 0;
-    // Short-window routes are not monotone. Above 16, B=1 always materializes and the
-    // allocation recipe grows monotonically, so the upper endpoint covers that whole region.
+    // Beyond the short windows only the temporary A8 extent can drop when the
+    // 2048-wide projection switches back to A16.
     for (int tokens = first; tokens <= std::min(last, 16); ++tokens)
         capacity = std::max(capacity, at(tokens));
+    if (batch == 1 && weights.format == Format::Fp8 && allows_a8(weights.policy) &&
+        weights.geometry.input_rows == gdn_fp8_n12288_k2048::kInputRows) {
+        const int boundary = std::min(last, gdn_fp8_n12288_k2048::early_a8_upper_bound());
+        if (boundary >= first) capacity = std::max(capacity, at(boundary));
+    }
     if (last > 16) capacity = std::max(capacity, at(last));
     return capacity;
 }

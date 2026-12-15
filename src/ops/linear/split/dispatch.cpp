@@ -85,6 +85,7 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
         const std::array shapes{
 #if NINFER_TARGET_RTX5090
             &kFp8SplitN14976K5120, &kFp8SplitN2176K5120,
+            &kFp8SplitN9856K2048,  &kFp8SplitN1152K2048, &kFp8SplitN12288K2048,
 #endif
             &kFp8SplitN14336K5120, &kFp8SplitN16384K5120};
         return match(shapes, weights, rows);

@@ -50,6 +50,20 @@ int q4_a16_conformance() {
     failures += run_shape("Q4_A16 padded head", ActivationCompute::A16, padded_head,
                           {248320, 5120, 223U, Comparison::Sampled, true, padded_head_calls});
     failures += verify_workspace_envelopes(QType::Q4_G64_FP16, 248320, 5120);
+
+    // Full-vocabulary H=2048 Qwen4 Q4 proposal head.
+    constexpr std::array proposal2048_calls{
+        convenience(1), a16(2),   a16(4),   a16(5),    a16(8),    a16(9),   a16(16),
+        graph(17),      a16(24),  a16(32),  a16(33),   a16(48),   a16(49),  a16(64),
+        a16(65),        a16(96),  a16(97),  a16(128),  a16(129),  a16(161), graph(192),
+        a16(256),       a16(512), a16(4096)};
+    failures += run_shape("Q4_A16", ActivationCompute::A16, make_q4_g64_fp16_weight,
+                          {248320, 2048, 149U, Comparison::Sampled, false, proposal2048_calls});
+    constexpr std::array padded_proposal2048{a16(1), graph(4), a16(8), a16(24), a16(48)};
+    failures += run_shape("Q4_A16 padded proposal", ActivationCompute::A16, padded_head,
+                          {248320, 2048, 151U, Comparison::Sampled, true, padded_proposal2048,
+                           ActivationPattern::KTail});
+    failures += verify_workspace_envelopes(QType::Q4_G64_FP16, 248320, 2048);
 #endif
 
     constexpr std::array kN1024K5120{

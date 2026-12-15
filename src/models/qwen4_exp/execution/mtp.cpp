@@ -164,7 +164,9 @@ void mtp_history(const TextConfig& c, const QsaConfig& qsa_config, const MtpPara
         (columns.split() && (!parallel || batch.batch != 1)))
         throw std::invalid_argument("Qwen4Exp MTP history partition differs from its sequence");
     auto scope = arena.scope();
-    auto roots = workspace::history_roots(arena, c, columns.count, columns.padded);
+    const bool needs_normalized =
+        !std::holds_alternative<ops::HcFp8FinalMixWeights>(p.history.mix);
+    auto roots = workspace::history_roots(arena, c, columns.count, columns.padded, needs_normalized);
     columns.clear_padding(roots.input, 1, cuda);
     {
         auto stem_scope = arena.scope();

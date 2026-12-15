@@ -1972,6 +1972,10 @@ int test_engine_param_validation() {
         {"spec", "mtp"}, {"draft_tokens", "7"}, {"proposal_head", "optimized"}, {"lookup_draft", "8"}};
     f += check(validate_engine_param_combination(qwen4_lookup, "qwen4-35b-a3b", qwen4_positions).empty(),
                "Qwen4 MTP preset accepts lookup drafts");
+    const ArtifactPositionLimits qwen4_moe_positions{.architecture = "Qwen4MoeForCausalLM"};
+    f += check(validate_engine_param_combination(qwen4_lookup, "qwen4-35b-a3b", qwen4_moe_positions).empty() &&
+                   !validate_engine_param_combination({{"yarn_factor", "2"}}, {}, qwen4_moe_positions).empty(),
+               "Qwen4MoeForCausalLM shares Qwen4 supervisor rules");
     const std::vector<EngineParam> qwen4_dflash2{{"spec", "dflash2"},
                                                  {"draft_model", "dflash2_draft.ninfer"},
                                                  {"draft_tokens", "7"},

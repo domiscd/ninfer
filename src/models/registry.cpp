@@ -23,7 +23,10 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
             "Qwen3_5MoeForCausalLM is disabled in this build (NINFER_ENABLE_QWEN3_5=OFF)");
 #endif
     }
-    if (architecture == "Qwen4ExpForCausalLM" && model_type == "qwen4_exp_text") {
+    if ((architecture == "Qwen4ExpForCausalLM" &&
+         (model_type == "qwen4_exp_text" || model_type == "qwen4_exp")) ||
+        (architecture == "Qwen4MoeForCausalLM" &&
+         (model_type == "qwen4_moe_text" || model_type == "qwen4_moe"))) {
         return Architecture::Qwen4Exp;
     }
     if (architecture == "Inkling2ForCausalLM" && model_type == "inkling2_text") {

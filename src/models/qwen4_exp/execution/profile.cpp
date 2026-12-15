@@ -63,7 +63,7 @@ public:
         return out;
     }
 
-    BlockProfile block(const BlockWeights& w, bool mtp) const {
+    BlockProfile block(const BlockWeights& w) const {
         BlockProfile out;
         out.attention_hc = hc(w.attention_hc);
         out.moe_hc       = hc(w.moe_hc);
@@ -79,16 +79,20 @@ public:
             QsaProfile profile;
             profile.output_rows = {rows(q.key),   rows(q.value), rows(q.index_key),
                                    rows(q.query), rows(q.gate),  rows(q.index_query)};
+            const std::array all{input(q.key),   input(q.value), input(q.index_key),
+                                 input(q.query), input(q.gate),  input(q.index_query)};
             const auto* q_parent = input(q.query).weight.parts.front().parent;
             const bool packed_pair = q_parent == input(q.key).weight.parts.front().parent &&
-                q_parent != input(q.index_query).weight.parts.front().parent;
-            if (packed_pair)
-                profile.input = PackedQsaProjectionProfile{
-                    linear({q.query,q.gate,q.key,q.value}), linear({q.index_query,q.index_key}),
-                    {rows(q.query),rows(q.gate),rows(q.key),rows(q.value)}, {rows(q.index_query),rows(q.index_key)}};
-            else if (mtp)
+                                     q_parent != input(q.index_query).weight.parts.front().parent;
+            if (ops::linear_rows_are_contiguous(all))
                 profile.input =
                     linear({q.key, q.value, q.index_key, q.query, q.gate, q.index_query});
+            else if (packed_pair)
+                profile.input = PackedQsaProjectionProfile{
+                    linear({q.query, q.gate, q.key, q.value}),
+                    linear({q.index_query, q.index_key}),
+                    {rows(q.query), rows(q.gate), rows(q.key), rows(q.value)},
+                    {rows(q.index_query), rows(q.index_key)}};
             else
                 profile.input = MainQsaProjectionProfile{
                     linear({q.query, q.gate}),
@@ -150,14 +154,14 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
     out->control_token_limit   = source.resources().text.control_tokens->size();
     const Describe d(source, weights, experts);
     const auto& w = source.weights();
-    for (const auto& layer : w.text.layers) out->text.layers.push_back(d.block(layer, false));
+    for (const auto& layer : w.text.layers) out->text.layers.push_back(d.block(layer));
     out->text.final_hc = d.final_hc(w.text.final_hc);
     out->text.ple      = d.projection({w.text.ple.key, w.text.ple.value});
     out->text.head     = d.linear({w.text.head});
     if (w.mtp) {
         const auto& m = *w.mtp;
         out->mtp      = {d.linear({m.fc_embedding}), d.linear({m.fc_hidden}), d.linear({m.head}),
-                         d.block(m.layer, true),     d.final_hc(m.final_hc),  d.history(m.layer),
+                         d.block(m.layer),           d.final_hc(m.final_hc),  d.history(m.layer),
                          m.runtime_shortlist};
     }
     if (const auto* manifest = source.dflash2_manifest()) {

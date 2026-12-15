@@ -14,8 +14,7 @@ QsaRun::QsaRun(const Tensor& input, const QsaConfig& c, const QsaParameters& p, 
     : input_(input), output_(output), config_(c), parameters_(p), batch_(batch), before_(before),
       after_(after), cache_(cache), records_(records), arena_(arena), cuda_(cuda), packed_(packed),
       lora_attn_out_(lora_attn_out), scope_(arena.scope()),
-      buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch,
-                              !packed && !after && !records.raw_keys.data)) {}
+      buffers_(workspace::qsa(arena, c, batch.tokens * batch.batch)) {}
 
 void QsaRun::prepare() {
     const auto d = dimension(config_.head_dim), qh = dimension(config_.query_heads),
@@ -25,9 +24,6 @@ void QsaRun::prepare() {
     const auto iq = dimension(config_.index_query_width()),
                ik = dimension(config_.index_key_width());
     const auto t = batch_.tokens, b = batch_.batch, m = t * b;
-    if (!packed_ && !after_ && !records_.raw_keys.data)
-        records_ = {buffers_.raw_records.view({ik, t, b}),
-                    buffers_.coordinate_records.view({3, t, b}), batch_.record_offsets};
     {
         auto scratch = arena_.scope();
         if (const auto* main = std::get_if<MainQsaProjection>(&parameters_.input)) {
@@ -200,7 +196,7 @@ void qsa_history(const Tensor& input, const QsaConfig& c, const QsaHistoryParame
     const auto d = dimension(c.head_dim), kh = dimension(c.kv_heads);
     const auto kw = dimension(c.kv_width()), ik = dimension(c.index_key_width());
     const auto* packed_projection = std::get_if<PackedQsaProjection>(&p.input);
-    auto buffers = workspace::qsa_history(arena, c, m, false, packed_projection != nullptr);
+    auto buffers = workspace::qsa_history(arena, c, m, packed_projection != nullptr);
     if (packed_projection) {
         // Fork packed projection: these stored regions cannot form a contiguous K/V/index-K
         // prefix. Keep the native packed projections and discard the query-side outputs.

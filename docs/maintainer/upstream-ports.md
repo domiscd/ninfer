@@ -3200,3 +3200,91 @@ Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge
       `1780.7→1248.4 us` (`1.43×` median / `1.19×` min `1474.0→1236.7 us`, `378.5 TFLOP/s`,
       workspace `313.6→627.2 MiB`).
   - End-to-end live serving A/B and RTX 5090 / Linux qualification remain pending.
+
+### Qwen4 Upstream Wave 1 (`49dab0678`, `7596432bc`, `2fa1f0927`, `e66c49a1c`, `b6d18d472`, `fd2710a48`, `37a539ac9`, `1c179a217`, `10fed7e83`, `9f7e60f02`)
+
+Adapted onto `fix/linux-tests-and-prefill-invariance` (`8e809bc37`) without advancing the
+`22c225b60` merge-base, keeping `src/models/qwen4_exp/` in-place to preserve all fork-exclusive
+features (overlays `subspace`/`lora`/`ple_engram`, System One/readout/rerank, `thinking_loop_guard`,
+`thinking_budget_tokens`, `reasoning_effort="off"`, `route_trace`, B=1 prefill CUDA graphs, U4Z8
+PLE, FP8 32K runtime shortlist, Windows 11 MSVC + CUDA 13.3):
+
+- **`FP8_E4M3FN_ROW_BF16` mixers, 1-parent QSA `n9856`, and Q4 `n248320_k2048` (`49dab0678`,
+  `7596432bc`)**:
+  - Added `rowwise_routes.cuh` and RTX 5090 / PRO 6000 `FP8_E4M3FN_ROW_BF16` shapes
+    `projection/fp8/rtx5090/shapes/n2048_k4096.cu` (registered alongside `kFp8F32N2048K4096`) and
+    `split/fp8/rtx5090/shapes/{n9856_k2048,n1152_k2048,n12288_k2048}.cu` (registered alongside
+    `FP8_E4M3FN_ROW_FP32` `n9216_k2048_qgkv`/`n640_k2048`/`n12288_k2048`), plus
+    `projection/q4/rtx5090/shapes/n248320_k2048.cu` for full-vocabulary Q4 MTP proposal heads.
+  - Placed all new standalone `.cu` translation units in `ninfer_ops_non_rdc` to prevent Windows
+    `nvlink` RDC commit OOMs.
+  - **Fork invariance adaptation**: stripped dynamic `TmaSplitKSchedule` (`Split170`/`Split340`)
+    from `n9856_k2048`, `n1152_k2048`, and `n2048_k4096` (using non-split TMA schedules matching PR
+    #97/#99) so Qwen4 prefill chunk invariance stays bit-exact.
+  - Retained fork's `src/ops/ple/gate_conv.cu` (already ahead with Blackwell DSMEM cluster fusion
+    and PDL).
+- **Dual-artifact `Qwen4ExpForCausalLM` + `Qwen4MoeForCausalLM` runtime, supervisor & converter
+  (`2fa1f0927` compat slice, `e66c49a1c`, `b6d18d472`, `fd2710a48`)**:
+  - Extended `src/models/registry.cpp`, `src/models/qwen4_exp/config.{h,cpp}`,
+    `src/models/qwen4_exp/overlays.cpp`, and `apps/ninfer-supervisor/{logic.hpp,server.cpp}`
+    (`is_qwen4_architecture`) to accept both `Qwen4ExpForCausalLM` (`qwen4_exp_*`) and
+    `Qwen4MoeForCausalLM` (`qwen4_moe_*` / `qwen4_vision`), enabling tight Qwen4 reasoning close
+    when `chat_protocol == "encoding_qwen4"` or `model_type == "qwen4_moe_text"`.
+  - Added `ops::linear_rows_are_contiguous` and 3-way QSA input detection in
+    `qwen4_exp/execution/{profile,parameters}.cpp` and `parallel/plan.cpp` (1-parent contiguous
+    `n9856`, fork 2-parent Turbo `9216+640`, legacy `8192+1664`), keeping `LoraAttnOutHook`,
+    `floating_control`, `U4Z8` PLE, and automatic `proposal/head` Q4 vs 32K runtime shortlist
+    selection.
+  - Ported remaining `b6d18d472` workspace savings in `qwen4_exp/execution/{workspace,qsa,mtp,text}`
+    (removed dead QSA record buffers and skipped unused `HistoryRoots::normalized` for FP8 HC).
+  - Added upstream `qwen4_35b_a3b` / `qwen4_35b_a3b_a16` 1-parent QSA `FP8_E4M3FN_ROW_BF16`
+    converter recipes in `tools/convert/official_recipes.py` alongside fork `turbo`/`rco` recipes.
+- **Targeted upstream bugfixes (`37a539ac9`, `1c179a217`, `10fed7e83`, `9f7e60f02`)**:
+  - `37a539ac9`: added `vision::Window::limit_after` and `SessionImpl::prefetch_window_end` to
+    compute next-window PLE prefetch past pending checkpoints.
+  - `1c179a217`: preserved received tool member order and omitted synthetic `strict`/`parameters`
+    defaults in `src/serve/{request.h,translate.cpp,anthropic_messages_request.cpp,openai_chat_request.cpp,openai_responses_request.cpp}`.
+  - `10fed7e83`: decoded bare `null` as JSON `null` for nullable string tool parameters in
+    `src/models/common/qwen/frontend/{tool_call_parser,tool_contract}.cpp`.
+  - `9f7e60f02`: passed `text::kMaxJsonWhitespace` to `XMLToolCallingConverter` in
+    `src/models/common/qwen/frontend/tool_grammar.cpp`.
+- **Status**: Source integration complete; Linux RTX PRO 6000 (`ninfer-g4`) qualification passed
+  functional, oracle, and invariance gates (see below); Windows MSVC and RTX 5090 qualification
+  remain pending.
+- **Linux G4 qualification (`ninfer-g4`, RTX PRO 6000 Blackwell 96 GB, GCC 13, CUDA 13.3,
+  `sm_120a`)**:
+  - **Build**: `657/657` targets clean.
+  - **FP64 op oracles (`11/11 PASS`)**: `ninfer_linear_fp8_a16_test`, `ninfer_linear_fp8_a8_test`,
+    `ninfer_linear_fp8_fp32_test`, `ninfer_linear_q4_a16_test` (including Q4 `248320×2048`),
+    `ninfer_linear_split_test` (new `FP8_E4M3FN_ROW_BF16` `n9856`/`n1152`/`n12288` + retained
+    `FP8_E4M3FN_ROW_FP32` `n9216`/`n640`/`n12288`), `ninfer_gated_delta_net_test`,
+    `ninfer_qsa_sparse_gqa_{bf16,int8,fp8,nvfp4,k8v4}_test`.
+  - **Host / serving / frontend / supervisor / Qwen4 / Python tests (`35/35 PASS`)**:
+    `18/18` C++ suites (`openai_schema`, `openai_responses{,_store}`, `anthropic_schema`,
+    `supervisor{,_dashboard,_linux}`, `qwen_frontend`, `tool_call_parser`, `vision_window`,
+    `qwen4_exp_{loading,shortlist,startup,graph_kernels,state,state_layout,packed_prefill,prefill_graph}`)
+    and `17/17` Python converter tests (`test_qwen4_rco_recipes.py`, `test_qwen4_turbo_recipe.py`,
+    `test_proposal.py`, also `17/17 PASS` locally on Windows).
+  - **Dual-artifact functional & bit-exact invariance (`--kv-dtype fp8`, chunk=4096)**:
+    - Fork Turbo (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`): `prefill chunk invariance`
+      **PASS (`0/3,599` diffs across 2048/1536/1024/768/640 vs 4096)**, `prompt hidden states`
+      **PASS (`0` diffs)**; cold 18K prefill `40,361.9 tok/s` (`-0.7%` vs PR #99 `40,635.8`),
+      65K prefill `38,859.3 tok/s` (`0.0%` vs `38,863.4`), C=1 MTP0 `3.729 ms/step`.
+    - Upstream Official (`neroued/Qwen4-35B-A3B-NInfer`, `qwen4_35b_a3b.ninfer`): loads cleanly on
+      fork binary, `prefill chunk invariance` **PASS (`0/3,599` diffs)**, `prompt hidden states`
+      **PASS (`0` diffs)**, `C=1 MTP3` **PASS (`acc=0.453`, `6.424 ms/step`, `364.7 tok/s`)**,
+      `C=1 MTP5` **PASS (`acc=0.351`, `8.270 ms/step`, `332.0 tok/s`)**; cold 18K prefill
+      `40,932.7 tok/s` (`87.88 ms`), 65K prefill `39,156.7 tok/s` (`104.21 ms`), C=1 MTP0
+      `3.680 ms/step`, prefill workspace peak `496.76 MB`.
+  - **Paired `nsys` attribution vs upstream `10fed7e83` on identical `qwen4_35b_a3b.ninfer` (queued
+    for Wave 1b)**:
+    - Prefill gap (`442.36` vs `405.45 ms`, `+36.9 ms`): Wave 1 `n9856` (`9.64` vs `9.56 ms`),
+      `n12288` (`39.78` vs `40.11 ms`), QSA (`81.34` vs `82.28 ms`), and routed MoE (`85.25` vs
+      `87.16 ms`) match or beat upstream; the gap is fork `wide_shared_mma` (`51.90 ms`) vs
+      upstream FP8 A8 TMA shared expert (`SwiGluTokenMajorMmaEpilogue` + `SharedA8Epilogue`,
+      `11.05 ms`, `~38–40 ms` faster) plus `+4.0 ms` in `hc::mix::fp8`.
+    - C=1 MTP0 gap (`118.84` vs `112.37 ms` over 31 steps, `+0.21 ms/step`): fork MoE
+      `decode_vector_down<4>` (`16.05 ms`) vs upstream `1de1376c2` `vector_down<8>` (`9.43 ms`,
+      `-6.62 ms` / `-0.21 ms/step`).
+    - Prefill workspace peak (`496.76 MB` vs `422.71 MB`, `+74.05 MB`): queued with Wave 1b
+      alongside FP8 A8 TMA shared expert and `vector_down<8>`.

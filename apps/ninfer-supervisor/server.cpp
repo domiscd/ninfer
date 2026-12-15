@@ -114,7 +114,7 @@ nlohmann::json DashboardServer::config_json() const {
     return {
         {"config_path", cfg_.source_path},
         {"model_identity", identity},
-        {"mtp_max_drafts", positions.architecture == "Qwen4ExpForCausalLM" ? 7 : 5},
+        {"mtp_max_drafts", is_qwen4_architecture(positions.architecture) ? 7 : 5},
         {"lookup_draft_backend", lookup_draft_backend(identity, positions.architecture)},
         {"lookup_draft_backends", std::move(lookup_backends)},
         // The page recomputes the context ceiling as the YaRN choice changes.

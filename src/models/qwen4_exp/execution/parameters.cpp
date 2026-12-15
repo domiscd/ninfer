@@ -69,7 +69,7 @@ public:
         return out;
     }
 
-    BlockParameters block(const BlockWeights& w, const BlockProfile& profile, bool mtp) const {
+    BlockParameters block(const BlockWeights& w, const BlockProfile& profile) const {
         BlockParameters out;
         out.attention_hc = hc(w.attention_hc);
         out.moe_hc       = hc(w.moe_hc);
@@ -83,12 +83,14 @@ public:
                 tensor(g->norm),
                 linear({g->output})};
         } else {
-            const auto& q = std::get<QsaWeights>(w.mixer);
+            const auto& q      = std::get<QsaWeights>(w.mixer);
+            const auto& q_prof = std::get<QsaProfile>(profile.mixer);
             QsaParameters p;
-            if (std::holds_alternative<PackedQsaProjectionProfile>(std::get<QsaProfile>(profile.mixer).input))
-                p.input = PackedQsaProjection{linear({q.query,q.gate,q.key,q.value}), linear({q.index_query,q.index_key})};
-            else if (mtp)
+            if (std::holds_alternative<ops::LinearProfile>(q_prof.input))
                 p.input = linear({q.key, q.value, q.index_key, q.query, q.gate, q.index_query});
+            else if (std::holds_alternative<PackedQsaProjectionProfile>(q_prof.input))
+                p.input = PackedQsaProjection{linear({q.query, q.gate, q.key, q.value}),
+                                              linear({q.index_query, q.index_key})};
             else
                 p.input = MainQsaProjection{linear({q.query, q.gate}),
                                             linear({q.key, q.value, q.index_query, q.index_key})};
@@ -127,7 +129,7 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
     text.head      = p.linear({w.text.head});
     text.final_hc  = p.final_hc(w.text.final_hc);
     for (std::size_t i = 0; i < w.text.layers.size(); ++i)
-        text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i), false));
+        text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i)));
     const auto& ple = w.text.ple;
     text.ple        = {p.projection({ple.key, ple.value}),
                        {p.hc_norm(ple.norm_key), p.hc_norm(ple.norm_query), p.hc_norm(ple.norm_conv),
@@ -145,7 +147,7 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                                               : std::nullopt,
                          m.proposal_rows,
                          m.runtime_shortlist,
-                         p.block(m.layer, this->profile->mtp.value().layer, true),
+                         p.block(m.layer, this->profile->mtp.value().layer),
                          p.final_hc(m.final_hc),
                          p.history(m.layer, this->profile->mtp.value().layer)};
     }

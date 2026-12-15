@@ -26,7 +26,7 @@ constexpr SyncSchedule kSyncSchedules[] = {
 // wait holds with no measured prefill or decode cost (docs/maintainer/upstream-ports.md).
 unsigned int sync_schedule_from_environment() {
     const char* value = std::getenv("NINFER_CUDA_SYNC");
-    if (value == nullptr || value[0] == '\0') { return cudaDeviceScheduleBlockingSync; }
+    if (value == nullptr) { return cudaDeviceScheduleBlockingSync; }
     for (const auto& schedule : kSyncSchedules) {
         if (schedule.name == value) { return schedule.flags; }
     }

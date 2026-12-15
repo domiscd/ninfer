@@ -1554,7 +1554,7 @@ void OverlayRegistry::unload_overlay(std::string_view id, CudaExecutionView tran
                  Device::cpu()},
                 transfer);
         } else if (it->second.info.kind == OverlayKind::LoraV1) {
-            state_->lora_host[slot_idx] = {};
+            state_->lora_host[slot_idx] = ops::LoraOverlayDeviceSlot{};
             state_->lora_used[slot_idx] = false;
             copy_bytes(
                 {static_cast<std::uint8_t*>(state_->lora_dev.data()) +

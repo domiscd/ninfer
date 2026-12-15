@@ -1853,9 +1853,9 @@ int main() {
             }
             const GenerationOutcome cw_final = concurrent_wave.finalize(0.060);
             failures += check(
-                near(cw_final.stats.timings.prefill_seconds, 0.040, 1e-6) &&
-                    near(cw_final.stats.engine_timing.queue_wait_seconds, 0.005, 1e-6) &&
-                    near(cw_final.stats.engine_timing.engine_boundary_exposed_seconds, 0.006, 1e-6) &&
+                close_to(cw_final.stats.timings.prefill_seconds, 0.040, 1e-6) &&
+                    close_to(cw_final.stats.engine_timing.queue_wait_seconds, 0.005, 1e-6) &&
+                    close_to(cw_final.stats.engine_timing.engine_boundary_exposed_seconds, 0.006, 1e-6) &&
                     cw_final.stats.engine_timing.prefill_units == 4 &&
                     cw_final.stats.scheduling.device_to_host_bytes == 4096 &&
                     concurrent_wave.intra_request_reused_tokens() == 4500 &&
@@ -1880,8 +1880,8 @@ int main() {
             const GenerationOutcome mwa_f = mw_a.finalize(0.075);
             const GenerationOutcome mwb_f = mw_b.finalize(0.075);
             failures += check(
-                near(mwa_f.stats.timings.prefill_seconds, 0.060, 1e-6) &&
-                    near(mwb_f.stats.timings.prefill_seconds, 0.060, 1e-6) &&
+                close_to(mwa_f.stats.timings.prefill_seconds, 0.060, 1e-6) &&
+                    close_to(mwb_f.stats.timings.prefill_seconds, 0.060, 1e-6) &&
                     mw_a.intra_request_reused_tokens() == 4720 &&
                     mw_b.intra_request_reused_tokens() == 4720,
                 "multi-wave System One sums disjoint wave intervals and merges within-wave overlap deterministically");
@@ -1911,8 +1911,8 @@ int main() {
                     ib.prompt_tokens == ia.prompt_tokens &&
                     ib.stats.reused_prompt_tokens == ia.stats.reused_prompt_tokens &&
                     ib.stats.computed_prefill_tokens == ia.stats.computed_prefill_tokens &&
-                    near(ia.stats.timings.prefill_seconds, 0.034, 1e-6) &&
-                    near(ib.stats.timings.prefill_seconds, 0.034, 1e-6),
+                    close_to(ia.stats.timings.prefill_seconds, 0.034, 1e-6) &&
+                    close_to(ib.stats.timings.prefill_seconds, 0.034, 1e-6),
                 "disjoint Wave-0 independent root preserves inter-request cache hits and reused + computed == prompt");
 
             // Unkeyed 1Q Averaged (3 disjoint family roots running concurrently in primary_wave
@@ -1938,7 +1938,7 @@ int main() {
                     avg_final.stats.reused_prompt_tokens +
                             avg_final.stats.computed_prefill_tokens ==
                         static_cast<std::uint32_t>(avg_final.prompt_tokens) &&
-                    near(avg_final.stats.timings.prefill_seconds, 0.016, 1e-6),
+                    close_to(avg_final.stats.timings.prefill_seconds, 0.016, 1e-6),
                 "unkeyed 1Q Averaged family roots preserve warm inter-request hits and merged prefill wall time");
 
             // Fallback without explicit windows still clamps summed prefill_seconds to wall time.

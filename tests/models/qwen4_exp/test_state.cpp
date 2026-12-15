@@ -38,9 +38,15 @@ q4::Config config(bool mtp) {
     c.text.hc         = {4, 320};
     c.text.gdn        = {16, 48, 128, 128, 4};
     c.text.qsa        = {24, 2, 256, 4, 128, 4, 512, 1e7F, 1, 64, {11, 11, 10}, true};
+    c.text.moe        = {256, 8, 512, 512};
     c.text.ple        = {1, 128, 2500012, 248044, 2560, 3, 8, 160, 4, 3};
     c.text.gdn_layers = 36;
     c.text.qsa_layers = 12;
+    c.text.layers.reserve(c.text.gdn_layers + c.text.qsa_layers);
+    for (std::uint32_t i = 0; i < c.text.gdn_layers; ++i)
+        c.text.layers.push_back({q4::MixerKind::Gdn, i});
+    for (std::uint32_t i = 0; i < c.text.qsa_layers; ++i)
+        c.text.layers.push_back({q4::MixerKind::Qsa, i});
     c.mtp             = mtp;
     return c;
 }
@@ -66,7 +72,7 @@ void controls() {
                      &view.decode.positions, &view.decode.rope_positions,
                      &b.live_rows, &b.valid_columns, &b.source_offsets, &b.destination_offsets,
                      &b.main_tables, &b.base_positions, &b.record_offsets, &b.raw_tail,
-                     &b.raw_tail_offsets, &b.count_slots, &b.sampling_positions,
+                     &b.raw_tail_offsets, &b.count_slots, &b.sampling_positions, &b.row_overlays,
                      &view.commit_destination_offsets, &view.commit_live_rows, &b.accepted_columns,
                      &b.count_columns})
                 bind(*r);

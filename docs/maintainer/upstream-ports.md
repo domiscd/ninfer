@@ -3288,3 +3288,77 @@ PLE, FP8 32K runtime shortlist, Windows 11 MSVC + CUDA 13.3):
       `-6.62 ms` / `-0.21 ms/step`).
     - Prefill workspace peak (`496.76 MB` vs `422.71 MB`, `+74.05 MB`): queued with Wave 1b
       alongside FP8 A8 TMA shared expert and `vector_down<8>`.
+
+### Qwen4 Upstream Wave 1b (`1de1376c2`, `ee2044983`, `2cfc0d1fb` MoE shared A8 TMA + C=1 decode + `-74 MB` workspace)
+
+- **Branch / Status**: `perf/qwen4-wave1b-moe-shared` (stacked on Wave 1 `11a338d0d`). Source
+  integrated; **Linux GCC 13 + CUDA 13.3 (`sm_120a`) RTX PRO 6000 Blackwell qualified**; Windows
+  MSVC + CUDA 13.3 build and physical RTX 5090 hardware qualification pending. Merge-base unchanged
+  at `22c225b60`.
+- **Changes**:
+  - **FP8 A8 TMA shared expert + BF16 TMA router** (`h2048_shared_a8.cu` in `ninfer_ops_non_rdc`,
+    `fp8_geometry.h`, `fp8_a8.cu`, `h2048_engine.{h,cu}`, `h2048_wide.cuh`): registered
+    `Fp8Activation256Geometry` and `Fp8Activation512Geometry` (`32`-thread vectorized quantize) and
+    wired `SwiGluTokenMajorMmaEpilogue` (`shared_gate`) + `SharedA8Epilogue` (`shared_down`) with a
+    fused `SharedRoutedOutput` epilogue that loads `contributions_bf16` via coalesced `uint4`
+    streaming loads in deterministic `j = 0..7` order (no `routed_sum` buffer, no atomics, fixed
+    non-split `BK = 128` K-order from `T = 17..8192` for bit-exact chunk invariance). Supports both
+    `FP8_E4M3FN_ROW_BF16` and `FP8_E4M3FN_ROW_FP32`, plus fixed K-order `launch_bf16_a16_tma_mma`
+    for the `257×2048` router, `reduce_split3_contributions` for Split3 overlays, and
+    `LoraMoeActivationFormat::Bf16TokenMajor` (`include/ninfer/ops/overlay.h`, `src/ops/overlay/lora.cu`,
+    `src/ops/moe/topk_softmax_swiglu_moe/entry.cpp`).
+  - **MoE C=1 decode `vector_down<8>`** (`h2048_decode.cuh`, `h2048_small.cuh`, `h2048_engine.cu`):
+    switched `T = 1` `decode_product` and `shared_product` to BF16 (`Bf16TokenMajor` for LoRA),
+    fused BF16 router + shared gate/up in `decode_control_shared<5>` (`154` CTAs — single wave on
+    both 170-SM RTX 5090 and 188-SM RTX PRO 6000), switched `decode_select` to bitonic
+    `select_experts<Shape, true>`, and ported 8-warp `decode_vector_gate<8, true>` + `vector_down<8>`
+    (`256` CTAs, native `dot_group_bf16` + `dot8_bf16`, preserving `Split3BfloatResult`).
+  - **Prefill workspace peak `-74.05 MB`** (`h2048_engine.h`, `compute.cuh`): allocated
+    `contributions_bf16` directly as `DType::BF16` (`128 MiB` vs `256 MiB` FP32 at `M = 4096`) for
+    `allow_a4 && tokens > 48` and templated `grouped_mma` on `ContributionT = __nv_bfloat16` for
+    non-affine indexed fallback, keeping MoE + Split3 workspace (`417.0 MB`) below GDN's `422.71 MB`
+    peak without affecting overlays or B=1 prefill graphs.
+  - **Tests & bench**: extended `tests/ops/moe/test_block_scaled.cpp` with `AllowA8` FP8
+    `ROW_BF16`/`ROW_FP32` FP64 oracle, wide-row parity, `AddResidual`, `Subset::None`, and Split3
+    cases; updated `bench/ops/moe/block_scaled.cu` to pass `AllowA8` on FP8 shared weights when
+    `--policy allow_a4`.
+- **Verification (Linux GCC 13 + CUDA 13.3 on `ninfer-g4` RTX PRO 6000 Blackwell `sm_120a`)**:
+  - **Build & Tests**: `405/405` targets clean; `ctest -R moe` **`13/13` active PASS** (2 skipped
+    `qwen3_5_moe{_offload}_real_test`); `ctest -R overlay` **`2/2` PASS** (`ninfer_http_overlays_test`,
+    `ninfer_subspace_overlay_test`).
+  - **Paired cold MoE bench (`ninfer_moe_block_scaled_bench --format nvfp4 --shared-format fp8_bf16 --policy allow_a4 --geometry 2048 --operation complete --cache cold`, Wave 1 -> Wave 1b)**:
+    - `M=1`: indep `28.06 -> 23.94 us` (`-14.7%`), same `26.62 -> 22.53 us` (`-15.4%`), mixed
+      `28.00 -> 22.53 us` (`-19.5%`). Identical on `--shared-format fp8_fp32`.
+    - `M=6/8/16`: unchanged (`71.7 / 90.1 / 151.6 us` indep).
+    - `M=48/64`: minor trade-off (`indep 309.2 -> 315.4 us` `+2.0%`, `340.0 -> 348.2 us` `+2.4%`;
+      `same 64.9 -> 69.7 us`, `65.5 -> 73.7 us`) from launching separate FP8 A8 shared + TMA router
+      starting at `T = 17` to preserve bit-exact wide-row parity from `M = 24..4096`.
+    - `M=2048`: indep `567.3 -> 514.0 us` (`-9.4%`), same `344.1 -> 286.1 us` (`-16.8%`), mixed
+      `618.5 -> 563.2 us` (`-8.9%`), ws `156.8 -> 94.8 MiB` (`-62.0 MiB`).
+    - `M=4096`: indep `815.1 -> 659.5 us` (`-19.1%`, `358.2 TF`), same `671.7 -> 516.1 us`
+      (`-23.2%`, `457.7 TF`), mixed `935.9 -> 780.3 us` (`-16.6%`, `302.7 TF`), ws
+      `313.6 -> 189.6 MiB` (`-124.0 MiB`). `fp8_fp32` matched (`657.4 / 516.1 / 780.3 us`).
+  - **Dual-artifact real-model gate (`--kv-dtype fp8`, chunk=4096)**:
+    - **Fork Turbo (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`)**:
+      `prefill chunk invariance` **PASS (`0/3,599` diffs across 640..2048 vs 4096)**,
+      `prompt hidden states` **PASS (`0` diffs)**; cold 18K prefill `40,361.9 -> 43,053.6 tok/s`
+      (`+6.67%`, `83.55 ms/unit` — exceeds upstream `10fed7e83`'s `42,986`), cold 65K prefill
+      `38,859.3 -> 41,274.2 tok/s` (`+6.21%`, `98.86 ms/unit`), prefill workspace peak
+      `496.76 -> 422.71 MB` (`-74.05 MB`), C=1 MTP0 `3.729 -> 3.606 ms/step` (`-0.123 ms/step`,
+      `+3.4%`).
+    - **Upstream Official (`qwen4_35b_a3b.ninfer`) on fork binary**:
+      `prefill chunk invariance` **PASS (`0/3,599` diffs)**, `prompt hidden states` **PASS (`0`
+      diffs)**; cold 18K prefill `40,932.7 -> 43,465.4 tok/s` (`+6.19%`, `82.76 ms/unit`, steady
+      `43,535 tok/s` — beats `>= 42.3K` target and upstream `42,986`), cold 65K prefill
+      `39,156.7 -> 41,587.8 tok/s` (`+6.21%`, `98.12 ms/unit` — beats `>= 41.0K` target and
+      upstream `~41.4K`), prefill workspace peak `496.76 -> 422.71 MB` (`422,707,200 B`, exact match
+      to upstream `422.71 MB`, beats `<= 430 MB` target), C=1 MTP0 `3.680 -> 3.570 ms/step`
+      (`-0.110 ms/step`, `+3.1%`).
+  - **C=1 MTP0 `nsys` attribution (31 steps, `114.08 ms` GPU sum vs upstream `112.37 ms`)**:
+    MoE C=1 decode reached full parity with upstream `10fed7e83` (**`35.49 ms`** vs **`35.45 ms`**:
+    `decode_control_shared<5>` `4.99` vs `4.97 ms`, `decode_select` `6.67` vs `6.65 ms`,
+    `decode_vector_gate<8,1>` `14.27` vs `14.40 ms`, `decode_vector_down<8>` `9.56` vs `9.43 ms`,
+    down `-4.76 ms` from Wave 1 `40.25 ms`). The remaining `+0.070 ms/step` above the `<= 3.50 ms`
+    target (`+0.165 ms/step` vs upstream `3.405 ms`) is 100% outside MoE (`hc::mix::fp8` 3-kernel
+    launches/barriers `~0.11 ms/step` + `fused_gated_rmsnorm_fp8_m1` `~0.04 ms/step`), queued for
+    Wave 2 HC/GDN.

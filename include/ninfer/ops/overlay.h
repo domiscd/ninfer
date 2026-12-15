@@ -207,6 +207,7 @@ enum class LoraMoeActivationFormat : std::uint8_t {
     Nvfp4TokenMajor = 2, // codes[M * K * I/2] + scales[M * K * I/16], down_divisor (routed Regime 2 A4)
     F32Packed       = 3, // float[packed * I] via packed_inverse[a] (routed Regime 3 A16)
     Nvfp4Packed     = 4, // codes[packed * I/2] + scales[packed * I/16] via packed_inverse[a] (Regime 3 A4)
+    Bf16TokenMajor  = 5, // bf16[M * I] (shared Regime 1 / A8 TMA) or bf16[M * K * I] (routed Regime 1)
 };
 
 struct LoraMoeIntermediates {

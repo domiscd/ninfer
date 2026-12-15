@@ -39,7 +39,8 @@ constexpr ReductionCriterion kA16{0.012, 1e-6, 0.008};
 constexpr ReductionCriterion kRoute{3e-5, 5e-6, 0};
 
 ops::MoeProfile make_profile(const Geometry& g, bool fp8, bool a16_only = false,
-                             QType shared_qtype = QType::BF16) {
+                             QType shared_qtype = QType::BF16,
+                             ops::LinearPolicy shared_policy = ops::LinearPolicy::A16Only) {
     const int H = g.hidden, I = g.intermediate;
     const auto type   = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
     const auto layout = fp8 ? QuantLayout::BlockScaleM128K128 : QuantLayout::BlockScaleK16M128x4;
@@ -50,7 +51,8 @@ ops::MoeProfile make_profile(const Geometry& g, bool fp8, bool a16_only = false,
         : shared_qtype == QType::FP8_E4M3FN_ROW_FP32 ? QuantLayout::RowScaleFp32
                                                      : QuantLayout::Contiguous;
     return {{{H, I, type, type, layout, layout, policy, policy}, g.experts, g.top_k},
-            {H, I, shared_qtype, shared_qtype, shared_layout, shared_layout}};
+            {H, I, shared_qtype, shared_qtype, shared_layout, shared_layout, shared_policy,
+             shared_policy}};
 }
 
 Weight dense(const DeviceBuffer& buffer, int rows, int columns) {
@@ -280,6 +282,7 @@ struct Fixture {
     const bool fp8;
     const bool a16_only;
     const QType shared_qtype;
+    const bool shared_a8;
     const std::string name;
     const ops::MoeProfile profile;
     Matrix gu, down;
@@ -295,13 +298,16 @@ struct Fixture {
     std::array<std::vector<std::uint8_t>, 4> wide_rows;
 
     Fixture(const Geometry& geometry, bool is_fp8, bool is_a16_only = false,
-            QType shared_type = QType::BF16)
+            QType shared_type = QType::BF16,
+            ops::LinearPolicy shared_policy = ops::LinearPolicy::A16Only)
         : g(geometry), fp8(is_fp8), a16_only(is_a16_only), shared_qtype(shared_type),
+          shared_a8(ops::allows_a8(shared_policy)),
           name(geometry_name(geometry) + (is_fp8 ? " fp8" : (is_a16_only ? " nvfp4_a16" : " nvfp4")) +
                (shared_type == QType::FP8_E4M3FN_ROW_BF16   ? "_shfp8bf16"
                 : shared_type == QType::FP8_E4M3FN_ROW_FP32 ? "_shfp8fp32"
-                                                            : "")),
-          profile(make_profile(geometry, is_fp8, is_a16_only, shared_type)),
+                                                            : "") +
+               (ops::allows_a8(shared_policy) ? "_a8" : "")),
+          profile(make_profile(geometry, is_fp8, is_a16_only, shared_type, shared_policy)),
           gu(2 * geometry.intermediate, geometry.hidden, 101, is_fp8, geometry.experts, true),
           down(geometry.hidden, geometry.intermediate, 211, is_fp8, geometry.experts, false),
           control(random_values(std::size_t(geometry.experts + 1) * geometry.hidden, 303, .0004F)) {
@@ -359,6 +365,7 @@ struct Fixture {
         const Weight sh_dn_w = shared_qtype == QType::BF16
                                    ? dense(shared_down_d, H, I)
                                    : fp8_row_weight(shared_down_d, H, I, shared_qtype);
+        const auto sh_pol = shared_a8 ? ops::LinearPolicy::AllowA8 : ops::LinearPolicy::A16Only;
         weights   = {
             dense(control_d, E + 1, H),
             {{gu.view(), down.view(), std::uint32_t(E), control_d.device()},
@@ -370,7 +377,7 @@ struct Fixture {
                                                     ops::ActivationCalibrationView::broadcast(
                                                         ops::ActivationScaleOperation::Divide,
                                                         313.927002F)}},
-            {{sh_gu_w}, {sh_dn_w}}};
+            {{sh_gu_w, sh_pol}, {sh_dn_w, sh_pol}}};
     }
 
     const std::vector<double>& expert(int p, int e, bool flip) {
@@ -596,15 +603,18 @@ int run(Fixture& f, CudaExecutionView execution, int tokens, ops::ExpertSubsetKi
             !f.fp8 && !f.a16_only &&
             f.weights.routed.activation_calibration.gate_up.scalar_divisor() == 1.0F &&
             f.weights.routed.activation_calibration.down.scalar_divisor() == 1.0F;
+        const bool shared_a8_active =
+            shared && f.shared_a8 && f.g.hidden == 2048 && tokens > 16;
         const bool a16_route =
-            kind == ops::ExpertSubsetKind::None ||
-            (!f.fp8 &&
+            (kind == ops::ExpertSubsetKind::None && !shared_a8_active) ||
+            (!f.fp8 && !shared_a8_active &&
              (f.a16_only ||
               (f.g.hidden == 2048 ? (tokens == 1 || (uncalibrated_a4 && tokens <= 48))
                                   : tokens <= 48))) ||
             (f.fp8 && tokens <= 2);
-        failures += verify_reduction(label, actual, ref,
-                                     a16_route ? kA16 : (f.fp8 ? kA8 : kA4));
+        const auto criterion =
+            a16_route ? kA16 : (kind == ops::ExpertSubsetKind::None || f.fp8 ? kA8 : kA4);
+        failures += verify_reduction(label, actual, ref, criterion);
         failures +=
             scratch.verify_guards(label + " scratch") + result.verify_guards(label + " output");
         failures += observed.verify_guards(label + " observed routes");
@@ -1197,7 +1207,8 @@ int split3_cases(Fixture& f, CudaExecutionView execution) {
             const auto got_sh = from_device_bf16(split_out.shared.data, x.size());
             const auto got_r1 = from_device_bf16(split_out.routed_ones.data, x.size());
             const auto got_r0 = from_device_bf16(split_out.routed_zeros.data, x.size());
-            failures += verify_reduction(label + " shared", got_sh, ref_sh, shared_criterion);
+            const auto sh_crit = (f.shared_a8 && tokens > 16) ? kA8 : shared_criterion;
+            failures += verify_reduction(label + " shared", got_sh, ref_sh, sh_crit);
             failures += verify_reduction(label + " ones", got_r1, ref_r1, routed_criterion);
             failures += verify_reduction(label + " zeros", got_r0, ref_r0, routed_criterion);
             if (padded) {
@@ -1395,34 +1406,40 @@ int main(int argc, char** argv) {
                           << " block-scaled MoE contracts (" << a16_failures << " failures)\n";
                 total_failures += a16_failures;
 
-                // FP8 row-scaled shared expert (Turbo artifact: FP8_E4M3FN_ROW_BF16 & ROW_FP32)
-                // across all 3 regimes, affine TMA + async FP8 wide_shared_mma, wide-row parity,
-                // identical prefill, shared-only (Subset::None), and AddResidual.
+                // FP8 row-scaled shared expert (Turbo & Upstream Official: FP8_E4M3FN_ROW_BF16 &
+                // ROW_FP32, both A16Only and AllowA8 TMA) across all 3 regimes, wide-row parity,
+                // identical prefill, shared-only (Subset::None), AddResidual, and Split3.
                 for (QType sh_type : {QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_ROW_FP32}) {
-                    int sh_failures = 0;
-                    const std::string sh_name =
-                        geometry_name(geometry) + " nvfp4" +
-                        (sh_type == QType::FP8_E4M3FN_ROW_BF16 ? "_shfp8bf16" : "_shfp8fp32");
-                    try {
-                        Fixture sh_fixture(geometry, false, false, sh_type);
-                        sh_failures += affine_cases(sh_fixture, execution);
-                        using ops::ExpertSubsetKind;
-                        using ops::MoeEpilogue;
-                        for (int m : {1, 8, 24, 64, 129}) {
-                            sh_failures += run(sh_fixture, execution, m, ExpertSubsetKind::None,
-                                               true, false, DType::BF16, MoeEpilogue::Write, true);
-                            sh_failures += run(sh_fixture, execution, m, ExpertSubsetKind::None,
-                                               true, false, DType::BF16, MoeEpilogue::AddResidual,
-                                               false);
+                    for (ops::LinearPolicy sh_policy :
+                         {ops::LinearPolicy::A16Only, ops::LinearPolicy::AllowA8}) {
+                        int sh_failures = 0;
+                        const std::string sh_name =
+                            geometry_name(geometry) + " nvfp4" +
+                            (sh_type == QType::FP8_E4M3FN_ROW_BF16 ? "_shfp8bf16" : "_shfp8fp32") +
+                            (sh_policy == ops::LinearPolicy::AllowA8 ? "_a8" : "");
+                        try {
+                            Fixture sh_fixture(geometry, false, false, sh_type, sh_policy);
+                            sh_failures += affine_cases(sh_fixture, execution);
+                            using ops::ExpertSubsetKind;
+                            using ops::MoeEpilogue;
+                            for (int m : {1, 8, 24, 64, 129, 257, 513}) {
+                                sh_failures += run(sh_fixture, execution, m, ExpertSubsetKind::None,
+                                                   true, false, DType::BF16, MoeEpilogue::Write,
+                                                   true);
+                                sh_failures += run(sh_fixture, execution, m, ExpertSubsetKind::None,
+                                                   true, false, DType::BF16,
+                                                   MoeEpilogue::AddResidual, false);
+                            }
+                            sh_failures += split3_cases(sh_fixture, execution);
+                        } catch (const std::exception& e) {
+                            std::cerr << sh_name << ": " << e.what() << '\n';
+                            ++sh_failures;
                         }
-                        sh_failures += split3_cases(sh_fixture, execution);
-                    } catch (const std::exception& e) {
-                        std::cerr << sh_name << ": " << e.what() << '\n';
-                        ++sh_failures;
+                        std::cout << (sh_failures ? "FAIL " : "OK ") << sh_name
+                                  << " block-scaled MoE contracts (" << sh_failures
+                                  << " failures)\n";
+                        total_failures += sh_failures;
                     }
-                    std::cout << (sh_failures ? "FAIL " : "OK ") << sh_name
-                              << " block-scaled MoE contracts (" << sh_failures << " failures)\n";
-                    total_failures += sh_failures;
                 }
             }
         }

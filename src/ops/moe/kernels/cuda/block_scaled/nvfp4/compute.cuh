@@ -194,7 +194,7 @@ __device__ __forceinline__ void store_product(float lo, float hi, float divisor,
 }
 
 template <class G, int Columns, bool Gate, bool Atomic = false, int Stages = 2, int KStep = 128,
-          int Eviction = 0, bool CachedExpertMajor = true>
+          int Eviction = 0, bool CachedExpertMajor = true, class ContributionT = float>
 __global__ __launch_bounds__(
     Schedule<G, Columns, Gate, Stages, KStep, Eviction>::threads,
     Schedule<G, Columns, Gate, Stages, KStep,
@@ -205,7 +205,7 @@ __global__ __launch_bounds__(
                                                      float product_divisor, Groups groups,
                                                      std::uint8_t* product,
                                                      std::uint8_t* product_scales,
-                                                     float* contributions,
+                                                     ContributionT* contributions,
                                                      const float* coefficients, float* routed_sum,
                                                      int subtiles, int feature_rows = 0,
                                                      int cache_policy         = 0,
@@ -342,8 +342,13 @@ __global__ __launch_bounds__(
                                               row,
                                           acc[m][n][v] * factor * coefficients[assignment]);
                             } else {
-                                contributions[std::int64_t(c) * kHidden + row] =
-                                    acc[m][n][v] * factor;
+                                if constexpr (std::is_same_v<ContributionT, __nv_bfloat16>) {
+                                    contributions[std::int64_t(c) * kHidden + row] =
+                                        __float2bfloat16_rn(acc[m][n][v] * factor);
+                                } else {
+                                    contributions[std::int64_t(c) * kHidden + row] =
+                                        acc[m][n][v] * factor;
+                                }
                             }
                         }
                     }

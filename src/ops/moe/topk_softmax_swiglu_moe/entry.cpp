@@ -70,8 +70,9 @@ CallStorage allocate(Arena& arena, const impl::Plan& plan, int tokens, const Moe
 }
 #if NINFER_TARGET_RTX5090
 LoraMoeIntermediates build_h2048_lora_intermediates(const CallStorage& storage,
-                                                    const RoutedSwiGLUProfile& p, int count,
+                                                    const MoeProfile& profile, int count,
                                                     const CudaSwiGLUExperts& routed) {
+    const auto& p = profile.routed;
     LoraMoeIntermediates inter{};
     inter.shared_beta      = static_cast<const float*>(storage.shared.data);
     inter.route_ids        = static_cast<const std::int32_t*>(storage.routes.ids.data);
@@ -83,17 +84,23 @@ LoraMoeIntermediates build_h2048_lora_intermediates(const CallStorage& storage,
     inter.routed_down_divisor =
         is_a4 ? routed.activation_calibration.down.scalar_divisor() : 1.0F;
 
-    if (count <= kernel::nvfp4_h2048::kSmallBatch) {
+    if (count <= kernel::nvfp4_h2048::kDecode) {
+        inter.shared_format = LoraMoeActivationFormat::Bf16TokenMajor;
+        inter.shared_act    = storage.h2048.shared_product.data;
+    } else if (count <= kernel::nvfp4_h2048::kSmallBatch) {
         inter.shared_format = LoraMoeActivationFormat::F32TokenMajor;
         inter.shared_act    = storage.h2048.shared_activation_f32;
+    } else if (kernel::nvfp4_h2048::use_shared_a8(count, &profile.shared)) {
+        inter.shared_format = LoraMoeActivationFormat::Bf16TokenMajor;
+        inter.shared_act    = storage.h2048.shared_product.data;
     } else {
         inter.shared_format = LoraMoeActivationFormat::Bf16Split2;
         inter.shared_act    = storage.h2048.shared_activation_bf16;
     }
 
     if (count <= kernel::nvfp4_h2048::kDecode) {
-        inter.routed_format = LoraMoeActivationFormat::F32TokenMajor;
-        inter.routed_act    = storage.h2048.vector_product;
+        inter.routed_format = LoraMoeActivationFormat::Bf16TokenMajor;
+        inter.routed_act    = storage.h2048.decode_product;
     } else if (count <= kernel::nvfp4_h2048::kSmallBatch) {
         if (is_a4) {
             inter.routed_format = LoraMoeActivationFormat::Nvfp4TokenMajor;
@@ -334,7 +341,8 @@ void topk_softmax_swiglu_moe_split3(const Tensor& x, const MoeProfile& profile,
             small_batch &&
                 kernel::nvfp4_h2048::use_a4(p.ffn, weights.routed.activation_calibration, count));
         if (lora_hook && lora_hook->device_slots && lora_hook->row_bindings) {
-            const auto inter = build_h2048_lora_intermediates(storage, p, count, weights.routed);
+            const auto inter =
+                build_h2048_lora_intermediates(storage, profile, count, weights.routed);
             lora_moe_down_combine(&slice_out.shared, &slice_out.routed_ones, nullptr,
                                   LoraMoeOutputMode::Split3Patch, inter, lora_hook->layer,
                                   lora_hook->device_slots, lora_hook->row_bindings,
@@ -421,7 +429,7 @@ void topk_softmax_swiglu_moe_lora_down(const Tensor& x, const MoeProfile& profil
         }
         const bool small_batch = count > kernel::nvfp4_h2048::kDecode &&
                                  count <= kernel::nvfp4_h2048::kSmallBatch;
-        const auto inter = build_h2048_lora_intermediates(storage, p, count, weights.routed);
+        const auto inter = build_h2048_lora_intermediates(storage, profile, count, weights.routed);
         if (use_split2) {
             auto sh_slice = shared_scratch.slice(1, offset, count);
             auto rt_slice = routed_scratch.slice(1, offset, count);

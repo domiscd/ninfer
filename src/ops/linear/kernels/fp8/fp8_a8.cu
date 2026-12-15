@@ -137,6 +137,12 @@ void launch_fp8_a8_quantize(const Tensor& x, const Weight& weight, Fp8A8Workspac
         throw std::invalid_argument("fp8 A8 requires caller workspace");
     }
     switch (weight.k) {
+    case Fp8Activation256Geometry::kInputRows:
+        launch_quantize_exact<Fp8Activation256Geometry, 32>(x, workspace, stream);
+        return;
+    case Fp8Activation512Geometry::kInputRows:
+        launch_quantize_exact<Fp8Activation512Geometry, 32>(x, workspace, stream);
+        return;
     case Fp8Activation2048Geometry::kInputRows:
         launch_quantize_exact<Fp8Activation2048Geometry, 256>(x, workspace, stream);
         return;

@@ -662,6 +662,11 @@ __device__ __forceinline__ float2 load_shared_act_pair(LoraMoeActivationFormat f
         const auto* f = static_cast<const float*>(shared_act);
         return *reinterpret_cast<const float2*>(f + std::int64_t(col) * inter_dim + i2);
     }
+    if (fmt == LoraMoeActivationFormat::Bf16TokenMajor) {
+        const auto* bf = static_cast<const __nv_bfloat16*>(shared_act);
+        return __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162*>(bf + std::int64_t(col) * inter_dim + i2));
+    }
     // Bf16Split2: plane 0 hi[col * I + i], plane 1 lo[(columns + col) * I + i]
     const auto* bf      = static_cast<const __nv_bfloat16*>(shared_act);
     const std::int64_t off0 = std::int64_t(col) * inter_dim + i2;
@@ -680,6 +685,11 @@ __device__ __forceinline__ float2 load_routed_act_pair(LoraMoeActivationFormat f
         fmt == LoraMoeActivationFormat::F32Packed) {
         const auto* f = static_cast<const float*>(routed_act);
         return *reinterpret_cast<const float2*>(f + std::int64_t(src_row) * inter_dim + i2);
+    }
+    if (fmt == LoraMoeActivationFormat::Bf16TokenMajor) {
+        const auto* bf = static_cast<const __nv_bfloat16*>(routed_act);
+        return __bfloat1622float2(
+            *reinterpret_cast<const __nv_bfloat162*>(bf + std::int64_t(src_row) * inter_dim + i2));
     }
     // Nvfp4TokenMajor / Nvfp4Packed: codes[src_row * (I/2) + pair], scales[src_row * (I/16) + group]
     const auto* codes        = static_cast<const std::uint8_t*>(routed_act);

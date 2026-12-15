@@ -34,6 +34,61 @@ void with_shared_matrix(const Weight& w, Function&& fn) {
 }
 
 template <class SharedMatrix>
+void dispatch_decode_shared_gate(const __nv_bfloat16* x, SharedMatrix matrix, __nv_bfloat16* dst,
+                                 cudaStream_t stream) {
+    constexpr int kWarps = 4;
+    decode::decode_shared_gate_only<kWarps, SharedMatrix>
+        <<<I / kWarps, kWarps * 32, 0, stream>>>(x, matrix, dst);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_decode_shared_gate(const Tensor& x, const ScaledSwiGLUTerm& shared, const Storage& s,
+                               CudaExecutionView execution) {
+    const auto stream = execution.stream();
+    with_shared_matrix(shared.weights.gate_up.weight, [&](auto matrix) {
+        dispatch_decode_shared_gate(static_cast<const __nv_bfloat16*>(x.data), matrix,
+                                    static_cast<__nv_bfloat16*>(s.shared_product.data), stream);
+    });
+}
+
+template <class SharedMatrix, class Output>
+void dispatch_decode_shared_down_only(const __nv_bfloat16* act, SharedMatrix matrix,
+                                      const float* beta, Output output, cudaStream_t stream) {
+    constexpr int kWarps = 4;
+    decode::decode_shared_down_only<kWarps, Output, SharedMatrix>
+        <<<H / kWarps, kWarps * 32, 0, stream>>>(act, matrix, beta, output);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_decode_shared_down_only(const ScaledSwiGLUTerm& shared, MoeEpilogue mode,
+                                    Tensor& destination, const Storage& s, TokenValidity validity,
+                                    CudaExecutionView execution) {
+    const auto stream = execution.stream();
+    const auto* beta  = static_cast<const float*>(shared.coefficients.data);
+    with_shared_matrix(shared.weights.down.weight, [&](auto matrix) {
+        with_output(
+            destination, mode,
+            [&](auto output) {
+                dispatch_decode_shared_down_only(
+                    static_cast<const __nv_bfloat16*>(s.shared_product.data), matrix, beta, output,
+                    stream);
+            },
+            validity);
+    });
+}
+
+template <class SharedMatrix>
+void dispatch_decode_control_shared(const __nv_bfloat16* x, const __nv_bfloat16* control,
+                                    SharedMatrix matrix, float* scores, __nv_bfloat16* product,
+                                    TokenValidity validity, cudaStream_t stream) {
+    constexpr int kWarps   = 5;
+    constexpr int blocks_x = (E + I + 1 + kWarps - 1) / kWarps; // 154 CTAs -> 1 wave on 5090 & PRO 6000
+    decode::decode_control_shared<kWarps, SharedMatrix>
+        <<<blocks_x, kWarps * 32, 0, stream>>>(x, control, matrix, scores, product, validity);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <class SharedMatrix>
 void dispatch_small_shared_gate(const __nv_bfloat16* x, SharedMatrix matrix, float* dst, int tokens,
                                 cudaStream_t stream) {
     constexpr int kWarps = 4;
@@ -241,11 +296,12 @@ void dispatch_indexed_grouped_mma(const CudaSwiGLUExperts& experts, const Expert
     using S            = block_scaled::nvfp4::Schedule<Shape, Cols, Gate>;
     constexpr int rows = Gate ? I : H;
     const int blocks   = std::min(max_jobs * (rows / S::rows), sms * 6);
-    block_scaled::nvfp4::grouped_mma<Shape, Cols, Gate, false><<<blocks, S::threads, 0, stream>>>(
-        Gate ? s.input_codes : s.product_codes, Gate ? s.input_scales : s.product_scales,
-        Gate ? experts.bank.gate_up : experts.bank.down, Gate ? gu_div : dn_div, dn_div, s.groups,
-        s.product_codes, s.product_scales, s.contributions,
-        static_cast<const float*>(routes.coefficients.data), nullptr, 1);
+    block_scaled::nvfp4::grouped_mma<Shape, Cols, Gate, false, 2, 128, 0, true, __nv_bfloat16>
+        <<<blocks, S::threads, 0, stream>>>(
+            Gate ? s.input_codes : s.product_codes, Gate ? s.input_scales : s.product_scales,
+            Gate ? experts.bank.gate_up : experts.bank.down, Gate ? gu_div : dn_div, dn_div,
+            s.groups, s.product_codes, s.product_scales, s.contributions_bf16,
+            static_cast<const float*>(routes.coefficients.data), nullptr, 1);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -292,22 +348,19 @@ void dispatch_router_a4_kernel(const Tensor& x, const Weight& control, float* sc
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class SharedMatrix>
-void dispatch_decode_gate_kernel(const Tensor& x, const ExpertMatrixDeviceView& bank,
-                                 const int* ids, ExpertSubsetKind subset, const int* mask,
-                                 const Storage& s, SharedMatrix shared_gu, bool programmatic_input,
-                                 cudaStream_t stream) {
-    constexpr bool has_shared = !std::is_same_v<SharedMatrix, decode::NoShared>;
-    const dim3 grid(I / 4, K + (has_shared ? 1 : 0));
+void launch_decode_gate_kernel(const Tensor& x, const ExpertMatrixDeviceView& bank, const int* ids,
+                               ExpertSubsetKind subset, const int* mask, const Storage& s,
+                               bool programmatic_input, CudaExecutionView execution) {
+    constexpr int kWarps = 8;
+    const int grid       = std::min(K * I / kWarps, execution.multiprocessor_count() * 3);
+    const auto stream    = execution.stream();
     if (programmatic_input) {
         CUDA_CHECK(pdl::launch_dependent(
-            {grid, dim3(128), 0, stream}, decode::decode_vector_gate<SharedMatrix>,
-            static_cast<const __nv_bfloat16*>(x.data), bank, ids, subset, mask, s.vector_product,
-            shared_gu, s.shared_activation_f32));
+            {dim3(grid), dim3(kWarps * 32), 0, stream}, decode::decode_vector_gate<kWarps, true>,
+            static_cast<const __nv_bfloat16*>(x.data), bank, ids, subset, mask, s.decode_product));
     } else {
-        decode::decode_vector_gate<SharedMatrix><<<grid, 128, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(x.data), bank, ids, subset, mask, s.vector_product,
-            shared_gu, s.shared_activation_f32);
+        decode::decode_vector_gate<kWarps, false><<<grid, kWarps * 32, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(x.data), bank, ids, subset, mask, s.decode_product);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -439,7 +492,8 @@ bool supports_route_group_cluster(int device, int cluster_dim) {
 void launch_wide_route_select_and_group(const float* scores, const ExpertRoutes& routes,
                                         const Tensor& shared_gate, ExpertSubset subset,
                                         const Storage& s, int tokens, int columns,
-                                        TokenValidity validity, CudaExecutionView execution) {
+                                        TokenValidity validity, bool pdl_dependent,
+                                        CudaExecutionView execution) {
     const auto stream  = execution.stream();
     const int num_ctas = (tokens + 7) / 8;
     auto* ids          = static_cast<int*>(routes.ids.data);
@@ -463,7 +517,7 @@ void launch_wide_route_select_and_group(const float* scores, const ExpertRoutes&
         config.dynamicSmemBytes = 0;
         config.stream           = stream;
         config.attrs            = attrs;
-        config.numAttrs         = 2;
+        config.numAttrs         = pdl_dependent ? 2 : 1;
 
         CUDA_CHECK(cudaLaunchKernelEx(&config, wide::wide_route_select_and_group, scores, ids,
                                       alpha, beta, subset.kind, mask, s.groups, s.gate_work_cursor,
@@ -471,9 +525,15 @@ void launch_wide_route_select_and_group(const float* scores, const ExpertRoutes&
         return;
     }
 
-    CUDA_CHECK(pdl::launch_dependent({dim3(num_ctas), dim3(E), 0, stream},
-                                     wide::wide_route_selection, scores, ids, alpha, beta, tokens,
-                                     validity));
+    if (pdl_dependent) {
+        CUDA_CHECK(pdl::launch_dependent({dim3(num_ctas), dim3(E), 0, stream},
+                                         wide::wide_route_selection, scores, ids, alpha, beta,
+                                         tokens, validity));
+    } else {
+        wide::wide_route_selection<<<num_ctas, E, 0, stream>>>(scores, ids, alpha, beta, tokens,
+                                                               validity);
+        CUDA_CHECK(cudaGetLastError());
+    }
     CUDA_CHECK(pdl::launch_dependent({dim3(1), dim3(E), 0, stream}, wide::group_small_h2048, ids,
                                      subset.kind, mask, s.groups, s.gate_work_cursor,
                                      s.down_work_cursor, tokens * K, columns));
@@ -489,6 +549,26 @@ void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
     const auto stream = execution.stream();
     const bool routed = subset.kind != ExpertSubsetKind::None;
 
+    if (tokens <= kDecode) {
+        const ScaledSwiGLUTerm term{weights.shared, shared_gate};
+        if (!routed) {
+            routing::launch_shared_gate(x, weights.control, shared_gate, validity, execution);
+            launch_decode_shared_gate(x, term, s, execution);
+            return;
+        }
+        with_shared_matrix(weights.shared.gate_up.weight, [&](auto matrix) {
+            dispatch_decode_control_shared(
+                static_cast<const __nv_bfloat16*>(x.data),
+                static_cast<const __nv_bfloat16*>(weights.control.qdata), matrix, scores,
+                static_cast<__nv_bfloat16*>(s.shared_product.data), validity, stream);
+        });
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(1), dim3(32), 0, stream}, small_batch::decode_select<false>, scores,
+            static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
+            static_cast<float*>(shared_gate.data), validity, 1, s.small_groups));
+        return;
+    }
+
     if (tokens <= kSmallBatch) {
         if (!routed) {
             routing::launch_shared_gate(x, weights.control, shared_gate, validity, execution);
@@ -496,40 +576,54 @@ void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
             launch_small_shared_gate(x, term, s, execution);
             return;
         }
-        const bool is_small = tokens > kDecode;
-        const bool is_a4    =
-            is_small && use_a4(routed_profile, weights.routed.activation_calibration, tokens);
+        const bool is_a4 = use_a4(routed_profile, weights.routed.activation_calibration, tokens);
         const float gu_div =
             is_a4 ? weights.routed.activation_calibration.gate_up.scalar_divisor() : 1.0F;
 
-        if (!is_small) {
-            dispatch_router_a4_kernel<false, false>(x, weights.control, scores, s, validity, gu_div,
-                                                    stream);
-        } else if (is_a4) {
+        if (is_a4) {
             dispatch_router_a4_kernel<true, true>(x, weights.control, scores, s, validity, gu_div,
                                                   stream);
         } else {
             dispatch_router_a4_kernel<true, false>(x, weights.control, scores, s, validity, gu_div,
                                                    stream);
         }
+        CUDA_CHECK(pdl::launch_dependent(
+            {dim3(1), dim3(E), 0, stream}, small_batch::decode_select<true>, scores,
+            static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
+            static_cast<float*>(shared_gate.data), validity, tokens, s.small_groups));
+        return;
+    }
 
-        if (is_small) {
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(1), dim3(E), 0, stream}, small_batch::decode_select<true>, scores,
-                static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
-                static_cast<float*>(shared_gate.data), validity, tokens, s.small_groups));
+    // Regime 3 (T >= 17):
+    // - FP8 A8 shared path: launch FP8 A8 TMA shared gate/up first, then BF16 TMA router +
+    //   route selection (+ cluster grouping for T <= 64) so downstream PDL overlap stays intact.
+    // - BF16 / FP8 A16Only path: fused BF16 router + shared gate/up MMA.
+    const ScaledSwiGLUTerm term{weights.shared, shared_gate};
+    const bool shared_a8 = use_shared_a8(tokens, weights.shared);
+    if (shared_a8) {
+        launch_shared_a8_gate(x, term, s, execution);
+        if (!routed) {
+            routing::launch_shared_gate(x, weights.control, shared_gate, validity, execution);
+            return;
+        }
+        launch_wide_router_tma(x, weights.control, scores, stream);
+        if (tokens <= kSingleBlock) {
+            const bool use_tma =
+                use_a4(routed_profile, weights.routed.activation_calibration, tokens) &&
+                tma::supports_bank(weights.routed.bank);
+            const int columns = use_tma ? tma_columns(tokens) : job_columns(tokens);
+            launch_wide_route_select_and_group(scores, routes, shared_gate, subset, s, tokens,
+                                               columns, validity, false, execution);
         } else {
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(1), dim3(32), 0, stream}, small_batch::decode_select<false>, scores,
-                static_cast<int*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
-                static_cast<float*>(shared_gate.data), validity, 1, s.small_groups));
+            wide::wide_route_selection<<<(tokens + 7) / 8, 256, 0, stream>>>(
+                scores, static_cast<int*>(routes.ids.data),
+                static_cast<float*>(routes.coefficients.data),
+                static_cast<float*>(shared_gate.data), tokens, validity);
+            CUDA_CHECK(cudaGetLastError());
         }
         return;
     }
 
-    // Regime 3 (T >= 17): fused BF16 router + shared gate/up MMA, then top-8 selection
-    // (+ fused Blackwell DSMEM cluster grouping for T = 17..64).
-    const ScaledSwiGLUTerm term{weights.shared, shared_gate};
     launch_wide_shared_gate(x, term, s, &weights.control, routed ? scores : nullptr,
                             static_cast<float*>(shared_gate.data), routed, validity, execution);
     if (!routed) return;
@@ -539,7 +633,7 @@ void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
             tma::supports_bank(weights.routed.bank);
         const int columns  = use_tma ? tma_columns(tokens) : job_columns(tokens);
         launch_wide_route_select_and_group(scores, routes, shared_gate, subset, s, tokens, columns,
-                                           validity, execution);
+                                           validity, true, execution);
     } else {
         CUDA_CHECK(pdl::launch_dependent(
             {dim3((tokens + 7) / 8), dim3(256), 0, stream}, wide::wide_route_selection, scores,
@@ -562,9 +656,16 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             if (mode == MoeEpilogue::Write) launch_zero(destination, execution);
             return;
         }
-        if (tokens <= kSmallBatch) {
+        if (tokens <= kDecode) {
+            if (!shared_prepared) launch_decode_shared_gate(x, *shared, s, execution);
+            launch_decode_shared_down_only(*shared, mode, destination, s, validity, execution);
+        } else if (tokens <= kSmallBatch) {
             if (!shared_prepared) launch_small_shared_gate(x, *shared, s, execution);
             launch_small_shared_down_only(x, *shared, mode, destination, s, validity, execution);
+        } else if (use_shared_a8(tokens, shared->weights)) {
+            if (!shared_prepared) launch_shared_a8_gate(x, *shared, s, execution);
+            launch_shared_a8_down(x, *shared, routes, mode, destination, s, validity, false, false,
+                                  execution);
         } else {
             if (!shared_prepared) {
                 launch_wide_shared_gate(x, *shared, s, nullptr, nullptr, nullptr, false, validity,
@@ -584,24 +685,18 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
     // Regime 1: T = 1 (B=1 raw decode)
     // =========================================================================
     if (tokens <= kDecode) {
-        if (shared) {
-            with_shared_matrix(shared->weights.gate_up.weight, [&](auto matrix) {
-                dispatch_decode_gate_kernel(x, experts.bank.gate_up, ids, subset.kind, mask, s,
-                                            matrix, programmatic_input, stream);
-            });
-        } else {
-            dispatch_decode_gate_kernel(x, experts.bank.gate_up, ids, subset.kind, mask, s,
-                                        decode::NoShared{}, programmatic_input, stream);
-        }
+        if (shared && !shared_prepared) { launch_decode_shared_gate(x, *shared, s, execution); }
+        launch_decode_gate_kernel(x, experts.bank.gate_up, ids, subset.kind, mask, s,
+                                  programmatic_input, execution);
         if (shared) {
             with_shared_matrix(shared->weights.down.weight, [&](auto matrix) {
-                const decode::SharedDownReader<decltype(matrix)> reader{
-                    matrix, s.shared_activation_f32,
-                    static_cast<const float*>(shared->coefficients.data)};
+                const decode::Bf16SharedDownReader<decltype(matrix)> reader{
+                    matrix, static_cast<const __nv_bfloat16*>(s.shared_product.data),
+                    static_cast<const float*>(shared->coefficients.data), validity};
                 with_output(
                     destination, mode,
                     [&](auto output) {
-                        decode::launch_decode_down(s.vector_product, experts.bank.down, ids, alpha,
+                        decode::launch_decode_down(s.decode_product, experts.bank.down, ids, alpha,
                                                    subset.kind, mask, output, execution, reader);
                     },
                     validity);
@@ -610,7 +705,7 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
             with_output(
                 destination, mode,
                 [&](auto output) {
-                    decode::launch_decode_down(s.vector_product, experts.bank.down, ids, alpha,
+                    decode::launch_decode_down(s.decode_product, experts.bank.down, ids, alpha,
                                                subset.kind, mask, output, execution);
                 },
                 validity);
@@ -710,13 +805,20 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
         CUDA_CHECK(cudaGetLastError());
     }
 
+    const bool bf16_contrib = is_a4;
     if (shared) {
-        if (!shared_prepared) {
-            launch_wide_shared_gate(x, *shared, s, nullptr, nullptr, nullptr, false, validity,
-                                    execution);
+        if (use_shared_a8(tokens, shared->weights)) {
+            if (!shared_prepared) { launch_shared_a8_gate(x, *shared, s, execution); }
+            launch_shared_a8_down(x, *shared, routes, mode, destination, s, validity, bf16_contrib,
+                                  true, execution);
+        } else {
+            if (!shared_prepared) {
+                launch_wide_shared_gate(x, *shared, s, nullptr, nullptr, nullptr, false, validity,
+                                        execution);
+            }
+            launch_wide_shared_down(x, *shared, routes, mode, destination, s, validity,
+                                    shared_prepared && use_tma, bf16_contrib, execution);
         }
-        launch_wide_shared_down(x, *shared, routes, mode, destination, s, validity,
-                                shared_prepared && use_tma, use_tma, execution);
     } else {
         with_output(
             destination, mode,
@@ -728,6 +830,10 @@ void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExper
                         {grid, dim3(256), 0, stream},
                         wide::reduce_contributions<decltype(output), true>, s, alpha, output,
                         elements));
+                } else if (bf16_contrib) {
+                    wide::reduce_contributions<decltype(output), true>
+                        <<<grid, 256, 0, stream>>>(s, alpha, output, elements);
+                    CUDA_CHECK(cudaGetLastError());
                 } else {
                     wide::reduce_contributions<decltype(output), false>
                         <<<grid, 256, 0, stream>>>(s, alpha, output, elements);
@@ -760,15 +866,14 @@ void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiG
 
     // Regime 1: T = 1 (single-token decode)
     if (tokens <= kDecode) {
-        with_shared_matrix(shared.weights.gate_up.weight, [&](auto matrix) {
-            dispatch_decode_gate_kernel(x, experts.bank.gate_up, ids, ExpertSubsetKind::All,
-                                        nullptr, s, matrix, programmatic_input, stream);
-        });
+        if (!shared_prepared) { launch_decode_shared_gate(x, shared, s, execution); }
+        launch_decode_gate_kernel(x, experts.bank.gate_up, ids, ExpertSubsetKind::All, nullptr, s,
+                                  programmatic_input, execution);
         with_shared_matrix(shared.weights.down.weight, [&](auto matrix) {
-            const decode::SharedDownReader<decltype(matrix)> reader{
-                matrix, s.shared_activation_f32,
-                static_cast<const float*>(shared.coefficients.data)};
-            decode::launch_decode_down(s.vector_product, experts.bank.down, ids, alpha,
+            const decode::Bf16SharedDownReader<decltype(matrix)> reader{
+                matrix, static_cast<const __nv_bfloat16*>(s.shared_product.data),
+                static_cast<const float*>(shared.coefficients.data), validity};
+            decode::launch_decode_down(s.decode_product, experts.bank.down, ids, alpha,
                                        ExpertSubsetKind::All, nullptr, split_out, execution,
                                        reader);
         });
@@ -874,12 +979,35 @@ void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiG
         CUDA_CHECK(cudaGetLastError());
     }
 
+    const bool bf16_contrib = is_a4;
+    if (use_shared_a8(tokens, shared.weights)) {
+        if (!shared_prepared) { launch_shared_a8_gate(x, shared, s, execution); }
+        const int elements = tokens * H;
+        const dim3 grid((elements + 255) / 256);
+        if (use_tma) {
+            CUDA_CHECK(pdl::launch_dependent({grid, dim3(256), 0, stream},
+                                             wide::reduce_split3_contributions<true>, s, alpha,
+                                             split_out, elements));
+        } else if (bf16_contrib) {
+            wide::reduce_split3_contributions<true>
+                <<<grid, 256, 0, stream>>>(s, alpha, split_out, elements);
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            wide::reduce_split3_contributions<false>
+                <<<grid, 256, 0, stream>>>(s, alpha, split_out, elements);
+            CUDA_CHECK(cudaGetLastError());
+        }
+        launch_shared_a8_down(x, shared, routes, MoeEpilogue::Write, outputs.shared, s, validity,
+                              false, false, execution);
+        return;
+    }
+
     if (!shared_prepared) {
         launch_wide_shared_gate(x, shared, s, nullptr, nullptr, nullptr, false, validity,
                                 execution);
     }
-    const auto* input = static_cast<const __nv_bfloat16*>(x.data);
-    const auto* beta  = static_cast<const float*>(shared.coefficients.data);
+    const auto* input  = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* beta   = static_cast<const float*>(shared.coefficients.data);
     const bool pdl_dep = shared_prepared && use_tma;
     with_shared_matrix(shared.weights.down.weight, [&](auto matrix) {
         const auto dispatch = [&]<bool Bf16>() {
@@ -891,7 +1019,7 @@ void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiG
                                                                split_out, tokens, pdl_dep, stream);
             }
         };
-        if (use_tma) {
+        if (bf16_contrib) {
             dispatch.template operator()<true>();
         } else {
             dispatch.template operator()<false>();

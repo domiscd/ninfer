@@ -9,7 +9,6 @@
 #include <stdexcept>
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
-inline constexpr int kMaxSingleWave     = kRtxPro6000Sm;
 inline constexpr int kMaxDoubleWave     = 2 * kRtxPro6000Sm;
 
 template <int WaveCtas>
@@ -93,7 +92,7 @@ Layout layout(Geometry g, int m, Plan p, bool injection) {
                 ? (std::size_t(g.rank) * kDownPartitions * p.down_columns * sizeof(float))
             : p.down == DownSchedule::A8Thin   ? DownThin<kMaxDoubleWave>::kPartialBytes
             : p.down == DownSchedule::A8Medium ? DownMedium<kMaxDoubleWave>::kPartialBytes
-                                               : DownWide<kMaxSingleWave>::kPartialBytes;
+                                               : DownWide<kFixedDownWideMaxCtas>::kPartialBytes;
         partials = b.add(bytes, 256, "HC down partials");
     }
     return {u, codes, scales, partials, b.finish(1)};
@@ -218,7 +217,6 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
             launch_fp8_a8_quantize(input, w.down.weight, s.encoded, stream);
         }
         const auto a       = fp8_a8_operands(w.down.weight, s.encoded, m);
-        const int wave_sm  = select_wave_sm(e.multiprocessor_count());
         const bool fuse_up = p.up_a8() && !p.grouped_up();
         const int up_cols  = fuse_up ? encoded_columns(m, up_token_tile(p.up)) : 0;
         const auto submit  = [&]<class Schedule>() {
@@ -230,26 +228,11 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
             launch_fp8_a8_tma_mma<Schedule>(a, down, DownEpilogue{}, stream, s.encoded.partials);
         };
         if (p.down == DownSchedule::A8Thin) {
-            if (wave_sm == kRtxPro4500Sm)
-                submit.template operator()<DownThin<2 * kRtxPro4500Sm>>();
-            else if (wave_sm == kRtx5090Sm)
-                submit.template operator()<DownThin<2 * kRtx5090Sm>>();
-            else
-                submit.template operator()<DownThin<2 * kRtxPro6000Sm>>();
+            submit.template operator()<DownThin<kMaxDoubleWave>>();
         } else if (p.down == DownSchedule::A8Medium) {
-            if (wave_sm == kRtxPro4500Sm)
-                submit.template operator()<DownMedium<2 * kRtxPro4500Sm>>();
-            else if (wave_sm == kRtx5090Sm)
-                submit.template operator()<DownMedium<2 * kRtx5090Sm>>();
-            else
-                submit.template operator()<DownMedium<2 * kRtxPro6000Sm>>();
+            submit.template operator()<DownMedium<kMaxDoubleWave>>();
         } else {
-            if (wave_sm == kRtxPro4500Sm)
-                submit.template operator()<DownWide<kRtxPro4500Sm>>();
-            else if (wave_sm == kRtx5090Sm)
-                submit.template operator()<DownWide<kRtx5090Sm>>();
-            else
-                submit.template operator()<DownWide<kRtxPro6000Sm>>();
+            submit.template operator()<DownWide<kFixedDownWideMaxCtas>>();
         }
     } else {
         const auto a = fp8_a16_operands(input, w.down.weight);

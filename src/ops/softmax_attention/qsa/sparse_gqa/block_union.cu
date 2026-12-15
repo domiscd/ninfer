@@ -3,9 +3,60 @@
 #include "ops/softmax_attention/qsa/sparse_gqa/merge.cuh"
 #include "ops/softmax_attention/qsa/sparse_gqa/split_d.cuh"
 
+#include <climits>
+
 namespace ninfer::ops::detail::qsa {
 namespace {
 using Tile = SparseGqaUnionTile;
+
+// Compact occupied hash entries and sort strictly ascending by block ID so
+// union attention accumulates blocks in deterministic, chunk-invariant order.
+template <int Slots, class Block>
+__device__ void emit_sorted_union_blocks(const int (&ids)[Slots], const unsigned (&masks)[Slots],
+                                         int (&sorted_ids)[Slots], unsigned (&sorted_masks)[Slots],
+                                         int used, int& written, Block* dst) {
+    const int tid  = threadIdx.x;
+    const int lane = tid % 32;
+    for (int i = tid; i < Slots; i += blockDim.x) {
+        const unsigned occupied = __ballot_sync(~0u, ids[i] >= 0);
+        int base                = 0;
+        if (!lane && occupied) base = atomicAdd(&written, __popc(occupied));
+        base = __shfl_sync(~0u, base, 0);
+        if (ids[i] >= 0) {
+            const int idx     = base + __popc(occupied & ((1u << lane) - 1u));
+            sorted_ids[idx]   = ids[i];
+            sorted_masks[idx] = masks[i];
+        }
+    }
+    __syncthreads();
+    int pow2 = 1;
+    while (pow2 < used) pow2 <<= 1;
+    for (int i = used + tid; i < pow2; i += blockDim.x) {
+        sorted_ids[i]   = INT_MAX;
+        sorted_masks[i] = 0u;
+    }
+    __syncthreads();
+    for (int k = 2; k <= pow2; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int p = tid; p < (pow2 >> 1); p += blockDim.x) {
+                const int lo   = ((p & ~(j - 1)) << 1) | (p & (j - 1));
+                const int hi   = lo | j;
+                const bool asc = (lo & k) == 0;
+                const int a    = sorted_ids[lo];
+                const int b    = sorted_ids[hi];
+                if (asc ? (a > b) : (a < b)) {
+                    sorted_ids[lo]    = b;
+                    sorted_ids[hi]    = a;
+                    const unsigned ma = sorted_masks[lo];
+                    sorted_masks[lo]  = sorted_masks[hi];
+                    sorted_masks[hi]  = ma;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = tid; i < used; i += blockDim.x) dst[i] = {sorted_ids[i], sorted_masks[i]};
+}
 
 // Classify on device for graph replay. One warp walks each selection in order.
 // Stop between rounds so even fully disjoint inputs leave empty hash slots.
@@ -38,8 +89,8 @@ classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometr
         return;
     }
     constexpr int slots = 2048;
-    __shared__ int ids[slots], used, written;
-    __shared__ unsigned masks[slots], active;
+    __shared__ int ids[slots], sorted_ids[slots], used, written;
+    __shared__ unsigned masks[slots], sorted_masks[slots], active;
     for (int i = tid; i < slots; i += blockDim.x) {
         ids[i]   = -1;
         masks[i] = 0;
@@ -127,14 +178,8 @@ classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometr
                     if (!tid) tile.sub_count[half] = Tile::fallback;
                 } else {
                     auto* dst = tile.blocks + half * Tile::capacity;
-                    for (int i = tid; i < slots; i += blockDim.x) {
-                        const unsigned occupied = __ballot_sync(~0u, ids[i] >= 0);
-                        int base                = 0;
-                        if (!lane && occupied) base = atomicAdd(&written, __popc(occupied));
-                        base = __shfl_sync(~0u, base, 0);
-                        if (ids[i] >= 0)
-                            dst[base + __popc(occupied & ((1u << lane) - 1u))] = {ids[i], masks[i]};
-                    }
+                    emit_sorted_union_blocks<slots>(ids, masks, sorted_ids, sorted_masks, used,
+                                                    written, dst);
                     if (!tid) tile.sub_count[half] = used;
                 }
                 __syncthreads();
@@ -152,14 +197,8 @@ classify_tiles(const __grid_constant__ SparseGqaKernelArguments<EightHeadGeometr
         if (!tid) tile.count = Tile::fallback;
         return;
     }
-    for (int i = tid; i < slots; i += blockDim.x) {
-        const unsigned occupied = __ballot_sync(~0u, ids[i] >= 0);
-        int base                = 0;
-        if (!lane && occupied) base = atomicAdd(&written, __popc(occupied));
-        base = __shfl_sync(~0u, base, 0);
-        if (ids[i] >= 0)
-            tile.blocks[base + __popc(occupied & ((1u << lane) - 1u))] = {ids[i], masks[i]};
-    }
+    emit_sorted_union_blocks<slots>(ids, masks, sorted_ids, sorted_masks, used, written,
+                                    tile.blocks);
     if (!tid) {
         tile.count = used;
         tile.live  = active;

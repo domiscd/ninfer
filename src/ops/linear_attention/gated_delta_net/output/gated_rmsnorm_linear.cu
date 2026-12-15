@@ -34,8 +34,13 @@ inline constexpr int kGdnHeadDim = 128;
 inline constexpr int kGdnHeads   = 32;
 inline constexpr int kGdnK       = kGdnHeadDim * kGdnHeads; // 4096
 inline constexpr int kGdnN       = 2048;
-inline constexpr int kDecodeMaxM    = 3;
-inline constexpr int kA16SlicedMaxM = 48;
+inline constexpr int kDecodeMaxM           = 3;
+inline constexpr int kA16SlicedAllowA8MaxM = 24;
+inline constexpr int kA16SlicedA16OnlyMaxM = 48;
+
+int a16_sliced_max_m(LinearPolicy policy) {
+    return allows_a8(policy) ? kA16SlicedAllowA8MaxM : kA16SlicedA16OnlyMaxM;
+}
 
 bool valid_gate(GatedRmsNormGate g) {
     return g == GatedRmsNormGate::SiLU || g == GatedRmsNormGate::Sigmoid;
@@ -397,9 +402,9 @@ __global__ __launch_bounds__(256) void gated_rmsnorm_fp8_a8_quantize_kernel(
     }
 }
 
-// Fast 1-warp-per-head BF16 gated RMSNorm for M=4..48: zero SMEM, zero barriers, feeds exact A16
-// Tensor Core sliced-K MMA (matching n2048_k4096.cu's A8 crossover at M>48 and
-// rmsnorm_d128_bf16x2_kernel's exact pair reduction order).
+// Fast 1-warp-per-head BF16 gated RMSNorm for M=4..24 (AllowA8) / M=4..48 (A16Only): zero SMEM,
+// zero barriers, feeds exact A16 Tensor Core sliced-K MMA matching n2048_k4096.cu's A8 crossover
+// (M >= 25) and rmsnorm_d128_bf16x2_kernel's exact pair reduction order.
 template <Epilogue Gate>
 __global__ __launch_bounds__(128, 4) void gated_rmsnorm_bf16_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ norm_weight,
@@ -448,8 +453,8 @@ void launch_a16_sliced_m4_48(const Tensor& x, const Tensor& norm_weight, const T
     using namespace detail;
     using SlicedM8  = Fp8ScheduleInstance<Fp8SlicedInstance<8, 8, 2>, kGdnK>;
     using SlicedM16 = Fp8ScheduleInstance<Fp8SlicedInstance<16, 8, 2>, kGdnK>;
-    using SlicedM32 = Fp8ScheduleInstance<Fp8SlicedInstance<32, 8, 2>, kGdnK>;
-    using SlicedM48 = Fp8ScheduleInstance<Fp8SlicedInstance<48, 4, 2>, kGdnK>;
+    using SlicedM32 = Fp8ScheduleInstance<Fp8SlicedInstance<32, 4, 2>, kGdnK>;
+    using SlicedM48 = Fp8ScheduleInstance<Fp8SlicedInstance<24, 4, 2>, kGdnK>;
     const int tokens = x.ne[2];
     gated_rmsnorm_bf16_kernel<Gate><<<dim3(kGdnHeads / 4, tokens), 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(x.data),
@@ -479,30 +484,31 @@ template <class Scale, class Tag>
 void launch_prequantized_a8(const Weight& weight, Tensor& out, detail::Fp8A8Workspace scratch,
                             int tokens, cudaStream_t stream) {
     using namespace detail;
-    using T64R16 = GdnOutSchedule<
-        Fp8A8MmaSchedule<64, 16, 128, 2, 2, 3, 2, Cache::cg, Cache::cg,
-                         Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast>,
-        Tag>;
-    using T64      = GdnOutSchedule<Fp8A8T64R64K128, Tag>;
-    using Tma64    = GdnOutSchedule<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>, Tag>;
-    using TmaMid   = GdnOutSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1>, Tag>;
-    using TmaBulk  = GdnOutSchedule<Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>, Tag>;
-    const auto op  = fp8_a8_operands<Scale>(weight, scratch, tokens);
+    using Tma32x32   = GdnOutSchedule<Fp8A8TmaMmaSchedule<32, 32, 128, 1, 2, 3, 3>, Tag>;
+    using Tma64x64   = GdnOutSchedule<Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 3, 2>, Tag>;
+    using Tma64x128  = GdnOutSchedule<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>, Tag>;
+    using Tma128x128 = GdnOutSchedule<Fp8A8TmaMmaSchedule<128, 128, 128, 4, 2, 2, 1>, Tag>;
+    using Tma256x128 = GdnOutSchedule<Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>, Tag>;
+    using Tma128x256 = GdnOutSchedule<Fp8A8TmaMmaSchedule<128, 256, 128, 2, 4, 2, 1>, Tag>;
+    const auto op    = fp8_a8_operands<Scale>(weight, scratch, tokens);
     const LinearBf16Output dst{static_cast<__nv_bfloat16*>(out.data), kGdnN};
     if (tokens <= 64) {
-        launch_fp8_a8_mma<Fp8ScheduleInstance<T64R16, kGdnK>>(op, dst, LinearIdentityEpilogue{},
-                                                              stream);
-    } else if (tokens <= 128) {
-        launch_fp8_a8_mma<Fp8ScheduleInstance<T64, kGdnK>>(op, dst, LinearIdentityEpilogue{},
-                                                           stream);
+        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<Tma32x32, kGdnK>>(op, dst, LinearIdentityEpilogue{},
+                                                                    stream, nullptr);
+    } else if (tokens <= 320) {
+        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<Tma64x64, kGdnK>>(op, dst, LinearIdentityEpilogue{},
+                                                                    stream, nullptr);
     } else if (tokens <= 640) {
-        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<Tma64, kGdnK>>(op, dst, LinearIdentityEpilogue{},
-                                                                 stream, nullptr);
-    } else if (tokens <= 1536) {
-        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<TmaMid, kGdnK>>(op, dst, LinearIdentityEpilogue{},
-                                                                  stream, nullptr);
+        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<Tma64x128, kGdnK>>(
+            op, dst, LinearIdentityEpilogue{}, stream, nullptr);
+    } else if (tokens <= 1792) {
+        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<Tma128x128, kGdnK>>(
+            op, dst, LinearIdentityEpilogue{}, stream, nullptr);
+    } else if (tokens <= 2560) {
+        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<Tma256x128, kGdnK>>(
+            op, dst, LinearIdentityEpilogue{}, stream, nullptr);
     } else {
-        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<TmaBulk, kGdnK>>(
+        launch_fp8_a8_tma_mma<Fp8ScheduleInstance<Tma128x256, kGdnK>>(
             op, dst, LinearIdentityEpilogue{}, stream, nullptr);
     }
 }
@@ -555,13 +561,14 @@ std::size_t gated_rmsnorm_linear_workspace_capacity_bytes(
 
     if (is_fused_gdn_fp8(qtype, output_rows, input_rows, head_dim)) {
         if (max_tokens <= kDecodeMaxM) return 0;
+        const int sliced_max     = a16_sliced_max_m(policy);
         std::size_t sliced_bytes = 0;
-        if (min_tokens <= kA16SlicedMaxM) {
+        if (min_tokens <= sliced_max) {
             WorkspaceLayoutBuilder sliced_layout;
             (void)sliced_layout.alloc(DType::BF16,
-                                      {input_rows, std::min(max_tokens, kA16SlicedMaxM)}, 256);
+                                      {input_rows, std::min(max_tokens, sliced_max)}, 256);
             sliced_bytes = sliced_layout.peak_bytes(1);
-            if (max_tokens <= kA16SlicedMaxM) return sliced_bytes;
+            if (max_tokens <= sliced_max) return sliced_bytes;
         }
         if (allows_a8(policy)) {
             return std::max(sliced_bytes,
@@ -640,9 +647,9 @@ void gated_rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, const Tens
             return;
         }
 
-        // Regime 1b: M=4..48 fast 1-warp/head BF16 norm -> exact A16 Tensor Core sliced-K MMA
-        // (exact A16 under both AllowA8 and A16Only, matching n2048_k4096.cu's M>48 A8 threshold).
-        if (tokens <= kA16SlicedMaxM) {
+        // Regime 1b: M=4..24 (AllowA8) / M=4..48 (A16Only) fast 1-warp/head BF16 norm -> exact A16
+        // Tensor Core sliced-K MMA (matching n2048_k4096.cu's M>=25 A8 threshold).
+        if (tokens <= a16_sliced_max_m(policy)) {
             auto scope       = workspace.scope();
             auto normalized  = workspace.alloc(DType::BF16, {kGdnK, tokens}, 256);
             const auto ws_r  = operand::range(normalized, op);
@@ -669,7 +676,7 @@ void gated_rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, const Tens
             return;
         }
 
-        // Regime 2: M>=49 with AllowA8 -> fused BF16-rounded gated_rmsnorm -> FP8 A8 quantize -> MMA/TMA.
+        // Regime 2: M>=25 with AllowA8 -> fused BF16-rounded gated_rmsnorm -> FP8 A8 quantize -> TMA.
         if (allows_a8(policy)) {
             auto scope       = workspace.scope();
             const auto before = workspace.used();

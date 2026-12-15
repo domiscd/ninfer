@@ -299,12 +299,9 @@ SparseGqaPlan select_eight_head_plan(KvCacheStorage storage, int tokens, std::in
                                      bool allow_union) {
     const bool union_grid = allow_union && tokens >= 16 && queries >= union_min_queries(storage);
     if (union_grid && bucket > ContextBucket::K2) {
-        const auto groups = ((queries + 7) / 8) * heads.kv;
-        const auto slots  = std::int64_t(sms) * (storage == KvCacheStorage::BFloat16 ? 2 : 1);
-        const int splits =
-            int(std::bit_floor(unsigned(std::clamp<std::int64_t>(slots / groups, 1, 16))));
-        return {sparse_gqa_fallback_tile(storage).rows, splits, SparseGqaInstance::BlockUnion,
-                splits > 1};
+        // Keep BlockUnion single-split across chunk widths so prefill chunk boundaries
+        // preserve identical softmax accumulation order without partial-merge overhead.
+        return {sparse_gqa_fallback_tile(storage).rows, 1, SparseGqaInstance::BlockUnion, false};
     }
     const auto visible    = std::min(context_bucket_tokens(bucket), kMaxSelectedTokens);
     const bool native     = storage == KvCacheStorage::BFloat16;

@@ -59,10 +59,10 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     const auto hidden = dimension(c.text.hidden), channels = dimension(c.text.residual_width());
     const auto index_key = dimension(c.text.qsa.index_key_width());
     const auto batch     = dimension(o.max_concurrency);
-    const auto sequence    = execution::sequence_parallel_policy(ranks);
-    const bool has_dflash2 = c.dflash2.has_value();
-    const bool has_spec    = c.mtp || has_dflash2;
-    const auto width       = dimension(has_spec ? std::uint64_t(o.speculative.draft_tokens) + 1 : 1);
+    const auto sequence  = execution::sequence_parallel_policy(ranks);
+    const bool has_draft = c.draft.has_value();
+    const bool has_spec  = c.mtp || has_draft;
+    const auto width     = dimension(has_spec ? std::uint64_t(o.speculative.draft_tokens) + 1 : 1);
     const auto positions   = dimension(std::max<std::uint64_t>(chunk, std::uint64_t(batch) * width));
     const auto tensor    = [&](DType dtype, std::initializer_list<std::int32_t> shape,
                             const char* label) { return b.add_tensor(dtype, shape, 256, label); };
@@ -112,22 +112,28 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         return out;
     };
     TensorRegion last_ingress = out.sampling ? *out.sampling : out.batch.row_overlays;
+    if (width > 1) {
+        out.speculative.emplace().extents = rows();
+        last_ingress                      = out.speculative->extents;
+    }
+    if (c.draft) {
+        auto& draft          = out.dflash.emplace();
+        draft.valid_columns  = rows();
+        draft.proposal_rows  = rows();
+        draft.lookup_lengths = rows();
+        draft.lookup_ids =
+            tensor(DType::I32, {std::max(1, width - 1), batch}, "DFlash2 lookup IDs");
+        draft.skip_proposal = tensor(DType::I32, {1}, "DFlash2 lookup bypass flag");
+        last_ingress        = draft.skip_proposal;
+    }
     if (c.mtp) {
         auto& mtp         = out.mtp.emplace();
-        mtp.extents       = rows();
         mtp.frontiers     = rows();
         mtp.previous_rope = tensor(DType::I32, {3, batch}, "previous anchor coordinates");
         for (int step = 0; step < width - 1; ++step)
             mtp.draft_steps.push_back(metadata(batch, {}, false));
         last_ingress =
             mtp.draft_steps.empty() ? mtp.previous_rope : mtp.draft_steps.back().record_offsets;
-    } else if (has_dflash2) {
-        auto& df          = out.dflash2.emplace();
-        df.extents        = rows();
-        df.lookup_lengths = rows();
-        df.lookup_ids     = tensor(DType::I32, {std::max(1, width - 1), batch}, "DFlash2 lookup IDs");
-        df.skip_proposal  = tensor(DType::I32, {1}, "DFlash2 lookup bypass flag");
-        last_ingress      = df.skip_proposal;
     }
     out.ingress = {
         out.anchors.region.offset,
@@ -143,10 +149,8 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         out.mtp->skip_first             = rows();
         out.mtp->history_base_positions = rows();
         last_commit                     = out.mtp->history_base_positions;
-    } else if (out.dflash2) {
-        out.dflash2->last_columns = rows();
-        last_commit               = out.dflash2->last_columns;
     }
+    if (out.dflash) last_commit = out.dflash->last_columns = rows();
     out.commit_ingress        = {out.commit_destination_offsets.region.offset,
                                  last_commit.region.offset + last_commit.region.bytes -
                                      out.commit_destination_offsets.region.offset,
@@ -175,6 +179,26 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
     }
     out.host_region = {out.ingress.offset,
                        last_host.region.offset + last_host.region.bytes - out.ingress.offset, 256};
+    if (out.dflash) {
+        auto& d          = *out.dflash;
+        const int window = dimension(c.draft->sliding_window.value());
+        if (chunk > std::uint32_t(window)) {
+            const int retained =
+                dimension(std::min<std::uint64_t>(chunk, std::uint64_t(window) * batch));
+            const auto reserve = [&](int n, const char* label) {
+                return tensor(DType::I32, {n}, label);
+            };
+            auto& packed          = d.packed.emplace();
+            packed.source_indices = reserve(retained, "DFlash2 retained source indices");
+            packed.cu_seqlens     = reserve(batch + 1, "DFlash2 packed cumulative lengths");
+            packed.seq_lengths    = reserve(batch, "DFlash2 packed segment lengths");
+            packed.token_to_seq   = reserve(retained, "DFlash2 packed segment indices");
+            const auto begin      = packed.source_indices.region.offset;
+            const auto end = packed.token_to_seq.region.offset + packed.token_to_seq.region.bytes;
+            packed.ingress = {begin, end - begin, 256};
+            out.host_region.bytes = end - out.host_region.offset;
+        }
+    }
     if (!scoring) {
         const auto packed = [&](bool ple) {
             const auto capacity   = packed_input_layout(0, dimension(chunk), batch, ple);
@@ -195,8 +219,31 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
                 tensor(DType::BF16, {channels, sequence.local_capacity(dimension(chunk))},
                        "packed MTP conditioning");
     }
-    if (out.mtp) out.mtp->verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
-    if (out.dflash2) out.dflash2->verify_ids = tensor(DType::I32, {width * batch}, "DFlash2 verify IDs");
+    if (out.speculative) {
+        auto& spec      = *out.speculative;
+        spec.verify_ids = tensor(DType::I32, {width * batch}, "verify IDs");
+        spec.drafts     = c.draft ? tensor(DType::I32, {width - 1, batch}, "DFlash2 proposals")
+                                  : tensor(DType::I32, {batch, width - 1}, "MTP proposals");
+        out.gdn_records = plan_gdn_replay_records(
+            b, {static_cast<std::int32_t>(c.text.gdn_layers), batch, width,
+                dimension(gdn.conv_channels()), dimension(gdn.key_heads),
+                dimension(gdn.value_heads), dimension(gdn.key_dim), dimension(gdn.value_dim)});
+    }
+    if (out.dflash) {
+        auto& d     = *out.dflash;
+        const int k = dimension(c.draft->dflash2->selector_top_k);
+        d.features =
+            tensor(DType::BF16,
+                   {dimension(std::uint64_t(hidden) * c.draft->target_layer_ids.size()), positions},
+                   "DFlash2 target features");
+        d.ids           = tensor(DType::I32, {width, batch}, "DFlash2 masked IDs");
+        d.positions     = tensor(DType::I32, {width, batch}, "DFlash2 proposal positions");
+        d.candidate_ids = tensor(DType::I32, {k, std::max(1, width - 1), batch},
+                                 "DFlash2 candidate IDs");
+        d.proposal_q = tensor(DType::FP32, {k, std::max(1, width - 1), batch},
+                              "DFlash2 proposal probabilities");
+        d.window_count = tensor(DType::I32, {1}, "DFlash2 window length");
+    }
     if (runtime_shortlist) {
         const auto seen_words    = dimension((public_tokens + 31U) / 32U);
         out.shortlist_lane_tails = tensor(DType::I32, {shortlist::capacity, batch},
@@ -228,12 +275,6 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         DType::I32,
         {dimension(c.text.moe.experts), static_cast<std::int32_t>(c.text.layers.size())},
         "overlay active expert masks");
-    if (c.mtp || has_dflash2) {
-        out.gdn_records = plan_gdn_replay_records(
-            b, {static_cast<std::int32_t>(c.text.gdn_layers), batch, width,
-                dimension(gdn.conv_channels()), dimension(gdn.key_heads),
-                dimension(gdn.value_heads), dimension(gdn.key_dim), dimension(gdn.value_dim)});
-    }
     if (c.mtp) {
         out.prefill_conditioning =
             tensor(DType::BF16, {channels, sequence.local_capacity(dimension(chunk)) + 1},
@@ -252,30 +293,15 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         mtp.tail_coordinates = tensor(DType::I32, {3, batch, 3}, "MTP working tail coordinates");
         mtp.tail_key_offsets = tensor(DType::I64, {batch}, "MTP tail key offsets");
         mtp.tail_coordinate_offsets = tensor(DType::I64, {batch}, "MTP tail coordinate offsets");
-        mtp.drafts                  = tensor(DType::I32, {batch, width - 1}, "MTP proposals");
         // Draft inputs borrow the anchor or the preceding contiguous proposal column.
         for (int step = 0; step < width - 1; ++step) {
             auto& ids = mtp.draft_steps[step].ids;
-            ids       = step == 0 ? out.anchors : mtp.drafts;
+            ids       = step == 0 ? out.anchors : out.speculative->drafts;
             if (step) ids.region.offset += (step - 1) * batch * sizeof(TokenId);
             ids.shape            = {batch, 1, 1, 1};
             ids.region.bytes     = batch * sizeof(TokenId);
             ids.region.alignment = alignof(TokenId);
         }
-    } else if (out.dflash2) {
-        auto& df               = *out.dflash2;
-        const auto feat_width  = dimension(c.dflash2->feature_width());
-        const auto steps       = std::max(1, width - 1);
-        const auto top_k       = dimension(c.dflash2->selector_top_k);
-        df.prefill_features    = tensor(DType::BF16, {feat_width, dimension(chunk)},
-                                        "DFlash2 prefill target features");
-        df.pending_features    = tensor(DType::BF16, {feat_width, width, batch},
-                                        "DFlash2 pending target features");
-        df.block_ids           = tensor(DType::I32, {width, batch}, "DFlash2 block IDs");
-        df.block_positions     = tensor(DType::I32, {width, batch}, "DFlash2 block positions");
-        df.drafts              = tensor(DType::I32, {steps, batch}, "DFlash2 proposals");
-        df.candidate_ids       = tensor(DType::I32, {top_k, steps, batch}, "DFlash2 candidates");
-        df.proposal_q          = tensor(DType::FP32, {top_k, steps, batch}, "DFlash2 proposal q");
     }
     if (device_ple)
         out.ple_embedding = tensor(DType::BF16, {dimension(c.text.ple.embedding), positions},
@@ -294,13 +320,11 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
                    "head logits");
         out.sampled_ids   = tensor(DType::I32, {width, batch}, "generated IDs");
         out.output_counts = rows();
-        if (out.mtp) {
+        if (out.speculative) {
             out.top1_probabilities = tensor(DType::FP32, {batch}, "target top-1 probabilities");
-            out.draft_confidences  = tensor(DType::FP32, {batch, width - 1}, "draft confidences");
-        } else if (out.dflash2) {
-            out.top1_probabilities = tensor(DType::FP32, {batch}, "target top-1 probabilities");
-            out.draft_confidences  =
-                tensor(DType::FP32, {std::max(1, width - 1), batch}, "DFlash2 draft confidences");
+            out.draft_confidences =
+                out.dflash ? tensor(DType::FP32, {width - 1, batch}, "DFlash2 draft confidences")
+                           : tensor(DType::FP32, {batch, width - 1}, "draft confidences");
         }
         out.token_counts =
             tensor(DType::I32, {static_cast<std::int32_t>(public_tokens), batch}, "token counts");
@@ -382,8 +406,16 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
         alignof(ops::RowOverlayBinding));
     if (out.sampling)
         out.sampling = plane(DType::I32, {static_cast<int>(sizeof(ops::SamplingConfig) / 4), n});
+    if (out.speculative) out.speculative->extents = row();
+    if (out.dflash) {
+        out.dflash->valid_columns  = row();
+        out.dflash->proposal_rows  = row();
+        out.dflash->lookup_lengths = row();
+        out.dflash->lookup_ids =
+            plane(DType::I32, {std::max(1, dimension(width) - 1), n});
+        out.dflash->skip_proposal = plane(DType::I32, {1});
+    }
     if (out.mtp) {
-        out.mtp->extents       = row();
         out.mtp->frontiers     = row();
         out.mtp->previous_rope = plane(DType::I32, {3, n});
         for (std::size_t step = 0; step < out.mtp->draft_steps.size(); ++step) {
@@ -401,12 +433,6 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
             draft.ingress             = {begin, layout.end() - begin, alignof(void*)};
             if (!step) draft.ids = out.anchors;
         }
-    } else if (out.dflash2) {
-        out.dflash2->extents        = row();
-        out.dflash2->lookup_lengths = row();
-        out.dflash2->lookup_ids =
-            plane(DType::I32, {std::max(1, dimension(width) - 1), n});
-        out.dflash2->skip_proposal = plane(DType::I32, {1});
     }
     out.ingress = {backing.ingress.offset, layout.end() - backing.ingress.offset, 256};
     out.commit_destination_offsets = plane(DType::I64, {n});
@@ -419,9 +445,8 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
         out.mtp->active_columns         = row();
         out.mtp->skip_first             = row();
         out.mtp->history_base_positions = row();
-    } else if (out.dflash2) {
-        out.dflash2->last_columns = row();
     }
+    if (out.dflash) out.dflash->last_columns = row();
     out.commit_ingress = {commit_begin, layout.end() - commit_begin, alignof(void*)};
     if (layout.end() > backing.commit_ingress.offset + backing.commit_ingress.bytes)
         throw std::logic_error("Qwen4Exp control view exceeds its backing");
@@ -429,13 +454,11 @@ void select_buffer_rows(BufferLayout& out, const BufferLayout& backing, std::uin
         ControlLayout result(backing.sampled_ids->region.offset);
         out.sampled_ids   = result.plane(DType::I32, {dimension(width), n});
         out.output_counts = result.plane(DType::I32, {n});
-        if (out.mtp) {
-            out.top1_probabilities = result.plane(DType::FP32, {n});
-            out.draft_confidences  = result.plane(DType::FP32, {n, dimension(width - 1)});
-        } else if (out.dflash2) {
+        if (out.speculative) {
             out.top1_probabilities = result.plane(DType::FP32, {n});
             out.draft_confidences =
-                result.plane(DType::FP32, {std::max(1, dimension(width) - 1), n});
+                out.dflash ? result.plane(DType::FP32, {dimension(width - 1), n})
+                           : result.plane(DType::FP32, {n, dimension(width - 1)});
         }
     }
     const auto positions = out.decode.positions, rope = out.decode.rope_positions;

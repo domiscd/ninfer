@@ -93,7 +93,7 @@ void controls() {
                 require(view.ingress.bytes < backing.ingress.bytes / 4,
                         "single-row controls still transfer resident capacity");
             if (!mtp) continue;
-            bind(view.mtp->extents);
+            bind(view.speculative->extents);
             bind(view.mtp->frontiers);
             for (const auto& step : view.mtp->draft_steps) {
                 bind(step.live_rows);

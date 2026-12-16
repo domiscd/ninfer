@@ -25,17 +25,21 @@ using namespace ninfer::test;
 
 namespace {
 
-constexpr std::int32_t kHidden       = 5120;
 constexpr std::int32_t kMaximumWidth = 16;
-constexpr std::int32_t kGroups       = 320;
 constexpr std::int32_t kTaps         = 2;
 constexpr std::int32_t kSides        = 2;
 constexpr std::int32_t kMaximumBatch = 8;
 constexpr std::int32_t kMaximumCols  = kMaximumWidth * kMaximumBatch;
 
-constexpr std::array<std::int32_t, 27> kSampledRows{
+constexpr std::array<std::int32_t, 27> kSampledRowsAll{
     0,   7,   8,   15,  16,   17,   31,   32,   63,   64,   127,  128,  255, 256,
     319, 320, 639, 640, 1023, 1024, 2047, 2048, 2559, 2560, 4095, 4096, 5119};
+std::vector<std::int32_t> sampled_rows_for(std::int32_t hidden) {
+    std::vector<std::int32_t> rows;
+    for (std::int32_t r : kSampledRowsAll)
+        if (r < hidden) rows.push_back(r);
+    return rows;
+}
 constexpr std::array<std::pair<int, int>, 6> kGraphCases{
     {{3, 3}, {13, 5}, {11, 7}, {14, 6}, {15, 6}, {16, 8}}};
 constexpr ReductionCriterion kCriterion{/*relative_l2=*/3.2e-3,
@@ -70,17 +74,17 @@ std::vector<float> make_activation(std::int32_t input_rows) {
     return result;
 }
 
-std::vector<std::uint16_t> make_base_kernel() {
-    std::vector<std::uint16_t> result(static_cast<std::size_t>(kHidden) * kTaps * kSides);
+std::vector<std::uint16_t> make_base_kernel(std::int32_t hidden) {
+    std::vector<std::uint16_t> result(static_cast<std::size_t>(hidden) * kTaps * kSides);
     for (std::int32_t side = 0; side < kSides; ++side) {
         for (std::int32_t tap = 0; tap < kTaps; ++tap) {
-            for (std::int32_t row = 0; row < kHidden; ++row) {
+            for (std::int32_t row = 0; row < hidden; ++row) {
                 const float center =
                     side == 1 ? (tap == 0 ? 0.375F : -0.15625F) : (tap == 0 ? -0.25F : 0.0625F);
                 const float variation =
-                    signed_pattern(static_cast<std::uint32_t>((side * kTaps + tap) * kHidden + row),
+                    signed_pattern(static_cast<std::uint32_t>((side * kTaps + tap) * hidden + row),
                                    211U, 1.0F / 32768.0F);
-                result[static_cast<std::size_t>(side * kTaps + tap) * kHidden + row] =
+                result[static_cast<std::size_t>(side * kTaps + tap) * hidden + row] =
                     f32_to_bf16(center + variation);
             }
         }
@@ -88,16 +92,17 @@ std::vector<std::uint16_t> make_base_kernel() {
     return result;
 }
 
-std::vector<std::uint16_t> make_finish_delta() {
-    std::vector<std::uint16_t> result(static_cast<std::size_t>(kGroups) * kTaps * kMaximumCols);
+std::vector<std::uint16_t> make_finish_delta(std::int32_t hidden) {
+    const std::int32_t groups = hidden / 16;
+    std::vector<std::uint16_t> result(static_cast<std::size_t>(groups) * kTaps * kMaximumCols);
     for (std::int32_t col = 0; col < kMaximumCols; ++col) {
         for (std::int32_t tap = 0; tap < kTaps; ++tap) {
-            for (std::int32_t group = 0; group < kGroups; ++group) {
+            for (std::int32_t group = 0; group < groups; ++group) {
                 const float center    = tap == 0 ? 0.046875F : -0.03125F;
                 const float variation = signed_pattern(
-                    static_cast<std::uint32_t>((col * kTaps + tap) * kGroups + group), 307U,
+                    static_cast<std::uint32_t>((col * kTaps + tap) * groups + group), 307U,
                     1.0F / 65536.0F);
-                result[(static_cast<std::size_t>(col) * kTaps + tap) * kGroups + group] =
+                result[(static_cast<std::size_t>(col) * kTaps + tap) * groups + group] =
                     f32_to_bf16(center + variation);
             }
         }
@@ -105,14 +110,14 @@ std::vector<std::uint16_t> make_finish_delta() {
     return result;
 }
 
-std::vector<std::uint16_t> make_residual() {
-    std::vector<std::uint16_t> result(static_cast<std::size_t>(kHidden) * kMaximumCols);
+std::vector<std::uint16_t> make_residual(std::int32_t hidden) {
+    std::vector<std::uint16_t> result(static_cast<std::size_t>(hidden) * kMaximumCols);
     for (std::int32_t col = 0; col < kMaximumCols; ++col) {
-        for (std::int32_t row = 0; row < kHidden; ++row) {
+        for (std::int32_t row = 0; row < hidden; ++row) {
             const float value = signed_pattern(
-                static_cast<std::uint32_t>(static_cast<std::uint64_t>(col) * kHidden + row), 401U,
+                static_cast<std::uint32_t>(static_cast<std::uint64_t>(col) * hidden + row), 401U,
                 1.0F / 4096.0F);
-            result[static_cast<std::size_t>(col) * kHidden + row] = f32_to_bf16(value);
+            result[static_cast<std::size_t>(col) * hidden + row] = f32_to_bf16(value);
         }
     }
     return result;
@@ -120,12 +125,13 @@ std::vector<std::uint16_t> make_residual() {
 
 std::vector<double> projection_oracle(const quantized_weight::PackedWeight& weight,
                                       const std::vector<float>& activation,
-                                      std::int32_t input_rows) {
-    std::vector<double> projection(kSampledRows.size() * kMaximumCols);
-    for (std::size_t sample = 0; sample < kSampledRows.size(); ++sample) {
+                                      std::int32_t input_rows,
+                                      const std::vector<std::int32_t>& sampled_rows) {
+    std::vector<double> projection(sampled_rows.size() * kMaximumCols);
+    for (std::size_t sample = 0; sample < sampled_rows.size(); ++sample) {
         for (std::int32_t col = 0; col < kMaximumCols; ++col) {
             projection[sample * kMaximumCols + col] = quantized_weight::dot_fp64(
-                weight, kSampledRows[sample],
+                weight, sampled_rows[sample],
                 activation.data() + static_cast<std::size_t>(col) * input_rows, input_rows);
         }
     }
@@ -135,27 +141,29 @@ std::vector<double> projection_oracle(const quantized_weight::PackedWeight& weig
 std::vector<double> result_oracle(const std::vector<double>& projection,
                                   const std::vector<std::uint16_t>& base_kernel,
                                   const std::vector<std::uint16_t>& finish_delta,
-                                  const std::vector<std::uint16_t>& residual, std::int32_t width,
-                                  std::int32_t batch_size) {
-    const std::int32_t cols = width * batch_size;
+                                  const std::vector<std::uint16_t>& residual, std::int32_t hidden,
+                                  const std::vector<std::int32_t>& sampled_rows,
+                                  std::int32_t width, std::int32_t batch_size) {
+    const std::int32_t groups = hidden / 16;
+    const std::int32_t cols   = width * batch_size;
     std::vector<double> result;
-    result.reserve(kSampledRows.size() * static_cast<std::size_t>(cols));
-    for (std::size_t sample = 0; sample < kSampledRows.size(); ++sample) {
-        const std::int32_t row   = kSampledRows[sample];
+    result.reserve(sampled_rows.size() * static_cast<std::size_t>(cols));
+    for (std::size_t sample = 0; sample < sampled_rows.size(); ++sample) {
+        const std::int32_t row   = sampled_rows[sample];
         const std::int32_t group = row / 16;
         for (std::int32_t col = 0; col < cols; ++col) {
-            const std::size_t residual_offset = static_cast<std::size_t>(col) * kHidden + row;
+            const std::size_t residual_offset = static_cast<std::size_t>(col) * hidden + row;
             const std::size_t delta0_offset =
-                (static_cast<std::size_t>(col) * kTaps) * kGroups + group;
+                (static_cast<std::size_t>(col) * kTaps) * groups + group;
             const double current_coefficient =
-                static_cast<double>(bf16_to_f32(base_kernel[2 * kHidden + row])) +
+                static_cast<double>(bf16_to_f32(base_kernel[2 * hidden + row])) +
                 static_cast<double>(bf16_to_f32(finish_delta[delta0_offset]));
             double value = static_cast<double>(bf16_to_f32(residual[residual_offset])) +
                            current_coefficient * projection[sample * kMaximumCols + col];
             if ((col % width) != 0) {
                 const double previous_coefficient =
-                    static_cast<double>(bf16_to_f32(base_kernel[3 * kHidden + row])) +
-                    static_cast<double>(bf16_to_f32(finish_delta[delta0_offset + kGroups]));
+                    static_cast<double>(bf16_to_f32(base_kernel[3 * hidden + row])) +
+                    static_cast<double>(bf16_to_f32(finish_delta[delta0_offset + groups]));
                 value += previous_coefficient * projection[sample * kMaximumCols + col - 1];
             }
             result.push_back(value);
@@ -164,68 +172,74 @@ std::vector<double> result_oracle(const std::vector<double>& projection,
     return result;
 }
 
-std::vector<double> gather_actual(const void* device, std::int32_t width, std::int32_t batch_size) {
+std::vector<double> gather_actual(const void* device, std::int32_t hidden,
+                                  const std::vector<std::int32_t>& sampled_rows,
+                                  std::int32_t width, std::int32_t batch_size) {
     const std::int32_t cols = width * batch_size;
     const std::vector<double> full =
-        from_device_bf16(device, static_cast<std::size_t>(kHidden) * cols);
+        from_device_bf16(device, static_cast<std::size_t>(hidden) * cols);
     std::vector<double> result;
-    result.reserve(kSampledRows.size() * static_cast<std::size_t>(cols));
-    for (const std::int32_t row : kSampledRows) {
+    result.reserve(sampled_rows.size() * static_cast<std::size_t>(cols));
+    for (const std::int32_t row : sampled_rows) {
         for (std::int32_t col = 0; col < cols; ++col) {
-            result.push_back(full[static_cast<std::size_t>(col) * kHidden + row]);
+            result.push_back(full[static_cast<std::size_t>(col) * hidden + row]);
         }
     }
     return result;
 }
 
-int run_profile(std::int32_t input_rows) {
-    const std::vector<float> activation = make_activation(input_rows);
+int run_profile(std::int32_t hidden, std::int32_t input_rows) {
+    const std::int32_t groups                   = hidden / 16;
+    const std::vector<std::int32_t> sampled_rows = sampled_rows_for(hidden);
+    const std::vector<float> activation         = make_activation(input_rows);
     std::vector<std::uint16_t> activation_bits(activation.size());
     std::transform(activation.begin(), activation.end(), activation_bits.begin(), f32_to_bf16);
-    const std::vector<std::uint16_t> base_kernel  = make_base_kernel();
-    const std::vector<std::uint16_t> finish_delta = make_finish_delta();
-    const std::vector<std::uint16_t> residual     = make_residual();
+    const std::vector<std::uint16_t> base_kernel  = make_base_kernel(hidden);
+    const std::vector<std::uint16_t> finish_delta = make_finish_delta(hidden);
+    const std::vector<std::uint16_t> residual     = make_residual(hidden);
 
     quantized_weight::PatternedWeightOptions weight_options;
     weight_options.row_split_scale = quantized_weight::RowSplitScalePattern::Tiny;
     weight_options.row_split_codes = quantized_weight::RowSplitCodePattern::Hashed;
     input_projection::DevicePackedWeight projection_weight(quantized_weight::make_patterned_weight(
-        QType::Q8_G32_FP16, kHidden, input_rows, 503U + static_cast<std::uint32_t>(input_rows),
+        QType::Q8_G32_FP16, hidden, input_rows,
+        503U + static_cast<std::uint32_t>(input_rows) + static_cast<std::uint32_t>(hidden),
         weight_options));
     const std::vector<double> projection =
-        projection_oracle(projection_weight.host, activation, input_rows);
+        projection_oracle(projection_weight.host, activation, input_rows, sampled_rows);
 
     DeviceBuffer activation_device = to_device(activation_bits);
     DeviceBuffer base_device       = to_device(base_kernel);
     DeviceBuffer delta_device      = to_device(finish_delta);
     const std::size_t capacity     = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-        input_rows, 2, 16, 1, kMaximumBatch);
+        hidden, input_rows, 2, 16, 1, kMaximumBatch);
 
-    Tensor base(base_device.span(), DType::BF16, {kHidden, kTaps, kSides});
+    Tensor base(base_device.span(), DType::BF16, {hidden, kTaps, kSides});
     const Weight weight = projection_weight.view();
     int failures        = 0;
     for (int width = 2; width <= 16; ++width)
         for (int batch_size = 1; batch_size <= 8; ++batch_size) {
             const std::size_t bytes =
-                static_cast<std::size_t>(kHidden) * width * batch_size * sizeof(std::uint16_t);
+                static_cast<std::size_t>(hidden) * width * batch_size * sizeof(std::uint16_t);
             const auto exact = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                input_rows, width, width, batch_size, batch_size);
+                hidden, input_rows, width, width, batch_size, batch_size);
             if (exact > capacity)
                 throw std::runtime_error("workspace interval does not cover exact shape");
             GuardedDeviceBuffer scratch(exact);
             MemoryArena workspace(scratch.span().subspan(0, exact));
             GuardedDeviceBuffer residual_device(bytes);
             Tensor x(activation_device.span(), DType::BF16, {input_rows, width, batch_size});
-            Tensor delta(delta_device.span(), DType::BF16, {kGroups, kTaps, width, batch_size});
-            Tensor residual_view(residual_device.span(), DType::BF16, {kHidden, width, batch_size});
-            const auto expected =
-                result_oracle(projection, base_kernel, finish_delta, residual, width, batch_size);
+            Tensor delta(delta_device.span(), DType::BF16, {groups, kTaps, width, batch_size});
+            Tensor residual_view(residual_device.span(), DType::BF16, {hidden, width, batch_size});
+            const auto expected = result_oracle(projection, base_kernel, finish_delta, residual,
+                                                hidden, sampled_rows, width, batch_size);
             const bool graph_case = std::find(kGraphCases.begin(), kGraphCases.end(),
                                               std::pair{width, batch_size}) != kGraphCases.end();
             const auto verify     = [&](const std::string& label) {
                 failures += verify_reduction(
-                    label, gather_actual(residual_device.data(), width, batch_size), expected,
-                    kCriterion);
+                    label, gather_actual(residual_device.data(), hidden, sampled_rows, width,
+                                         batch_size),
+                    expected, kCriterion);
                 failures += residual_device.verify_guards(label);
                 failures += scratch.verify_guards(label + " workspace");
                 if (workspace.used() != 0 || workspace.peak_used() != exact) {
@@ -283,6 +297,8 @@ int run_profile(std::int32_t input_rows) {
 } // namespace
 
 int main() {
-    return linear_common::run_test_main("linear_dynamic_grouped_conv_add",
-                                        [] { return run_profile(4096) + run_profile(17408); });
+    return linear_common::run_test_main("linear_dynamic_grouped_conv_add", [] {
+        return run_profile(2048, 2048) + run_profile(2048, 6144) + run_profile(5120, 4096) +
+               run_profile(5120, 17408);
+    });
 }

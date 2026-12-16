@@ -191,9 +191,19 @@ void TextRun::mixer(std::uint32_t i, const QsaSubmit& submit) {
     else
         attention_mixed_ = false;
     tap_tensor(HiddenStateTapPoint::AttnInput, static_cast<std::int32_t>(i), roots_.input);
-    if (execution_.dflash2_features.data && parameters_.dflash2_drafter) {
-        parameters_.dflash2_drafter->capture_feature(i, roots_.input, execution_.dflash2_features,
-                                                     cuda_);
+    if (execution_.features.data) {
+        const auto slot = parameters_.profile->text.feature_slots[i];
+        if (slot >= 0) {
+            const auto width = std::size_t(roots_.input.ne[0]) * sizeof(std::uint16_t);
+            const auto rows  = static_cast<std::size_t>(roots_.input.ne[1]);
+            auto dest = execution_.features.view({execution_.features.ne[0], roots_.input.ne[1]})
+                            .slice(0, slot * roots_.input.ne[0], roots_.input.ne[0]);
+            const auto pitch      = static_cast<std::size_t>(dest.nb[1]);
+            const auto dest_bytes = (rows - 1) * pitch + width;
+            copy_rows_async({dest.data, dest_bytes, dest.device}, pitch,
+                            {roots_.input.data, roots_.input.bytes(), roots_.input.device},
+                            static_cast<std::size_t>(roots_.input.nb[1]), width, rows, cuda_);
+        }
     }
     if (const auto* g = std::get_if<GdnParameters>(&p.mixer)) {
         const auto* packed = std::get_if<PackedPrefillState>(&update_);

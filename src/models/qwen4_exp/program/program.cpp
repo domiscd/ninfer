@@ -225,11 +225,6 @@ PleResidencyStatus RankProgramImpl::ple_residency_status() const {
         out.reason    = "live PLE eviction requires single-rank execution";
         return out;
     }
-    if (parameters.dflash2_drafter) {
-        out.supported = false;
-        out.reason    = "DFlash2 requires Resident Device PLE";
-        return out;
-    }
     if (shape.lookup_min_match != 0) {
         out.supported = false;
         out.reason    = "lookup drafts require Resident Device PLE";

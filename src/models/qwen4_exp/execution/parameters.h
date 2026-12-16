@@ -1,7 +1,6 @@
 #pragma once
 
 #include "models/qwen4_exp/execution/profile.h"
-#include "models/qwen4_exp/dflash2/drafter.h"
 #include "models/qwen4_exp/model.h"
 #include "models/common/moe/execution.h"
 #include "ninfer/ops/gated_residual.h"
@@ -83,6 +82,27 @@ struct MtpParameters {
     MtpHistoryParameters history;
 };
 
+struct DynamicConvParameters {
+    Tensor base;
+    LinearParameters projection;
+};
+
+struct DraftLayerParameters {
+    Tensor input_norm, post_attention_norm, query_norm, key_norm;
+    LinearParameters query_key_value, output, gate_up, down;
+    Weight context_key, context_value;
+    DynamicConvParameters attention_conv, mlp_conv;
+};
+
+struct DraftParameters {
+    Weight embedding;
+    LinearParameters feature_projection, head, selector;
+    Tensor context_norm, final_norm;
+    Weight predecessor_codebook, successor_codebook;
+    std::vector<DraftLayerParameters> layers;
+    bool runtime_shortlist = false;
+};
+
 class Parameters {
 public:
     explicit Parameters(const ModelShard&, std::shared_ptr<const ModelProfile>);
@@ -92,7 +112,7 @@ public:
     const std::shared_ptr<const ModelProfile> profile;
     TextParameters text;
     std::optional<MtpParameters> mtp;
-    std::optional<dflash2::Qwen4DFlash2Drafter> dflash2_drafter;
+    std::optional<DraftParameters> draft;
     std::optional<qwen::VisionParameters> vision;
 };
 } // namespace ninfer::models::qwen4_exp::execution

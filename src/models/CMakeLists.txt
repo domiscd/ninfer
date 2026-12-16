@@ -1,5 +1,3 @@
-include(qwen4_exp/dflash2/sources.cmake)
-
 # Definitions and immutable weights are independent of execution ownership.
 add_library(ninfer_model_loading STATIC
   registry.cpp
@@ -21,7 +19,7 @@ add_library(ninfer_model_loading STATIC
   gemma_embedding2/load.cpp
   gemma_embedding2/model.cpp)
 ninfer_internal_includes(ninfer_model_loading)
-target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_deployment ninfer_qwen4_dflash2)
+target_link_libraries(ninfer_model_loading PUBLIC ninfer_artifact ninfer_text ninfer_ops ninfer_deployment)
 target_compile_definitions(ninfer_model_loading PUBLIC
   NINFER_ENABLE_INKLING2=$<BOOL:${NINFER_ENABLE_INKLING2}>
   NINFER_ENABLE_QWEN3_5=$<BOOL:${NINFER_ENABLE_QWEN3_5}>)

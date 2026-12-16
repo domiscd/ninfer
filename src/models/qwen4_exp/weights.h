@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/dflash/weights.h"
 #include "models/common/weights.h"
 #include "models/common/qwen/vision/parameters.h"
 #include "core/weight_bank.h"
@@ -59,6 +60,8 @@ struct MtpWeights {
 struct ModelWeights {
     TextWeights text;
     std::optional<MtpWeights> mtp;
+    std::optional<dflash::Weights> draft;
+    bool draft_runtime_shortlist = false;
     std::optional<qwen::VisionWeights> vision;
 };
 

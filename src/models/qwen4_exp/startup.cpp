@@ -52,9 +52,6 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
     const bool can_device_ple             = supports_device_ple(definition_->ple_parameters());
     const bool can_host_ple               = supports_host_ple(definition_->ple_parameters());
     const bool lookup_requires_device_ple = options.speculative.lookup_min_match != 0;
-    const bool dflash2_requires_device_ple =
-        options.speculative.backend == SpeculativeBackend::DFlash2 ||
-        definition_->config().dflash2.has_value();
     if (options.ple_placement == PlePlacement::Device && !can_device_ple)
         throw std::invalid_argument(
             "Device PLE placement requires homogeneous paged NF4 or split-plane U4Z8 PLE shards");
@@ -66,12 +63,6 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         if (!can_host_ple)
             throw std::invalid_argument("Host PLE placement requires NF4 or U4Z8 PLE shards");
     }
-    if (dflash2_requires_device_ple &&
-        (options.ple_placement == PlePlacement::Disk ||
-         options.ple_placement == PlePlacement::Host || !can_device_ple))
-        throw std::invalid_argument(
-            "Qwen4Exp DFlash2 requires Resident Device PLE (homogeneous paged NF4 or split-plane "
-            "U4Z8 PLE shards that fit on the GPU); Disk/Host PLE is not supported with DFlash2");
     if (lookup_requires_device_ple &&
         (options.ple_placement == PlePlacement::Disk ||
          options.ple_placement == PlePlacement::Host || !can_device_ple))
@@ -85,9 +76,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
     profile_disk_ = execution::describe_model(*definition_, ple::Placement::Disk);
     profile       = profile_disk_;
     offload_      = describe_moe_plan(*profile_disk_, options.moe);
-    const std::size_t dflash2_bytes =
-        definition_->dflash2_manifest() ? definition_->dflash2_manifest()->device_bytes : 0;
-    const bool requires_device_ple = lookup_requires_device_ple || dflash2_requires_device_ple;
+    const bool requires_device_ple = lookup_requires_device_ple;
     const bool allow_device_ple =
         (options.ple_placement == PlePlacement::Auto ||
          options.ple_placement == PlePlacement::Device) &&
@@ -100,8 +89,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         placements_.push_back(
             {WeightPlacement::ResidentDevicePle,
              resident_device_ple.materialization().device_capacity_bytes +
-                 resident_device_ple.ple_materialization().device_capacity_bytes + lut_bytes +
-                 dflash2_bytes,
+                 resident_device_ple.ple_materialization().device_capacity_bytes + lut_bytes,
              resident_device_ple.materialization().host_capacity_bytes +
                  resident_device_ple.ple_materialization().host_capacity_bytes});
     }
@@ -116,7 +104,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
             resolve_load(reader_, definition_, device, {}, {}, ple::Placement::Host);
         placements_.push_back(
             {WeightPlacement::ResidentHostPle,
-             resident_host_ple.materialization().device_capacity_bytes + dflash2_bytes,
+             resident_host_ple.materialization().device_capacity_bytes,
              resident_host_ple.materialization().host_capacity_bytes + host_table_bytes_});
     }
     const bool allow_disk_ple =
@@ -128,7 +116,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
             auto resident = resolve_load(reader_, definition_, device, {}, {}, ple::Placement::Disk);
             table_        = resident.ple_table_owner();
             placements_.push_back({WeightPlacement::Resident,
-                                   resident.materialization().device_capacity_bytes + dflash2_bytes,
+                                   resident.materialization().device_capacity_bytes,
                                    resident.materialization().host_capacity_bytes});
         } catch (const std::system_error&) {
             // Filesystems that reject O_DIRECT cannot serve Disk PLE; keep Auto viable when
@@ -141,14 +129,14 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         const auto host =
             resolve_load(reader_, definition_, device, Device::cpu(), {}, ple::Placement::Host);
         placements_.push_back({WeightPlacement::HostExpertsHostPle,
-                               host.materialization().device_capacity_bytes + dflash2_bytes,
+                               host.materialization().device_capacity_bytes,
                                host.materialization().host_capacity_bytes + host_table_bytes_});
     }
     if (offload_ && table_) {
         const auto host =
             resolve_load(reader_, definition_, device, Device::cpu(), table_, ple::Placement::Disk);
         placements_.push_back({WeightPlacement::HostExperts,
-                               host.materialization().device_capacity_bytes + dflash2_bytes,
+                               host.materialization().device_capacity_bytes,
                                host.materialization().host_capacity_bytes});
     }
     if (!placements_.empty()) {
@@ -181,9 +169,7 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
                               placement == WeightPlacement::HostExpertsHostPle;
     const bool host_experts = placement == WeightPlacement::HostExperts ||
                               placement == WeightPlacement::HostExpertsHostPle;
-    const bool requires_device_ple = options.speculative.lookup_min_match != 0 ||
-                                     options.speculative.backend == SpeculativeBackend::DFlash2 ||
-                                     definition_->config().dflash2.has_value();
+    const bool requires_device_ple = options.speculative.lookup_min_match != 0;
     if (!device_ple && requires_device_ple) return {};
     if (device_ple && !profile_device_) return {};
     if (host_ple && !profile_host_) return {};
@@ -223,12 +209,7 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, WeightPl
         reader_, definition_, device.device(), host_experts ? Device::cpu() : device.device(),
         ple_placement == ple::Placement::Disk ? table_ : std::shared_ptr<const ple::disk::Table>{},
         ple_placement);
-    auto shard = materialize_model(std::move(resolved), device, &observer);
-    if (const auto* manifest = definition_->dflash2_manifest()) {
-        shard->set_dflash2_companion(
-            dflash2::materialize_companion(reader_, *manifest, device, &observer));
-    }
-    return shard;
+    return materialize_model(std::move(resolved), device, &observer);
 }
 
 void Startup::describe_load(LoadSummary& summary, const ModelShard& model) const {
@@ -315,6 +296,9 @@ std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe
                 {c.qsa.query_heads, c.qsa.kv_heads, c.qsa.head_dim, c.qsa.compression,
                  c.qsa.block_budget}},
                {"ple", {c.ple.layer, c.ple.shards, c.ple.rows_per_shard}}};
+    if (const auto& draft = model.config().draft)
+        facts["draft_context"] = {draft->num_hidden_layers, draft->sliding_window.value(),
+                                  draft->target_layer_ids, draft->is_causal};
     auto& layers = facts["layers"] = Json::array();
     if (const auto& vision = model.config().vision)
         facts["vision"] = {vision->depth,

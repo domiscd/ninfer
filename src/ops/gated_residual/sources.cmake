@@ -1,6 +1,7 @@
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/norm_combine.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/operands.cpp")
+  "${CMAKE_CURRENT_LIST_DIR}/operands.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/stream_mean.cu")
 include("${CMAKE_CURRENT_LIST_DIR}/mix/sources.cmake")
 
 if(NINFER_TARGET STREQUAL "rtx5090")

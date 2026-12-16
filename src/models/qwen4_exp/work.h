@@ -189,6 +189,9 @@ struct ExecutionTypes {
 
 // Value-level execution requirements shared by the coordinator and rank. Residency ownership,
 // physical ranges and current device stages are checked by RankProgram.
+[[nodiscard]] std::shared_ptr<const speculative::DecodeGraphRoutes>
+make_decode_routes(const ExecutionShape&, const BatchExecutionPlan&);
+
 struct WorkContract {
     ExecutionShape shape;
     std::uint32_t vocabulary, public_tokens;

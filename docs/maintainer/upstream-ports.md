@@ -3362,3 +3362,53 @@ PLE, FP8 32K runtime shortlist, Windows 11 MSVC + CUDA 13.3):
     target (`+0.165 ms/step` vs upstream `3.405 ms`) is 100% outside MoE (`hc::mix::fp8` 3-kernel
     launches/barriers `~0.11 ms/step` + `fused_gated_rmsnorm_fp8_m1` `~0.04 ms/step`), queued for
     Wave 2 HC/GDN.
+
+### Selective Qwen4 Wave 2 port: Causal DFlash2 (K=7), Q8 codebooks, Q4 proposal, Host-PLE & `FusedMtpPrefix` (December 2026)
+
+Source-integrated on `feat/qwen4-upstream-wave2-dflash2` (stacked on Wave 1b `c250eb982`; merge-base
+stays at `22c225b60`), adapting upstream commits `cb6b94f05`, `5e1838029`, `edee54290`, `424c733b9`,
+and `9cff12810` onto the fork's `src/models/qwen4_exp/` dual-artifact package (`Qwen4ExpForCausalLM`
++ `Qwen4MoeForCausalLM`):
+
+- **DFlash2 Ops (`cb6b94f05`)**:
+  - Added `gated_residual/stream_mean.cu`, causal `sliding_window_attention` (`h=2048`), Q8/BF16
+    `context_kv_materialize` (preserving 64-byte TMA descriptor alignment for MSVC),
+    `dynamic_grouped_conv` (`h=2048`), Q8 codebook `candidate_selector` / `gathered_selector`,
+    Q4 `248320x2048` `linear_topk` (`HeadProfile::Q4Full`), `rmsnorm_pack_tail`, `rmsnorm_rope`,
+    and BF16/Q8 draft shapes (`linear/projection/{bf16/n256_k2048,q8/n2048_k10240}`,
+    `linear/split/q8/n2560_k2048`), with new standalone `.cu` files registered in
+    `ninfer_ops_non_rdc` for Windows `nvlink` memory safety.
+- **Host-PLE Pipeline & `FusedMtpPrefix` (`5e1838029`)**:
+  - Ported `TokenHasher` reciprocal reduction (with MSVC `_udiv128`/`__umulh` fallback),
+    `ple::disk::InputPrefixes` / `prepare_complete` / `prefixes()` / `poll(..., HostEmbedding*)`,
+    and `ProposalTopology::FusedMtpPrefix` / `ResidentBody::Prefix` / fused graph decision in
+    `src/models/common/graph/{suite,target_body}` and `qwen4_exp/program/{dispatch,execution,graphs,mtp,ple_pipeline}`,
+    while preserving fork's `optimistic_commit` (`cudaGraphCondTypeIf`) and
+    `access_policy_recorder` (no `cudaGraphExecUpdate` on graphs with conditional nodes) and live
+    Host/Device PLE residency switching.
+- **Qwen4 Causal DFlash2 Execution, Config & Converter (`edee54290`, `424c733b9`, `9cff12810`)**:
+  - Wired `feature_slots[layer + 1]` capture in `qwen4_exp/execution/text.cpp` alongside
+    `subspace`/`lora`/`ple_engram` overlays, `hidden_taps`, `route_trace`, System One/readouts,
+    and B=1 prefill graphs.
+  - Enabled Host-RAM and Disk PLE with DFlash2 (retaining the Resident Device PLE requirement only
+    for `--lookup-draft`), preserved `ProposalHead::Optimized` FP8 runtime-shortlist fallback when
+    `proposal/head` is absent, and kept `length_policy = fixed` default with opt-in `adaptive`.
+  - Retired the superseded unfinished fork draft path (`src/ops/dflash2/`,
+    `src/models/qwen4_exp/dflash2/`, `tools/convert/dflash2_qwen4.py`, and their tests).
+  - Updated `tools/convert/{dflash,official_recipes,qwen4_exp}.py` (fixing the `_qwen4_35b_a3b`
+    shadowing in `official_recipes.py`, wiring `_qwen4_dflash2` and `proposal/head` for DFlash2).
+- **Verification (Linux GCC 13 + CUDA 13.3 on `ninfer-g4` RTX PRO 6000 Blackwell `sm_120a`, plus local Windows CPU Python pytest; native Windows MSVC build and RTX 5090 GPU runs remain pending)**:
+  - **Build & Unit/Oracle Suites**: full target build clean (`BUILD_RC=0`); **`28/28`** C++ Op FP64 oracle and unit CTests pass (`ninfer_stream_mean_test`, `ninfer_sampling_test` [`candidate_selector` + `gathered_selector`], `ninfer_linear_topk_test`, `ninfer_linear_topk_fp8_k2048_test`, `ninfer_sliding_window_attention_test`, `ninfer_context_kv_materialize_test`, `ninfer_dynamic_grouped_conv_prepare_test`, `ninfer_linear_dynamic_grouped_conv_add_test`, `ninfer_draft_*`, `ninfer_nf4_test`, `ninfer_nf4_exact_test`, `ninfer_ple_disk_prepare_{host,gpu}_test`, `ninfer_decode_graph_suite_test`, `ctest -R overlay`, `ninfer_qwen4_exp_{loading,startup,graph_kernels,state,state_layout,prefill_graph,packed_prefill}_test`); **`18/18`** Python converter tests pass on G4 (`test_qwen4_dflash2`, `test_qwen4_rco_recipes`, `test_qwen4_turbo_recipe`, `test_proposal`; `28/28` including `test_qwen3_5` on local CPU).
+  - **Real-Artifact DFlash2 Suite (`ninfer_qwen4_exp_dflash2_real_test` on `qwen4_35b_a3b.ninfer`, `--kv-dtype fp8`)**: **ALL 4 MODES PASS** — `full` (Host-PLE, reasoning `AL=5.278` at `757.1 tok/s`, essay `AL=2.293` at `329.3 tok/s`), `optimized` (Host-PLE, reasoning `AL=5.278` at `747.2 tok/s`, essay `AL=2.238` at `318.0 tok/s`), `eager` (Device-PLE, reasoning `AL=5.222` at `657.2 tok/s`, essay `AL=2.262` at `289.8 tok/s`), `adaptive` (Host-PLE, `26` calibration anchors, dense `2,176`-tok prefill, packed ragged prefill `8` rows / `4` steps via opt-in `allow_packed_prefill=true`, 4-row decode, exact `2,207`-tok checkpoint reuse).
+  - **Dual-Artifact Real-Model Gate (`--kv-dtype fp8`)**:
+    - **Fork Turbo (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`) — zero regression**: `prefill chunk invariance` **PASS (`0/3,599` diffs)**; cold 18K prefill **`43,092.4 tok/s`** (`83.477 ms`, ws `422.71 MB` vs Wave 1b `43,053.6`); `C=1 MTP0` **`3.611 ms/step`**, `C=1 MTP5` `9.053 ms/step` (`acc=0.341`).
+    - **Upstream Official (`qwen4_35b_a3b.ninfer`)**:
+      - `prefill chunk invariance`: **PASS (`0/3,599` diffs)**.
+      - **Host-RAM PLE DFlash2 K=7 (`--ple-placement host --context-capacity 1GiB`)**: peak VRAM **`22,595 MiB` (`22.07 GiB` `< 24 GiB`, RTX 5090 safe)** on `full` (`22,853 MiB` / `22.32 GiB` on `optimized`), clean graph execution; Essay `C=1 fixed full` `7.057 ms/step` (`292.1 tok/s`), Coding/JSONL `C=1 adaptive full` `6.789 ms/step` (`791.3 tok/s`, `acc=0.809`).
+      - **Device-PLE DFlash2 K=7 parity & throughput (`--no-thinking --temperature 0`)**:
+        - Unambiguous 30-line JSONL (`256 tok`, `fixed full`): CLI `dflash2` vs `spec=none` **100% byte-for-byte identical**; `C=1` exact **`444/454` accepted (`acc=0.978`)** matching upstream `10fed7e83` to the last token (**`1,036.4 tok/s`**, `7.457 ms/step` vs upstream `1,145.4 tok/s`, `6.759 ms/step`); `C=8` exact **`3,552/3,632` accepted (`acc=0.978`)** matching upstream to the last token (**`3,521.9 tok/s`**, `15.172 ms/step` vs upstream `3,930.9 tok/s`, `13.675 ms/step`).
+        - Open-ended Essay: `C=1 spec=none` `279.9 tok/s` (`3.574 ms/step`), `C=1 fixed full` `284.6 tok/s` (`7.238 ms/step`, `acc=0.154`), `C=1 adaptive full` `379.8 tok/s` (`5.844 ms/step`, `acc=0.376`), `C=8 adaptive full` **`1,249.2 tok/s`** (`12.139 ms/step`, `acc=0.383` vs upstream `1,446 tok/s`).
+        - 28-field C++ struct -> JSONL prompt: fork `spec=none` and `dflash2` both followed a borderline greedy prose branch (`prompt=497`, yielding `760.8 tok/s` `C=1 adaptive` at `acc=0.803` and `2,263.0 tok/s` `C=8 fixed` at `acc=0.593`, vs upstream `1,128` / `3,782 tok/s` on pure JSONL).
+  - **`nsys --cuda-graph-trace=node` attribution (DFlash2 K=7 `fixed full`, Fork Wave 2 vs Upstream `10fed7e83`)**:
+    - **Wave 2 DFlash2 proposal (`C=1`)**: **`0.423 ms/step`** vs **`0.423 ms/step`** (**`0.000 ms` delta — 100% parity**); commit/sample `0.013` vs `0.020 ms/step`.
+    - **Remaining step-latency gap (`+0.70 ms/step` @ C=1, `+1.50 ms/step` @ C=8)** is 100% in unported Target `T=8..64` kernels (queued for follow-up HC/GDN/MoE wave): `Target-HC-Mix` `+0.398 ms/step` (`1.553` vs `1.155 ms`), `Target-GDN` `+0.363 ms/step` (`0.781` vs `0.418 ms`), `Target-MoE` `T=8` `+0.208 ms/step` (`3.066` vs `2.858 ms`), and `Target-MoE` `T=64` `+1.50 ms/step`.

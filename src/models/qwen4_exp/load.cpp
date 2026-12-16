@@ -128,6 +128,8 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
         return resolve_load(reader, std::move(definition), device, {}, {}, rank.ple_placement);
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("rank definition belongs to another artifact");
+    if (definition->config().draft)
+        throw std::invalid_argument("Qwen4Exp DFlash2 requires a single GPU");
     auto selection = select_weights(reader, *definition, rank, device);
     auto storage   = artifact::plan_materialization(reader, selection.weights.requests);
     ResolvedLoadPlan out(reader, std::move(definition), std::move(storage), {}, {}, {},

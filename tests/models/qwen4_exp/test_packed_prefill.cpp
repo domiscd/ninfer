@@ -606,7 +606,7 @@ void dflash2_kv_copied_on_fork_and_device_capture(
     const auto run_case = [&](std::optional<LayoutRegion> region, bool with_host) {
         const auto spec = contract();
         q4::SessionPlan plan{spec.shape, spec.batches};
-        plan.dflash2_kv = region;
+        plan.draft_context = region;
         plan.context    = {.ranks = {{0, 1 << 20, with_host ? (1ULL << 20) : 0ULL}},
                            .state = {32, {{0, {{0, state_bytes, state_bytes}}}}},
                            .pools = {{.pool_id       = 0,

@@ -19,18 +19,16 @@ struct ExecutionShape {
     bool gpu_timing    = false;
     SpeculativeLengthPolicy length_policy = SpeculativeLengthPolicy::Adaptive;
     LinearStateDType linear_state_dtype   = LinearStateDType::Float32;
-    std::uint32_t lookup_min_match        = 0;
+    std::uint32_t lookup_min_match         = 0;
     SpeculativeBackend speculative_backend = SpeculativeBackend::None;
-    bool dflash2_shortlist                = false;
+    bool narrow_dflash_targets             = false;
+    bool dflash2_shortlist                 = false;
 
     [[nodiscard]] std::vector<std::uint32_t> speculative_verify_widths() const {
         if (speculative_backend == SpeculativeBackend::Mtp && lookup_min_match &&
             draft_tokens > kLookupNeuralDepth)
             return {kLookupNeuralDepth + 1, draft_tokens + 1};
-        if (speculative_backend == SpeculativeBackend::DFlash2 &&
-            length_policy == SpeculativeLengthPolicy::Adaptive &&
-            draft_tokens > kDFlash2NarrowDepth)
-            return {kDFlash2NarrowDepth + 1, draft_tokens + 1};
+        if (narrow_dflash_targets) return {kDFlash2NarrowDepth + 1, draft_tokens + 1};
         return {};
     }
 

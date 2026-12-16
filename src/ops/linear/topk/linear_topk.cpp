@@ -18,6 +18,7 @@ enum class HeadProfile : std::uint8_t {
     Q8Full,
     Fp8Full,
     Bf16Full,
+    Q4Full,
     Q4Optimized,
 };
 
@@ -48,6 +49,10 @@ HeadProfile resolve_profile(QType qtype, std::int32_t head_rows, std::int32_t in
         full_hidden(input_rows)) {
         return HeadProfile::Fp8Full;
     }
+    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::Q4_G64_FP16 &&
+        input_rows == detail::kLinearTopKHidden2048) {
+        return HeadProfile::Q4Full;
+    }
     if (input_rows != detail::kLinearTopKHidden) {
         throw std::invalid_argument("linear_topk: unsupported head profile");
     }
@@ -73,7 +78,7 @@ Plan plan_for(HeadProfile profile, int columns) {
         if (columns <= 64) return {64, 64};
         return {64, 128, 64};
     }
-    if (profile == HeadProfile::Q4Optimized) {
+    if (profile == HeadProfile::Q4Optimized || profile == HeadProfile::Q4Full) {
         if (columns <= 16) return {16, 0};
         if (columns <= 32) return {64, 32};
         if (columns <= 48) return {64, 48};
@@ -134,15 +139,15 @@ void require_q8(const Weight& head) {
     if (!common) { throw std::invalid_argument("linear_topk: invalid Q8 full head"); }
 }
 
-void require_q4(const Weight& head) {
+void require_q4(const Weight& head, std::int32_t expected_rows, std::int32_t expected_k) {
     const bool common =
         head.qtype == QType::Q4_G64_FP16 && head.layout == QuantLayout::RowSplit &&
         head.scale_dtype == DType::FP16 && head.group_size == 64 && head.group == 64 &&
-        head.ndim == 2 && head.n == detail::kLinearTopKOptimizedRows &&
-        head.k == detail::kLinearTopKHidden && head.shape[0] == head.n && head.shape[1] == head.k &&
+        head.ndim == 2 && head.n == expected_rows && head.k == expected_k &&
+        head.shape[0] == head.n && head.shape[1] == head.k &&
         head.padded_shape[0] == head.n && head.padded_shape[1] == head.k && head.qhigh == nullptr &&
         head.high_plane_bytes == 0 && aligned_to(head.qdata, 16) && aligned_to(head.scales, 16);
-    if (!common) { throw std::invalid_argument("linear_topk: invalid Q4 optimized head"); }
+    if (!common) { throw std::invalid_argument("linear_topk: invalid Q4 head"); }
 }
 
 void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
@@ -222,8 +227,12 @@ void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Ten
         else if (profile == HeadProfile::Bf16Full)
             detail::linear_topk_bf16_launch(x, head, detail::kLinearTopKFullValidRows, scratch,
                                             stream);
+        else if (profile == HeadProfile::Q4Full)
+            detail::linear_topk_q4_launch(x, head, nullptr, detail::kLinearTopKFullValidRows,
+                                          scratch, stream);
         else
-            detail::linear_topk_q4_launch(x, head, *id_map, scratch, stream);
+            detail::linear_topk_q4_launch(x, head, id_map, detail::kLinearTopKOptimizedRows,
+                                          scratch, stream);
         detail::linear_topk_merge_launch(scratch, out_ids, out_scores, stream);
         first += columns;
     }
@@ -275,6 +284,8 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
     }
     if (profile == HeadProfile::Q8Full) {
         require_q8(head);
+    } else if (profile == HeadProfile::Q4Full) {
+        require_q4(head, detail::kLinearTopKFullRows, detail::kLinearTopKHidden2048);
     } else if (profile == HeadProfile::Bf16Full) {
         if (head.layout != QuantLayout::Contiguous || !aligned_to(head.qdata, 16) ||
             head.scales != nullptr || head.qhigh != nullptr || head.high_plane_bytes != 0 ||
@@ -303,7 +314,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_
     if (resolve_profile(head.qtype, head.n, head.k) != HeadProfile::Q4Optimized) {
         throw std::invalid_argument("linear_topk: invalid optimized-head profile");
     }
-    require_q4(head);
+    require_q4(head, detail::kLinearTopKOptimizedRows, detail::kLinearTopKHidden);
     require_matrix(row_to_global_ids, DType::I32, detail::kLinearTopKOptimizedRows, 1,
                    "row_to_global_ids", 4);
     if (overlaps(hidden, row_to_global_ids) || overlaps(candidate_ids, row_to_global_ids) ||

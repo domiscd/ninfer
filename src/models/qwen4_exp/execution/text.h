@@ -41,7 +41,7 @@ struct TextExecution {
     std::span<const HiddenTap> hidden_taps = {};
     HiddenStateTapPoint hidden_tap_point   = HiddenStateTapPoint::PostLayer;
     // Optional DFlash2 concatenated target-feature buffer [num_taps * hidden, tokens * batch].
-    Tensor dflash2_features = {};
+    Tensor features = {};
     // Optional runtime subspace_v1 overlay hooks (fixed device slot table + active mask table).
     const ops::SubspaceOverlayDeviceSlot* subspace_slots = nullptr;
     Tensor overlay_expert_masks                          = {};

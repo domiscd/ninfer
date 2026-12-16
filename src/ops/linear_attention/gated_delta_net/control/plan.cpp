@@ -24,8 +24,8 @@ constexpr std::array kN96K5120{
 // the launch width, or a prompt's prefill chunking changes its scores; a launch beyond the
 // cooperative capacity is sliced by columns instead of narrowing the split.
 constexpr std::array kN64K2048{
-    Route{1, 1, {Kernel::Gemv}}, Route{2, 16, {Kernel::TiledGemv, 4, 1}},
-    Route{17, 127, mma(64, 16)}, Route{128, kLast, mma(64, 8)},
+    Route{1, 16, {Kernel::TiledGemv, 1, 1}}, Route{17, 127, mma(64, 16)},
+    Route{128, kLast, mma(64, 8)},
 };
 
 // Materialized norm+control owns its tuning independently of control projection.

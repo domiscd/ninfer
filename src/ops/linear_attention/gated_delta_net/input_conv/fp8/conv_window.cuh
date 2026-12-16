@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/common/cuda/pipeline.cuh"
 #include "ops/common/cuda/mma.cuh"
 #include "ops/linear_attention/gated_delta_net/input_conv/fp8/conv_control.cuh"
@@ -81,6 +82,7 @@ __device__ __forceinline__ void project(Fp8A16OperandsT<Scale> a, Control c, Out
     partial[0][warp][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
     if constexpr (HasControl)
         partial[1][warp][lane] = make_float4(control[0], control[1], control[2], control[3]);
+    if (tid == 0) pdl::trigger_dependents();
     __syncthreads();
     if (warp != 0) return;
 #pragma unroll

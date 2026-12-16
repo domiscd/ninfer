@@ -171,14 +171,13 @@ void launch_geometry(Weights w, const Tensor& z, Tensor& out, Tensor* j, Scratch
                             D::kBlockRows, D::kBlockK)};
             constexpr auto kernel = down_small<Width, Rank, Columns>;
             const int bytes       = common::prepare_shared<D::kSharedBytes, kernel, true>();
-            CUDA_CHECK(pdl::launch_dependent(
-                {dim3(Rank / D::kBlockRows * kDownPartitions), dim3(D::kThreads),
-                 std::size_t(bytes), stream},
-                kernel, maps, s.encoded.partials));
+            kernel<<<dim3(Rank / D::kBlockRows * kDownPartitions), dim3(D::kThreads),
+                     std::size_t(bytes), stream>>>(maps, s.encoded.partials);
+            CUDA_CHECK(cudaGetLastError());
             const auto finish = [&]<bool Encoded, bool Injection>() {
                 CUDA_CHECK(pdl::launch_dependent(
                     {dim3(Rank / kUpGroup, m), dim3(kUpGroup), 0, stream},
-                    finish_small_down<Rank, true, Encoded, Injection, Columns>, s.encoded.partials,
+                    finish_small_down<Rank, true, Encoded, Injection>, s.encoded.partials,
                     static_cast<const __nv_bfloat16*>(w.down.weight.scales), s.encoded.scales, s.u,
                     s.encoded.codes, s.encoded.scales + down_control_elements(m, Injection),
                     j ? static_cast<float*>(j->data) : nullptr, m));

@@ -223,70 +223,26 @@ __device__ __forceinline__ float rescale_safe(float v, float factor, float weigh
                                     input_divisor);
 }
 
-// Regime 2 (T = 2..16) expert-grouped gate+up + SwiGLU (+ fused A4 pack when Packed=true),
-// with optional non-PDL-waiting single-pass multi-token shared_gu CTAs (first I/8 = 64 CTAs)
-// executing concurrently with decode_select on idle SMs.
-template <bool Packed, class SharedMatrix = decode::NoShared>
+// Regime 2 (T = 2..16) expert-grouped gate+up + SwiGLU (+ fused A4 pack when Packed=true;
+// writes BF16 decode_product when Packed=false).
+template <bool Packed>
 __global__ __launch_bounds__(256, 2) void small_vector_gate(
     const __nv_bfloat16* x, ExpertMatrixDeviceView bank, SmallGroups groups,
-    ExpertSubsetKind subset, const int* mask, float* product_f32, PackedRows input,
-    PackedRows packed_product, float gu_divisor, float down_divisor, int tokens,
-    SharedMatrix shared_gu = {}, float* shared_product = nullptr) {
-    constexpr bool has_shared = !std::is_same_v<SharedMatrix, decode::NoShared>;
-    constexpr int warps       = 8;
-    constexpr int rows        = Packed ? 16 : 8;
-    constexpr int shared_ctas = has_shared ? (I / warps) : 0;
+    ExpertSubsetKind subset, const int* mask, __nv_bfloat16* product, PackedRows input,
+    PackedRows packed_product, float gu_divisor, float down_divisor) {
+    constexpr int warps = 8;
+    constexpr int rows  = Packed ? 16 : 8;
     __shared__ float values[Packed ? kSmallBatch : 1][rows];
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
 
-    if constexpr (has_shared) {
-        if (static_cast<int>(blockIdx.x) < shared_ctas) {
-            // Non-PDL-waiting shared_gu CTA: 8-token unrolled register pass (1 pass for T <= 8,
-            // zero stack spills).
-            if (!threadIdx.x) pdl::trigger_dependents();
-            const int row  = static_cast<int>(blockIdx.x) * warps + warp;
-            const float sg = shared_gu.row_scale(row);
-            const float su = shared_gu.row_scale(row + I);
-            for (int t0 = 0; t0 < tokens; t0 += 8) {
-                float gate[8]{}, up[8]{};
-#pragma unroll 1
-                for (int v = lane; v < H / 8; v += 32) {
-                    const uint4 wg = shared_gu.load8_streaming(row, v * 8, H);
-                    const uint4 wu = shared_gu.load8_streaming(row + I, v * 8, H);
-#pragma unroll
-                    for (int dt = 0; dt < 8; ++dt) {
-                        const int t = t0 + dt;
-                        if (t < tokens) {
-                            const uint4 xv =
-                                common::load_vec<uint4>(x + std::int64_t(t) * H + v * 8);
-                            gate[dt] = decode::dot8_bf16(xv, wg, gate[dt]);
-                            up[dt]   = decode::dot8_bf16(xv, wu, up[dt]);
-                        }
-                    }
-                }
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    const int t = t0 + dt;
-                    if (t < tokens) {
-                        const float g = common::warp_reduce_sum(gate[dt]) * sg;
-                        const float u = common::warp_reduce_sum(up[dt]) * su;
-                        if (!lane) shared_product[std::int64_t(t) * I + row] = common::silu(g) * u;
-                    }
-                }
-            }
-            return;
-        }
-    }
-
     pdl::wait_for_dependencies();
     if (!threadIdx.x) pdl::trigger_dependents();
 
-    const int routed_cta  = static_cast<int>(blockIdx.x) - shared_ctas;
-    const int routed_grid = static_cast<int>(gridDim.x) - shared_ctas;
-    const int count       = *groups.count;
-    const int total       = count * (I / rows);
-    for (int tile = routed_cta; tile < total; tile += routed_grid) {
+    const int count = *groups.count;
+    const int total = count * (I / rows);
+    for (int tile = static_cast<int>(blockIdx.x); tile < total;
+         tile += static_cast<int>(gridDim.x)) {
         const int first  = (tile % (I / rows)) * rows;
         const auto group = groups.list[tile / (I / rows)];
         if (!expert_in_subset(subset, mask, group.expert)) continue;
@@ -316,8 +272,8 @@ __global__ __launch_bounds__(256, 2) void small_vector_gate(
 #pragma unroll
                     for (int i = 0; i < 2; ++i) {
                         const int k_group = lane * 2 + i * 64;
-                        g[i]              = decode::load_pairs<H, true>(w, row, k_group);
-                        u[i]              = decode::load_pairs<H, true>(w, row + I, k_group);
+                        g[i]              = decode::load_pairs<H>(w, row, k_group);
+                        u[i]              = decode::load_pairs<H>(w, row + I, k_group);
                     }
                 }
                 for (unsigned live = group.tokens; live; live &= live - 1) {
@@ -342,7 +298,8 @@ __global__ __launch_bounds__(256, 2) void small_vector_gate(
                         v                = common::silu(gate) * up;
                     }
                     if (!lane) {
-                        product_f32[std::int64_t(assignment_for(group, t)) * I + row] = v;
+                        product[std::int64_t(assignment_for(group, t)) * I + row] =
+                            __float2bfloat16_rn(v);
                     }
                 }
             }
@@ -375,148 +332,91 @@ __global__ __launch_bounds__(256, 2) void small_vector_gate(
     }
 }
 
-// Regime 2 (T = 2..16) 1-wave 256-thread (8-warp) expert-grouped down + prefetched shared down
-// + deterministic rank-ordered reduction.
-// Rows = 4 -> H / 4 = 512 CTAs fits in 1 simultaneous wave on PRO 6000 (752 resident @ 4/SM) and
-// RTX 5090 (680 resident @ 4/SM) with software-pipelined expert i+8 prefetching.
-template <bool Packed, int Rows, class Output, class Shared>
-__global__ __launch_bounds__(256, Packed ? 4 : 2) void small_vector_down(
-    const float* product_f32, PackedRows packed_product, ExpertMatrixDeviceView bank,
-    SmallGroups groups, const float* alpha, ExpertSubsetKind subset, const int* mask, int tokens,
-    float down_divisor, Output out, Shared shared) {
+// Regime 2 (T = 2..16) striped expert-grouped down + concurrent dedicated shared-down warps
+// + deterministic rank-ordered reduction (with Split3BfloatResult support).
+// Packed=true: Rows=16, Stripes=2 -> 128 CTAs x 20 warps (16 routed + 4 concurrent shared).
+// Packed=false: Rows=4, Stripes=1 -> 512 CTAs x 10 warps (8 routed + 2 concurrent shared).
+template <bool Packed, int Rows, int Stripes, class Output, class Shared>
+__global__
+__launch_bounds__((8 + 2 * !std::is_same_v<Shared, decode::NoShared>) * 32 * Stripes, 1) void
+small_vector_down(const __nv_bfloat16* product, PackedRows packed_product,
+                  ExpertMatrixDeviceView bank, SmallGroups groups, const float* alpha,
+                  ExpertSubsetKind subset, const int* mask, int tokens, float down_divisor,
+                  Output out, Shared shared) {
     constexpr bool has_shared = !std::is_same_v<Shared, decode::NoShared>;
-    static_assert(Rows <= 8);
     __shared__ float partial[kSmallBatch * K][Rows];
     __shared__ float dense[has_shared ? kSmallBatch : 1][Rows];
     const int warp  = threadIdx.x >> 5;
     const int lane  = threadIdx.x & 31;
     const int first = static_cast<int>(blockIdx.x) * Rows;
 
-    for (int i = threadIdx.x; i < tokens * K * Rows; i += 256) {
+    for (int i = threadIdx.x; i < tokens * K * Rows; i += blockDim.x) {
         partial[i / Rows][i % Rows] = 0.0F;
     }
-
-    // Prefetch raw read-only shared down weights into warps 0..Rows-1 BEFORE PDL wait.
-    using RawVec = std::conditional_t<has_shared, typename Shared::RawVec, uint2>;
-    RawVec sh_w[2];
-    if constexpr (has_shared) {
-        if (warp < Rows) { shared.prefetch_row(first + warp, sh_w); }
-    }
-
     pdl::wait_for_dependencies();
-    if (!threadIdx.x) pdl::trigger_dependents();
     __syncthreads();
 
-    if constexpr (has_shared) {
-        if (warp < Rows) {
-            shared.template accumulate_prefetched<Rows>(warp, first, tokens, sh_w, dense);
-        }
-    }
-
-    const int count = *groups.count;
-    if constexpr (Packed) {
-        using RawPair = typename PackedRowPair<I>::Raw;
-        __shared__ SmallExpert cur_meta[8];
-        __shared__ SmallExpert nxt_meta[8];
-        __shared__ float cur_divs[8];
-        __shared__ float nxt_divs[8];
-        auto issue_next = [&](int& idx, RawPair (&raw)[Rows / 2]) -> bool {
-            while (idx < count) {
-                const auto g = groups.list[idx];
-                idx += 8;
-                if (!expert_in_subset(subset, mask, g.expert)) continue;
-                const auto m = decode::resolve_matrix(bank, g.expert);
-                if (!m.codes) continue;
-                if (!lane) {
-                    nxt_meta[warp] = g;
-                    nxt_divs[warp] = m.divisor;
-                }
-#pragma unroll
-                for (int r = 0; r < Rows; r += 2) {
-                    raw[r / 2] = PackedRowPair<I>::issue_load(m, first + r, first + r + 1);
-                }
-                return true;
-            }
-            return false;
-        };
-
-        int next_idx = warp;
-        RawPair raw_buf[Rows / 2];
-        bool has_cur = issue_next(next_idx, raw_buf);
-        while (has_cur) {
-            __syncwarp();
-            if (!lane) {
-                cur_meta[warp] = nxt_meta[warp];
-                cur_divs[warp] = nxt_divs[warp];
-            }
-            __syncwarp();
-            PackedRowPair<I> cur_p[Rows / 2];
-#pragma unroll
-            for (int r = 0; r < Rows / 2; ++r) cur_p[r].unpack(raw_buf[r]);
-            // raw_buf and nxt_meta[warp] are now free: prefetch expert i+8 in flight!
-            const bool has_nxt = issue_next(next_idx, raw_buf);
-            const unsigned cur_tokens = cur_meta[warp].tokens;
-            const float cur_div       = cur_divs[warp];
-            for (unsigned live = cur_tokens; live; live &= live - 1) {
-                const int t             = __ffs(live) - 1;
-                const int a             = assignment_for(cur_meta[warp], t);
-                const float coefficient = alpha[a];
-                const float factor      = coefficient / (cur_div * down_divisor);
-#pragma unroll
-                for (int r = 0; r < Rows; r += 2) {
-                    const float2 v = cur_p[r / 2].dot(packed_product, a);
-                    if (!lane) {
-                        common::store_vec(
-                            partial[a] + r,
-                            make_float2(
-                                rescale_safe(v.x, factor, cur_div, down_divisor, coefficient),
-                                rescale_safe(v.y, factor, cur_div, down_divisor, coefficient)));
-                    }
-                }
-            }
-            has_cur = has_nxt;
-        }
-    } else {
-        for (int i = warp; i < count; i += 8) {
+    constexpr int stripe_rows = Rows / Stripes;
+    const int stripe          = (warp / 8) * stripe_rows;
+    if (warp < 8 * Stripes) {
+        const int count = *groups.count;
+        for (int i = warp % 8; i < count; i += 8) {
             const auto group = groups.list[i];
             if (!expert_in_subset(subset, mask, group.expert)) continue;
             const auto w = decode::resolve_matrix(bank, group.expert);
             if (!w.codes) continue;
-
-            decode::GroupPair weights[Rows / 2];
+            PackedRowPair<I> packed[stripe_rows / 2];
+            decode::GroupPair weights[stripe_rows / 2];
 #pragma unroll
-            for (int r = 0; r < Rows; r += 2) {
-                weights[r / 2] =
-                    decode::load_pairs<I, true>(w, first + r + (lane >> 4), 2 * (lane & 15));
+            for (int r = 0; r < stripe_rows; r += 2) {
+                if constexpr (Packed) {
+                    packed[r / 2].load(w, first + stripe + r, first + stripe + r + 1);
+                } else {
+                    weights[r / 2] =
+                        decode::load_pairs<I>(w, first + stripe + r + (lane >> 4), 2 * (lane & 15));
+                }
             }
-
             for (unsigned live = group.tokens; live; live &= live - 1) {
-                const int t      = __ffs(live) - 1;
-                const int a      = assignment_for(group, t);
-                const float* act = product_f32 + std::int64_t(a) * I + (lane & 15) * 32;
-                const float4 a0  = common::load_vec<float4>(act);
-                const float4 a1  = common::load_vec<float4>(act + 4);
-                const float4 a2  = common::load_vec<float4>(act + 8);
-                const float4 a3  = common::load_vec<float4>(act + 12);
-                const float4 b0  = common::load_vec<float4>(act + 16);
-                const float4 b1  = common::load_vec<float4>(act + 20);
-                const float4 b2  = common::load_vec<float4>(act + 24);
-                const float4 b3  = common::load_vec<float4>(act + 28);
-                const float coefficient = alpha[a] / w.divisor;
+                const int t = __ffs(live) - 1;
+                const int a = assignment_for(group, t);
+                if constexpr (Packed) {
+                    const float coefficient = alpha[a];
+                    const float factor      = coefficient / (w.divisor * down_divisor);
 #pragma unroll
-                for (int r = 0; r < Rows; r += 2) {
-                    float e = 0.0F, o = 0.0F;
-                    decode::dot_group_f32<0>(weights[r / 2], a0, a1, a2, a3, e, o);
-                    decode::dot_group_f32<1>(weights[r / 2], b0, b1, b2, b3, e, o);
-                    const float v = common::warp_sum<16>(e + o) * coefficient;
-                    if ((lane & 15) == 0) partial[a][r + (lane >> 4)] = v;
+                    for (int r = 0; r < stripe_rows; r += 2) {
+                        const float2 v = packed[r / 2].dot(packed_product, a);
+                        if (!lane) {
+                            common::store_vec(
+                                partial[a] + stripe + r,
+                                make_float2(
+                                    rescale_safe(v.x, factor, w.divisor, down_divisor, coefficient),
+                                    rescale_safe(v.y, factor, w.divisor, down_divisor,
+                                                 coefficient)));
+                        }
+                    }
+                } else {
+                    const auto* in          = product + std::int64_t(a) * I + (lane & 15) * 32;
+                    const uint4 x0          = common::load_vec<uint4>(in);
+                    const uint4 x1          = common::load_vec<uint4>(in + 8);
+                    const uint4 x2          = common::load_vec<uint4>(in + 16);
+                    const uint4 x3          = common::load_vec<uint4>(in + 24);
+                    const float coefficient = alpha[a] / w.divisor;
+#pragma unroll
+                    for (int r = 0; r < stripe_rows; r += 2) {
+                        float e = 0.0F, o = 0.0F;
+                        decode::dot_group_bf16<0>(weights[r / 2], x0, x1, e, o);
+                        decode::dot_group_bf16<1>(weights[r / 2], x2, x3, e, o);
+                        const float v = common::warp_sum<16>(e + o) * coefficient;
+                        if ((lane & 15) == 0) partial[a][stripe + r + (lane >> 4)] = v;
+                    }
                 }
             }
         }
+    } else if constexpr (has_shared) {
+        shared.template batch<Rows, 2 * Stripes>(warp - 8 * Stripes, tokens, first, dense);
     }
-
     __syncthreads();
-    for (int i = threadIdx.x; i < tokens * Rows; i += 256) {
+    for (int i = threadIdx.x; i < tokens * Rows; i += blockDim.x) {
         const int t            = i / Rows;
         const int r            = i % Rows;
         const std::int64_t idx = std::int64_t(t) * H + first + r;
@@ -537,7 +437,6 @@ __global__ __launch_bounds__(256, Packed ? 4 : 2) void small_vector_down(
         } else {
             float v = out.initial(idx, live);
             if constexpr (has_shared) v += dense[t][r];
-            // Deterministic fixed expert-rank reduction order j = 0..7.
 #pragma unroll
             for (int j = 0; j < K; ++j) v += partial[t * K + j][r];
             out.store(idx, v, live);

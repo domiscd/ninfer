@@ -28,10 +28,7 @@ gemv_n64_k2048_kernel(const __nv_bfloat16* __restrict__ x,
     const int ncols       = min(Cols, t - token0);
     const auto* w         = (is_b ? b_weight : a_weight) + std::int64_t(row) * kHidden;
 
-    // Preload constant weight row before waiting on any preceding producer (e.g. hc_mix).
     const uint4 wv = common::load_vec<uint4>(w + tid * 8);
-    pdl::wait_for_dependencies();
-    if (tid == 0) pdl::trigger_dependents();
 
     const float2 wf[4] = {common::bf16x2_bits_to_float2(wv.x),
                           common::bf16x2_bits_to_float2(wv.y),

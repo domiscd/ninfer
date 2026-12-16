@@ -3487,3 +3487,86 @@ hotpath helpers from `2e8058461`) cleanly underneath fork Track A.1/A.2/A.3:
     - `prefill chunk invariance`: **PASS (`0/3,599` diffs)**; cold 18K prefill **`43,151.1 tok/s`**
       (`83.363 ms`, ws `422.71 MB` vs Wave 2 `43,092.4`); `C=16` MTP5 decode (`128 tok`, `1w+2r`)
       **PASS** at **`1,561.0 tok/s`** (`18.833 ms/step`, `acc=0.342`).
+
+### Selective Qwen4 Wave 2b port: Target `T=8..64` HC-Mix, GDN & NVFP4 MoE decode tuning (December 2026)
+
+Source-integrated on `perf/qwen4-wave2b-target-decode` (branched from `workstation` `8c54cf6ea`;
+merge-base stays at `22c225b60`), closing the Wave 2 `nsys`-attributed Target `T=8..64` decode gap
+against upstream `10fed7e83` across `Target-HC-Mix`, `Target-GDN`, and `Target-MoE` while
+preserving dual-artifact `qwen4_exp/`, Split3 LoRA/Subspace overlays, `0/3,599` prefill chunk
+invariance, and Fork Turbo 18K prefill / `C=1` MTP0 baselines:
+
+- **Target-HC-Mix (`src/ops/gated_residual/mix/fp8/rtx5090/{fused_h2048.cu,small.cuh,launch.cu,up_tma.cuh}`)**:
+  - Lowered `kFusedVectorColumns` from `8` to `4` (sending `M=5..8` to segmented FP8 A8 Regime B;
+    updated `tests/ops/gated_residual/test_combine_mix_fp8.cpp` A8 tolerance crossover from `m > 8`
+    to `m > 4`).
+  - Upgraded `SmallDownSchedule` to `kBlockRows = 16, kWarpsRows = 1` with token-major partials,
+    `blockIdx.y` tiling, and warp-leader `cta_mbarrier_arrive` (without `fence.proxy.async.shared::cta`,
+    applied to `up_tma.cuh` as well).
+  - Extended Regime B through `M = 5..128`: `M=5..64` uses 16-partition `16x16x16` segments and
+    `M=65..128` uses 8-partition `32x32x8` segments (matching upstream `Segment<8, 32>`, avoiding
+    4-CTA DSMEM cluster sync at `M=128` while keeping `M=128` at 4 kernel nodes and preserving
+    fixed 4-way split-K for `M >= 129` `verify_width_invariance` `base_m=140` and `0/3,599` chunk
+    invariance).
+  - Upgraded `FusedA8UpEpilogue::finish_tile` to bank-conflict-free 128-bit `uint4` coalesced
+    loads/stores (`PackedGateOutput` swizzle), vectorized `combine_stream_encode` injection weight
+    loads to 128-bit `uint4`, and added `fused_up_thin16x32_kernel` with targeted PDL overlap
+    (preloading stage-0 weights before `pdl::wait_for_dependencies()` and splitting stage-0/stage-1
+    `cp_commit()`).
+- **Target-GDN (`src/ops/linear_attention/gated_delta_net/{input_conv,control,replay}`)**:
+  - Raised RTX 5090 fused `input_conv` `kLastFusedTokens` to `8` (`case 7:`/`case 8:` in
+    `convolution_n12288_k2048.cu`, `pdl::trigger_dependents()` before warp-0 epilogue in
+    `conv_window.cuh`), keeping exact FP32 `p` (no BF16 `p` rounding), `B <= 32`, Qwen3.8 `k2560`,
+    and both `ROW_BF16`/`ROW_FP32`.
+  - Switched `gdn_control` `M=1..16` (`control/plan.cpp`, `control/bf16/n64_k2048.cu`,
+    `control/kernels/gemv.cuh`) to `TiledGemv` (`grid(64, M)`, no PDL stall) while keeping
+    `Route{128, kLast, mma(64, 8)}` for chunk invariance.
+  - Removed the slower 1-warp `record_window_1warp_kernel` in `replay/rtx5090/record.cu` so
+    `B=1, T<=8` uses the 4-warp SMEM `record_window_kernel<Masked, 8, StateT>`.
+  - Kept `gated_rmsnorm_linear.cu` untouched to preserve `test_gated_rmsnorm_linear` bit-exact
+    BF16-boundary parity.
+- **Target-MoE (`src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/{h2048_decode.cuh,h2048_small.cuh,h2048_engine.{h,cu},h2048_shared_a8.cu,h2048_tma.{h,cu,cuh},h2048_wide.cuh}`, `entry.cpp`)**:
+  - Upgraded Regime 2 (`T=2..16`) to fused `decode_control_shared<5, true, Packed, SharedMatrix>`
+    (SMEM `x`, BF16 `shared_product`, A4 quant), pure routed `small_vector_gate<Packed>`, and
+    2-stripe concurrent-shared `small_vector_down<Packed, 16, 2>` / `<false, 4, 1>` with full
+    `Split3BfloatResult` and BF16 `LoraMoeIntermediates` support.
+  - Upgraded Regime 3 (`T=17..256`): `tma_columns` `32` (`<128`), `64` (`<512`), `128` (`>=512`);
+    non-persistent `32x64`/`32x128`/`64x128` TMA with `StreamWeights=false`, L2 128B promotion,
+    warp-leader mbarrier arrive, static grid-stride dispatch, `__launch_bounds__(S::threads, 1)`
+    (removing the 113-register cap on 288-thread `64x128` Down), hoisted `fast_factor` + 128-bit
+    coalesced `emit_gate` stores, and kept deterministic `contributions_bf16` + `columns=128` for
+    `T>=512`.
+  - Replaced the 8-CTA cluster `wide_route_select_and_group` with direct `wide_route_selection` +
+    single-block `group_small_h2048` up to `kSingleBlockGroup = 256` (`int16_t ranks[2048]`, 4 KiB
+    SMEM, eliminating 40 GPU-wide `group_tiles_coop_h2048` cooperative drains/step at `C=16` and
+    `C=32`), and added linear-K BF16 TMA router tiles `<16, 8, 128, 16, 8, 3>` (`T<=128`) and
+    `<16, 16, 128, 16, 16, 3>` (`T<=256`, `272` CTAs vs `40` for `64x32`, bit-exact wide-row
+    parity).
+- **Verification (Linux GCC 13 + CUDA 13.3 on `ninfer-g4` RTX PRO 6000 Blackwell `sm_120a`, `--kv-dtype fp8`; native Windows MSVC build and RTX 5090 GPU runs remain pending)**:
+  - **Build & Oracle/Contract Gate**: `BUILD=0`; `ninfer_hc_{mix,combine_mix}_fp8_test` 2/2 PASS;
+    GDN oracle suites 4/4 PASS; `ctest -R "moe|overlay"` 17/17 PASS (2 skipped real);
+    `ninfer_qwen4_exp_dflash2_real_test` all 4 modes PASS (reasoning `820.5` full / `885.3` opt
+    tok/s); `prefill chunk invariance` **`0/3,599`** (`max |dlogprob|=0`) PASS on both Official and
+    Fork Turbo.
+  - **Official `qwen4_35b_a3b.ninfer` DFlash2 K=7 (`256 tok`, `1w+2r`, `--kv-dtype fp8`)**:
+    - Clean 30-line JSONL (`acc=0.978` exact match): `C=1 fixed` **`1,150.6 tok/s`** (`6.709 ms/step`,
+      up from `1,036`, beats upstream `1,145` by `+0.5%`); `C=8 fixed` **`3,764.7 tok/s`**
+      (`14.033 ms/step`, up from `3,522`, `-4.2%` vs upstream `3,931`); `C=16 adaptive`
+      **`5,161.9 tok/s`** (`17.930 ms/step`, up from `5,026`, `-3.3%` vs upstream `5,340`);
+      `C=32 fixed` **`6,270.2 tok/s`** (`25.451 ms/step`, up from `6,176`, beats upstream `6,242`
+      by `+0.5%`).
+    - Essay: `C=8 adaptive` **`1,256.8 tok/s`** (`all 8` step `11.848 ms`, `acc=0.307`; paired
+      upstream `10fed7e83` measured `1,374.0 tok/s`, `all 8` step `11.623 ms`, `acc=0.320`);
+      `C=16 adaptive` **`2,073.4 tok/s`** (`14.688 ms/step`, up from `1,890`, beats upstream
+      `2,064` by `+0.5%`); `C=32 fixed` **`2,358.1 tok/s`** (`24.553 ms/step`, up from `2,334`,
+      `-1.9%` vs upstream `2,403`).
+    - **Remaining `C=8`/`C=16` wall-clock gap attribution**: `nsys` and paired upstream runs prove
+      that on Essay `C=8` (`+208 ms` total wall vs paired upstream `1,374 tok/s`), `197 ms` (95%)
+      is the fork's deliberate 1-request-per-step prefill divergence (`16` prefills x `10.94 ms` +
+      `30` tail `all 1` steps vs upstream packed `13` x `5.72 ms` + `13` tail steps); on JSONL
+      `C=16`, 60 ramp steps (`all 1..15` x 4) dominate against 36 steady-state `all 16` steps.
+  - **Fork Turbo (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`, `--kv-dtype fp8`) — zero regression**:
+    - `prefill chunk invariance` **`0/3,599`** PASS; cold 18K prefill **`43,644.0 tok/s`** (`+549 tok/s`
+      vs `43,095` baseline, ws **`422.71 MB`**); `C=1 MTP0` **`3.608 ms/step`** (`<= 3.61`);
+      `C=16 MTP5` (`128 tok`, `acc=0.323`) **`1,528.9 tok/s`**, steady `all 16` **`17.700 ms/step`**
+      (`-1.13 ms/step` vs Wave 3 `18.833 ms/step`).

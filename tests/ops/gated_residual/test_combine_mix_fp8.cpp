@@ -189,7 +189,7 @@ int run_case(const f::Weights& w, int m, bool unit, bool final_mix, bool in_plac
                             (policy == ops::LinearPolicy::AllowA8 ? " A8" : " A16") +
                             (graph ? " graph" : "");
     const ReductionCriterion out_crit =
-        (policy == ops::LinearPolicy::AllowA8 && m > 8)
+        (policy == ops::LinearPolicy::AllowA8 && m > 4)
             ? ReductionCriterion{2.5 / 100.0, 2.5 / 100.0, 6.0 / 100.0}
             : ReductionCriterion{1.0 / 128.0, 1.0 / 128.0, 2.0 / 128.0};
 

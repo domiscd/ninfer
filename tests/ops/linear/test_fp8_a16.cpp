@@ -153,9 +153,10 @@ int run_fp8_a16() {
     }
 #if NINFER_TARGET_RTX5090
     // RTX 5090 [14976,5120] and [5120,5120] FP8 projections at their A16 extents.
-    for (auto [n, k, seed] : {std::array{14976, 5120, 861}, std::array{5120, 5120, 875}}) {
+    for (auto [n, k, seed] :
+         {std::array{14976, 5120, 861}, std::array{5120, 5120, 875}, std::array{2048, 4096, 883}}) {
         const std::vector<Invocation> a16{
-            {1, CallForm::A16Convenience}, {2}, {16}, {24}, {32}, {64}, {128}, {2048}};
+            {1, CallForm::A16Convenience}, {2}, {8}, {16}, {24}, {32}, {48}, {64}, {112}, {128}, {640}, {2048}};
         failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
                               {n, k, std::uint32_t(seed), Comparison::Sampled, true, a16});
         failures += verify_workspace_envelopes(QType::FP8_E4M3FN_ROW_BF16, n, k);

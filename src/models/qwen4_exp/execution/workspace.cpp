@@ -110,7 +110,7 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
                     g->output.policy, minimum, columns));
             } else {
                 const auto& q = std::get<QsaProfile>(layer.mixer);
-                (void)workspace::qsa(a, p.local.qsa, columns, (prefill || mtp) && !ragged);
+                (void)workspace::qsa(a, p.local.qsa, columns);
                 scratch(qsa_projection_workspace_bytes(q, minimum, columns));
                 const auto buckets = ops::ContextBucketRange::through(options.max_context);
                 const auto qh      = dimension(p.local.qsa.query_heads);
@@ -190,7 +190,10 @@ std::size_t history(const ModelProfile& p, int first, int last, int batch, bool 
     const TokenPartition partition(columns, partitioned ? p.local.size : 1,
                                    partitioned ? p.local.rank : 0);
     const int local_minimum = TokenPartition(minimum, partition.ranks, partition.rank).count;
-    (void)workspace::history_roots(a, p.config.text, partition.count, partition.padded);
+    const bool needs_normalized =
+        !std::holds_alternative<ops::HcFp8FinalMixProfile>(mtp.history.mix);
+    (void)workspace::history_roots(a, p.config.text, partition.count, partition.padded,
+                                   needs_normalized);
     const auto scratch = [&](std::size_t bytes) {
         auto scope = a.scope();
         (void)a.alloc_bytes(bytes);
@@ -204,11 +207,10 @@ std::size_t history(const ModelProfile& p, int first, int last, int batch, bool 
                        dimension(std::uint64_t(p.config.text.hc.streams) * partition.count)));
         scratch(hc_final_workspace(mtp.history.mix, local_minimum, partition.count));
     }
-    scratch(hc_final_workspace(mtp.history.mix, local_minimum, partition.count));
     {
         auto scope = a.scope();
         const auto* packed = std::get_if<PackedQsaProjectionProfile>(&mtp.history.input);
-        (void)workspace::qsa_history(a, p.local.qsa, columns, !ragged_segments, packed != nullptr);
+        (void)workspace::qsa_history(a, p.local.qsa, columns, packed != nullptr);
         if (packed) {
             scratch(ops::linear_split_workspace_capacity_bytes(
                 {packed->qgkv, {}}, packed->qgkv_rows, minimum, columns));

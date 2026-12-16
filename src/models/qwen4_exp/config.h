@@ -93,10 +93,12 @@ struct TextConfig {
     PleConfig ple;
     std::vector<LayerConfig> layers;
     std::uint32_t gdn_layers = 0, qsa_layers = 0;
+    std::string model_type;
     std::string chat_protocol;
 
     [[nodiscard]] bool tight_reasoning_close() const noexcept {
-        return chat_protocol == "encoding_qwen4";
+        return chat_protocol == "encoding_qwen4" || model_type == "qwen4_moe_text" ||
+               model_type == "qwen4_moe";
     }
 
     [[nodiscard]] std::uint64_t residual_width() const {

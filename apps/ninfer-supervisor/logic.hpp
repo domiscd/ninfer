@@ -971,10 +971,14 @@ inline std::uint64_t model_context_limit(std::uint32_t native,
     return native;
 }
 
+inline bool is_qwen4_architecture(std::string_view architecture) noexcept {
+    return architecture == "Qwen4ExpForCausalLM" || architecture == "Qwen4MoeForCausalLM";
+}
+
 inline bool model_accepts_spec_backend(std::string_view backend, std::string_view identity,
                                        std::string_view architecture) {
     if (backend == "none") return true;
-    if (architecture == "Qwen4ExpForCausalLM") return backend == "mtp" || backend == "dflash2";
+    if (is_qwen4_architecture(architecture)) return backend == "mtp" || backend == "dflash2";
     if (architecture == "Inkling2ForCausalLM") return backend == "dspark";
     if (backend == "dspark") return architecture.empty();
     if (identity.empty()) return true;
@@ -984,19 +988,19 @@ inline bool model_accepts_spec_backend(std::string_view backend, std::string_vie
 }
 
 inline std::string_view lookup_draft_backend(std::string_view identity, std::string_view architecture) {
-    if (architecture == "Qwen4ExpForCausalLM") return "mtp";
+    if (is_qwen4_architecture(architecture)) return "mtp";
     if (model_accepts_spec_backend("dflash2", identity, architecture)) return "dflash2";
     return {};
 }
 
 inline bool model_accepts_lookup_draft(std::string_view backend, std::string_view identity,
                                        std::string_view architecture) {
-    if (architecture == "Qwen4ExpForCausalLM") return backend == "mtp" || backend == "dflash2";
+    if (is_qwen4_architecture(architecture)) return backend == "mtp" || backend == "dflash2";
     return backend == "dflash2" && model_accepts_spec_backend("dflash2", identity, architecture);
 }
 
 inline bool model_accepts_yarn(std::string_view identity, std::string_view architecture) {
-    return identity != "qwen3.8-flash-next" && architecture != "Qwen4ExpForCausalLM" &&
+    return identity != "qwen3.8-flash-next" && !is_qwen4_architecture(architecture) &&
            architecture != "Inkling2ForCausalLM";
 }
 
@@ -1068,7 +1072,7 @@ inline std::vector<std::string> validate_engine_param_combination(
         if (spec_backend == nullptr ||
             !model_accepts_lookup_draft(*spec_backend, model_identity, limits.architecture)) {
             errors.emplace_back("Lookup drafts require Qwen3.8-27B DFlash2 or Qwen4 MTP/DFlash2");
-        } else if (limits.architecture == "Qwen4ExpForCausalLM") {
+        } else if (is_qwen4_architecture(limits.architecture)) {
             const auto* eager = find_param_value(params, "no_cuda_graph");
             if (eager && *eager == "true") errors.emplace_back("Qwen4 lookup drafts require CUDA graphs");
         }
@@ -1077,7 +1081,7 @@ inline std::vector<std::string> validate_engine_param_combination(
         if ((draft_tokens && *draft_tokens != "0") || (head && *head == "optimized"))
             errors.emplace_back("Disabled speculation requires zero drafts and the full head");
     } else if (spec_backend != nullptr) {
-        const int limit = *spec_backend == "mtp" ? (limits.architecture == "Qwen4ExpForCausalLM" ? 7 : 5) : *spec_backend == "dspark" ? 7 : 15;
+        const int limit = *spec_backend == "mtp" ? (is_qwen4_architecture(limits.architecture) ? 7 : 5) : *spec_backend == "dspark" ? 7 : 15;
         long long count = 0;
         if (draft_tokens && parse_long_long(*draft_tokens, count) && (count < 1 || count > limit)) {
             errors.emplace_back("Draft tokens must be between 1 and " + std::to_string(limit) +

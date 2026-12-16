@@ -28,13 +28,7 @@ WeightId floating_control(Bindings& b, const std::string& name, std::uint64_t si
 }
 
 WeightId embedding_table(Bindings& b, const std::string& name, const TextConfig& c) {
-    auto id = b.parameter(name, {c.vocabulary, c.hidden}, {});
-    for (const auto& part : b.at(id).reference.binding.parts) {
-        const auto format = b.binder.reader().geometry(part.object).format;
-        if (format != QType::BF16 && format != QType::FP8_E4M3FN_ROW_BF16)
-            throw artifact::ArtifactError(name + ": embedding requires BF16 or FP8_E4M3FN_ROW_BF16");
-    }
-    return id;
+    return b.parameter(name, {c.vocabulary, c.hidden}, {});
 }
 
 GdnWeights gdn(Bindings& b, const TextConfig& c, const std::string& p) {

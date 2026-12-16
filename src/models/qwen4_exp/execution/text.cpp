@@ -149,7 +149,7 @@ QsaRun TextRun::local_qsa(std::uint32_t i) {
     const auto& p     = parameters_.text.layers[i];
     auto& arena       = execution_.workspace;
     ops::QsaRawRecordWriteView records;
-    if (!sequence_update(update_)) {
+    if (std::holds_alternative<VerifyRecords>(update_)) {
         records = {
             execution_.qsa_raw_records.slice(3, state.state_index, 1).slice(2, 0, batch_.batch),
             execution_.qsa_coordinate_records.slice(3, state.state_index, 1)
@@ -426,7 +426,7 @@ void TextRun::consume_ple(const Tensor& embedding) {
     const auto& p    = parameters_.text;
     const auto start = parameters_.profile->config.text.ple.layer;
     ops::PleConvRecordWindowView records;
-    if (!sequence_update(update_))
+    if (std::holds_alternative<VerifyRecords>(update_))
         records = {execution_.ple_records.slice(2, 0, batch_.batch), batch_.record_offsets};
     const auto after = std::holds_alternative<VerifyRecords>(update_)
                            ? std::nullopt

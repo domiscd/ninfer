@@ -19,4 +19,7 @@ if(NINFER_TARGET STREQUAL "rtx5090")
     "${CMAKE_CURRENT_LIST_DIR}/rtx5090/shapes/n14976_k5120.cu"
     "${CMAKE_CURRENT_LIST_DIR}/rtx5090/shapes/n5120_k5120.cu"
   )
+  target_sources(ninfer_ops_non_rdc PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/rtx5090/shapes/n2048_k4096.cu"
+  )
 endif()

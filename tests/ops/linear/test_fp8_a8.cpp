@@ -330,6 +330,23 @@ int run_fp8_a8_rtx5090() {
     failures += run_shape("FP8_A8 K tail", ActivationCompute::A8, make_fp8_weight,
                           {5120, 5120, 879U, Comparison::Sampled, true, stem_tail,
                            ActivationPattern::KTail});
+    const std::vector<Invocation> qwen4_out_a16{
+        {1, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {8, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {24, CallForm::Policy, ops::LinearPolicy::AllowA8, true}};
+    failures += run_shape("FP8_A16", ActivationCompute::A16, make_fp8_weight,
+                          {2048, 4096, 881U, Comparison::Sampled, true, qwen4_out_a16});
+    const std::vector<Invocation> qwen4_out_a8{
+        {25, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
+        {64, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {65, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {320, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {640, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {1792, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {2560, CallForm::Policy, ops::LinearPolicy::AllowA8},
+        {4096, CallForm::Policy, ops::LinearPolicy::AllowA8, true}};
+    failures += run_shape("FP8_A8", ActivationCompute::A8, make_fp8_weight,
+                          {2048, 4096, 885U, Comparison::Sampled, true, qwen4_out_a8});
     return failures;
 }
 #endif

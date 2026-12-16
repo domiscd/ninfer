@@ -297,10 +297,11 @@ ParsedOverlayFile parse_overlay_file(const std::string& path, std::uint32_t expe
     }
 
     if (!out.architecture.empty() && !ascii_iequals(out.architecture, "qwen4_moe") &&
-        !ascii_iequals(out.architecture, "Qwen4ExpForCausalLM")) {
+        !ascii_iequals(out.architecture, "Qwen4ExpForCausalLM") &&
+        !ascii_iequals(out.architecture, "Qwen4MoeForCausalLM")) {
         throw OverlayError(OverlayErrorKind::InvalidArgument,
                            "overlay architecture '" + out.architecture +
-                               "' is incompatible with Qwen4ExpForCausalLM");
+                               "' is incompatible with Qwen4");
     }
 
     if (!out.base_artifact_id.empty() && !expected_artifact_id_hex.empty() &&

@@ -52,6 +52,7 @@ extern const SplitShape kQ4Q5SplitN7168N7168K5120, kQ4Q5SplitN4096N12288K5120;
 extern const SplitShape kFp8SplitN14336K5120, kFp8SplitN16384K5120, kFp8F32SplitN16384K2560;
 extern const SplitShape kFp8F32SplitN640K2048, kFp8F32SplitN9216K2048Qgkv, kFp8F32SplitN12288K2048;
 extern const SplitShape kFp8SplitN14976K5120, kFp8SplitN2176K5120;
+extern const SplitShape kFp8SplitN9856K2048, kFp8SplitN1152K2048, kFp8SplitN12288K2048;
 extern const SplitShape kNvfp4SplitN14336K5120, kNvfp4SplitN16384K5120;
 
 extern const SplitShape kMxfp8SplitN20480K1536;

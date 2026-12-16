@@ -3,6 +3,7 @@
 #include "artifact/reader.h"
 #include "artifact/schema.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace ninfer::models::qwen4_exp {
@@ -33,6 +34,17 @@ void expect(const Json& value, const char* key, const Json& expected) {
         throw ArtifactError(std::string("Qwen4Exp ") + key + ": unsupported value");
 }
 
+void expect_pair(const Json& value, const char* arch, const char* model_type,
+                 const char* legacy_arch, const char* legacy_model_type, const char* scope) {
+    const auto& architectures = value.at("architectures");
+    const auto& kind          = value.at("model_type");
+    const bool official       = architectures == Json::array({arch}) && kind == model_type;
+    const bool legacy = architectures == Json::array({legacy_arch}) && kind == legacy_model_type;
+    if (!official && !legacy)
+        throw ArtifactError(std::string("Qwen4 ") + scope +
+                            ": unsupported architecture/model_type");
+}
+
 const Json& companion(const artifact::Directory& directory, const char* name) {
     const auto& component = directory.component(name);
     if (component.target != "text")
@@ -41,15 +53,17 @@ const Json& companion(const artifact::Directory& directory, const char* name) {
 }
 
 TextConfig text_config(const Json& c) {
-    expect(c, "architectures", Json::array({"Qwen4ExpForCausalLM"}));
-    expect(c, "model_type", "qwen4_exp_text");
+    expect_pair(c, "Qwen4MoeForCausalLM", "qwen4_moe_text", "Qwen4ExpForCausalLM", "qwen4_exp_text",
+                "text");
     expect(c, "hidden_act", "silu");
-    expect(c, "output_gate_type", "sigmoid");
+    if (c.contains("output_gate_type") && !c.at("output_gate_type").is_null())
+        expect(c, "output_gate_type", "sigmoid");
     expect(c, "tie_word_embeddings", false);
     expect(c, "attention_bias", false);
     expect(c, "mamba_ssm_dtype", "float32");
     expect(c, "norm_topk_prob", true);
     TextConfig out{};
+    out.model_type   = c.at("model_type").get<std::string>();
     out.hidden       = dimension(c, "hidden_size");
     out.vocabulary   = dimension(c, "vocab_size");
     out.max_context  = dimension(c, "max_position_embeddings");
@@ -109,7 +123,7 @@ TextConfig text_config(const Json& c) {
     for (const auto& kind : kinds) {
         if (kind == "linear_attention")
             out.layers.push_back({MixerKind::Gdn, out.gdn_layers++});
-        else if (kind == "indexed_attention")
+        else if (kind == "indexed_attention" || kind == "full_attention")
             out.layers.push_back({MixerKind::Qsa, out.qsa_layers++});
         else
             throw ArtifactError("unknown Qwen4Exp mixer");
@@ -121,7 +135,9 @@ TextConfig text_config(const Json& c) {
     const auto& shard = c.at("ple_shard_shape");
     if (layer >= layers || !shard.is_array() || shard.size() != 2)
         throw ArtifactError("invalid Qwen4Exp PLE geometry");
-    const auto eos = artifact::require_u64(c.at("eos_token_id"), "EOS", false);
+    const auto& eos_field = c.at("eos_token_id");
+    const auto eos        = artifact::require_u64(
+        eos_field.is_array() && !eos_field.empty() ? eos_field.at(0) : eos_field, "EOS", false);
     if (eos >= out.vocabulary || eos > INT32_MAX)
         throw ArtifactError("PLE EOS is outside vocabulary");
     out.ple         = {static_cast<std::uint32_t>(layer),    dimension(c, "split_ngram_parts"),
@@ -145,7 +161,9 @@ TextConfig text_config(const Json& c) {
 }
 
 qwen::VisionConfig vision_config(const Json& c, std::uint32_t hidden) {
-    expect(c, "model_type", "qwen4_exp_vision");
+    const auto& kind = c.at("model_type");
+    if (kind != "qwen4_moe_vision" && kind != "qwen4_vision" && kind != "qwen4_exp_vision")
+        throw ArtifactError("Qwen4 model_type: unsupported vision value");
     expect(c, "hidden_act", "gelu_pytorch_tanh");
     expect(c, "in_channels", 3);
     expect(c, "out_hidden_size", hidden);
@@ -180,13 +198,24 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
     if (options.vision) out.vision = vision_config(companion(directory, "vision"), out.text.hidden);
     if (out.mtp) {
         const auto& m = companion(directory, "mtp");
-        expect(m, "architectures", Json::array({"Qwen4ExpMTP"}));
-        expect(m, "model_type", "qwen4_exp_mtp");
-        expect(m, "num_hidden_layers", 1);
-        expect(m, "hybrid", true);
-        expect(m, "layer_types", Json::array({"indexed_attention"}));
-        expect(m, "mtp_use_hidden_state_from_layer", nullptr);
-        if (positive(m, "rope_theta") != out.text.qsa.rope_theta)
+        expect_pair(m, "Qwen4MoeMTP", "qwen4_moe_mtp", "Qwen4ExpMTP", "qwen4_exp_mtp", "MTP");
+        constexpr const char* mtp_counts[]{"num_mtp_layers", "mtp_num_hidden_layers",
+                                           "num_hidden_layers"};
+        const auto count =
+            std::find_if(std::begin(mtp_counts), std::end(mtp_counts), [&](const char* field) {
+                return m.contains(field) && !m.at(field).is_null();
+            });
+        if (count == std::end(mtp_counts)) throw ArtifactError("MTP requires a layer count");
+        expect(m, *count, 1);
+        if (m.contains("hybrid")) expect(m, "hybrid", true);
+        const auto kinds = m.contains("mtp_layer_types") && !m.at("mtp_layer_types").is_null()
+                               ? m.at("mtp_layer_types")
+                               : m.value("layer_types", Json::array({"indexed_attention"}));
+        if (kinds != Json::array({"indexed_attention"}) && kinds != Json::array({"full_attention"}))
+            throw ArtifactError("MTP requires one indexed attention layer");
+        if (m.contains("mtp_use_hidden_state_from_layer"))
+            expect(m, "mtp_use_hidden_state_from_layer", nullptr);
+        if (m.contains("rope_theta") && positive(m, "rope_theta") != out.text.qsa.rope_theta)
             throw ArtifactError("MTP RoPE differs from Main");
     }
     if (options.dflash2()) {

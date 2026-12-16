@@ -8,7 +8,23 @@ Ephemeral Colab G4 launcher, precompiled-binary packager, and private SSH bridge
 - `ssh` (OpenSSH) and [Bun](https://bun.sh) on your workstation
 - Optional: `gh` CLI authenticated for publishing precompiled Linux `sm_120a` release tarballs
 
-## 1. Fast launch (~90s with precompiled binary)
+## 1. Wait for a scarce G4 slot and hold it (`grab` + `keepalive`)
+
+When Colab G4 capacity is returning `503 Service Unavailable`, run `grab` locally instead of manually retrying or burning agent turns. It makes one clean attempt per interval (with jitter), reconciles uncertain timeouts, probes hardware on assignment, optionally launches a detached Jupyter-kernel `keepalive` (which does not conflict with `colab ssh`), and exits `0` once ready:
+
+```bash
+# Poll every 3 min (+/-30s jitter) until a G4 assigns, start detached keepalive (10m pings, 12h cap), and notify:
+bun scripts/colab/colab-ninfer.ts grab --session ninfer-g4 --gpu G4 \
+  --interval 180 --jitter 30 --keepalive --notify
+
+# Or grab + immediately bootstrap ninfer-serve in one command:
+bun scripts/colab/colab-ninfer.ts grab --session ninfer-g4 --gpu G4 --keepalive --up --build
+
+# Run keepalive manually against an already-active session:
+bun scripts/colab/colab-ninfer.ts keepalive --session ninfer-g4 --interval 600 --max-hours 12
+```
+
+## 2. Fast launch (~90s with precompiled binary)
 
 ```bash
 # Default: pulls prebuilt ninfer-serve-linux-x86_64-sm120a.tar.gz from GitHub Releases
@@ -23,7 +39,7 @@ bun scripts/colab/colab-ninfer.ts up --session solaris-g4-1080p \
 bun scripts/colab/colab-ninfer.ts up --session ninfer-g4 --build
 ```
 
-## 2. Connect privately (never puts Colab on Tailscale)
+## 3. Connect privately (never puts Colab on Tailscale)
 
 ### Local workstation access (`http://127.0.0.1:18010/v1`)
 
@@ -41,7 +57,7 @@ bun scripts/colab/colab-ninfer.ts bridge --session ninfer-g4 --target root@<host
 
 > **Note:** Google Colab allows only one active `colab ssh` connection per runtime at a time. Close `tunnel` / `bridge` before running `package` or `stop-server` against the same session.
 
-## 3. Publish a precompiled Linux `sm_120a` binary for future fast boots
+## 4. Publish a precompiled Linux `sm_120a` binary for future fast boots
 
 After a `--build` run on a Colab G4 VM, package `ninfer-serve` + its CUDA 13.3 runtime `.so` dependencies + `build-info.json` and upload it to the `colab-linux-sm120a` GitHub Release on `igorls/ninfer`:
 
@@ -51,7 +67,7 @@ bun scripts/colab/colab-ninfer.ts package \
   --publish-release colab-linux-sm120a
 ```
 
-## 4. Clean teardown
+## 5. Clean teardown
 
 ```bash
 # Stop ONLY ninfer-serve (safe when sharing a Colab runtime with another workload):

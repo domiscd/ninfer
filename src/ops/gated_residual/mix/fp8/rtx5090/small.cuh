@@ -381,21 +381,25 @@ __device__ __forceinline__ std::int32_t fp8_mma_tile_linear(std::int32_t row_til
     }
 }
 
+inline constexpr int kFixedDownSplitParts  = 4;
+inline constexpr int kFixedDownWideMaxCtas = 256;
+
 // Fused split-K down reduction + SiLU(0.25 * x) + BF16 semantic round + FP8 E4M3 encode_up.
-// Eliminates the separate encode_up launch and intermediate BF16 u DRAM traffic while remaining
-// bit-identical to fp8_a8_tma_split_k_reduce + encode_up across M widths.
+// Uses a fixed width-independent K-split (kFixedDownSplitParts = 4) so prefill chunk widths
+// across A8Medium and A8Wide remain bit-identical while eliminating intermediate BF16 u traffic.
 template <class Schedule, int Rank>
 __global__ __launch_bounds__(256) void finish_split_k_down_encode_up_kernel(
     const float* partials, const __nv_bfloat16* weight_scales, std::uint8_t* codes, float* scales,
-    Fp8TmaSplitKPlan plan, int tokens) {
+    Fp8TmaSplitKPlan plan, int token_offset, int slab_tokens) {
     constexpr int BT    = Schedule::kBlockTokens;
     constexpr int BR    = Schedule::kBlockRows;
     constexpr int Slots = (Rank + 255) / 256;
     static_assert(Rank % BR == 0 && Rank % 2 == 0);
 
-    const int token = static_cast<int>(blockIdx.x);
+    const int local = static_cast<int>(blockIdx.x);
+    const int token = token_offset + local;
     const int tid   = static_cast<int>(threadIdx.x);
-    if (token >= tokens) {
+    if (local >= slab_tokens) {
         for (int row = tid; row < Rank; row += 256) {
             codes[std::int64_t(token) * Rank + row] = 0;
         }
@@ -404,9 +408,9 @@ __global__ __launch_bounds__(256) void finish_split_k_down_encode_up_kernel(
     }
 
     const int row_tiles   = Rank / BR;
-    const int token_tiles = (tokens + BT - 1) / BT;
-    const int token_tile  = token / BT;
-    const int token_local = token - token_tile * BT;
+    const int token_tiles = (slab_tokens + BT - 1) / BT;
+    const int token_tile  = local / BT;
+    const int token_local = local - token_tile * BT;
     // Read down activation scale before block_max_broadcast's barrier; thread 0 writes the new
     // up activation scale to scales[token] only after that barrier.
     const float x_scale = scales[token];
@@ -464,11 +468,12 @@ bool try_launch_split_k_down_and_encode_up(const Fp8A8OperandsT<__nv_bfloat16>& 
         down_op.k % Schedule::kBlockK) {
         return false;
     }
-    const int row_tiles   = down_op.rows / Schedule::kBlockRows;
-    const int token_tiles = common::div_up(down_op.tokens, Schedule::kBlockTokens);
-    const int blocks      = row_tiles * token_tiles;
-    const auto plan       = fp8_tma_split_k_plan<Schedule>(blocks, down_op.k);
-    if (plan.full_tiles != 0 || plan.split_ctas == 0) return false;
+    const int k_tiles = down_op.k / Schedule::kBlockK;
+    if (k_tiles < kFixedDownSplitParts || k_tiles % kFixedDownSplitParts != 0) return false;
+    const int row_tiles = down_op.rows / Schedule::kBlockRows;
+    const int max_token_tiles =
+        Schedule::kSplitWaveCtas / (row_tiles * kFixedDownSplitParts);
+    if (max_token_tiles < 1) return false;
     if (!encoded.partials || reinterpret_cast<std::uintptr_t>(encoded.partials) % 16) {
         throw std::invalid_argument("FP8 TMA split-K requires aligned caller partials");
     }
@@ -477,25 +482,36 @@ bool try_launch_split_k_down_and_encode_up(const Fp8A8OperandsT<__nv_bfloat16>& 
                     Schedule::kBlockK),
         fp8_tma_map(down_op.codes, down_op.rows, down_op.k, Schedule::kBlockRows,
                     Schedule::kBlockK)};
-    const auto invoke = [&]<bool Full>() {
-        constexpr auto kernel =
-            fp8_a8_tma_mma_kernel<Schedule, Full, LinearBf16Output, DownEpilogue, true,
-                                  Fp8IdentityRows, __nv_bfloat16>;
-        constexpr int bytes =
-            fp8_tma_scratch_bytes<Schedule, DownEpilogue> + Schedule::kBarrierBytes;
-        const int dynamic = common::prepare_shared<bytes, kernel, true>();
-        kernel<<<plan.split_ctas, Schedule::kThreads, dynamic, stream>>>(
-            descriptors, down_op, down_out, DownEpilogue{}, Fp8IdentityRows{}, 0, down_op.tokens,
-            plan, encoded.partials);
+    const int slab_max_tokens = max_token_tiles * Schedule::kBlockTokens;
+    for (int token_offset = 0; token_offset < down_op.tokens; token_offset += slab_max_tokens) {
+        const int slab_tokens      = std::min(slab_max_tokens, down_op.tokens - token_offset);
+        const int slab_token_tiles = common::div_up(slab_tokens, Schedule::kBlockTokens);
+        const int slab_blocks      = row_tiles * slab_token_tiles;
+        const Fp8TmaSplitKPlan plan{0, slab_blocks, slab_blocks * kFixedDownSplitParts};
+        const auto invoke = [&]<bool Full>() {
+            constexpr auto kernel =
+                fp8_a8_tma_mma_kernel<Schedule, Full, LinearBf16Output, DownEpilogue, true,
+                                      Fp8IdentityRows, __nv_bfloat16>;
+            constexpr int bytes =
+                fp8_tma_scratch_bytes<Schedule, DownEpilogue> + Schedule::kBarrierBytes;
+            const int dynamic = common::prepare_shared<bytes, kernel, true>();
+            kernel<<<plan.split_ctas, Schedule::kThreads, dynamic, stream>>>(
+                descriptors, down_op, down_out, DownEpilogue{}, Fp8IdentityRows{}, token_offset,
+                slab_tokens, plan, encoded.partials);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (slab_tokens % Schedule::kBlockTokens == 0)
+            invoke.template operator()<true>();
+        else
+            invoke.template operator()<false>();
+        const int pad_tokens =
+            (token_offset + slab_tokens == down_op.tokens) ? (up_columns - down_op.tokens) : 0;
+        finish_split_k_down_encode_up_kernel<Schedule, Rank>
+            <<<slab_tokens + pad_tokens, 256, 0, stream>>>(encoded.partials, down_op.scales,
+                                                           encoded.codes, encoded.scales, plan,
+                                                           token_offset, slab_tokens);
         CUDA_CHECK(cudaGetLastError());
-    };
-    if (down_op.tokens % Schedule::kBlockTokens == 0)
-        invoke.template operator()<true>();
-    else
-        invoke.template operator()<false>();
-    finish_split_k_down_encode_up_kernel<Schedule, Rank><<<up_columns, 256, 0, stream>>>(
-        encoded.partials, down_op.scales, encoded.codes, encoded.scales, plan, down_op.tokens);
-    CUDA_CHECK(cudaGetLastError());
+    }
     return true;
 }
 } // namespace ninfer::ops::detail::hc::mix::fp8

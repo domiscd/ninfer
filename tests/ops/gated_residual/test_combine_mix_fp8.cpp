@@ -261,7 +261,7 @@ int verify_width_invariance(const f::Weights& w, bool unit) {
     const int K     = 4 * H;
     const float eps = 1e-6F;
     const int base_m = 140;
-    const int max_m  = 562;
+    const int max_m  = 3600;
 
     std::vector<float> res(std::size_t(K) * max_m);
     std::vector<float> blk(std::size_t(H) * max_m);
@@ -324,7 +324,7 @@ int verify_width_invariance(const f::Weights& w, bool unit) {
 
     const auto [ref_upd, ref_out, ref_nj] = run_m(base_m);
     int failed                            = 0;
-    for (int m : {280, max_m}) {
+    for (int m : {280, 562, 640, 1024, 1536, 2048, max_m}) {
         const auto [got_upd, got_out, got_nj] = run_m(m);
         const std::string tag = "width_invariance M=" + std::to_string(m) +
                                 (unit ? " unit" : " inj");

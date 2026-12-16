@@ -167,7 +167,7 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
     const float eps = 1e-6F;
     int failed      = 0;
 
-    for (int m : {1, 2, 3, 4, 8, 9, 16, 24, 33, 48, 49, 64, 129, 155}) {
+    for (int m : {1, 2, 3, 4, 8, 9, 16, 24, 25, 33, 48, 49, 64, 129, 155}) {
         std::vector<float> x(std::size_t(kK) * m);
         std::vector<float> gate(std::size_t(kK) * m);
         std::vector<float> nw(kHeadDim);
@@ -223,7 +223,7 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
         cuda_synchronize(exec.stream());
 
         auto got = from_device_bf16(d_out.data(), ref.size());
-        const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m > 48);
+        const bool uses_a8 = (policy == ops::LinearPolicy::AllowA8 && m >= 25);
         // Repo-standard FP8 A8 criterion (matches kFp8GdnInputProjA8Tolerance).
         const ReductionCriterion crit =
             uses_a8 ? ReductionCriterion{0.04, 1.0 / 256.0, 0.06}
@@ -236,9 +236,10 @@ int run_suite(QType qtype, ops::GatedRmsNormGate gtype, ops::LinearPolicy policy
         failed += verify_reduction(tag, got, ref, crit);
 
         // Verify BF16 semantic boundary parity against unfused gated_rmsnorm + linear at
-        // M=48 (A16 boundary) and M=155 (rerank A8 TMA width).
+        // M=24 (A16 boundary), M=25 (A8 crossover), M=48 (A8 Tma32x32), and M=155 (A8 Tma64x64).
         if (qtype == QType::FP8_E4M3FN_ROW_FP32 && gtype == ops::GatedRmsNormGate::Sigmoid &&
-            policy == ops::LinearPolicy::AllowA8 && (m == 48 || m == 155)) {
+            ((policy == ops::LinearPolicy::AllowA8 && (m == 24 || m == 25 || m == 48 || m == 155)) ||
+             (policy == ops::LinearPolicy::A16Only && m == 48))) {
             const std::size_t lin_ws = ops::linear_workspace_capacity_bytes(
                 qtype, kN, kK, policy, m, m);
             GuardedDeviceBuffer d_norm(std::size_t(kK) * m * 2);

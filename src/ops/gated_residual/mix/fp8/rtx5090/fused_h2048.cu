@@ -1471,7 +1471,6 @@ void launch_fused_h2048(Weights w, hc::Operands o, Tensor& out, Tensor* j, Memor
     const LinearBf16Output down_out{s.u, kRank};
     const auto down_op = fp8_a8_operands(w.down.weight, s.encoded, m);
     const int columns  = encoded_cols(m, up_token_tile(p.up));
-    const int wave_sm  = select_wave_sm(e.multiprocessor_count());
     bool up_encoded    = false;
     const auto run_tma = [&]<class Schedule>() {
         if (try_launch_split_k_down_and_encode_up<Schedule, kRank>(down_op, down_out, s.encoded,
@@ -1483,19 +1482,9 @@ void launch_fused_h2048(Weights w, hc::Operands o, Tensor& out, Tensor* j, Memor
                                         s.encoded.partials);
     };
     if (p.down == DownSchedule::A8Medium) {
-        if (wave_sm == kRtxPro4500Sm)
-            run_tma.template operator()<FusedDownMedium<2 * kRtxPro4500Sm>>();
-        else if (wave_sm == kRtx5090Sm)
-            run_tma.template operator()<FusedDownMedium<2 * kRtx5090Sm>>();
-        else
-            run_tma.template operator()<FusedDownMedium<2 * kRtxPro6000Sm>>();
+        run_tma.template operator()<FusedDownMedium<2 * kRtxPro6000Sm>>();
     } else {
-        if (wave_sm == kRtxPro4500Sm)
-            run_tma.template operator()<FusedDownWide<kRtxPro4500Sm>>();
-        else if (wave_sm == kRtx5090Sm)
-            run_tma.template operator()<FusedDownWide<kRtx5090Sm>>();
-        else
-            run_tma.template operator()<FusedDownWide<kRtxPro6000Sm>>();
+        run_tma.template operator()<FusedDownWide<kFixedDownWideMaxCtas>>();
     }
 
     if (!up_encoded) {

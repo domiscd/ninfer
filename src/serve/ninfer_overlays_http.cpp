@@ -265,7 +265,8 @@ ApiError overlay_error_to_api_error(const ninfer::OverlayError& exception) {
 }
 
 std::string derive_overlay_id_from_path(std::string_view path) {
-    std::string stem = std::filesystem::path(path).filename().string();
+    const std::size_t sep = path.find_last_of("/\\");
+    std::string stem(sep == std::string_view::npos ? path : path.substr(sep + 1));
     const auto strip_suffix = [&](std::string_view suffix) {
         if (stem.size() > suffix.size() &&
             stem.compare(stem.size() - suffix.size(), suffix.size(), suffix) == 0) {

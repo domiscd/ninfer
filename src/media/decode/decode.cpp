@@ -888,7 +888,8 @@ public:
                 }
                 std::uint8_t* dst_planes[1] = {reinterpret_cast<std::uint8_t*>(scratch.data())};
                 const int produced = swr_convert(swr_, dst_planes, static_cast<int>(capped),
-                                                 cur_src, cur_src_samples);
+                                                 const_cast<const std::uint8_t**>(cur_src),
+                                                 cur_src_samples);
                 if (produced < 0) {
                     throw_invalid_media("failed to resample audio frame: " + av_error(produced));
                 }

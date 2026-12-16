@@ -11,14 +11,20 @@
 namespace ninfer::models::inkling2::detail {
 namespace {
 
-context::PhysicalReclaim physical_facts(const SessionImpl& session,
-                                        std::span<const CheckpointHandle> allowed,
-                                        std::span<const CheckpointHandle> excluded = {}) {
+std::vector<context::ReclaimPool> reclaim_pools(const SessionImpl& session) {
     std::vector<context::ReclaimPool> pools;
+    pools.reserve(session.directory.pool_count());
     for (std::uint16_t i = 0; i < session.directory.pool_count(); ++i) {
         const auto& pool = session.directory.pool(i);
         pools.push_back({&pool.histories(), &pool.pages()});
     }
+    return pools;
+}
+
+context::PhysicalReclaim physical_facts(const SessionImpl& session,
+                                        std::span<const CheckpointHandle> allowed,
+                                        std::span<const CheckpointHandle> excluded = {}) {
+    const auto pools = reclaim_pools(session);
     return {session.checkpoints, session.directory, pools, allowed, excluded};
 }
 
@@ -53,22 +59,18 @@ SessionImpl::checkpoint_pages(std::span<const CheckpointHandle> records, std::ui
 
 ContextReleaseSet SessionImpl::footprint(std::span<const CheckpointHandle> input,
                                          bool released) const {
-    ContextReleaseSet result;
     if (released) {
-        if (std::any_of(input.begin(), input.end(),
-                        [&](auto handle) { return !checkpoints.erasable(handle); }))
-            return result;
-        const auto facts = physical_facts(*this, input);
-        auto selected    = facts.inventory->select();
-        auto probe       = selected.probe(input);
-        return selected.released();
+        const auto pools = reclaim_pools(*this);
+        return context::checkpoint_release_set(checkpoints, directory, pools, input)
+            .value_or(ContextReleaseSet{});
     }
-    for (const auto image : checkpoint_images(input)) result.merge(directory.state_release(image));
+    ContextReleaseSet result;
+    for (const auto image : checkpoint_images(input)) result.append(directory.state_release(image));
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
-        for (const auto page : checkpoint_pages(input, pool)) {
-            const auto facts = directory.page_release(page);
-            result.records.insert(result.records.end(), facts.records.begin(), facts.records.end());
-            result.pages.push_back(page);
+        const auto pages = checkpoint_pages(input, pool);
+        if (!pages.empty()) {
+            result.pages.insert(result.pages.end(), pages.begin(), pages.end());
+            directory.pool(pool).pages().collect_all_records(pages, result.records);
         }
     }
     result.normalize();

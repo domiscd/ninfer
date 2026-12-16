@@ -505,11 +505,22 @@ ReclaimProgress EngineCore<Instance>::reclaim(const ContextAssessment& assessmen
             paused_sources.push_back(handle);
         }
     }
-    const auto releases =
-        instance_.session->plan_releases(paused_sources, excluded, assessment.demand);
+    const auto releases = [&] {
+        if constexpr (requires {
+                          instance_.session->plan_releases(paused_sources, excluded,
+                                                           assessment.demand, false);
+                      }) {
+            return instance_.session->plan_releases(paused_sources, excluded, assessment.demand,
+                                                    false);
+        } else {
+            return instance_.session->plan_releases(paused_sources, excluded, assessment.demand);
+        }
+    }();
+    auto selection = releases.inventory->select();
     for (const auto& release : releases.releases) {
-        if (instance_.session->useful_release_bytes(release.released, assessment) == 0 &&
-            !instance_.session->releases_metadata(release.released, assessment)) {
+        auto probe = selection.probe(release.sources);
+        if (instance_.session->useful_release_bytes(selection.released(), assessment) == 0 &&
+            !instance_.session->releases_metadata(selection.released(), assessment)) {
             continue;
         }
         bool changed = false;

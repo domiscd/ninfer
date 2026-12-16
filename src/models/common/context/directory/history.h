@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/transfer_work.h"
 #include "models/common/context/directory/pages.h"
 
 #include <array>
@@ -260,6 +261,9 @@ public:
                    std::span<const HistoryPrefix* const> retired = {},
                    std::span<const std::uint32_t> placement      = {}) const;
     // O(1 + |retired|) tail-only check for replay_requirements(); avoids scanning 0..page_count(frontier).
+    [[nodiscard]] bool
+    requires_tail_copy(const HistoryPrefix& source, std::uint32_t frontier,
+                       std::span<const HistoryPrefix* const> retired = {}) const;
     [[nodiscard]] HistoryBindingDemand
     tail_copy_demand(const HistoryPrefix& source,
                      std::span<const HistoryPrefix* const> retired = {}) const;
@@ -321,6 +325,16 @@ public:
     [[nodiscard]] ContextRecordBinding physical_page(HistoryId history, std::uint32_t index,
                                                      std::uint32_t rank) const;
     [[nodiscard]] std::span<const std::uint32_t> placement(HistoryId history) const;
+
+    struct RestorePart {
+        std::uint32_t rank          = 0;
+        std::uint32_t missing_pages = 0;
+        TransferWork work;
+    };
+
+    [[nodiscard]] std::vector<std::vector<RestorePart>>
+    missing_device_parts(std::span<const HistoryPrefix* const> prefixes,
+                         const RecordReleaseLookup& removed_device) const;
 
     [[nodiscard]] PageDirectory& pages() const noexcept { return *pages_; }
 

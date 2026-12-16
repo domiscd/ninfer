@@ -288,7 +288,7 @@ ConstructedModel construct_model(EngineOptions& options) {
     const auto arch = models::resolve_architecture(reader.directory());
     if (options.max_concurrency > kMaximumConcurrency ||
         (options.max_concurrency > kStandardMaximumConcurrency &&
-         arch != models::Architecture::Qwen3_5)) {
+         arch != models::Architecture::Qwen3_5 && arch != models::Architecture::Qwen4Exp)) {
         throw std::invalid_argument("max_concurrency exceeds the architecture's resident limit");
     }
     if (arch == models::Architecture::GemmaEmbedding2) {

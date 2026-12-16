@@ -1130,6 +1130,9 @@ void add_vocabulary_cases(ninfer::test::OpSuite& suite) {
     suite.add("vocabulary_commit/prefixes", commit_prefixes);
     suite.add("vocabulary_candidates/padded_batch9",
               [] { return extraction(16385, 2, 9, 2, 20, true); }, {{"suite", "concurrency"}});
+    suite.add("vocabulary_candidates/qwen4_c32_k7",
+              [] { return extraction(4097, 8, 32, 1, 20, true, 7); },
+              {{"suite", "concurrency"}, {"execution", "graph"}});
     suite.add("vocabulary_candidates/long_overlay",
               [] { return extraction(4097, 257, 1, 1, 20, true); },
               {{"suite", "concurrency"}, {"execution", "graph"}});

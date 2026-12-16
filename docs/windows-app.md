@@ -353,9 +353,9 @@ what the choice buys:
   DFlash2 beyond the draft's own 256K positions and offers no YaRN for Flash-Next. The running plan
   shows the Engine-reported position limit.
 - **Concurrent requests** (`--max-concurrency`) is how many requests run at once, sharing the pool.
-  Its maximum of 8 is the Engine compile-time lane cap (`kMaximumConcurrency`): CUDA Graphs and
-  kernels are built for exact batch `1..8`, so it is not a memory estimate. The panel shows how long
-  each request can be when all of them run.
+  The standard lane limit is 8 (`kStandardMaximumConcurrency`), with up to 12 for compact BF16
+  Qwen3.5 generation (`kCompactQwen3_5MaximumConcurrency`) and up to 32 for Qwen4
+  (`kMaximumConcurrency`). The panel shows how long each request can be when all of them run.
 - **Lookup drafts** (`--lookup-draft`) sets the number of matching tokens needed to copy a continuation
   from the conversation. Qwen3.8-27B uses DFlash2 for lookup. Qwen4 uses native MTP with CUDA graphs,
   device-resident PLE and resident experts. Zero disables lookup.

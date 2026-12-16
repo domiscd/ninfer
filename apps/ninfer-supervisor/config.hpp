@@ -452,14 +452,17 @@ inline ArtifactPositionLimits artifact_position_limits(const std::string& path) 
         const auto& names = config.at("architectures");
         if (names.is_array() && names.size() == 1 && names[0].is_string())
             out.architecture = names[0].get<std::string>();
-        if (out.architecture == "Qwen3_5ForCausalLM" && !config.contains("num_experts")) {
+        if (is_qwen4_architecture(out.architecture)) {
+            out.max_concurrency = kMaximumConcurrency;
+        } else if (out.architecture == "Qwen3_5ForCausalLM" && !config.contains("num_experts")) {
             const models::qwen3_5::DenseLaneShape shape{
                 config.value("hidden_size", 0u), config.value("intermediate_size", 0u),
                 config.value("num_attention_heads", 0u), config.value("num_key_value_heads", 0u),
                 config.value("head_dim", 0u), config.value("linear_num_key_heads", 0u),
                 config.value("linear_key_head_dim", 0u), config.value("linear_num_value_heads", 0u),
                 config.value("linear_value_head_dim", 0u), config.value("linear_conv_kernel_dim", 0u)};
-            if (shape.supports_extended_batch()) out.max_concurrency = kMaximumConcurrency;
+            if (shape.supports_extended_batch())
+                out.max_concurrency = kCompactQwen3_5MaximumConcurrency;
         }
     } catch (const std::exception&) {}
     return out;

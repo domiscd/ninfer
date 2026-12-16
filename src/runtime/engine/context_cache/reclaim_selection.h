@@ -367,9 +367,22 @@ public:
         auto& candidate = candidates_[choice.index];
         auto chosen     = measured_.probe(releases_[choice.index].sources);
         chosen.commit();
-        for (const auto object : measured_.freed().subspan(materialized_objects_))
-            released_.merge(inventory_.objects()[object].released);
-        materialized_objects_ = measured_.freed().size();
+        const auto added = measured_.freed().subspan(materialized_objects_);
+        if (!added.empty()) {
+            if constexpr (requires(decltype(released_)& target,
+                                   const decltype(released_)& source) {
+                              target.append(source);
+                              target.normalize();
+                          }) {
+                for (const auto object : added)
+                    released_.append(inventory_.objects()[object].released);
+                released_.normalize();
+            } else {
+                for (const auto object : added)
+                    released_.merge(inventory_.objects()[object].released);
+            }
+            materialized_objects_ = measured_.freed().size();
+        }
         for (const auto& part : candidate.parts) {
             auto& group = groups_[part.group];
             for (const auto h : part.additions)

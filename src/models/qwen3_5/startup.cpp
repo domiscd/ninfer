@@ -30,7 +30,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
                            text.gdn->linear_key_head_dim, text.gdn->linear_num_value_heads,
                            text.gdn->linear_value_head_dim, text.gdn->linear_conv_kernel_dim}
                 .supports_extended_batch();
-        if (!NINFER_TARGET_RTX5090 || options.max_concurrency > kMaximumConcurrency ||
+        if (!NINFER_TARGET_RTX5090 || options.max_concurrency > kCompactQwen3_5MaximumConcurrency ||
             options.purpose != EnginePurpose::Generation || options.expert_route_observer ||
             options.speculative.backend != SpeculativeBackend::None ||
             options.speculative.lookup_min_match != 0 ||

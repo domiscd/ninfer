@@ -251,11 +251,11 @@ int test_linear_topk_fp8_n248320_k2048() {
 
     int failed = 0;
     const std::size_t ws_bytes = ops::linear_topk_workspace_capacity_bytes(
-        QType::FP8_E4M3FN_ROW_BF16, kFullRows, kHidden, 1, 130);
+        QType::FP8_E4M3FN_ROW_BF16, kFullRows, kHidden, 1, 257);
     DeviceBuffer ws_buf(exec.device(), std::max<std::size_t>(ws_bytes, 256));
     MemoryArena arena(ws_buf.span());
 
-    for (int m : {1, 2, 3, 8, 16, 24, 32, 48, 64, 96, 128, 130}) {
+    for (int m : {1, 2, 3, 8, 16, 24, 32, 48, 64, 96, 128, 130, 224, 256, 257}) {
         auto h_bits = make_hidden_bits(m, m + 11);
         DeviceBuffer d_x(exec.device(), h_bits.size() * sizeof(std::uint16_t));
         d_x.copy_from_host(h_bits.data(), h_bits.size() * sizeof(std::uint16_t));
@@ -266,7 +266,7 @@ int test_linear_topk_fp8_n248320_k2048() {
         Tensor ids(d_ids.data(), exec.device(), DType::I32, {kTopK, m});
         Tensor scores(d_scores.data(), exec.device(), DType::FP32, {kTopK, m});
 
-        const bool use_graph = (m == 1 || m == 8 || m == 32);
+        const bool use_graph = (m == 1 || m == 8 || m == 32 || m == 224);
         if (use_graph) {
             DecodeGraphDefinition def;
             DecodeGraphExecutable graph;
@@ -356,7 +356,7 @@ int test_linear_split_shortlist_topk_fp8() {
 
     int failed = 0;
     const std::size_t ws_bytes = ops::linear_split_shortlist_topk_workspace_capacity_bytes(
-        QType::FP8_E4M3FN_ROW_BF16, kFullRows, kHidden, kPrefixRows, kTailRows, 1, 56);
+        QType::FP8_E4M3FN_ROW_BF16, kFullRows, kHidden, kPrefixRows, kTailRows, 1, 224);
     DeviceBuffer ws_buf(exec.device(), std::max<std::size_t>(ws_bytes, 256));
     MemoryArena arena(ws_buf.span());
 
@@ -365,13 +365,15 @@ int test_linear_split_shortlist_topk_fp8() {
         int steps;
         bool use_graph;
     };
-    const std::array<Case, 6> cases{{
+    const std::array<Case, 8> cases{{
         {1, 1, false},
         {1, 7, true},
         {2, 3, false},
         {4, 7, false},
         {8, 3, true},
         {8, 7, true},
+        {16, 7, true},
+        {32, 7, true},
     }};
 
     for (const auto& tc : cases) {

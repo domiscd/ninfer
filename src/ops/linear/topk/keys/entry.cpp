@@ -18,8 +18,7 @@ void validate(const Tensor& hidden, const Weight& head, int begin, int domain, L
         throw std::invalid_argument("linear_topk keys: invalid token range");
     namespace operand = common::operand;
     operand::device(arena.device(), execution.device(), op, "workspace");
-    if (keys.ne[1] <= 0 || keys.ne[2] < 1 || keys.ne[2] > 8 ||
-        std::int64_t(keys.ne[1]) * keys.ne[2] != hidden.ne[1])
+    if (keys.ne[1] <= 0 || keys.ne[2] < 1 || std::int64_t(keys.ne[1]) * keys.ne[2] != hidden.ne[1])
         throw std::invalid_argument("linear_topk keys: expected [16,D,B] for [K,D*B]");
     operand::tensor(keys, DType::I64, {16, keys.ne[1], keys.ne[2]}, 16, op, "keys",
                     execution.device());
@@ -59,8 +58,10 @@ std::size_t linear_topk_workspace_capacity_bytes(QType type, int rows, int k, Li
         throw std::invalid_argument("linear_topk keys: invalid interval");
     (void)tk::select(type, rows, k, policy, 1);
     WorkspaceLayoutBuilder layout;
-    for (int columns = 1; columns <= detail::kLinearTopKMaxChunkColumns; ++columns) {
-        if (!detail::linear_topk_chunk_reachable(columns, first, last)) continue;
+    for (int columns = 1; columns <= detail::kLinearTopKKeysMaxChunkColumns; ++columns) {
+        if (!detail::linear_topk_chunk_reachable(columns, first, last,
+                                                 detail::kLinearTopKKeysMaxChunkColumns))
+            continue;
         auto scope = layout.scope();
         (void)tk::allocate(layout, tk::select(type, rows, k, policy, columns), rows, k, columns);
     }
@@ -79,7 +80,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, int begin, int domain
     }
     auto flat_keys = keys.view({16, hidden.ne[1]});
     for (int first = 0; first < hidden.ne[1];) {
-        const int columns = std::min(detail::kLinearTopKMaxChunkColumns, hidden.ne[1] - first);
+        const int columns = std::min(detail::kLinearTopKKeysMaxChunkColumns, hidden.ne[1] - first);
         const auto x      = hidden.slice(1, first, columns);
         auto out          = flat_keys.slice(1, first, columns);
         const auto plan   = tk::select(head.qtype, head.n, head.k, policy, columns);

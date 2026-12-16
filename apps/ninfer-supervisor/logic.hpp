@@ -652,7 +652,7 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
         {"--context-capacity", "context_capacity", ParamKind::CapacityOrAuto, "memory", "Context capacity",
          "GPU memory every request shares for its KV cache and state.", 1, 262144LL << 20, {}},
         {"--max-concurrency", "max_concurrency", ParamKind::Int, "memory", "Concurrent requests",
-         "Resident requests sharing the pool. Above 8 requires compact Qwen3.5 with BF16 KV, FP32 state and speculation off.", 1, kMaximumConcurrency, {}},
+         "Resident requests sharing the pool. Up to 8 in general, 12 for compact BF16 Qwen3.5 (speculation off), and 32 for Qwen4.", 1, kMaximumConcurrency, {}},
         {"--max-pending-requests", "max_pending_requests", ParamKind::Int, "requests",
          "Max pending requests", "Queue depth before new requests are rejected.", 1, 4096, {}},
         {"--pending-timeout", "pending_timeout", ParamKind::Duration, "requests",
@@ -1048,7 +1048,8 @@ inline std::vector<std::string> validate_engine_param_combination(
         if (lanes > limits.max_concurrency) {
             errors.emplace_back("This model supports at most " +
                                 std::to_string(limits.max_concurrency) + " concurrent requests");
-        } else if ((kv && *kv != "bf16") || (spec_backend && *spec_backend != "none")) {
+        } else if (!is_qwen4_architecture(limits.architecture) &&
+                   ((kv && *kv != "bf16") || (spec_backend && *spec_backend != "none"))) {
             errors.emplace_back("More than 8 concurrent requests requires BF16 KV and speculation off");
         }
     }

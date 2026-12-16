@@ -669,6 +669,12 @@ std::vector<std::uint32_t> PageDirectory::ranks(PageId handle) const {
     return result;
 }
 
+bool PageDirectory::has_rank(PageId handle, std::uint32_t rank) const {
+    for (const auto& local : require(handle).parts)
+        if (local.rank == rank) return true;
+    return false;
+}
+
 PageDirectory::RestoreProbe PageDirectory::probe_restore(PageId handle, std::uint32_t rank,
                                                          std::uint32_t columns) const {
     const auto& page = require(handle);
@@ -758,6 +764,17 @@ std::vector<RecordRelease> PageDirectory::records(PageId handle, ContextMemory m
     std::vector<RecordRelease> result;
     append_records(handle, memory, result);
     return result;
+}
+
+std::optional<RecordRelease> PageDirectory::record(PageId handle, ContextMemory memory,
+                                                   std::uint32_t rank) const {
+    for (const auto& local : require(handle).parts) {
+        if (local.rank != rank) continue;
+        const auto& copy = memory == ContextMemory::Device ? local.device : local.host;
+        if (!copy) return std::nullopt;
+        return RecordRelease{copy->record.domain(), copy->record.allocation()};
+    }
+    return std::nullopt;
 }
 
 void PageDirectory::append_records(PageId handle, ContextMemory memory,

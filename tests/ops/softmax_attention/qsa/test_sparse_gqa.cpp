@@ -1405,6 +1405,13 @@ int main(int argc, char** argv) {
                              std::numeric_limits<int>::max(), 12);
               },
               {{"format", "fp8"}, {"execution", "graph"}, {"suite", "concurrency"}});
+    suite.add("sparse_gqa/fp8/concurrency/b32_t8",
+              [] {
+                  return run(cuda_environment().context, 8, 32, 257, true, 32, 1, true,
+                             KvCacheStorage::Fp8E4m3fnGroup128Ue8m0,
+                             std::numeric_limits<int>::max(), 12);
+              },
+              {{"format", "fp8"}, {"execution", "graph"}, {"suite", "concurrency"}});
     suite.add("sparse_gqa/fp8/concurrency/b129_local",
               [] {
                   return run(cuda_environment().context, 4, 129, 17, false, 4, 1, true,

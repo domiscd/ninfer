@@ -7,24 +7,24 @@
 
 namespace ninfer::ops::detail {
 
-inline constexpr std::int32_t kLinearTopK                = 16;
-inline constexpr std::int32_t kLinearTopKMaxChunkColumns = 128;
-inline constexpr std::int32_t kLinearTopKGroupedRows     = 128;
-inline constexpr std::int32_t kLinearTopKDirectRows      = 16;
-inline constexpr std::int32_t kLinearTopKMergeFanIn      = 32;
-inline constexpr std::int32_t kLinearTopKFullRows        = 248320;
-inline constexpr std::int32_t kLinearTopKFullValidRows   = 248077;
-inline constexpr std::int32_t kLinearTopKOptimizedRows   = 131072;
-inline constexpr std::int32_t kLinearTopKHidden          = 5120;
-inline constexpr std::int32_t kLinearTopKHidden2048      = 2048;
+inline constexpr std::int32_t kLinearTopK                    = 16;
+inline constexpr std::int32_t kLinearTopKMaxChunkColumns     = 256;
+inline constexpr std::int32_t kLinearTopKKeysMaxChunkColumns = 128;
+inline constexpr std::int32_t kLinearTopKGroupedRows         = 128;
+inline constexpr std::int32_t kLinearTopKDirectRows          = 16;
+inline constexpr std::int32_t kLinearTopKMergeFanIn          = 32;
+inline constexpr std::int32_t kLinearTopKFullRows            = 248320;
+inline constexpr std::int32_t kLinearTopKFullValidRows       = 248077;
+inline constexpr std::int32_t kLinearTopKOptimizedRows       = 131072;
+inline constexpr std::int32_t kLinearTopKHidden              = 5120;
+inline constexpr std::int32_t kLinearTopKHidden2048          = 2048;
 
-inline bool linear_topk_chunk_reachable(int columns, int first, int last) {
+inline bool linear_topk_chunk_reachable(int columns, int first, int last,
+                                        int max_chunk = kLinearTopKMaxChunkColumns) {
     bool reachable = columns >= first && columns <= last;
-    if (last > kLinearTopKMaxChunkColumns) {
-        if (columns == kLinearTopKMaxChunkColumns) return true;
-        const auto next = std::int64_t(first) + (columns - first % kLinearTopKMaxChunkColumns +
-                                                 kLinearTopKMaxChunkColumns) %
-                                                    kLinearTopKMaxChunkColumns;
+    if (last > max_chunk) {
+        if (columns == max_chunk) return true;
+        const auto next = std::int64_t(first) + (columns - first % max_chunk + max_chunk) % max_chunk;
         reachable |= next <= last;
     }
     return reachable;

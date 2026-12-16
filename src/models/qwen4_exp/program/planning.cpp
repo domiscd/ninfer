@@ -112,6 +112,10 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None))
         throw std::invalid_argument("scoring requires normalized single-lane text options");
+    if (o.use_cuda_graph && o.purpose == EnginePurpose::Generation &&
+        std::uint64_t(o.max_concurrency) * (o.speculative.draft_tokens + 1) > 256)
+        throw std::invalid_argument(
+            "Qwen4Exp CUDA Graph decode requires max_concurrency * (draft_tokens + 1) <= 256");
     if (!o.prefill_chunk) o.prefill_chunk = 4096;
     if (o.prefill_chunk % 128)
         throw std::invalid_argument("prefill chunk must be a multiple of 128");

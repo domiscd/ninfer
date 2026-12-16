@@ -1763,6 +1763,25 @@ int test_artifact_headers() {
                    !validate_engine_param_combination({{"max_concurrency", "9"}}, "lighton-ocr-3-0.8b",
                                                       compact_limits()).empty(),
                "a model name cannot raise the eight-lane limit on a different geometry");
+    f += check(!validate_engine_param_combination({{"max_concurrency", "13"}, {"kv_dtype", "bf16"}},
+                                                  {}, ocr).empty(),
+               "compact Qwen3.5 remains capped at twelve resident requests");
+    const std::string qwen4 = write(
+        "qwen4.ninfer", kNinferV3Magic,
+        R"({"components":{"text":{"config":{"architectures":["Qwen4MoeForCausalLM"],)"
+        R"("max_position_embeddings":262144}}},"files":[]})");
+    const auto qwen4_limits = artifact_position_limits(qwen4);
+    f += check(qwen4_limits.max_concurrency == 32 &&
+                   validate_engine_param_combination(
+                       {{"max_concurrency", "32"}, {"kv_dtype", "fp8"}, {"spec", "dflash2"},
+                        {"draft_tokens", "7"}},
+                       "qwen4-35b-a3b", qwen4_limits)
+                       .empty(),
+               "Qwen4 allows up to thirty-two resident requests with FP8 KV and DFlash2");
+    f += check(!validate_engine_param_combination(
+                    {{"max_concurrency", "33"}, {"kv_dtype", "fp8"}}, "qwen4-35b-a3b", qwen4_limits)
+                    .empty(),
+               "Qwen4 enforces its thirty-two-lane resident limit");
     f += check(inkling_limits.architecture == "Inkling2ForCausalLM" &&
                    inkling_limits.text == 327680,
                "the Text architecture is read from an unnamed artifact");
@@ -2016,7 +2035,9 @@ int test_engine_param_validation() {
     f += check(validate_engine_params({{"max_concurrency", "8"}}).empty(), "in-range value passes");
     f += check(validate_engine_params({{"max_concurrency", "12"}}).empty(),
                "compact OCR concurrency reaches model validation");
-    f += check(!validate_engine_params({{"max_concurrency", "13"}}).empty(),
+    f += check(validate_engine_params({{"max_concurrency", "32"}}).empty(),
+               "Qwen4 concurrency reaches model validation");
+    f += check(!validate_engine_params({{"max_concurrency", "33"}}).empty(),
                "the engine's own concurrency limit is enforced");
     f += check(!validate_engine_params({{"max_context", "not-a-number"}}).empty(),
                "non-numeric int is rejected");

@@ -241,6 +241,7 @@ public:
     [[nodiscard]] bool valid(PageId) const noexcept;
     [[nodiscard]] std::uint32_t descriptor_index(PageId) const;
     [[nodiscard]] std::vector<std::uint32_t> ranks(PageId) const;
+    [[nodiscard]] bool has_rank(PageId, std::uint32_t rank) const;
     [[nodiscard]] RestoreProbe probe_restore(PageId, std::uint32_t rank,
                                              std::uint32_t columns) const;
     [[nodiscard]] std::uint32_t logical_position(PageId) const noexcept;
@@ -277,6 +278,8 @@ public:
     };
 
     [[nodiscard]] std::vector<RecordRelease> records(PageId, ContextMemory) const;
+    [[nodiscard]] std::optional<RecordRelease> record(PageId, ContextMemory,
+                                                      std::uint32_t rank) const;
     void append_records(PageId, ContextMemory, std::vector<RecordRelease>& out) const;
     void append_all_records(PageId, std::vector<RecordRelease>& out) const;
     void collect_all_records(std::span<const PageId>, std::vector<RecordRelease>& out) const;

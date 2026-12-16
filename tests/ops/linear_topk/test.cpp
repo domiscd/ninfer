@@ -320,7 +320,7 @@ void replay_graph_twice(Launch&& launch, cudaStream_t stream) {
 std::vector<int> test_columns() {
     std::vector<int> result;
     for (int n = 1; n <= 120; ++n) result.push_back(n);
-    for (int n : {121, 127, 128, 129, 257}) result.push_back(n);
+    for (int n : {121, 127, 128, 129, 224, 256, 257}) result.push_back(n);
     return result;
 }
 
@@ -422,8 +422,8 @@ int run_full(QType qtype, const char* profile, const DeviceBuffer& hidden,
         }
     }
 
-    for (int graph_columns : {1,  8,  9,  16, 17, 24, 25, 32,  33,  48,  49, 64,
-                              65, 80, 81, 88, 89, 96, 97, 112, 113, 120, 129}) {
+    for (int graph_columns : {1,  8,  9,  16, 17, 24, 25,  32,  33,  48,  49,  64,
+                              65, 80, 81, 88, 89, 96, 97, 112, 113, 120, 129, 224, 256}) {
         Tensor graph_hidden(const_cast<void*>(hidden.data()), hidden.device(), DType::BF16, {kHidden, graph_columns});
         Tensor graph_ids(ids.span(), DType::I32, {kTopK, graph_columns});
         Tensor graph_scores(scores.span(), DType::FP32, {kTopK, graph_columns});
@@ -498,8 +498,8 @@ int run_q4(const DeviceBuffer& hidden, const std::vector<double>& base_score) {
         }
     }
 
-    for (int graph_columns : {1,  8,  9,  16, 17, 24, 25, 32,  33,  48,  49, 64,
-                              65, 80, 81, 88, 89, 96, 97, 112, 113, 120, 129}) {
+    for (int graph_columns : {1,  8,  9,  16, 17, 24, 25,  32,  33,  48,  49,  64,
+                              65, 80, 81, 88, 89, 96, 97, 112, 113, 120, 129, 224, 256}) {
         Tensor graph_hidden(const_cast<void*>(hidden.data()), hidden.device(), DType::BF16, {kHidden, graph_columns});
         Tensor graph_ids(ids.span(), DType::I32, {kTopK, graph_columns});
         Tensor graph_scores(scores.span(), DType::FP32, {kTopK, graph_columns});
@@ -556,7 +556,7 @@ int run_bf16_k2048() {
         patch(kFullWinnerRows[index], factor_for(index));
     patch(kFullRows - 1, 64.0F);
 
-    constexpr int kColumns = 129;
+    constexpr int kColumns = 257;
     std::vector<std::uint16_t> host_hidden(static_cast<std::size_t>(kK) * kColumns);
     for (int column = 0; column < kColumns; ++column) {
         for (int k = 0; k < kK; ++k) {
@@ -589,7 +589,7 @@ int run_bf16_k2048() {
     DeviceBuffer scores(ninfer::test::cuda_environment().context.device(),
                         static_cast<std::size_t>(kTopK) * kColumns * sizeof(float));
     int failures = 0;
-    for (int columns : {1, 32, 33, 64, 65, 128, 129}) {
+    for (int columns : {1, 32, 33, 64, 65, 128, 129, 224, 256, 257}) {
         GuardedDeviceBuffer x(static_cast<std::size_t>(kK) * columns * 2);
         GuardedDeviceBuffer out_ids(static_cast<std::size_t>(kTopK) * columns * 4);
         GuardedDeviceBuffer out_scores(static_cast<std::size_t>(kTopK) * columns * 4);
@@ -609,7 +609,7 @@ int run_bf16_k2048() {
                                       expected);
         failures += scratch.verify_guards("k2048 workspace tail");
     }
-    for (int graph_columns : {1, 33, 65, 129}) {
+    for (int graph_columns : {1, 33, 65, 129, 224, 256}) {
         Tensor graph_hidden(const_cast<void*>(hidden.data()), hidden.device(), DType::BF16,
                             {kK, graph_columns});
         Tensor graph_ids(ids.span(), DType::I32, {kTopK, graph_columns});
@@ -706,7 +706,7 @@ int run_q4_k2048() {
     patch_q4_row(kFullRows - 1, 64.0F);
     patch_q4_row(kValidRows, 64.0F);
 
-    constexpr int kColumns = 129;
+    constexpr int kColumns = 257;
     std::vector<std::uint16_t> host_hidden(static_cast<std::size_t>(kK) * kColumns);
     for (int column = 0; column < kColumns; ++column) {
         for (int k = 0; k < kK; ++k) {
@@ -742,7 +742,7 @@ int run_q4_k2048() {
     DeviceBuffer scores(ninfer::test::cuda_environment().context.device(),
                         static_cast<std::size_t>(kTopK) * kColumns * sizeof(float));
     int failures = 0;
-    for (int columns : {1, 7, 8, 16, 17, 32, 48, 56, 64, 96, 112, 120, 128, 129}) {
+    for (int columns : {1, 7, 8, 16, 17, 32, 48, 56, 64, 96, 112, 120, 128, 129, 224, 256, 257}) {
         GuardedDeviceBuffer x(static_cast<std::size_t>(kK) * columns * 2);
         GuardedDeviceBuffer out_ids(static_cast<std::size_t>(kTopK) * columns * 4);
         GuardedDeviceBuffer out_scores(static_cast<std::size_t>(kTopK) * columns * 4);
@@ -762,7 +762,7 @@ int run_q4_k2048() {
                                       expected);
         failures += scratch.verify_guards("q4 k2048 workspace tail");
     }
-    for (int graph_columns : {1, 7, 16, 56, 129}) {
+    for (int graph_columns : {1, 7, 16, 56, 129, 224, 256}) {
         Tensor graph_hidden(const_cast<void*>(hidden.data()), hidden.device(), DType::BF16,
                             {kK, graph_columns});
         Tensor graph_ids(ids.span(), DType::I32, {kTopK, graph_columns});

@@ -25,9 +25,11 @@ namespace ninfer {
 using TokenId = std::int32_t;
 
 // The general resident limit remains eight. The compact dense Qwen3.5 BF16
-// generation profile can admit up to twelve after model-specific validation.
+// generation profile can admit up to twelve, and Qwen4 up to thirty-two, after
+// model-specific validation.
 inline constexpr std::uint32_t kStandardMaximumConcurrency       = 8;
-inline constexpr std::uint32_t kMaximumConcurrency               = 12;
+inline constexpr std::uint32_t kCompactQwen3_5MaximumConcurrency = 12;
+inline constexpr std::uint32_t kMaximumConcurrency               = 32;
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
 // Aggregate encoded image/video payload retained by one prompt, independent of item count.

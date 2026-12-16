@@ -3412,3 +3412,78 @@ and `9cff12810` onto the fork's `src/models/qwen4_exp/` dual-artifact package (`
   - **`nsys --cuda-graph-trace=node` attribution (DFlash2 K=7 `fixed full`, Fork Wave 2 vs Upstream `10fed7e83`)**:
     - **Wave 2 DFlash2 proposal (`C=1`)**: **`0.423 ms/step`** vs **`0.423 ms/step`** (**`0.000 ms` delta — 100% parity**); commit/sample `0.013` vs `0.020 ms/step`.
     - **Remaining step-latency gap (`+0.70 ms/step` @ C=1, `+1.50 ms/step` @ C=8)** is 100% in unported Target `T=8..64` kernels (queued for follow-up HC/GDN/MoE wave): `Target-HC-Mix` `+0.398 ms/step` (`1.553` vs `1.155 ms`), `Target-GDN` `+0.363 ms/step` (`0.781` vs `0.418 ms`), `Target-MoE` `T=8` `+0.208 ms/step` (`3.066` vs `2.858 ms`), and `Target-MoE` `T=64` `+1.50 ms/step`.
+
+### Selective Qwen4 Wave 3 port: `max_concurrency <= 32` & `cbe31803a` quadratic reclaim/restore/pause elimination (December 2026)
+
+Source-integrated on `feat/qwen4-upstream-wave3-c32-reclaim` (stacked on Wave 2 `4b74734fc`;
+merge-base stays at `22c225b60`), selectively adapting upstream `54466d120` (architecture-scoped
+concurrency expansion for Qwen4) and porting upstream `cbe31803a` (plus small non-overlapping O(1)
+hotpath helpers from `2e8058461`) cleanly underneath fork Track A.1/A.2/A.3:
+
+- **Architecture-Scoped Concurrency Expansion (`max_concurrency <= 32` for Qwen4)**:
+  - Raised `kMaximumConcurrency` to `32` in `include/ninfer/types.h` while introducing
+    `kCompactQwen3_5MaximumConcurrency = 12` (keeping LightOnOCR compact BF16 Qwen3.5 strictly
+    `<= 12` and standard Qwen3.5/Inkling2/others at `kStandardMaximumConcurrency = 8`), and updated
+    `src/runtime/engine/startup.cpp`, `src/models/qwen3_5/startup.cpp`, `src/product/config/schema.cpp`,
+    `apps/ninfer-supervisor/{config.hpp,logic.hpp}`, `docs/windows-app.md`, and their unit tests.
+  - **Bugfix (`qwen4_exp/program/execution.cpp`)**: replaced the fixed 8-element stack array
+    `std::array<ops::SamplingMask, kStandardMaximumConcurrency> row_masks{}` with
+    `std::vector<ops::SamplingMask> row_masks(batch)`, eliminating the `C > 8` constrained-grammar
+    stack overflow.
+  - **CUDA Graph & Op Bounds (`B=16/32, M=128/256, columns=224`)**:
+    - Guarded `use_cuda_graph && max_concurrency * (draft_tokens + 1) > 256` at startup in
+      `src/models/qwen4_exp/program/planning.cpp` (matching `kIndexerGraphPatchMaxSlots = 256`).
+    - Raised `kLinearTopKMaxChunkColumns` to `256` (keeping canonical layout and stateless merge,
+      running `C=32, K=7` `columns = 224` in one pass) while retaining
+      `kLinearTopKKeysMaxChunkColumns = 128` for `keys/` and removing the hard `keys.ne[2] > 8`
+      batch cap in `src/ops/linear/topk/keys/entry.cpp`.
+    - Extended `linear_topk` (`224/256/257` cols + `B=16/32, K=7`), `sampling`
+      (`vocabulary_candidates/qwen4_c32_k7`), and `qsa/test_sparse_gqa`
+      (`sparse_gqa/fp8/concurrency/b32_t8`) oracle tests.
+- **Quadratic Reclaim / Restore / Pause Elimination (`cbe31803a` + clean `2e8058461` helpers under Track A.1/A.2/A.3)**:
+  - Ported `RecordReleaseLookup`, zero-alloc `PageDirectory::{has_rank,record}`, zero-copy
+    normalized fast path in `ContextDirectory`, batched `HistoryDirectory::missing_device_parts`
+    and O(1) `requires_tail_copy` / `history_tail_requirements(prefix)`, direct
+    `checkpoint_release_set`, lightweight `release_groups()`, coalesced `demotion_work`,
+    batched `ContextReleaseSet::append` + single `normalize` across `ReleaseInventory::Selection`,
+    `ReclaimSelection`, `pause_options`, `describe_demotion`, and `combine_demotions`, plus
+    `ContextPool` O(1) usage metadata, `CheckpointStore` `free_hint_`, and `PrefixQuery::key`.
+  - Built a hybrid `batch_restore_requirements` in `src/models/common/context/snapshot.h` that
+    preserves fork Track A's O(1) warm `CachedRestore` delta cache when `removed_device.empty()`
+    and uses upstream's single-pass batched `missing_device_parts` when counterfactual removals are
+    non-empty; preserved all Track A.1/A.2/A.3 `ResourceManager` structures (`host_useful_indices`,
+    `HostMeasureTable`, `CachedHostPlan`, `metadata_shortage`, rollback invariants, proactive
+    demotion) while forwarding `host_rel` to Qwen3.5 `demotion_work` and skipping empty-release
+    `pause_projection` work.
+  - Ported `cbe31803a` unit tests into `tests/models/common/context/{test_kv_history,test_recovery}.cpp`.
+- **Verification (Linux GCC 13 + CUDA 13.3 on `ninfer-g4` RTX PRO 6000 Blackwell `sm_120a`; native Windows MSVC build and RTX 5090 GPU runs remain pending)**:
+  - **Build, CPU & Op Suites**: **`587/587`** targets built cleanly (`BUILD_RC=0`); **`14/14`**
+    CPU/serving/supervisor/overlay CTests pass (`context_pool`, `engine_schedule`,
+    `resource_manager`, `typesafe_schema`, `serve_options`, `http_overlays`, `subspace_overlay`,
+    `supervisor`, `supervisor_dashboard`, `supervisor_linux`, `context_store`, `kv_history`,
+    `recovery`, `prefix_store`); **`7/7`** Op oracle suites pass (`linear_topk`,
+    `linear_topk_fp8_k2048`, `sampling` [incl. `qwen4_c32_k7`], `gated_delta_net`, `qsa_indexer`,
+    `qsa_sparse_gqa_bf16`, `qsa_sparse_gqa_fp8` [incl. `b32_t8`]).
+  - **Real Qwen4 `C=16` & `C=32` DFlash2 K=7 (`qwen4_35b_a3b.ninfer`, `--kv-dtype fp8`, `256 tok`, `1w+2r`)**:
+    - Clean 30-line JSONL (exact `acc=0.978` token-for-token match to upstream `10fed7e83`):
+      **`C=16 adaptive`** **`5,025.8 tok/s`** (`18.513 ms/step`, `7,104/7,264` vs upstream
+      `5,340.3 tok/s`, **94.1%**); **`C=32 fixed`** **`6,175.6 tok/s`** (`25.641 ms/step`,
+      `14,208/14,528` vs upstream `6,241.5 tok/s`, **98.9%**).
+    - Essay (`DECODE_PROMPT`): **`C=16 adaptive`** **`1,889.7 tok/s`** (`16.732 ms/step`,
+      `acc=0.330` vs upstream `2,064 tok/s`, 91.6%); **`C=32 fixed`** **`2,333.6 tok/s`**
+      (`25.045 ms/step`, `acc=0.185` vs upstream `2,403 tok/s`, **97.1%**).
+    - 28-field Coding prompt (prose branch): `C=16 adaptive` `3,007.3 tok/s` (`acc=0.571`),
+      `C=32 fixed` `4,471.6 tok/s` (`acc=0.609`).
+  - **Constrained JSON Schema Grammar at `C=16` & `C=32` (DFlash2 K=7 adaptive, proving `row_masks` fix)**:
+    - `C=16`: **`16/16`** valid schema-conformant JSON in `1.17 s` (`errors=0`) — **PASS**.
+    - `C=32`: **`32/32`** valid schema-conformant JSON in `1.15 s` (`errors=0`) — **PASS**.
+  - **Reclaim Stress (`cbe31803a` + Track A.1/A.2/A.3)**:
+    - `ninfer_qwen4_exp_reclaim_real_test`: **PASS** on both Upstream Official (`4.10 s`) and Fork
+      Turbo (`4.11 s`).
+    - Saturated-cache `C=32` churn (`4 GiB` device + `4 GiB` host, `ckpt=512`, 3 waves x 32 unique
+      ~1K-tok prompts = 96 requests): **`96/96 OK`** (`1.77 s`, `2.14 s`, `1.85 s`), zero warnings,
+      errors, or Track A.3 rollback violations.
+  - **Fork Turbo Regression (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`) — zero regression**:
+    - `prefill chunk invariance`: **PASS (`0/3,599` diffs)**; cold 18K prefill **`43,151.1 tok/s`**
+      (`83.363 ms`, ws `422.71 MB` vs Wave 2 `43,092.4`); `C=16` MTP5 decode (`128 tok`, `1w+2r`)
+      **PASS** at **`1,561.0 tok/s`** (`18.833 ms/step`, `acc=0.342`).

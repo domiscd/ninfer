@@ -2757,7 +2757,7 @@ private:
     template <class PauseOption>
     std::vector<RecoveryPoint<Handle>> pause_projection(Session& session,
                                                         const PauseOption& option) const {
-        if (!option.host_write) return {};
+        if (!option.host_write || option.released.records.empty()) return {};
         auto projected = session.recovery_points(option.released);
         auto current   = session.recovery_points();
         std::sort(current.begin(), current.end(),

@@ -465,28 +465,28 @@ ContextReleaseSet SessionImpl::footprint(std::span<const CheckpointHandle> input
             const auto [image, references] = item.second;
             if (references == states.checkpoint_references(image) &&
                 states.can_release_after_checkpoint_references(image, references))
-                result.merge(directory.state_release(image));
+                result.append(directory.state_release(image));
         }
         for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
-            const auto& histories = directory.pool(pool).histories();
+            const auto& storage   = directory.pool(pool);
+            const auto& histories = storage.histories();
             const auto retired    = histories.released_histories(prefixes[pool]);
             result.histories.insert(result.histories.end(), retired.begin(), retired.end());
-            for (const auto page : histories.released_pages(prefixes[pool])) {
-                const auto facts = directory.page_release(page);
-                result.records.insert(result.records.end(), facts.records.begin(),
-                                      facts.records.end());
-                result.pages.push_back(page);
+            const auto freed_pages = histories.released_pages(prefixes[pool]);
+            if (!freed_pages.empty()) {
+                result.pages.insert(result.pages.end(), freed_pages.begin(), freed_pages.end());
+                storage.pages().collect_all_records(freed_pages, result.records);
             }
         }
         result.normalize();
         return result;
     }
-    for (const auto image : checkpoint_images(input)) result.merge(directory.state_release(image));
+    for (const auto image : checkpoint_images(input)) result.append(directory.state_release(image));
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
-        for (const auto page : checkpoint_pages(input, pool)) {
-            const auto facts = directory.page_release(page);
-            result.records.insert(result.records.end(), facts.records.begin(), facts.records.end());
-            result.pages.push_back(page);
+        const auto pages = checkpoint_pages(input, pool);
+        if (!pages.empty()) {
+            result.pages.insert(result.pages.end(), pages.begin(), pages.end());
+            directory.pool(pool).pages().collect_all_records(pages, result.records);
         }
     }
     result.normalize();
@@ -526,16 +526,13 @@ ContextDemotion SessionImpl::describe_demotion(std::shared_ptr<const Demotion> p
     ContextDemotion result;
     result.sources = plan->records;
     for (const auto image : plan->images) {
-        result.released.merge(
+        result.released.append(
             directory.state_release(image).replicas(context::ContextMemory::Device));
     }
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
-        for (const auto page : plan->pages[pool]) {
-            const auto records =
-                directory.page_release(page).replicas(context::ContextMemory::Device);
-            result.released.records.insert(result.released.records.end(), records.records.begin(),
-                                           records.records.end());
-        }
+        const auto& pages = directory.pool(pool).pages();
+        for (const auto page : plan->pages[pool])
+            pages.append_records(page, context::ContextMemory::Device, result.released.records);
     }
     result.released.normalize();
     result.host_bytes = directory.host_write_bytes(host_requirements(*plan));
@@ -569,8 +566,9 @@ ContextDemotion SessionImpl::combine_demotions(std::span<const ContextDemotion> 
                 plan->page_versions[pool].push_back(part.page_versions[pool][i]);
             }
         result.host_bytes += quote.host_bytes;
-        result.released.merge(quote.released);
+        result.released.append(quote.released);
     }
+    result.released.normalize();
     result.sources = plan->records;
     result.impl    = std::move(plan);
     return result;
@@ -1139,8 +1137,32 @@ std::vector<Session::RecoveryPoint>
 Session::recovery_points(const ContextReleaseSet& removed_device,
                          std::span<const CheckpointHandle> selected) const {
     const auto& p = *impl_;
+    std::vector<CheckpointHandle> handles;
+    if (!selected.empty()) {
+        handles.reserve(selected.size());
+        for (const auto handle : selected)
+            if (p.checkpoints.valid(handle)) handles.push_back(handle);
+        std::sort(handles.begin(), handles.end(),
+                  [](auto a, auto b) { return a.index < b.index; });
+        handles.erase(std::unique(handles.begin(), handles.end()), handles.end());
+    } else {
+        handles.reserve(p.checkpoints.size());
+        for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
+            const auto handle = p.checkpoints.handle(i);
+            if (p.checkpoints.valid(handle)) handles.push_back(handle);
+        }
+    }
+    std::vector<const detail::Snapshot*> snapshots;
+    snapshots.reserve(handles.size());
+    for (const auto handle : handles) snapshots.push_back(&p.checkpoints.at(handle).snapshot);
+    const context::RecordReleaseLookup removed(removed_device.records);
+    auto batched_restores = context::batch_restore_requirements(p.directory, snapshots, removed);
     std::vector<RecoveryPoint> result;
-    const auto emit = [&](CheckpointHandle handle) {
+    result.reserve(handles.size());
+    const auto& states = p.directory.states();
+    const auto transfer = p.plan.draft_fork_transfer();
+    for (std::size_t idx = 0; idx < handles.size(); ++idx) {
+        const auto handle  = handles[idx];
         const auto& record = p.checkpoints.at(handle);
         runtime::RecoveryDescription value;
         value.restores.reserve(1);
@@ -1153,11 +1175,9 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
                                                 p.shape.prefill_chunk, p.plan.vision_max_features);
             record.recovery_work_cache = value.work;
         }
-        auto restores      = record.snapshot.restore_requirements(p.directory, removed_device);
-        const auto image   = record.snapshot.continuation().image;
-        const auto& states = p.directory.states();
-        if (const auto transfer = p.plan.draft_fork_transfer();
-            transfer && states.device_resident(image) &&
+        auto restores    = std::move(batched_restores[idx]);
+        const auto image = record.snapshot.continuation().image;
+        if (transfer && states.device_resident(image) &&
             (!states.host_resident(image) || states.source_pins(image)) &&
             std::ranges::none_of(restores, [](const auto& restore) {
                 return restore.image_count &&
@@ -1168,23 +1188,6 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
                                   record.snapshot.replay_requirements(p.directory)});
         result.push_back(
             {handle, context::recovery_description(recovery_budget(), std::move(value))});
-    };
-    if (!selected.empty()) {
-        std::vector<CheckpointHandle> handles;
-        handles.reserve(selected.size());
-        for (const auto handle : selected)
-            if (p.checkpoints.valid(handle)) handles.push_back(handle);
-        std::sort(handles.begin(), handles.end(),
-                  [](auto a, auto b) { return a.index < b.index; });
-        handles.erase(std::unique(handles.begin(), handles.end()), handles.end());
-        result.reserve(handles.size());
-        for (const auto handle : handles) emit(handle);
-        return result;
-    }
-    result.reserve(p.checkpoints.size());
-    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
-        const auto handle = p.checkpoints.handle(i);
-        if (p.checkpoints.valid(handle)) emit(handle);
     }
     return result;
 }

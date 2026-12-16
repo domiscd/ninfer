@@ -102,3 +102,17 @@ if(NINFER_ENABLE_DISTRIBUTED)
 endif()
 set_tests_properties(ninfer_qwen4_exp_dynamic_speculation_real_test PROPERTIES
   SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+
+add_executable(ninfer_qwen4_exp_graph_decision_real_test "${CMAKE_CURRENT_LIST_DIR}/test_graph_decision_real.cpp")
+target_link_libraries(ninfer_qwen4_exp_graph_decision_real_test PRIVATE ninfer_engine)
+foreach(mode IN ITEMS ordinary mtp)
+  add_test(NAME ninfer_qwen4_exp_graph_decision_${mode}_real_test COMMAND ninfer_qwen4_exp_graph_decision_real_test ${mode})
+  set_tests_properties(ninfer_qwen4_exp_graph_decision_${mode}_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+endforeach()
+
+ninfer_add_test(ninfer_qwen4_exp_dflash2_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash2_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen4_exp_dflash2_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")

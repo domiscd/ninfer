@@ -291,14 +291,18 @@ CommitResult Session::commit(PendingBatch&& batch,
         auto& s              = p.sequence(tx.members[b]);
         const auto& decision = decisions[b];
         auto& row            = result.rows[b];
-        if (batch.decode_ && (p.definition->options().mtp() || p.definition->options().dflash2())) {
+        if (batch.decode_ && p.shape.draft_tokens) {
             const auto& output = tx.result->rows[b];
             auto* feedback =
                 p.shape.length_policy == SpeculativeLengthPolicy::Adaptive && !tx.used_lookup
                     ? &s.speculative_state
                     : nullptr;
+            const auto proposed =
+                output.drafts && p.shape.speculative_backend == SpeculativeBackend::DFlash2
+                    ? tx.round->route().head_columns
+                    : output.drafts;
             speculative::record_speculative_commit(
-                s.speculative, feedback, decision, tx.could_speculate[b], output.drafts,
+                s.speculative, feedback, decision, tx.could_speculate[b], proposed,
                 output.drafts, output.accepted_drafts, output.draft_confidences,
                 output.target_top1_probability);
             if (b < tx.lookup_choices.size() && output.drafts && s.lookup && !decision.cancelled &&

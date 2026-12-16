@@ -28,7 +28,8 @@ namespace ninfer::ops {
  *
  * @details For any positive column count `U`, `hidden` is contiguous BF16 `[H,U]`.
  * Q8_G32_FP16 heads are `[248320,5120]`. FP8_E4M3FN_ROW_BF16 and contiguous BF16 heads are
- * `[248320,5120]` or `[248320,2048]`. `valid_rows` is 248077. For every `t in [0,U)` and valid
+ * `[248320,5120]` or `[248320,2048]`. Q4_G64_FP16 full heads are `[248320,2048]`.
+ * `valid_rows` is 248077. For every `t in [0,U)` and valid
  * vocabulary row `v`, the ideal score is
  *
  * @f[

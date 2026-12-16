@@ -219,13 +219,20 @@ Config parse_config(const artifact::Directory& directory, const LoadOptions& opt
             throw ArtifactError("MTP RoPE differs from Main");
     }
     if (options.dflash2()) {
-        if (!options.draft_model_path.empty()) {
-            artifact::Reader draft_reader(options.draft_model_path);
-            out.dflash2 = dflash2::parse_drafter_config(
-                draft_reader.directory().component("dflash2"), out.text);
-        } else {
-            out.dflash2 = dflash2::parse_drafter_config(directory.component("dflash2"), out.text);
-        }
+        if (!options.draft_model_path.empty())
+            throw ArtifactError("Qwen4 DFlash2 requires an embedded dflash2 component in the "
+                                "artifact; external --draft-model is not supported");
+        out.draft = dflash::parse_config(
+            directory.component("dflash2"),
+            {out.text.hidden, out.text.vocabulary,
+             static_cast<std::uint32_t>(out.text.layers.size())},
+            true);
+        if (!out.draft->dflash2 || out.draft->full_layer_count() || !out.draft->sliding_window)
+            throw ArtifactError("Qwen4 DFlash2 requires only sliding-window layers");
+        for (const auto layer : out.draft->target_layer_ids)
+            if (layer + 1 >= out.text.layers.size())
+                throw ArtifactError(
+                    "Qwen4 DFlash2 feature capture requires a following attention_hc boundary");
     }
     return out;
 }

@@ -173,12 +173,29 @@ void row_reads(const disk::Table& source) {
 }
 
 void hashes(const disk::Table& source, const Input& input) {
+    // Include INT64_MIN, a unit divisor, exact multiples and the largest representable head.
+    HashControls edge{};
+    edge.multipliers[0] = INT64_MIN;
+    edge.vocab_sizes.fill(1);
+    edge.vocab_sizes[0] = std::int64_t{1} << 32;
+    edge.vocab_sizes[1] = UINT32_MAX;
+    edge.vocab_sizes[2] = 17;
+    edge.offsets[3]     = UINT32_MAX;
+    std::array<std::uint32_t, kHeads> indices;
+    TokenHasher(edge).hash(std::array{1}, {}, input.eos, indices);
+    for (std::size_t h = 0; h < kHeads; ++h) {
+        const auto remainder = INT64_MIN % edge.vocab_sizes[h];
+        const auto expected =
+            edge.offsets[h] + (remainder < 0 ? remainder + edge.vocab_sizes[h] : remainder);
+        require(indices[h] == expected, "signed reciprocal reduction differs from modulo");
+    }
+    const TokenHasher hasher(source.parameters().hash);
     for (const auto& row : input.inputs()) {
         std::vector<std::uint32_t> full(input.tokens * 16), split(full.size());
-        hash_tokens(row.ids, row.identity.raw_tail, input.eos, source.parameters().hash, full);
+        hasher.hash(row.ids, row.identity.raw_tail, input.eos, full);
         auto tail = row.identity.raw_tail;
         for (std::uint32_t t = 0; t < input.tokens; ++t) {
-            hash_tokens(row.ids.subspan(t, 1), tail, input.eos, source.parameters().hash,
+            hasher.hash(row.ids.subspan(t, 1), tail, input.eos,
                         std::span(split).subspan(t * 16, 16));
             tail = {tail[1], row.ids[t]};
         }

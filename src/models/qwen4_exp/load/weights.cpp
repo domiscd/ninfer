@@ -181,6 +181,59 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
     return out;
 }
 
+dflash::Weights bind_dflash2(Bindings& b, const Config& config, const TextWeights& main,
+                             ProposalHead head, bool& runtime_shortlist) {
+    runtime_shortlist = false;
+    const auto& c     = config.text;
+    auto out          = dflash::bind_weights(
+        b, *config.draft, {c.hidden, c.vocabulary, static_cast<std::uint32_t>(c.layers.size())},
+        "dflash2");
+    out.token_embedding = b.parameter("dflash2/token_embedding", {c.vocabulary, c.hidden}, {});
+    require_shared_binding(b.at(out.token_embedding).reference, b.at(main.embedding).reference);
+    require_shared_binding(b.binder.parameter("dflash2/output_head", {c.vocabulary, c.hidden}),
+                           b.at(main.head).reference);
+    switch (head) {
+    case ProposalHead::Full:
+        out.output_head =
+            b.parameter("dflash2/output_head", {c.vocabulary, c.hidden}, {"dflash2/final_hidden"});
+        break;
+    case ProposalHead::Optimized: {
+        const auto& proposal = b.binder.reader().directory().component("text").proposal;
+        if (!proposal) {
+            if (c.vocabulary != 248320 || c.hidden != 2048)
+                throw artifact::ArtifactError(
+                    "Qwen4Exp DFlash2 runtime shortlist requires the 2048-wide dense head");
+            const auto head_format =
+                b.binder.reader()
+                    .geometry(b.at(main.head).reference.binding.parts.front().object)
+                    .format;
+            if (head_format != QType::FP8_E4M3FN_ROW_BF16)
+                throw artifact::ArtifactError(
+                    "Qwen4Exp DFlash2 optimized proposal without proposal/head requires an "
+                    "FP8_E4M3FN_ROW_BF16 dense head");
+            runtime_shortlist = true;
+            out.output_head   = b.parameter("dflash2/output_head", {c.vocabulary, c.hidden},
+                                            {"dflash2/final_hidden"});
+        } else {
+            if (proposal->indexed)
+                throw artifact::ArtifactError("Qwen4 requires a full-vocabulary proposal head");
+            out.output_head =
+                b.parameter("proposal/head", {c.vocabulary, c.hidden}, {"dflash2/final_hidden"});
+        }
+        break;
+    }
+    default:
+        throw artifact::ArtifactError("invalid Qwen4 proposal head selection");
+    }
+    out.output_head_use = b.use(out.output_head, "dflash2/final_hidden");
+    for (const auto& layer : out.layers) {
+        const auto& a = layer.attention;
+        require_shared_binding(b.at(a.context_key).reference, b.at(a.key).reference);
+        require_shared_binding(b.at(a.context_value).reference, b.at(a.value).reference);
+    }
+    return out;
+}
+
 qwen::FrontendResources bind_resources(artifact::Binder& binder, const Config& c) {
     const auto resource = [&](const char* component, const char* name) {
         const auto bytes = binder.resource_bytes(binder.resource(component, name));

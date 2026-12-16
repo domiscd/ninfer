@@ -714,6 +714,7 @@ def build_model(
                     original.shape,
                     original.source,
                     inputs=("dflash2/final_hidden",) if role == "output_head" else (),
+                    direct_format=original.direct_format,
                     residency="dflash2",
                 )
             )

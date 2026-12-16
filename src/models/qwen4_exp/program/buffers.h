@@ -31,16 +31,24 @@ struct MtpBufferLayout {
     std::vector<MtpBatchLayout> draft_steps;
     TensorRegion base_conditioning, alignment_conditioning, hidden, sample;
     TensorRegion tail_keys, tail_coordinates, tail_key_offsets, tail_coordinate_offsets;
-    TensorRegion drafts, extents, frontiers, verify_ids;
+    TensorRegion frontiers;
     TensorRegion last_columns, active_columns, skip_first, previous_rope, history_base_positions;
 };
 
-struct DFlash2BufferLayout {
-    TensorRegion prefill_features, pending_features;
-    TensorRegion block_ids, block_positions;
-    TensorRegion drafts, candidate_ids, proposal_q;
-    TensorRegion extents, verify_ids, last_columns;
+struct SpeculativeBufferLayout {
+    TensorRegion drafts, extents, verify_ids;
+};
+
+struct PackedDraftLayout {
+    TensorRegion source_indices, cu_seqlens, seq_lengths, token_to_seq;
+    LayoutRegion ingress;
+};
+
+struct DFlashBufferLayout {
+    TensorRegion features, valid_columns, proposal_rows, ids, positions;
+    TensorRegion candidate_ids, proposal_q, window_count, last_columns;
     TensorRegion lookup_ids, lookup_lengths, skip_proposal;
+    std::optional<PackedDraftLayout> packed;
 };
 
 struct PackedInputLayout {
@@ -69,7 +77,8 @@ struct BufferLayout {
     TensorRegion overlay_expert_masks;
     std::optional<GdnReplayRecordLayout> gdn_records;
     std::optional<MtpBufferLayout> mtp;
-    std::optional<DFlash2BufferLayout> dflash2;
+    std::optional<SpeculativeBufferLayout> speculative;
+    std::optional<DFlashBufferLayout> dflash;
     std::optional<TensorRegion> shortlist_ids, logits;
     std::optional<TensorRegion> shortlist_lane_tails, shortlist_lane_seen, shortlist_lane_meta;
     std::optional<TensorRegion> ple_embedding, vocabulary_local, vocabulary_gathered;

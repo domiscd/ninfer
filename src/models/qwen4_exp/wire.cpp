@@ -163,6 +163,7 @@ namespace {
 void decode_route(Encoder& out, const SpeculativeExecutionGeometry& g) {
     out.u32(g.verify_width);
     out.u32(g.mtp_steps);
+    out.u32(g.head_columns);
     out.u8(static_cast<std::uint8_t>(g.path));
     out.boolean(g.graph_entry.has_value());
     if (g.graph_entry) out.u32(*g.graph_entry);
@@ -177,6 +178,7 @@ decode_route(Decoder& in, PhysicalBatchShape shape, std::uint64_t positions) {
     g->owner_target_tokens = {positions};
     g->verify_width        = in.u32();
     g->mtp_steps           = in.u32();
+    g->head_columns        = in.u32();
     g->path                = static_cast<ExecutionPath>(in.u8());
     if (in.boolean()) g->graph_entry = in.u32();
     return g;

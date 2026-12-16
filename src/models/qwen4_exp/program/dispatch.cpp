@@ -41,11 +41,14 @@ void RankProgramImpl::start(runtime::ExecutionRequest<ExecutionTypes>&& request)
         (any_subspace || any_lora) ? overlay_graphs.get() : graphs.get();
     if (suite && (mtp || (forward && forward->kind == ForwardKind::Ordinary))) {
         const auto& geometry = mtp ? mtp->speculative : forward->speculative;
-        const auto backend   = geometry ? shape.speculative_backend : SpeculativeBackend::None;
-        const auto depth     = geometry ? (geometry->mtp_steps ? geometry->mtp_steps
-                                                               : geometry->head_columns)
-                                        : 0U;
-        f.graph_route = resources.plan.decode_routes->select_route(f.physical, backend, depth);
+        if (geometry) {
+            // The frozen target can be wider than the largest row extent in this round.
+            f.graph_route.emplace(f.physical, geometry->verify_width, geometry->mtp_steps,
+                                  geometry->head_columns, geometry->graph_entry);
+        } else {
+            f.graph_route =
+                resources.plan.decode_routes->select_route(f.physical, shape.speculative_backend, 0);
+        }
         if (f.graph_route) f.active_graphs = suite;
     }
     resources.select_batch(f.physical.rows);
@@ -83,10 +86,14 @@ void RankProgramImpl::advance_compute() {
     for (;;) {
         switch (f.phase) {
         case ComputePhase::Prepare:
-            if (std::holds_alternative<MtpWork>(f.request.work.operation))
-                prepare_mtp();
-            else
+            if (std::holds_alternative<MtpWork>(f.request.work.operation)) {
+                if (parameters.draft)
+                    prepare_dflash();
+                else
+                    prepare_mtp();
+            } else {
                 prepare_forward();
+            }
             if (f.phase == ComputePhase::Prepare) return;
             break;
         case ComputePhase::Prefix:
@@ -96,19 +103,33 @@ void RankProgramImpl::advance_compute() {
             f.phase = ComputePhase::AwaitPle;
             break;
         case ComputePhase::AwaitPle: {
-            request_decision();
+            if (f.graph && !f.ple && host_ple) {
+                for (std::size_t b = 0; b < f.rows.size(); ++b) {
+                    const auto& row = f.rows[b];
+                    input_rows[b]   = {{row.member.sequence.value, row.member.sequence.generation,
+                                        row.main_frontier, row.ple_raw_tail},
+                                       row.ids};
+                }
+                f.ple = host_ple->try_require(f.request.ticket, f.tokens, f.physical.rows,
+                                              {input_rows.data(), f.rows.size()});
+                if (!f.ple) return;
+            }
             if (!host_ple) {
+                request_decision();
                 ple_ready.wait(cuda.stream());
                 f.run->consume_ple(device_embedding(f.tokens, f.sequence ? 1 : f.physical.rows));
                 f.phase = ComputePhase::Suffix;
                 break;
             }
             const auto embedding = host_ple->try_consume(*f.ple);
-            if (!embedding) return;
             request_decision();
+            if (!embedding) return;
             if (f.graph) {
                 std::optional<nvtx::ScopedRange> range;
-                if (f.verify) range.emplace(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp);
+                if (f.verify)
+                    range.emplace(parameters.draft ? nvtx::Name::DecodeDFlashTarget
+                                                   : nvtx::Name::DecodeMtpTarget,
+                                  parameters.draft ? nvtx::Category::DFlash : nvtx::Category::Mtp);
                 if (f.graph->hook_layer()) {
                     f.graph->launch_hook(f.ple->slot);
                 } else {
@@ -121,17 +142,7 @@ void RankProgramImpl::advance_compute() {
                 embedding->consumed.record(cuda.stream());
             }
             host_ple->consumer_submitted(*f.ple);
-            if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-                forward && forward->prefetch) {
-                const auto& next = *forward->prefetch;
-                const ple::InputRow input{{next.member.sequence.value,
-                                           next.member.sequence.generation, next.frontier,
-                                           next.raw_tail},
-                                          next.ids};
-                host_ple->prefetch(next.ids.size(), {&input, 1});
-            }
-            f.phase =
-                f.graph && !f.graph->hook_layer() ? ComputePhase::AfterMain : ComputePhase::Suffix;
+            f.phase = ComputePhase::Suffix;
             break;
         }
         case ComputePhase::Suffix:
@@ -152,6 +163,15 @@ void RankProgramImpl::advance_compute() {
             break;
         case ComputePhase::AfterMain:
             after_main();
+            if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+                host_ple && forward && forward->prefetch) {
+                const auto& next = *forward->prefetch;
+                const ple::InputRow input{{next.member.sequence.value,
+                                           next.member.sequence.generation, next.frontier,
+                                           next.raw_tail},
+                                          next.ids};
+                host_ple->prefetch(next.ids.size(), {&input, 1});
+            }
             break;
         case ComputePhase::Decision:
             prepare_decision();
@@ -243,8 +263,10 @@ void RankProgramImpl::finish_result() {
             : nullptr;
     const auto* confidence     = f.verify ? probabilities(*buffers.draft_confidences) : nullptr;
     const std::int32_t* counts = nullptr;
+    std::uint32_t head_columns = 0;
     if (f.verify) {
-        counts = reinterpret_cast<const std::int32_t*>(
+        head_columns = std::get<MtpWork>(f.request.work.operation).speculative->head_columns;
+        counts       = reinterpret_cast<const std::int32_t*>(
             resources.egress()
                 .subspan(buffers.output_counts->region.offset - buffers.sampled_ids->region.offset)
                 .data);
@@ -262,17 +284,12 @@ void RankProgramImpl::finish_result() {
         row.processed = f.verify ? 0 : f.rows[b].ids.size();
         row.drafts    = f.verify ? f.verify->extents[b] : 0;
         if (top1) row.target_top1_probability = top1[b];
-        const auto conf_stride =
-            f.verify ? (buffers.dflash2
-                            ? static_cast<std::size_t>(std::max<std::uint32_t>(1, f.verify->width - 1))
-                            : static_cast<std::size_t>(f.physical.rows))
-                     : std::size_t{0};
-        for (std::uint32_t step = 0; step < row.drafts; ++step)
+        for (std::uint32_t step = 0; step < row.drafts; ++step) {
+            const auto index =
+                head_columns ? b * head_columns + step : step * f.physical.rows + b;
             row.draft_confidences.push_back(
-                f.target_replay.proposal.lookup
-                    ? 1.0F
-                    : confidence[buffers.dflash2 ? (b * conf_stride + step)
-                                                 : (step * conf_stride + b)]);
+                f.target_replay.proposal.lookup ? 1.0F : confidence[index]);
+        }
         if (sampled && !f.packed) {
             const auto count = counts ? counts[b] : 1;
             if (count < 1 || static_cast<std::uint32_t>(count) > row.drafts + 1)
@@ -306,12 +323,12 @@ void RankProgramImpl::commit(runtime::ExecutionTicket ticket, runtime::CommandSe
     gpu_timer.resolve();
     const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
     bool gpu_submitted  = false;
-    if (parameters.dflash2_drafter &&
-        (f.verify || (forward && forward->kind == ForwardKind::Ordinary)))
-        gpu_submitted = commit_dflash2(commit);
-    else if (f.verify || (parameters.mtp && forward && forward->kind == ForwardKind::Ordinary))
-        gpu_submitted = commit_mtp(commit);
-    else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
+    if (shape.draft_tokens && (f.verify || (forward && forward->kind == ForwardKind::Ordinary))) {
+        if (parameters.draft)
+            gpu_submitted = commit_dflash(commit);
+        else
+            gpu_submitted = commit_mtp(commit);
+    } else if (const auto* work = std::get_if<ForwardWork>(&f.request.work.operation);
              work && work->sample != SampleKind::None) {
         const auto& io = resources.buffers();
         const int batch =
@@ -408,7 +425,10 @@ void RankProgramImpl::retire_compute() {
 }
 
 std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
-    if (host_ple) host_ple->progress();
+    // AwaitPle drives its pending upload from try_consume(). Other phases can retire slots
+    // and service prefetched windows while the target stream is busy.
+    if (host_ple && (!compute || compute->phase != ComputePhase::AwaitPle || !compute->ple))
+        host_ple->progress();
     advance_context();
     advance_compute();
     if (events.empty()) return {};

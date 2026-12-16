@@ -18,7 +18,6 @@ struct ModelDefinition::Impl {
     std::vector<WeightParent> parents;
     std::vector<BoundWeight> descriptions;
     ple::LookupParameters ple;
-    std::optional<dflash2::CompanionManifest> dflash2_manifest;
 };
 
 ModelDefinition::ModelDefinition(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -63,10 +62,6 @@ ops::WeightInput ModelDefinition::input(WeightId id) const {
 
 const ple::LookupParameters& ModelDefinition::ple_parameters() const { return impl_->ple; }
 
-const dflash2::CompanionManifest* ModelDefinition::dflash2_manifest() const noexcept {
-    return impl_->dflash2_manifest ? &*impl_->dflash2_manifest : nullptr;
-}
-
 std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& reader,
                                                        LoadOptions options) {
     auto out         = std::make_unique<ModelDefinition::Impl>();
@@ -80,18 +75,12 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
     out->weights.text = loading::bind_text(b, c);
     if (out->config.mtp)
         out->weights.mtp = loading::bind_mtp(b, c, out->weights.text, options.proposal_head);
+    if (out->config.draft)
+        out->weights.draft =
+            loading::bind_dflash2(b, out->config, out->weights.text, options.proposal_head,
+                                  out->weights.draft_runtime_shortlist);
     if (out->config.vision)
         out->weights.vision = qwen::bind_vision(b, *out->config.vision, c.hidden);
-    if (out->config.dflash2) {
-        if (!options.draft_model_path.empty()) {
-            artifact::Reader draft_reader(options.draft_model_path);
-            out->dflash2_manifest = dflash2::inspect_companion(
-                draft_reader, c, options.draft_model_path, Device::cuda(0));
-        } else {
-            out->dflash2_manifest =
-                dflash2::inspect_companion(reader, c, {}, Device::cuda(0));
-        }
-    }
     // The PLE loader validates the supported NF4 and U4Z8 shard representations.
     const auto table =
         binder.parameter("text/layers/" + std::to_string(c.ple.layer) + "/ple/table",

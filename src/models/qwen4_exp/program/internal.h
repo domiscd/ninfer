@@ -10,6 +10,7 @@
 #include "models/qwen4_exp/program/graph_kernels.h"
 #include "models/qwen4_exp/execution/text.h"
 #include "models/qwen4_exp/execution/mtp.h"
+#include "models/qwen4_exp/execution/dflash.h"
 #include "core/decode_graph.h"
 #include "models/common/grammar_mask_upload.h"
 #include "models/common/graph/suite.h"
@@ -99,7 +100,7 @@ struct ComputeFrame {
     std::optional<speculative::RoundRoute> graph_route;
     TargetReplay target_replay;
     execution::BatchView batch;
-    Tensor sample, conditioning, previous_conditioning;
+    Tensor sample, conditioning, previous_conditioning, features;
     std::optional<models::vision::EmbeddingView> visual;
     std::optional<runtime::DecisionInput> decision;
     bool decision_requested = false, sequence = false;
@@ -161,6 +162,24 @@ public:
     void advance_context();
     void prepare_forward();
     void prepare_mtp();
+    void prepare_dflash();
+    [[nodiscard]] bool is_host_ram_ple() const noexcept {
+        return std::holds_alternative<std::shared_ptr<const ple::host::Table>>(
+            parameters.model.ple_table());
+    }
+    [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
+    void dflash_forward(int batch, ops::ContextBucket, int steps,
+                        const execution::DraftSubmit& = {});
+    void accept_dflash(int batch, int width, int steps);
+    [[nodiscard]] Tensor draft_features(const execution::BatchView&);
+    void append_dflash_context(const execution::BatchView&, const Tensor& counts,
+                               ops::ContextKVMaterializeExecutionEnvelope);
+    void append_packed_dflash_context(const PackedPrefill&);
+    void prepare_verify_ids(const execution::BatchView&, int proposal_columns);
+    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted,
+                   const Tensor& live);
+    void update_decode_counts(int width, int batch, const SectionRecorder& record_counts,
+                              bool count_tokens);
     void prepare_main();
     void prepare_device_ple(const execution::BatchView&, bool read_drafts = false,
                             const StreamSectionRecorder& readback = {});
@@ -201,13 +220,11 @@ public:
                             const SectionRecorder& counts = {});
     void execute_optimistic_mtp_commit(std::int32_t batch, std::int32_t width);
     void stage_dflash2_lookup(const MtpWork&);
-    void dflash2_propose(std::int32_t batch, std::int32_t width, ops::ContextBucket bucket);
-    void dflash2_lookup_bypass(std::int32_t batch, std::int32_t width);
-    void append_dflash2_prefill_context();
-    [[nodiscard]] bool commit_dflash2(const Commit&);
-    void execute_dflash2_commit(std::int32_t batch, std::int32_t width, bool count_tokens,
-                                const SectionRecorder& counts = {});
-    void execute_optimistic_dflash2_commit(std::int32_t batch, std::int32_t width);
+    void dflash2_lookup_bypass(std::int32_t batch, std::int32_t steps);
+    [[nodiscard]] bool commit_dflash(const Commit&);
+    void execute_dflash_commit(std::int32_t batch, std::int32_t width, bool count_tokens,
+                               const SectionRecorder& counts = {});
+    void execute_optimistic_dflash_commit(std::int32_t batch, std::int32_t width);
     void append_shortlist_device(std::int32_t batch, std::int32_t width);
     [[nodiscard]] std::optional<cudaAccessPolicyWindow>
     compute_gdn_l2_window(std::span<const WorkRow>) const;
@@ -221,10 +238,11 @@ public:
     void stage_lookup(const MtpWork&);
     void replay_lookup(std::int32_t batch, std::int32_t depth);
     void install_decode(std::int32_t batch);
-    [[nodiscard]] Tensor draft_proposals(std::int32_t batch, std::int32_t steps = 0);
+    [[nodiscard]] Tensor draft_proposals(std::int32_t batch, std::int32_t columns);
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
     void sample_forward(std::int32_t batch, bool first_token);
-    void accept_forward(std::int32_t batch, std::int32_t width);
+    void accept_forward(std::int32_t batch, std::int32_t width, std::int32_t proposal_columns);
+    void accept_mtp(std::int32_t batch, std::int32_t width);
     [[nodiscard]] Vocabulary vocabulary();
     void copy_sample_result(std::int32_t batch, bool verify, bool first_token = false);
     [[nodiscard]] execution::BatchView mtp_inputs(const MtpBatchLayout&, std::span<const WorkRow>,

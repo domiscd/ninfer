@@ -1758,7 +1758,7 @@ def inkling2(model, recipe, sources):
                 recipe.use(name, input_name, activation_policy=policy)
 
 
-def _qwen4_35b_a3b(model, recipe, expert_policy):
+def _qwen4_35b_a3b_upstream(model, recipe, expert_policy):
     """Upstream 1-parent QSA + FP8_E4M3FN_ROW_BF16 mixers + NVFP4 experts + Q4 proposal."""
     cfg = model.config
     if cfg.get("architectures") not in (
@@ -1780,6 +1780,7 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
         recipe.place("vision/*", (1,))
     if "mtp" in model.components:
         recipe.place("mtp/*", (2, 0))
+    _qwen4_dflash2(model, recipe)
     for name, parameter in model.parameters.items():
         if name in ("text/token_embedding", "text/output_head"):
             recipe.assign(name, format=FP8, method=fp8_row_maxabs)
@@ -1893,19 +1894,19 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
                 layout="row_paged_g16_4k_v1",
                 order=(4, layer, shard),
             )
-    if "mtp" in model.components:
+    if "mtp" in model.components or "dflash2" in model.components:
         add_official_proposal(recipe)
         recipe.place("proposal/*", (2, 2))
 
 
 def qwen4_35b_a3b(model, recipe, sources):
     """Qwen4-35B-A3B with calibrated A4 routed experts and 1-parent FP8 ROW_BF16 mixers."""
-    _qwen4_35b_a3b(model, recipe, "AllowA4")
+    _qwen4_35b_a3b_upstream(model, recipe, "AllowA4")
 
 
 def qwen4_35b_a3b_a16(model, recipe, sources):
     """Qwen4-35B-A3B with uncalibrated A16 routed experts and 1-parent FP8 ROW_BF16 mixers."""
-    _qwen4_35b_a3b(model, recipe, "A16Only")
+    _qwen4_35b_a3b_upstream(model, recipe, "A16Only")
 
 
 RECIPES = {

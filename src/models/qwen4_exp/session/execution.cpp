@@ -34,11 +34,11 @@ std::optional<PlePrefetch> prefetch(const detail::SessionImpl& p, const detail::
 
 bool needs_dflash2_prefill_context(const detail::SessionImpl& p, const detail::Sequence& s,
                                    std::uint32_t begin, std::uint32_t end) noexcept {
-    const auto& dflash2 = p.definition->config().dflash2;
-    if (!dflash2 || p.shape.speculative_backend != SpeculativeBackend::DFlash2 ||
-        p.shape.draft_tokens == 0 || end <= begin || dflash2->sliding_window == 0)
+    const auto& draft = p.definition->config().draft;
+    if (!draft || p.shape.speculative_backend != SpeculativeBackend::DFlash2 ||
+        p.shape.draft_tokens == 0 || end <= begin || draft->sliding_window.value_or(0) == 0)
         return false;
-    const std::uint64_t window = dflash2->sliding_window;
+    const std::uint64_t window = draft->sliding_window.value();
     const auto prompt          = s.request->summary.prompt_tokens;
     const bool publish         = s.request->summary.publish_continuation;
     const bool decode_after    = s.request->summary.requested_output_tokens > 1;
@@ -65,11 +65,11 @@ bool needs_dflash2_prefill_context(const detail::SessionImpl& p, const detail::S
 
 bool needs_dflash2_replay_context(const detail::SessionImpl& p, const detail::Sequence& s,
                                   std::uint32_t begin, std::uint32_t end) noexcept {
-    const auto& dflash2 = p.definition->config().dflash2;
-    if (!dflash2 || p.shape.speculative_backend != SpeculativeBackend::DFlash2 ||
-        p.shape.draft_tokens == 0 || end <= begin || dflash2->sliding_window == 0)
+    const auto& draft = p.definition->config().draft;
+    if (!draft || p.shape.speculative_backend != SpeculativeBackend::DFlash2 ||
+        p.shape.draft_tokens == 0 || end <= begin || draft->sliding_window.value_or(0) == 0)
         return false;
-    const std::uint64_t window = dflash2->sliding_window;
+    const std::uint64_t window = draft->sliding_window.value();
     return end >= s.replay_target || std::uint64_t(s.replay_target - end) < window;
 }
 bool has_competing_decode_lane(const detail::SessionImpl& p) noexcept {
@@ -297,10 +297,12 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 s.membership_mark == mark)
                 throw std::logic_error("decode row is not executable");
             s.membership_mark = mark;
-            const auto hard   = spec_active && f
-                                    ? std::min({p.shape.draft_tokens, selection.draft_budget(b),
-                                                p.shape.max_context - f - 1})
-                                    : 0U;
+            const auto room        = p.shape.max_context - f - 1;
+            const bool can_propose = options.mtp() ? f != 0
+                                                   : (spec_active && p.shape.draft_tokens <= room);
+            const auto hard =
+                can_propose ? std::min({p.shape.draft_tokens, selection.draft_budget(b), room})
+                            : 0U;
             limits.push_back({0, hard, hard});
             if (measure_cost) frontiers.push_back(f);
             if (adaptive_length) adaptive.push_back({limits.back(), f, &s.speculative_state});
@@ -398,7 +400,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
             for (const auto& row : limits) tx.could_speculate.push_back(row.granted_limit > 0);
         }
         if (measure_cost && !tx.used_lookup)
-            tx.cost_query = speculative::CostQuery::from_plan(options.speculative, *tx.round,
+            tx.cost_query = speculative::CostQuery::from_plan(p.shape.speculative_backend, *tx.round,
                                                               frontiers, p.shape.max_context);
         tx.record_online_cost = selection.record_online_cost;
         prepared              = true;
@@ -418,7 +420,7 @@ Session::start_decode_round(std::span<const SequenceHandle> members,
                 ? std::make_shared<const SpeculativeExecutionGeometry>(tx.round->geometry(path))
                 : nullptr;
         std::vector<std::pair<SequenceHandle, std::uint32_t>> synced_shortlists;
-        if (tx.round->route().mtp_steps || tx.round->route().head_columns) {
+        if (tx.round->route().width > 1) {
             tx.kind = Kind::Mtp;
             MtpWork mtp{tx.rows, {extents.begin(), extents.end()}, shape, std::move(geometry)};
             const auto collect_shortlist = [&] {

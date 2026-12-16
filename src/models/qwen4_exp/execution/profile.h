@@ -1,9 +1,10 @@
 #pragma once
 
 #include "models/qwen4_exp/config.h"
-#include "models/qwen4_exp/dflash2/drafter.h"
 #include "models/common/weights.h"
 #include "models/qwen4_exp/ple/parameters.h"
+#include "ninfer/ops/attention_geometry.h"
+#include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/moe.h"
 #include "ninfer/ops/gated_residual.h"
 #include "models/common/moe/weights.h"
@@ -58,6 +59,7 @@ struct BlockProfile {
 
 struct TextProfile {
     std::vector<BlockProfile> layers;
+    std::vector<int> feature_slots;
     HcFinalMixProfile final_hc;
     ops::ProjectionProfile ple;
     ops::LinearProfile head;
@@ -74,6 +76,19 @@ struct MtpProfile {
     BlockProfile layer;
     HcFinalMixProfile final_hc;
     MtpHistoryProfile history;
+    bool runtime_shortlist = false;
+};
+
+struct DraftLayerProfile {
+    ops::LinearProfile query_key_value, output, gate_up, down;
+    ops::LinearProfile attention_conv, mlp_conv;
+};
+
+struct DraftProfile {
+    ops::LinearProfile feature_projection, head, selector;
+    ops::AttentionHeadGeometry attention;
+    ops::ContextKVMaterializeProfile context;
+    std::vector<DraftLayerProfile> layers;
     bool runtime_shortlist = false;
 };
 
@@ -98,7 +113,7 @@ struct ModelProfile {
     std::uint32_t control_token_limit = 0;
     TextProfile text;
     std::optional<MtpProfile> mtp;
-    std::optional<dflash2::DrafterProfile> dflash2;
+    std::optional<DraftProfile> draft;
     std::optional<qwen::VisionProfile> vision;
     std::vector<BankLayout> banks;
 };

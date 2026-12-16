@@ -16,8 +16,7 @@ public:
     void prepare();
     void batch(execution::BatchView, std::uint32_t visible);
     void stage();
-    void stage_proposal(std::uint32_t rows, std::uint32_t width, std::uint32_t depth,
-                        std::uint32_t visible);
+    void stage_proposal(execution::BatchView, std::uint32_t depth, std::uint32_t visible);
     void stage_commit(std::uint32_t rows, std::uint32_t width);
     [[nodiscard]] execution::BatchView stage_packed_prefill(std::uint32_t tokens,
                                                             std::uint32_t visible,

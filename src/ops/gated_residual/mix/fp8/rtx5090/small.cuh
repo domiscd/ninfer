@@ -12,51 +12,59 @@ namespace ninfer::ops::detail::hc::mix::fp8 {
 
 inline constexpr int kSegmentThreads = 64;
 
-template <int Rank, int Columns>
-struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, 32, 128, Columns / 16, 2, 2, 1> {
+template <int Rank, int Columns, int Rows = 16, int Parts = kDownPartitions>
+struct SmallDownSchedule
+    : Fp8A8TmaMmaSchedule<Columns, Rows, 128, Columns / 16, Rows / 16, 2, 1> {
     static constexpr std::size_t kPartialBytes =
-        std::size_t(Rank) * kDownPartitions * Columns * sizeof(float);
+        std::size_t(Rank) * Parts * Columns * sizeof(float);
 };
 
 // Every CTA owns one fixed row/K partition and publishes raw FP32 partials.
 // Partition scaling and nonlinearities belong to finish_small_down.
-template <int Width, int Rank, int Columns>
-__global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
+template <int Width, int Rank, int Columns, int Rows = 16, int Parts = kDownPartitions,
+          bool WaitPdl = false>
+__global__ __launch_bounds__(SmallDownSchedule<Rank, Columns, Rows, Parts>::kThreads,
                              1) void down_small(const __grid_constant__ Fp8TmaDescriptors maps,
                                                 float* partials) {
-    using S                 = SmallDownSchedule<Rank, Columns>;
+    if constexpr (!WaitPdl) {
+        if (threadIdx.x == 0) pdl::trigger_dependents();
+    }
+    using S                 = SmallDownSchedule<Rank, Columns, Rows, Parts>;
     constexpr int Total     = Width * kStreams;
-    constexpr int SegmentK  = Total / kDownPartitions;
-    constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
+    constexpr int SegmentK  = Total / Parts;
+    constexpr int K = S::kBlockK, Stages = S::kStages;
     constexpr int Steps = SegmentK / K;
-    static_assert(Total % kDownPartitions == 0 && SegmentK % K == 0 && Rank % Rows == 0);
+    static_assert(Total % Parts == 0 && SegmentK % K == 0 && Rank % Rows == 0);
     extern __shared__ __align__(128) unsigned char storage[];
     auto* x           = storage;
     auto* w           = x + Stages * Columns * K;
     auto* full        = reinterpret_cast<std::uint64_t*>(storage + S::kStorageBytes);
     auto* empty       = full + Stages;
-    const int row     = blockIdx.x / kDownPartitions * Rows;
-    const int first_k = blockIdx.x % kDownPartitions * Steps;
+    const int row     = blockIdx.x / Parts * Rows;
+    const int first_k = blockIdx.x % Parts * Steps;
+    const int token0  = static_cast<int>(blockIdx.y) * Columns;
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int stage = 0; stage < Stages; ++stage) {
             common::cta_mbarrier_init(full + stage, 1);
-            common::cta_mbarrier_init(empty + stage, S::kConsumerWarps * 32);
+            common::cta_mbarrier_init(empty + stage, S::kConsumerWarps);
         }
         common::cta_mbarrier_fence_init();
     }
     __syncthreads();
     if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
-            pdl::wait_for_dependencies();
-            pdl::trigger_dependents();
+            if constexpr (WaitPdl) {
+                pdl::wait_for_dependencies();
+                pdl::trigger_dependents();
+            }
 #pragma unroll
             for (int kt = 0; kt < Steps; ++kt) {
                 const int stage = kt % Stages;
                 common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
                 common::cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
                 common::tma_load_2d(x + stage * Columns * K, &maps.activation, (first_k + kt) * K,
-                                    0, full + stage);
+                                    token0, full + stage);
                 common::tma_load_2d(w + stage * Rows * K, &maps.weight, (first_k + kt) * K, row,
                                     full + stage);
             }
@@ -70,29 +78,28 @@ __global__ __launch_bounds__(SmallDownSchedule<Rank, Columns>::kThreads,
         const int stage = kt % Stages;
         common::cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
         fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
-        // LDMATRIX reads use the generic proxy; the next TMA write uses the async proxy.
-        // Order every lane's reads across that boundary and have each consumer lane release its
-        // own accesses before the producer can reuse this stage.
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         __syncwarp();
-        common::cta_mbarrier_arrive(empty + stage);
+        if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
     }
+    const int part = blockIdx.x % Parts;
 #pragma unroll
     for (int mt = 0; mt < S::kMmaTokens; ++mt) {
         const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
 #pragma unroll
         for (int mr = 0; mr < S::kMmaRows; ++mr) {
             const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
-            auto* out   = partials + blockIdx.x * Columns * Rows + token * Rows + r;
+            constexpr int TokenStride = Parts * Rank;
+            auto* out = partials + (std::int64_t(token0 + token) * Parts + part) * Rank + row + r;
             *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
-            *reinterpret_cast<float2*>(out + 8 * Rows) =
+            *reinterpret_cast<float2*>(out + 8 * TokenStride) =
                 make_float2(sum[mt][mr][2], sum[mt][mr][3]);
         }
     }
 }
 
+template <int Parts = kDownPartitions>
 inline int down_control_elements(int columns, bool injection) {
-    return columns * kDownPartitions * (injection ? kStreams + 1 : 1);
+    return columns * Parts * (injection ? kStreams + 1 : 1);
 }
 
 // Each K partition owns its activation scale and four original-BF16 injection dots.
@@ -109,7 +116,6 @@ __global__ __launch_bounds__(kSegmentThreads) void encode_segments(const __nv_bf
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int token = blockIdx.x, part = blockIdx.y;
     pdl::wait_for_dependencies();
-    if (tid == 0) pdl::trigger_dependents();
     __nv_bfloat162 values[Slots];
     float dots[4]{}, maximum = 0;
 #pragma unroll
@@ -165,32 +171,34 @@ __global__ __launch_bounds__(kSegmentThreads) void encode_segments(const __nv_bf
     }
 }
 
-// TMA partials have [row tile, partition, token, row] order. The SIMT route
+// TMA partials have token-major [token, partition, row] order. The SIMT route
 // uses [partition, token, row]. Both finish at the same public FP32 nonlinearities.
-template <int Rank, bool Segmented, bool EncodeUp, bool Injection,
-          int PartialColumns = kSmallColumns>
-__global__ __launch_bounds__(kUpGroup) void finish_small_down(
+template <int Rank, bool Segmented, bool EncodeUp, bool Injection, int GroupSize = kUpGroup,
+          int Parts = kDownPartitions, bool TriggerPdl = true>
+__global__ __launch_bounds__(GroupSize) void finish_small_down(
     const float* partial, const __nv_bfloat16* weights, const float* control, __nv_bfloat16* u,
     std::uint8_t* codes, float* scales, float* injection, int columns) {
-    static_assert(Rank % kUpGroup == 0);
+    static_assert(Rank % GroupSize == 0);
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
-    const int row = group * kUpGroup + tid;
-    if (tid == 0) pdl::trigger_dependents();
+    const int row = group * GroupSize + tid;
+    if constexpr (TriggerPdl) {
+        if (tid == 0) pdl::trigger_dependents();
+    }
     // Preload weights, segment scales, and (for Segmented) injection dots from earlier kernels
     // before waiting for down_small's partial writes.
     const float w_scale = __bfloat162float(__ldg(weights + row)) * .25F;
-    float ctrl[kDownPartitions];
+    float ctrl[Parts];
     if constexpr (Segmented) {
-        const float* ctrl_row = control + token * kDownPartitions;
+        const float* ctrl_row = control + token * Parts;
 #pragma unroll
-        for (int part = 0; part < kDownPartitions; ++part) ctrl[part] = __ldg(ctrl_row + part);
+        for (int part = 0; part < Parts; ++part) ctrl[part] = __ldg(ctrl_row + part);
         if constexpr (Injection) {
             if (group == 0 && tid < kStreams) {
                 float dot = 0;
 #pragma unroll
-                for (int part = 0; part < kDownPartitions; ++part) {
-                    dot += __ldg(control + columns * kDownPartitions +
-                                 (token * kDownPartitions + part) * kStreams + tid);
+                for (int part = 0; part < Parts; ++part) {
+                    dot += __ldg(control + columns * Parts + (token * Parts + part) * kStreams +
+                                 tid);
                 }
                 injection[token * kStreams + tid] = 2.F * common::sigmoid(dot * .25F);
             }
@@ -199,29 +207,25 @@ __global__ __launch_bounds__(kUpGroup) void finish_small_down(
     pdl::wait_for_dependencies();
     float sum = 0;
     if constexpr (Segmented) {
-        constexpr int Rows        = SmallDownSchedule<Rank, PartialColumns>::kBlockRows;
-        constexpr int Tokens      = PartialColumns;
-        constexpr int PartStride  = Tokens * Rows;
-        const float* partial_base = partial + (row / Rows) * kDownPartitions * PartStride +
-                                    token * Rows + (row % Rows);
+        const float* partial_base = partial + std::int64_t(token) * Parts * Rank + row;
 #pragma unroll
-        for (int part = 0; part < kDownPartitions; ++part) {
-            sum = fmaf(__ldg(partial_base + part * PartStride), ctrl[part], sum);
+        for (int part = 0; part < Parts; ++part) {
+            sum = fmaf(__ldg(partial_base + part * Rank), ctrl[part], sum);
         }
     } else {
 #pragma unroll
-        for (int part = 0; part < kDownPartitions; ++part) {
+        for (int part = 0; part < Parts; ++part) {
             sum += partial[(std::int64_t(part) * columns + token) * (Rank + kStreams) + row];
         }
     }
     const float value = common::silu(sum * w_scale);
     if constexpr (EncodeUp) {
-        const float maximum = common::block_max_broadcast<kUpGroup>(fabsf(value));
+        const float maximum = common::block_max_broadcast<GroupSize>(fabsf(value));
         const float scale   = maximum > 0 ? maximum / 448.F : 0.F;
         const float inverse = scale > 0 ? 1.F / scale : 0.F;
         codes[token * Rank + row] =
             __nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3);
-        if (tid == 0) scales[token * (Rank / kUpGroup) + group] = scale;
+        if (tid == 0) scales[token * (Rank / GroupSize) + group] = scale;
     } else {
         u[token * Rank + row] = __float2bfloat16_rn(value);
     }

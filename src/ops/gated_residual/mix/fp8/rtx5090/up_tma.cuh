@@ -92,7 +92,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 #pragma unroll
         for (int stage = 0; stage < S; ++stage) {
             common::cta_mbarrier_init(full + stage, 1);
-            common::cta_mbarrier_init(empty + stage, Schedule::kConsumerWarps * 32);
+            common::cta_mbarrier_init(empty + stage, Schedule::kConsumerWarps);
         }
         common::cta_mbarrier_fence_init();
     }
@@ -127,9 +127,8 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             common::cta_mbarrier_wait(full + stage, (kt / S) & 1U);
             fp8_mma_compute_stage<Schedule>(activation + stage * BT * BK, weight + stage * BR * BK,
                                             accumulators, warp, lane);
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             __syncwarp();
-            common::cta_mbarrier_arrive(empty + stage);
+            if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
         }
     }
 

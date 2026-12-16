@@ -84,12 +84,9 @@ LoraMoeIntermediates build_h2048_lora_intermediates(const CallStorage& storage,
     inter.routed_down_divisor =
         is_a4 ? routed.activation_calibration.down.scalar_divisor() : 1.0F;
 
-    if (count <= kernel::nvfp4_h2048::kDecode) {
+    if (count <= kernel::nvfp4_h2048::kSmallBatch) {
         inter.shared_format = LoraMoeActivationFormat::Bf16TokenMajor;
         inter.shared_act    = storage.h2048.shared_product.data;
-    } else if (count <= kernel::nvfp4_h2048::kSmallBatch) {
-        inter.shared_format = LoraMoeActivationFormat::F32TokenMajor;
-        inter.shared_act    = storage.h2048.shared_activation_f32;
     } else if (kernel::nvfp4_h2048::use_shared_a8(count, &profile.shared)) {
         inter.shared_format = LoraMoeActivationFormat::Bf16TokenMajor;
         inter.shared_act    = storage.h2048.shared_product.data;
@@ -107,8 +104,8 @@ LoraMoeIntermediates build_h2048_lora_intermediates(const CallStorage& storage,
             inter.routed_act    = storage.h2048.small_product.codes;
             inter.routed_scales = storage.h2048.small_product.scales;
         } else {
-            inter.routed_format = LoraMoeActivationFormat::F32TokenMajor;
-            inter.routed_act    = storage.h2048.vector_product;
+            inter.routed_format = LoraMoeActivationFormat::Bf16TokenMajor;
+            inter.routed_act    = storage.h2048.decode_product;
         }
     } else {
         inter.packed_inverse = storage.h2048.groups.inverse;

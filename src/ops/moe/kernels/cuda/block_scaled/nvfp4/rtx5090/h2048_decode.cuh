@@ -291,186 +291,35 @@ struct Bf16SharedDownReader {
             if (!lane) total[r] = dot * weights.row_scale(row) * b;
         }
     }
-};
 
-template <class SharedMatrix>
-struct SharedDownReader {
-    using RawVec = typename SharedMatrix::RawVec;
-    SharedMatrix weights;
-    const float* activation = nullptr;
-    const float* beta       = nullptr;
-
-    // Prefetch raw read-only shared down weights for one row into registers (before PDL wait).
-    __device__ __forceinline__ void prefetch_row(int row, RawVec (&w)[2]) const {
+    template <int Rows, int Warps>
+    __device__ __forceinline__ void batch(int warp, int tokens, int first,
+                                          float (&dense)[kSmallBatch][Rows]) const {
         const int lane = threadIdx.x & 31;
-#pragma unroll
-        for (int iter = 0; iter < 2; ++iter) {
-            const int k = (iter * 32 + lane) * 8;
-            w[iter]     = weights.load8_raw_streaming(row, k, I);
-        }
-    }
-
-    // Prefetch raw read-only shared down weights for PrefetchRows rows (single-token decode_vector_down).
-    template <int PrefetchRows>
-    __device__ __forceinline__ void prefetch_single(int first_row,
-                                                    RawVec (&w)[PrefetchRows][2]) const {
-        const int lane = threadIdx.x & 31;
-#pragma unroll
-        for (int r = 0; r < PrefetchRows; ++r) {
-            const int row = first_row + r;
-#pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int k = (iter * 32 + lane) * 8;
-                w[r][iter]  = weights.load8_raw_streaming(row, k, I);
+        for (int r = warp; r < Rows; r += Warps) {
+            const int row     = first + r;
+            const uint4 w0    = weights.load8(row, lane * 8, I);
+            const uint4 w1    = weights.load8(row, lane * 8 + 256, I);
+            const float scale = weights.row_scale(row);
+            for (int t = 0; t < tokens; ++t) {
+                float v = 0.0F;
+                if (validity.contains(t)) {
+                    const auto* base = activation + std::int64_t(t) * I + lane * 8;
+                    v = common::warp_reduce_sum(
+                            dot8_bf16(common::load_vec<uint4>(base + 256), w1,
+                                      dot8_bf16(common::load_vec<uint4>(base), w0, 0.0F))) *
+                        beta[t] * scale;
+                }
+                if (!lane) dense[t][r] = v;
             }
-        }
-    }
-
-    // Single-token accumulate using raw weights prefetched before PDL wait (and streaming any tail rows).
-    template <int Rows, int PrefetchRows>
-    __device__ __forceinline__ void
-    accumulate_single_prefetched(int first_row, const RawVec (&w)[PrefetchRows][2],
-                                 float (&out)[Rows]) const {
-        const int lane = threadIdx.x & 31;
-        const float b  = beta[0];
-        if (b == 0.0F) {
-#pragma unroll
-            for (int r = 0; r < Rows; ++r) out[r] = 0.0F;
-            return;
-        }
-        float4 x0[2], x1[2];
-#pragma unroll
-        for (int iter = 0; iter < 2; ++iter) {
-            const int k = (iter * 32 + lane) * 8;
-            x0[iter]    = common::load_vec<float4>(activation + k);
-            x1[iter]    = common::load_vec<float4>(activation + k + 4);
-        }
-#pragma unroll
-        for (int r = 0; r < Rows; ++r) {
-            float sum = 0.0F;
-#pragma unroll
-            for (int iter = 0; iter < 2; ++iter) {
-                const int k     = (iter * 32 + lane) * 8;
-                const uint4 wv  = (r < PrefetchRows)
-                                      ? SharedMatrix::widen_raw(w[r][iter])
-                                      : weights.load8_streaming(first_row + r, k, I);
-                sum             = dot8_f32_bf16(x0[iter], x1[iter], wv, sum);
-            }
-            out[r] = common::warp_reduce_sum(sum) * weights.row_scale(first_row + r) * b;
-        }
-    }
-
-    // Multi-token accumulate for one row using raw weights prefetched before PDL wait.
-    template <int Rows>
-    __device__ __forceinline__ void accumulate_prefetched(int r, int first_row, int tokens,
-                                                          const RawVec (&w)[2],
-                                                          float (&dense)[kSmallBatch][Rows]) const {
-        const int lane    = threadIdx.x & 31;
-        const uint4 w0    = SharedMatrix::widen_raw(w[0]);
-        const uint4 w1    = SharedMatrix::widen_raw(w[1]);
-        const float scale = weights.row_scale(first_row + r);
-        for (int t = 0; t < tokens; ++t) {
-            const float bt = beta[t];
-            if (bt == 0.0F) {
-                if (!lane) dense[t][r] = 0.0F;
-                continue;
-            }
-            const float* act = activation + std::int64_t(t) * I;
-            float sum        = 0.0F;
-            {
-                const int k     = lane * 8;
-                const float4 x0 = common::load_vec<float4>(act + k);
-                const float4 x1 = common::load_vec<float4>(act + k + 4);
-                sum             = dot8_f32_bf16(x0, x1, w0, sum);
-            }
-            {
-                const int k     = (32 + lane) * 8;
-                const float4 x0 = common::load_vec<float4>(act + k);
-                const float4 x1 = common::load_vec<float4>(act + k + 4);
-                sum             = dot8_f32_bf16(x0, x1, w1, sum);
-            }
-            sum = common::warp_reduce_sum(sum);
-            if (!lane) dense[t][r] = sum * scale * bt;
         }
     }
 };
 
-// Regime 1 & Regime 2 single-pass multi-token router (+ fused A4 input quantization for AllowA4).
-// Launches 65 CTAs (260 warps >= 257 router+shared_gate rows) reading the 1.05 MB BF16 router
-// weights ONCE across T <= 8 tokens (unrolled in pure registers, zero stack spills).
-template <int Warps, bool Small, bool Packed>
-__global__ __launch_bounds__(Warps * 32, 4) void decode_router_a4(
-    const __nv_bfloat16* x, const __nv_bfloat16* control, float* scores, TokenValidity validity,
-    int tokens, PackedRows small_input, float input_divisor) {
-    static_assert(!Packed || Warps * 32 == H / 16);
-    constexpr int vectors = H / 8;
-    const int warp        = threadIdx.x >> 5;
-    const int lane        = threadIdx.x & 31;
-    if (!threadIdx.x) pdl::trigger_dependents();
-
-    if constexpr (Packed) {
-        const int quant_token = static_cast<int>(blockIdx.x);
-        if (quant_token < tokens) {
-            const int group = threadIdx.x;
-            const auto q =
-                common::quantize_nvfp4_k16(x + std::int64_t(quant_token) * H + group * 16,
-                                           input_divisor);
-            common::store_vec(
-                small_input.codes + std::int64_t(quant_token) * (H / 2) + group * 8,
-                make_uint2(q.codes_lo, q.codes_hi));
-            small_input.scales[std::int64_t(quant_token) * (H / 16) + group] = q.scale;
-        }
-    }
-
-    const int row = static_cast<int>(blockIdx.x) * Warps + warp;
-    if (row >= E + 1) return;
-
-    if constexpr (!Small) {
-        if (!validity.contains(0)) return;
-        float dot = 0.0F;
-#pragma unroll
-        for (int v = lane; v < vectors; v += 32) {
-            const uint4 wv = common::streaming_load(
-                reinterpret_cast<const uint4*>(control + std::int64_t(row) * H + v * 8));
-            dot = dot8_bf16(common::load_vec<uint4>(x + v * 8), wv, dot);
-        }
-        dot = common::warp_reduce_sum(dot);
-        if (!lane) scores[row] = dot;
-    } else {
-        // Process up to 8 tokens per compile-time-unrolled register pass (1 pass for T = 2..8).
-        for (int t0 = 0; t0 < tokens; t0 += 8) {
-            float dots[8]{};
-#pragma unroll 1
-            for (int v = lane; v < vectors; v += 32) {
-                const uint4 wv = common::streaming_load(
-                    reinterpret_cast<const uint4*>(control + std::int64_t(row) * H + v * 8));
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    const int t = t0 + dt;
-                    if (t < tokens) {
-                        dots[dt] = dot8_bf16(
-                            common::load_vec<uint4>(x + std::int64_t(t) * H + v * 8), wv, dots[dt]);
-                    }
-                }
-            }
-#pragma unroll
-            for (int dt = 0; dt < 8; ++dt) {
-                const int t = t0 + dt;
-                if (t < tokens) {
-                    const float sum = common::warp_reduce_sum(dots[dt]);
-                    if (!lane && validity.contains(t)) {
-                        scores[std::int64_t(t) * Shape::score_rows + row] = sum;
-                    }
-                }
-            }
-        }
-    }
-}
-
-// Standalone shared gate/up kernel for Regime 1 & 2 when called via routed_swiglu (no control).
+// Standalone shared gate/up kernel for Regime 2 when called via routed_swiglu (no control).
 template <int Warps, class SharedMatrix>
 __global__ __launch_bounds__(Warps * 32, 2) void small_shared_gate_only(
-    const __nv_bfloat16* x, SharedMatrix shared_gu, float* shared_product) {
+    const __nv_bfloat16* x, SharedMatrix shared_gu, __nv_bfloat16* shared_product) {
     constexpr int vectors = H / 8;
     const int warp        = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
@@ -487,28 +336,26 @@ __global__ __launch_bounds__(Warps * 32, 2) void small_shared_gate_only(
     }
     gate = common::warp_reduce_sum(gate) * shared_gu.row_scale(row);
     up   = common::warp_reduce_sum(up) * shared_gu.row_scale(row + I);
-    if (!lane) shared_product[std::int64_t(token) * I + row] = common::silu(gate) * up;
+    if (!lane)
+        shared_product[std::int64_t(token) * I + row] = __float2bfloat16_rn(common::silu(gate) * up);
 }
 
-// Standalone shared down for Subset == None in Regime 1 & 2.
+// Standalone shared down for Subset == None in Regime 2 reading BF16 shared_product.
 template <int Warps, class Output, class SharedMatrix>
 __global__ __launch_bounds__(Warps * 32, 2) void small_shared_down_only(
-    const float* shared_product, SharedMatrix shared_down, const float* beta, Output output) {
+    const __nv_bfloat16* shared_product, SharedMatrix shared_down, const float* beta,
+    Output output) {
     const int warp  = threadIdx.x >> 5;
     const int lane  = threadIdx.x & 31;
     const int token = blockIdx.y;
     const int row   = static_cast<int>(blockIdx.x) * Warps + warp;
     if (row >= H) return;
-    const float* act = shared_product + std::int64_t(token) * I;
-    float sum        = 0.0F;
-#pragma unroll
-    for (int iter = 0; iter < 2; ++iter) {
-        const int k     = (iter * 32 + lane) * 8;
-        const float4 x0 = common::load_vec<float4>(act + k);
-        const float4 x1 = common::load_vec<float4>(act + k + 4);
-        sum             = dot8_f32_bf16(x0, x1, shared_down.load8(row, k, I), sum);
-    }
-    sum = common::warp_reduce_sum(sum);
+    const auto* act = shared_product + std::int64_t(token) * I + lane * 8;
+    const uint4 x0  = common::load_vec<uint4>(act);
+    const uint4 x1  = common::load_vec<uint4>(act + 256);
+    const uint4 w0  = shared_down.load8(row, lane * 8, I);
+    const uint4 w1  = shared_down.load8(row, lane * 8 + 256, I);
+    const float sum = common::warp_reduce_sum(dot8_bf16(x1, w1, dot8_bf16(x0, w0, 0.0F)));
     if (!lane) {
         const std::int64_t index = std::int64_t(token) * H + row;
         const bool live          = output.is_live(token);
@@ -518,19 +365,39 @@ __global__ __launch_bounds__(Warps * 32, 2) void small_shared_down_only(
     }
 }
 
-// Regime 1 (T=1) fused BF16 router + shared gate/up (interleaving E+1 control rows with I shared
-// gate/up rows across 193 CTAs -> 1 full wave on PRO 6000 & RTX 5090), writing BF16 shared_product.
-template <int Warps, class SharedMatrix>
+// Regime 1 (T=1, Small=false) and Regime 2 (T=2..16, Small=true) fused BF16 router + shared
+// gate/up (+ optional NVFP4 input quantization when Packed=true), writing BF16 shared_product.
+template <int Warps, bool Small, bool Packed, class SharedMatrix>
 __global__ __launch_bounds__(Warps * 32, 2) void decode_control_shared(
     const __nv_bfloat16* x, const __nv_bfloat16* control, SharedMatrix shared_gu, float* scores,
-    __nv_bfloat16* shared_product, TokenValidity validity) {
+    __nv_bfloat16* shared_product, TokenValidity validity, PackedRows small_input, float divisor) {
     static_assert(I == 2 * E);
     constexpr int vectors = H / 8;
     const int warp        = threadIdx.x >> 5;
     const int lane        = threadIdx.x & 31;
     if (!threadIdx.x) pdl::trigger_dependents();
+    const int token = Small ? static_cast<int>(blockIdx.y) : 0;
+    x += std::int64_t(token) * H;
+    if constexpr (Small) {
+        __shared__ __align__(16) __nv_bfloat16 activations[H];
+        for (int i = threadIdx.x; i < vectors; i += Warps * 32) {
+            common::store_vec(activations + i * 8, common::load_vec<uint4>(x + i * 8));
+        }
+        __syncthreads();
+        x = activations;
+    }
+    scores += std::int64_t(token) * Shape::score_rows;
+    shared_product += std::int64_t(token) * I;
+    if constexpr (Packed) {
+        if (!blockIdx.x && threadIdx.x < H / 16) {
+            const auto q = common::quantize_nvfp4_k16(x + threadIdx.x * 16, divisor);
+            common::store_vec(small_input.codes + std::int64_t(token) * (H / 2) + threadIdx.x * 8,
+                              make_uint2(q.codes_lo, q.codes_hi));
+            small_input.scales[std::int64_t(token) * (H / 16) + threadIdx.x] = q.scale;
+        }
+    }
     const int task = static_cast<int>(blockIdx.x) * Warps + warp;
-    if (task >= E + I + 1 || !validity.contains(0)) return;
+    if (task >= E + I + 1 || !validity.contains(token)) return;
     // Interleave BF16 control rows with pairs of shared gate/up rows.
     const int group = task / 3;
     const int route = task % 3;

@@ -20,12 +20,14 @@ inline constexpr int kSmallBatch              = 16;
 inline constexpr int kUncalibratedA16MaxTokens = 48;
 inline constexpr int kSingleBlock             = 64;
 inline constexpr int kMediumSmall             = 128;
-inline constexpr int kMedium                  = 513;
+inline constexpr int kSingleBlockGroup        = 256;
+inline constexpr int kMedium                  = 512;
 inline constexpr int kLarge                   = 3840;
 
 inline constexpr std::array kAllocationBoundaries{
-    kDecode + 1,   kSmallBatch + 1, kUncalibratedA16MaxTokens + 1,
-    kSingleBlock + 1, kMediumSmall + 1, kMedium, kLarge};
+    kDecode + 1,      kSmallBatch + 1,       kUncalibratedA16MaxTokens + 1,
+    kSingleBlock + 1, kMediumSmall - 1,      kMediumSmall,
+    kSingleBlockGroup + 1, kMedium,          kLarge};
 
 inline constexpr int kHistogramAssignments = 1024;
 
@@ -36,8 +38,7 @@ inline int histogram_tiles(int assignments) {
 inline int job_columns(int tokens) { return tokens <= kSingleBlock ? 32 : 64; }
 
 inline int tma_columns(int tokens) {
-    if (tokens <= kSingleBlock) return 16;
-    if (tokens <= kMediumSmall) return 32;
+    if (tokens < kMediumSmall) return 32;
     if (tokens < kMedium) return 64;
     return 128;
 }
@@ -121,12 +122,10 @@ struct Storage {
     std::uint8_t* product_scales      = nullptr;
 
     // Shared-expert intermediates:
-    // - Regime 1 (T=1) and Regime 3 FP8 A8 TMA: BF16 [I, tokens] in shared_product (+ shared_quantized).
-    // - Regime 2 (T=2..16): FP32 [I, tokens] in shared_activation_f32.
+    // - Regime 1 (T=1), Regime 2 (T=2..16), and Regime 3 FP8 A8 TMA: BF16 [I, tokens] in shared_product.
     // - Regime 3 BF16 / FP8 A16Only: 2-plane split BF16 [I, tokens, 2] in shared_activation_bf16.
     Tensor shared_product;
     Fp8A8Workspace shared_quantized;
-    float* shared_activation_f32          = nullptr;
     __nv_bfloat16* shared_activation_bf16 = nullptr;
 };
 
@@ -141,11 +140,8 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     const int assignments = K * tokens;
 
     if (shared) {
-        if (tokens <= kDecode) {
+        if (tokens <= kSmallBatch) {
             s.shared_product = arena.alloc(DType::BF16, {I, tokens});
-        } else if (tokens <= kSmallBatch) {
-            s.shared_activation_f32 =
-                static_cast<float*>(arena.alloc(DType::FP32, {I, tokens}).data);
         } else if (use_shared_a8(tokens, shared)) {
             s.shared_product   = arena.alloc(DType::BF16, {I, tokens});
             s.shared_quantized = allocate_fp8_a8_workspace(arena, tokens, H);
@@ -173,17 +169,16 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
         s.small_groups.list = static_cast<SmallExpert*>(
             arena.alloc_bytes(sizeof(SmallExpert) * assignments).data);
         s.small_groups.count = ints(1);
+        s.decode_product =
+            static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {I, assignments}).data);
         if (allow_a4(profile)) {
-            s.small_input   = {bytes(std::size_t(tokens) * (H / 2)),
-                               bytes(std::size_t(tokens) * (H / 16))};
-            s.small_product = {bytes(std::size_t(assignments) * (I / 2)),
-                               bytes(std::size_t(assignments) * (I / 16))};
-            // Reserve FP32 intermediate buffer for uncalibrated AllowA4 artifacts running A16.
-            s.vector_product =
-                static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
-        } else {
-            s.vector_product =
-                static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
+            // Both precision paths share the BF16 product allocation (K*(I/2 + I/16) + H/2 + H/16
+            // <= K*I*sizeof(BF16)).
+            static_assert(K * (I / 2 + I / 16) + H / 2 + H / 16 <= K * I * sizeof(__nv_bfloat16));
+            auto* data       = reinterpret_cast<std::uint8_t*>(s.decode_product);
+            s.small_product  = {data, data + std::size_t(assignments) * (I / 2)};
+            auto* input_data = s.small_product.scales + std::size_t(assignments) * (I / 16);
+            s.small_input    = {input_data, input_data + std::size_t(tokens) * (H / 2)};
         }
         return s;
     }
@@ -195,7 +190,7 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     const int max_jobs = assignments / min_cols + E;
     s.groups.counts      = ints(E);
     s.groups.offsets     = ints(E + 1);
-    s.groups.cursors     = tokens > kSingleBlock ? ints(E) : nullptr;
+    s.groups.cursors     = tokens > kSingleBlockGroup ? ints(E) : nullptr;
     s.groups.job_experts = ints(max_jobs);
     s.groups.job_columns = ints(max_jobs);
     s.groups.jobs        = ints(1);
@@ -204,7 +199,7 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     s.groups.load_range  = ints(3);
     s.gate_work_cursor   = ints(1);
     s.down_work_cursor   = ints(1);
-    if (tokens > kSingleBlock) {
+    if (tokens > kSingleBlockGroup) {
         s.histograms = ints(histogram_tiles(assignments) * E);
     }
     const bool bf16_contrib_only = allow_a4(profile) && tokens > kUncalibratedA16MaxTokens;

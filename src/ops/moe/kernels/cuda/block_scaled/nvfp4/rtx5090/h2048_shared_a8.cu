@@ -274,7 +274,16 @@ void launch_wide_router_tma(const Tensor& x, const Weight& control, float* score
     const auto p = bf16_a16_operands(x, control);
     const LinearFloatTileOutput<Shape::score_rows> out{scores, 0, 0};
     // Every schedule uses fixed linear K-order mma_bf16 (no split-K) so router scores remain
-    // bit-exact invariant across all prefill chunk sizes (T=17..8192).
+    // bit-exact invariant across all widths (T=17..8192) while saturating SMs at T<=256
+    // (16x8 -> 136/272 CTAs @ T=64/128; 16x16 -> 272 CTAs @ T=256 vs 40 CTAs for 64x32).
+    if (p.tokens <= 128) {
+        launch_router_tma_tile<16, 8, 128, 16, 8, 3>(p, out, stream);
+        return;
+    }
+    if (p.tokens <= 256) {
+        launch_router_tma_tile<16, 16, 128, 16, 16, 3>(p, out, stream);
+        return;
+    }
     if (p.tokens <= 1024) {
         launch_router_tma_tile<64, 32, 128, 32, 16, 3>(p, out, stream);
     } else if (p.tokens <= 2048) {

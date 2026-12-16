@@ -54,20 +54,21 @@ __device__ __forceinline__ void publish_groups(block_scaled::Groups g, int count
     }
 }
 
-// Single-CTA grouping for T = 17..64 (<= 512 assignments).
+// Single-CTA grouping for T = 17..256 (<= 2048 assignments, 4 KiB SMEM, zero cooperative drain).
 __global__ void group_small_h2048(const int* ids, ExpertSubsetKind subset, const int* mask,
                                   block_scaled::Groups g, int* gate_cursor, int* down_cursor,
                                   int assignments, int columns) {
+    static_assert(kSingleBlockGroup <= 32767);
     __shared__ int counts[E];
-    __shared__ int ranks[kSingleBlock * K];
+    __shared__ std::int16_t ranks[kSingleBlockGroup * K];
     const int tid = threadIdx.x;
     counts[tid]   = 0;
     __syncthreads();
-    pdl::wait_for_dependencies();
-    if (!tid) pdl::trigger_dependents();
     for (int a = tid; a < assignments; a += E) {
         const int e = ids[a];
-        ranks[a]    = expert_in_subset(subset, mask, e) ? atomicAdd(counts + e, 1) : -1;
+        ranks[a]    = expert_in_subset(subset, mask, e)
+                          ? static_cast<std::int16_t>(atomicAdd(counts + e, 1))
+                          : static_cast<std::int16_t>(-1);
     }
     __syncthreads();
     publish_groups(g, counts[tid], columns, gate_cursor, down_cursor);
@@ -198,8 +199,6 @@ __global__ void prepare_tma_a4_input(const __nv_bfloat16* x, std::uint8_t* input
     const int token = blockIdx.x;
     const int group = threadIdx.x;
     const auto q    = common::quantize_nvfp4_k16(x + std::int64_t(token) * H + group * 16, divisor);
-    pdl::wait_for_dependencies();
-    if (!threadIdx.x) pdl::trigger_dependents();
     const bool broadcast = g.load_range[0] == tokens && g.load_range[1] == tokens;
     const auto store     = [&](int packed) {
         const std::int64_t idx = std::int64_t(packed) * (H / 16) + group;

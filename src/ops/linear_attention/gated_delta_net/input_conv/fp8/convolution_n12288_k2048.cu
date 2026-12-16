@@ -61,12 +61,10 @@ void launch_window(int columns, Launch launch) {
         return launch.template operator()<5>();
     case 6:
         return launch.template operator()<6>();
-#if NINFER_TARGET_SPARK
     case 7:
         return launch.template operator()<7>();
     case 8:
         return launch.template operator()<8>();
-#endif
     default:
         throw std::logic_error("GDN FP8 fused window received an unplanned width");
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/ops/moe.h"
+#include "ops/linear/kernels/fp8/fp8_a8_plan.h"
 #include "ops/moe/kernels/cuda/block_scaled/launch.h"
 #include "ops/moe/kernels/cuda/launch.h"
 #include "ops/moe/kernels/cuda/routing/launch.h"
@@ -45,6 +46,22 @@ inline bool allow_a4(const SwiGLUProfile& profile) {
     return allows_a4(profile.gate_up_policy) && allows_a4(profile.down_policy);
 }
 
+inline bool is_fp8_row(QType qtype) {
+    return qtype == QType::FP8_E4M3FN_ROW_BF16 || qtype == QType::FP8_E4M3FN_ROW_FP32;
+}
+
+inline bool use_shared_a8(int tokens, const SwiGLUProfile* shared) {
+    return shared && tokens > kSmallBatch && is_fp8_row(shared->gate_up_type) &&
+           is_fp8_row(shared->down_type) && allows_a8(shared->gate_up_policy) &&
+           allows_a8(shared->down_policy);
+}
+
+inline bool use_shared_a8(int tokens, const SwiGLUWeights& weights) {
+    return tokens > kSmallBatch && is_fp8_row(weights.gate_up.weight.qtype) &&
+           is_fp8_row(weights.down.weight.qtype) && allows_a8(weights.gate_up.policy) &&
+           allows_a8(weights.down.policy);
+}
+
 // Offline-calibrated W4A4 profiles store non-unit activation divisors; uncalibrated standard
 // NVFP4 artifacts store unit 1.0 divisors and stay on exact A16 through T<=48 (matching pre-#60
 // BlockScaled's vector limit) while still using TMA W4A4 for wide prefill (T>=49).
@@ -82,14 +99,16 @@ struct Storage {
     PackedRows small_input{};
     PackedRows small_product{};
 
-    // Regime 1 (T=1) & A16 paths store exact FP32 SwiGLU intermediates.
-    float* vector_product = nullptr;
+    // Regime 1 (T=1) stores BF16 SwiGLU intermediates for native dot_group_bf16 vector_down<8>;
+    // Regime 2 & Regime 3 A16 paths store exact FP32 SwiGLU intermediates.
+    __nv_bfloat16* decode_product = nullptr;
+    float* vector_product         = nullptr;
 
     // Regime 3 (T>=17) grouping, dynamic TMA work cursors, deterministic contributions, and A4 buffers.
-    // On AllowA4 routes, contributions_bf16 stores packed BF16 expert outputs (halving L2/DRAM
-    // traffic and workspace while keeping FP32 register accumulation in Down and reduction, and
-    // preserving bit-exact wide-row parity from M=24..4096). Non-TMA paths (A16Only, uncalibrated
-    // T<=48, indexed-bank fallback) write FP32 contributions (or BF16 via indexed fallback).
+    // On AllowA4 routes above kUncalibratedA16MaxTokens, contributions_bf16 is allocated directly
+    // as DType::BF16 (halving workspace from 256 MiB -> 128 MiB at M=4096 while keeping FP32
+    // register accumulation in Down and reduction and bit-exact wide-row parity from M=24..4096).
+    // A16Only and uncalibrated T<=48 paths allocate FP32 contributions.
     block_scaled::Groups groups{};
     int* gate_work_cursor             = nullptr;
     int* down_work_cursor             = nullptr;
@@ -97,12 +116,16 @@ struct Storage {
     float* contributions              = nullptr;
     __nv_bfloat16* contributions_bf16 = nullptr;
     std::uint8_t* input_codes         = nullptr;
-    std::uint8_t* input_scales    = nullptr;
-    std::uint8_t* product_codes   = nullptr;
-    std::uint8_t* product_scales  = nullptr;
+    std::uint8_t* input_scales        = nullptr;
+    std::uint8_t* product_codes       = nullptr;
+    std::uint8_t* product_scales      = nullptr;
 
-    // Shared-expert intermediates: FP32 for T<=16 (fused vector down),
-    // 2-plane split BF16 (hi + residual lo) for T>=17 (shared_mma).
+    // Shared-expert intermediates:
+    // - Regime 1 (T=1) and Regime 3 FP8 A8 TMA: BF16 [I, tokens] in shared_product (+ shared_quantized).
+    // - Regime 2 (T=2..16): FP32 [I, tokens] in shared_activation_f32.
+    // - Regime 3 BF16 / FP8 A16Only: 2-plane split BF16 [I, tokens, 2] in shared_activation_bf16.
+    Tensor shared_product;
+    Fp8A8Workspace shared_quantized;
     float* shared_activation_f32          = nullptr;
     __nv_bfloat16* shared_activation_bf16 = nullptr;
 };
@@ -118,9 +141,14 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     const int assignments = K * tokens;
 
     if (shared) {
-        if (tokens <= kSmallBatch) {
+        if (tokens <= kDecode) {
+            s.shared_product = arena.alloc(DType::BF16, {I, tokens});
+        } else if (tokens <= kSmallBatch) {
             s.shared_activation_f32 =
                 static_cast<float*>(arena.alloc(DType::FP32, {I, tokens}).data);
+        } else if (use_shared_a8(tokens, shared)) {
+            s.shared_product   = arena.alloc(DType::BF16, {I, tokens});
+            s.shared_quantized = allocate_fp8_a8_workspace(arena, tokens, H);
         } else {
             s.shared_activation_bf16 =
                 static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {I, tokens, 2}).data);
@@ -136,7 +164,8 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     };
 
     if (tokens <= kDecode) {
-        s.vector_product = static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
+        s.decode_product =
+            static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {I, assignments}).data);
         return s;
     }
 
@@ -178,13 +207,17 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     if (tokens > kSingleBlock) {
         s.histograms = ints(histogram_tiles(assignments) * E);
     }
-    s.contributions = static_cast<float*>(arena.alloc(DType::FP32, {H, assignments}).data);
+    const bool bf16_contrib_only = allow_a4(profile) && tokens > kUncalibratedA16MaxTokens;
+    if (bf16_contrib_only) {
+        s.contributions_bf16 =
+            static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {H, assignments}).data);
+    } else {
+        s.contributions = static_cast<float*>(arena.alloc(DType::FP32, {H, assignments}).data);
+        if (allow_a4(profile)) {
+            s.contributions_bf16 = reinterpret_cast<__nv_bfloat16*>(s.contributions);
+        }
+    }
     if (allow_a4(profile)) {
-        // Alias BF16 contributions onto the first half of the FP32 contributions buffer on TMA
-        // W4A4: halves Down write and Reduction read L2/DRAM traffic (64 MiB vs 128 MiB at M=2048,
-        // fitting inside PRO 6000's 128 MiB L2 and RTX 5090's 96 MiB L2) while preserving FP32
-        // storage for A16Only, uncalibrated T<=48, and non-affine indexed-bank fallback.
-        s.contributions_bf16 = reinterpret_cast<__nv_bfloat16*>(s.contributions);
         s.input_codes    = bytes(std::size_t(assignments) * (H / 2));
         s.input_scales   = bytes(std::size_t(assignments) * (H / 16));
         s.product_codes  = bytes(std::size_t(assignments) * (I / 2));
@@ -198,6 +231,16 @@ Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile
     }
     return s;
 }
+
+// Regime 3 FP8 A8 TMA shared expert + BF16 TMA router (implemented in h2048_shared_a8.cu).
+void launch_wide_router_tma(const Tensor& x, const Weight& control, float* scores,
+                            cudaStream_t stream);
+void launch_shared_a8_gate(const Tensor& x, const ScaledSwiGLUTerm& term, const Storage& s,
+                           CudaExecutionView execution);
+void launch_shared_a8_down(const Tensor& x, const ScaledSwiGLUTerm& term,
+                           const ExpertRoutes& routes, MoeEpilogue mode, Tensor& destination,
+                           const Storage& s, TokenValidity validity, bool bf16_contributions,
+                           bool has_routed, CudaExecutionView execution);
 
 // Complete MoE front-end: fuses router + shared gate/up (+ A4 quant in Regime 2) + top-8
 // selection (+ expert compaction in Regime 2).

@@ -249,12 +249,16 @@ struct Fixture {
                           ops::ActivationScaleOperation::Divide, 719.7991333F),
                       ops::ActivationCalibrationView::broadcast(
                           ops::ActivationScaleOperation::Divide, 313.927002F)};
+        const auto shared_policy = (sh_fmt != "bf16" && !a16_only) ? ops::LinearPolicy::AllowA8
+                                                                   : ops::LinearPolicy::A16Only;
         weights         = {dense(control, E + 1, H),
                            {{gu.view(), down.view(), static_cast<std::uint32_t>(E),
                              control.device()},
                             activation_calibration},
-                           {{make_shared_weight(shared_gu, 2 * shared_intermediate, H, sh_fmt)},
-                            {make_shared_weight(shared_down, H, shared_intermediate, sh_fmt)}}};
+                           {{make_shared_weight(shared_gu, 2 * shared_intermediate, H, sh_fmt),
+                             shared_policy},
+                            {make_shared_weight(shared_down, H, shared_intermediate, sh_fmt),
+                             shared_policy}}};
         const auto type = fp8 ? QType::FP8_E4M3FN_BLOCK128X128_BF16 : QType::NVFP4;
         const auto layout =
             fp8 ? QuantLayout::BlockScaleM128K128 : QuantLayout::BlockScaleK16M128x4;
@@ -364,9 +368,12 @@ void measure_shared(const Options& options) {
         make_shared_buffer(2 * intermediate, H, 991, .012F, options.shared_format);
     auto down =
         make_shared_buffer(H, intermediate, 1011, .025F, options.shared_format);
+    const auto shared_policy =
+        (options.shared_format != "bf16" && options.policy != "a16") ? ops::LinearPolicy::AllowA8
+                                                                     : ops::LinearPolicy::A16Only;
     const ops::SwiGLUWeights weights{
-        {make_shared_weight(gate_up, 2 * intermediate, H, options.shared_format)},
-        {make_shared_weight(down, H, intermediate, options.shared_format)}};
+        {make_shared_weight(gate_up, 2 * intermediate, H, options.shared_format), shared_policy},
+        {make_shared_weight(down, H, intermediate, options.shared_format), shared_policy}};
     const auto profile   = ops::swiglu_profile(weights);
     const auto execution = bench::device_context().execution_view();
     bench::measurement::Options timing;
@@ -395,7 +402,7 @@ void measure_shared(const Options& options) {
         bench::measurement::Row row;
         row.op              = "routed_swiglu/shared";
         row.format          = options.shared_format;
-        row.policy          = "a16";
+        row.policy          = shared_policy == ops::LinearPolicy::AllowA8 ? "allow_a8" : "a16";
         row.n               = H;
         row.k               = intermediate;
         row.tokens          = tokens;

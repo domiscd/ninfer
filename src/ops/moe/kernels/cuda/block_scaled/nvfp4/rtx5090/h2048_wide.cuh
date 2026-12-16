@@ -381,6 +381,43 @@ __global__ void reduce_contributions(Storage s, const float* coefficients, Outpu
     }
 }
 
+// Deterministic Split3 routed-only reduction used when the shared expert runs via FP8 A8 TMA
+// directly into outputs.shared.
+template <bool Bf16Contributions>
+__global__ void reduce_split3_contributions(Storage s, const float* coefficients,
+                                            Split3BfloatResult output, int elements) {
+    pdl::wait_for_dependencies();
+    if (!threadIdx.x) pdl::trigger_dependents();
+    const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + threadIdx.x;
+    if (i >= elements) return;
+    const int token = i / H;
+    const int row   = i % H;
+    const bool live = output.is_live(token);
+    if (!live) {
+        const __nv_bfloat16 zero = __float2bfloat16_rn(0.0F);
+        output.routed_ones[i]    = zero;
+        if (output.routed_zeros) output.routed_zeros[i] = zero;
+        return;
+    }
+    float r1 = 0.0F, r0 = 0.0F;
+#pragma unroll
+    for (int j = 0; j < K; ++j) {
+        const int a = token * K + j;
+        const int c = s.groups.inverse[a];
+        if (c < 0) continue;
+        const std::int64_t idx = static_cast<std::int64_t>(c) * H + row;
+        const float contrib    = Bf16Contributions ? __bfloat162float(s.contributions_bf16[idx])
+                                                   : s.contributions[idx];
+        if (output.expert_is_one(output.ids[a])) {
+            r1 = fmaf(coefficients[a], contrib, r1);
+        } else {
+            r0 = fmaf(coefficients[a], contrib, r0);
+        }
+    }
+    output.routed_ones[i] = __float2bfloat16_rn(r1);
+    if (output.routed_zeros) output.routed_zeros[i] = __float2bfloat16_rn(r0);
+}
+
 // Regime 3 (T >= 17) unified BF16 / FP8-row Shared MMA + BF16 Router + Deterministic Reduction.
 // Uses fixed mma_bf16 K-order (k = 0, 16, 32, ...) with 2-plane split-BF16 intermediate so every
 // token's output is bit-exact invariant across tile widths (Rows/Columns/BK) and prefill chunks.

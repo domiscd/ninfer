@@ -104,6 +104,8 @@ template <int FirstA8, auto& Routes>
 struct Fp8RowwiseDispatch {
     using Route  = std::remove_cvref_t<decltype(Routes[0])>;
     using Output = typename Route::OutputType;
+    static constexpr std::size_t kRouteCount =
+        std::extent_v<std::remove_reference_t<decltype(Routes)>>;
 
     static bool uses_a8(int, int last) { return last >= FirstA8; }
 
@@ -148,7 +150,8 @@ private:
     static Fp8A8Budget interval_budget(int first, int last) {
         int begin = std::max(first, FirstA8);
         Fp8A8Budget budget;
-        for (const auto& route : Routes) {
+        for (std::size_t i = 0; i < kRouteCount; ++i) {
+            const auto& route = Routes[i];
             const int end = std::min(last, route.last);
             if (begin <= end) {
                 const auto candidate =
@@ -165,8 +168,10 @@ private:
     }
 
     static const Route& select(int tokens) {
-        for (const auto& route : Routes)
+        for (std::size_t i = 0; i < kRouteCount; ++i) {
+            const auto& route = Routes[i];
             if (tokens <= route.last) return route;
+        }
         throw std::logic_error("FP8 A8 routes do not cover the token extent");
     }
 

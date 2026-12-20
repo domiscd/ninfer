@@ -181,6 +181,8 @@ __global__ void ragged_cyclic_kernel(
     static_assert(UnitsPerToken == 128);
     const int token = static_cast<int>(blockIdx.x);
     if (token >= tokens) return;
+    // Earlier rows that would alias a later write in this segment have left the window.
+    if (token < tokens - Capacity && token_to_seq[token] == token_to_seq[token + Capacity]) return;
     const int lane      = static_cast<int>(threadIdx.x) & 31;
     int position        = 0;
     std::int64_t offset = 0;

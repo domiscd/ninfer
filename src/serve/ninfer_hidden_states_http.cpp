@@ -142,8 +142,11 @@ void HttpServer::handle_hidden_states(const httplib::Request& req, httplib::Resp
         if (body.contains("model") && body.at("model").is_string()) {
             chat_body["model"] = body.at("model");
         }
-        if (body.contains("ninfer_overlays")) {
-            chat_body["ninfer_overlays"] = body.at("ninfer_overlays");
+        // Tools and reasoning settings contribute to the serialized prompt, even
+        // when the caller requests only the prefill states.
+        for (const auto* key : {"ninfer_overlays", "tools", "tool_choice", "parallel_tool_calls",
+                                "reasoning_effort"}) {
+            if (body.contains(key)) chat_body[key] = body.at(key);
         }
         if (body.contains("chat_template_kwargs")) {
             chat_body["chat_template_kwargs"] = body.at("chat_template_kwargs");

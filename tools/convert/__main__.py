@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 from collections.abc import Mapping
 
-from . import qwen3_5
+from . import muse_glimmer, qwen3_5
 import torch
 
 from .official_recipes import RECIPES
@@ -210,7 +210,9 @@ def main(argv=None):
             "Inkling2LoopForCausalLM",
             "Inkling2LoopForConditionalGeneration",
         }
-        if is_qwen4_exp:
+        if architectures == [muse_glimmer.ARCHITECTURE]:
+            build_model = muse_glimmer.build_model
+        elif is_qwen4_exp:
             build_model = qwen4_exp.build_model
         elif len(architectures) == 1 and architectures[0] in inkling:
             build_model = build_inkling2

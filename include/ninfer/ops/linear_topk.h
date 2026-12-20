@@ -124,4 +124,12 @@ void linear_split_shortlist_topk(const Tensor& hidden, const Weight& head,
                                  Tensor& candidate_ids, Tensor& candidate_scores,
                                  MemoryArena& workspace, CudaExecutionView execution);
 
+// Select the 16 highest finite BF16 logits per column, breaking ties by lower ID.
+// Logits are contiguous [202112,C], with 202048 public rows. The final 64 rows are
+// never considered. Outputs are contiguous I32 IDs and FP32 scores [16,C], C=1..120.
+// All tensors are 16-byte aligned and disjoint from each other and the workspace.
+[[nodiscard]] std::size_t vocabulary_top16_workspace_bytes(std::int32_t columns);
+void vocabulary_top16(const Tensor& logits, Tensor& ids, Tensor& scores, MemoryArena& workspace,
+                      CudaExecutionView execution);
+
 } // namespace ninfer::ops

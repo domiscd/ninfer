@@ -308,6 +308,23 @@ void launch_fp8(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_
             static_cast<__nv_bfloat16*>(out.data));
 }
 
+void gather_nvfp4_mul(const Tensor& ids, const Weight& table, float scale, Tensor& out,
+                       cudaStream_t stream) {
+    (void)common::validate_nvfp4_mul_weight(table, "embedding");
+    if (table.k != out.ne[0])
+        throw std::invalid_argument("embedding: NVFP4 table width must match output");
+    if (is_empty_T(ids, out)) return;
+    require_non_empty_tensors(ids, out);
+    const auto dst = common::operand::range(out, "embedding");
+    common::operand::disjoint(dst, common::operand::range(ids, "embedding"), "embedding");
+    common::operand::disjoint(dst, common::operand::range(table.payload, table.payload_bytes,
+                                                          "embedding"), "embedding");
+    kernels::embed_gather_nvfp4_kernel<<<ids.ne[0], 256, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint32_t*>(table.qdata),
+        static_cast<const std::uint8_t*>(table.scales), static_cast<__nv_bfloat16*>(out.data),
+        table.k, table.weight_scale, scale);
+}
+
 EmbeddingLaunch select_fp8(const Tensor& out) {
     if (out.ne[0] == 2048) return out.ne[1] <= 176 ? launch_fp8<2048, 4> : launch_fp8<2048, 2>;
     return out.ne[1] <= 176 ? launch_fp8<5120, 10> : launch_fp8<5120, 5>;
@@ -330,6 +347,9 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, CudaExecutio
     require_out_shape(ids, out);
 
     switch (table.qtype) {
+    case QType::NVFP4_MUL:
+        gather_nvfp4_mul(ids, table, 1.f, out, stream);
+        break;
     case QType::BF16: {
         require_dense_metadata(table, out);
         if (is_empty_T(ids, out)) { return; }
@@ -399,6 +419,9 @@ void embedding(const Tensor& ids, const Weight& table, float scale, Tensor& out,
     };
 
     switch (table.qtype) {
+    case QType::NVFP4_MUL:
+        gather_nvfp4_mul(ids, table, scale, out, stream);
+        break;
     case QType::BF16: {
         require_dense_metadata(table, out);
         if (is_empty_T(ids, out)) { return; }

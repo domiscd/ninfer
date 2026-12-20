@@ -12,7 +12,7 @@ inline std::array<std::int64_t, 3> packed_region_ends(int segments) {
 }
 
 inline int packed_query_rows(int dimension, int tokens, int segments) {
-    if (dimension == 72) return 64;
+    if (dimension == 72 || dimension == 96) return 64;
     const auto ends = packed_region_ends(segments);
     if (tokens <= ends[0]) return 16;
     if (tokens <= ends[1]) return 32;

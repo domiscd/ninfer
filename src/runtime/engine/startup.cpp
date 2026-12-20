@@ -9,10 +9,11 @@
 #    include "models/qwen3_5/measurement.h"
 #endif
 #include "models/qwen4_exp/startup.h"
+#include "models/muse_glimmer/startup.h"
 #if NINFER_ENABLE_INKLING2
 #    include "models/inkling2/startup.h"
-#    include "runtime/engine/prepared_startup.inl"
 #endif
+#include "runtime/engine/prepared_startup.inl"
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "runtime/engine/distributed_startup.inl"
 #    include "models/qwen4_exp/parallel/startup.h"
@@ -301,6 +302,11 @@ ConstructedModel construct_model(EngineOptions& options) {
     switch (arch) {
     case models::Architecture::GemmaEmbedding2:
         return build_embedding_model(reader, options, start);
+    case models::Architecture::MuseGlimmer: {
+        auto built =
+            detail::build_prepared_local_model<models::muse_glimmer::Startup>(reader, options, start);
+        return {std::move(built.instance), std::move(built.load), std::move(built.context_cost)};
+    }
     case models::Architecture::Inkling2: {
 #if NINFER_ENABLE_INKLING2
         auto built =

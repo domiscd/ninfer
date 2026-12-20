@@ -279,6 +279,16 @@ int run_softmax_attention_plain_and_packed_tests() {
     failures += run_case(kGeometry, {0, 256}, 2026u, StorageProfile::InterleavedQkv,
                          PublicEntry::CuSeqlensArena);
 
+    // Partial 32x32 windows, adjacent frames and a complete window.
+    constexpr ops::AttentionHeadGeometry vision{96, 16, 16};
+    failures += run_case(vision, {0, 4, 132, 196}, 1147u, StorageProfile::Contiguous,
+                         PublicEntry::CuSeqlensArena, InputProfile::SegmentIsolation);
+    failures += run_case(vision, {0, 68, 136}, 1148u, StorageProfile::InterleavedQkv,
+                         PublicEntry::UniformSegments);
+    failures += run_case(vision, {0, 73}, 1149u, StorageProfile::Contiguous, PublicEntry::Plain);
+    failures += run_case(vision, {0, 1024}, 1150u, StorageProfile::Contiguous,
+                         PublicEntry::CuSeqlensArena);
+
     // Both supported D64 widths share the singleton and multi-row launchers.
     failures += run_case({64, 16, 16}, {0, 1}, 39u, StorageProfile::Contiguous, PublicEntry::Plain);
     failures += run_case({64, 16, 16}, {0, 68}, 40u, StorageProfile::InterleavedQkv,

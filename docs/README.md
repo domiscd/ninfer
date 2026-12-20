@@ -25,6 +25,7 @@ The executable `--help` output is the exact source for command-line option spell
 
 | Model | Weights | Download / preparation | Model card / reference |
 |---|---|---|---|
+| Muse Glimmer 1.5 30B | Native NVFP4, MXFP8 Vision, BF16 reference | [Hugging Face v3](https://huggingface.co/igorls/Muse-Glimmer-1.5-30B-NVFP4-NInfer), [conversion](weight-conversion.md#muse-glimmer-15-30b) | [Model and frontend](maintainer/muse-glimmer.md), [qualification](performance.md#muse-glimmer-15-30b) |
 | Qwen3.8-Flash-Next | Mixed NVFP4 / FP8 / INT4 PLE, BF16 elsewhere | [Hugging Face v3](https://huggingface.co/igorls/Qwen3.8-Flash-Next-mixed-NInfer#ninfer-v3-artifact-re-derived-2026-10-11), [download instructions](maintainer/qwen3.8-flash-next-artifact.md#1-download-and-derivation) | [Artifact contract](maintainer/qwen3.8-flash-next-artifact.md), [qualification](maintainer/upstream-ports.md#flash-next-v3) |
 | Qwen3.6-27B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-27B-NInfer) | [model card](../model-cards/Qwen3.6-27B-NInfer/README.md) |
 | Qwen3.6-27B | `nvfp4` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) | [model card](../model-cards/Qwen3.6-27B-nvfp4-NInfer/README.md) |
@@ -33,7 +34,7 @@ The executable `--help` output is the exact source for command-line option spell
 | Qwen3.6-35B-A3B | `groupwise-int` | [Hugging Face](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | [model card](../model-cards/Qwen3.6-35B-A3B-NInfer/README.md) |
 | Qwen3.8-27B OrcaRouter Uncensored | NVFP4, BF16 embedding and full head | [Hugging Face v3](https://huggingface.co/igorls/Qwen3.8-27B-Uncensored-NVFP4-NInfer) | [Model card](../model-cards/Qwen3.8-27B-Uncensored-NVFP4-NInfer/README.md) |
 
-The engine requires v3, and all models in this table have published v3 downloads. Only existing
+The engine requires v3. Use the conversion recipe when no v3 download is listed. Only existing
 v2 files need the [upgrade workflows](weight-conversion.md#upgrade-an-existing-v2-artifact).
 The experimental [Qwen3.8-27B `nvfp4full` recipe](weight-conversion.md#qwen38-27b-nvfp4full)
 is not qualified for production.

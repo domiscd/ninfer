@@ -112,7 +112,7 @@ void validate_add_geometry(int hidden, int input_rows) {
 }
 
 PrepareGeometry prepare_geometry(int hidden) {
-    if (hidden != 2048 && hidden != 4096 && hidden != 5120)
+    if (hidden != 2048 && hidden != 4096 && hidden != 5120 && hidden != 6656)
         throw std::invalid_argument("dynamic grouped conv prepare: unsupported hidden size");
     return {hidden};
 }

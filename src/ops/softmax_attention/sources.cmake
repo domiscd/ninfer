@@ -1,4 +1,6 @@
 target_sources(ninfer_ops PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/grouped_attention.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/vision_patch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/plain/softmax_attention.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/causal_softmax_attention.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/ragged_dispatch.cpp"

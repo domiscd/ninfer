@@ -23,7 +23,7 @@ namespace ninfer::ops {
 /**
  * Offset-free RMSNorm, dynamic coefficient projection and grouped two-tap convolution.
  *
- *   H in {2048,4096,5120}, W=2..16, group width 16, G=H/16, sides=2, taps=2.
+ *   H in {2048,4096,5120,6656}, W=2..16, group width 16, G=H/16, sides=2, taps=2.
  *   For h=16*g+j:
  *
  *     inv[i,b] = rsqrt(sum_h residual[h,i,b]^2 / H + eps)
@@ -115,5 +115,12 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
 void linear_dynamic_grouped_conv(const Tensor& x, const Weight& projection_weight,
                                  const Tensor& base_kernel, const Tensor& finish_delta,
                                  Tensor& partial, CudaExecutionView execution);
+
+// Apply the output-side two-tap kernel from linear_dynamic_grouped_conv_add to an
+// already projected BF16 [6656,W,B] operand. W=2..16. The projection and residual
+// are distinct, and the remaining operand layouts and effects are as above.
+void dynamic_grouped_conv_finish_add(const Tensor& projected, const Tensor& base_kernel,
+                                     const Tensor& finish_delta, Tensor& residual,
+                                     CudaExecutionView execution);
 
 } // namespace ninfer::ops

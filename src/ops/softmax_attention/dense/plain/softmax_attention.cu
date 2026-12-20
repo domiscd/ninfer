@@ -31,6 +31,9 @@ std::int32_t select_tile(std::int32_t segment_length) {
 void launch_plain_attention(const Tensor& q, const Tensor& k, const Tensor& v, Tensor& out,
                             cudaStream_t stream) {
     const int tokens = q.ne[2];
+    if (q.ne[0] == 96)
+        return launch_flash<64, 64, 96, 2, 96>(q, k, v, nullptr, tokens,
+                                                (tokens - 1) / 64 + 1, out, stream);
     if (q.ne[0] == 64) {
         if (tokens == 1) return launch_noncausal_singleton64(v, out, stream);
         if (tokens >= 4096)

@@ -52,6 +52,24 @@ scope, state handling and resource limits.
   --messages examples/cli/messages/image_chart.json --no-thinking --temperature 0 --max-tokens 64
 ```
 
+## Muse Glimmer 1.5 30B
+
+After [conversion](weight-conversion.md#muse-glimmer-15-30b), select the draft component
+with `--spec dflash2 --draft-tokens 1..15 --proposal-head full`. Omit those flags for the
+target alone. Select `--vision` for images and videos. Both KV stores require `bf16`.
+
+```bash
+build/apps/ninfer out/muse-full.ninfer \
+  --max-context 4096 --prefill-chunk 256 --context-capacity 1GiB \
+  --kv-dtype bf16 --swa-kv-dtype bf16 \
+  --spec dflash2 --draft-tokens 7 --proposal-head full \
+  --no-thinking --temperature 0 --max-tokens 24 \
+  --prompt "What is 6 times 7? Reply with digits only."
+```
+
+`--no-thinking` starts a direct answer when no tools are present. The
+[frontend guide](maintainer/muse-glimmer.md) describes reasoning levels and tool routing.
+
 ## Text input
 
 ```bash
@@ -195,7 +213,7 @@ output capacity for the inserted suffix and the answer:
 GPU residency is frozen when the Engine starts:
 
 - no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head;
-- `--spec mtp`, `--spec dflash` (35B-A3B), `--spec dflash2` (Qwen3.8-27B) and `--spec dspark`
+- `--spec mtp`, `--spec dflash` (35B-A3B), `--spec dflash2` (Qwen3.8-27B and Muse Glimmer 1.5) and `--spec dspark`
   (Inkling-2-Mini, 1..7 drafts, full proposal head) load only
   the selected speculative backend;
 - a speculative backend with the full proposal head omits the optimized proposal head;

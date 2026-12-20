@@ -1794,6 +1794,39 @@ int test_artifact_headers() {
 
 // Inkling-2-Mini drafts only with DSpark (1..7, full head), keeps its context on the GPU and has
 // no YaRN; the sliding-window KV format and DSpark belong to it alone.
+int test_muse_glimmer_rules() {
+    using namespace ninfer::supervisor;
+    const ArtifactPositionLimits full{1048576, 1048576, "MuseGlimmerForConditionalGeneration",
+                                      8, true};
+    const ArtifactPositionLimits text{1048576, 0, full.architecture};
+    const auto valid = [&](const ArtifactPositionLimits& artifact,
+                           const std::vector<EngineParam>& params) {
+        return validate_engine_params(params).empty() &&
+               validate_engine_param_combination(params, "custom-name", artifact).empty();
+    };
+    int f = 0;
+    f += check(valid(full, {{"spec", "dflash2"}, {"draft_tokens", "15"},
+                            {"proposal_head", "full"}, {"kv_dtype", "bf16"},
+                            {"swa_kv_dtype", "bf16"}, {"vision", "true"},
+                            {"host_cache_capacity", "0"}, {"max_concurrency", "8"}}),
+               "full Muse Glimmer supports Vision, DFlash2 and eight lanes together");
+    f += check(valid(text, {{"spec", "none"}, {"max_context", "1048576"}}) &&
+                   !valid(text, {{"spec", "dflash2"}}) && !valid(text, {{"vision", "true"}}),
+               "text artifacts must not offer absent components");
+    f += check(!valid(full, {{"spec", "dflash2"}, {"proposal_head", "optimized"}}) &&
+                   !valid(full, {{"spec", "dflash2"}, {"draft_model", "other.ninfer"}}) &&
+                   !valid(full, {{"spec", "dflash2"}, {"lookup_draft", "2"}}) &&
+                   lookup_draft_backend({}, full.architecture).empty(),
+               "Muse Glimmer supports only its own full-head drafter");
+    for (const auto* backend : {"dspark", "mtp", "dflash"})
+        f += check(!valid(full, {{"spec", backend}}), "unrelated speculative backend accepted");
+    for (const auto& param : std::vector<EngineParam>{{"swa_kv_dtype", "fp8"},
+                {"kv_dtype", "int8"}, {"host_cache_capacity", "8GiB"}, {"yarn_factor", "2"},
+                {"max_concurrency", "9"}, {"max_context", "1048577"}})
+        f += check(!valid(full, {param}), "unsupported Muse Glimmer context option accepted");
+    return f;
+}
+
 int test_inkling_rules() {
     using namespace ninfer::supervisor;
     int f = 0;
@@ -1837,7 +1870,7 @@ int test_inkling_rules() {
     f += check(has(validate_engine_param_combination({{"swa_kv_dtype", "fp8"}}, "qwen3.8-27b",
                                                      dense),
                    "Sliding-window KV format"),
-               "the sliding-window KV format is Inkling-only");
+               "the sliding-window KV format does not apply to dense Qwen3.5");
     f += check(validate_engine_params({{"spec", "dspark"}, {"spec_length_policy", "adaptive"},
                                        {"swa_kv_dtype", "bf16"}})
                    .empty() &&
@@ -3660,6 +3693,7 @@ int main(int argc, char** argv) {
     failures += test_artifact_headers();
     failures += test_engine_param_validation();
     failures += test_context_limits();
+    failures += test_muse_glimmer_rules();
     failures += test_inkling_rules();
     failures += test_redact_engine_args();
     failures += test_engine_endpoint_sync();

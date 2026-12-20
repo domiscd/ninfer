@@ -25,6 +25,7 @@ from .recipe import AuxiliaryReference
 from .qwen4_calibrate import load_qwen4_expert_divisors
 from .sources.fp8_block import fp8_block_source
 from .sources.modelopt_nvfp4 import ModelOptNvfp4
+from .muse_glimmer import configure as muse_glimmer
 from .sources.safetensors import tensor_source
 from .sources.logical import LogicalSource, select_rows
 
@@ -1910,6 +1911,7 @@ def qwen4_35b_a3b_a16(model, recipe, sources):
 
 
 RECIPES = {
+    "muse_glimmer_1_5_30b": muse_glimmer,
     "lightonocr_3_0_8b": lightonocr_3_0_8b,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,

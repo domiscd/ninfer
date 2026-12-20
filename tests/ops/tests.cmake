@@ -54,6 +54,20 @@ ninfer_add_op_test(ninfer_softmax_attention_test
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/context.cpp"
   LIBRARIES ninfer_ops)
 
+if(NINFER_TARGET STREQUAL "rtx5090")
+  ninfer_add_op_test(ninfer_muse_grouped_conv_prepare_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_grouped_conv_prepare.cpp"
+    LIBRARIES ninfer_ops)
+  target_compile_definitions(ninfer_muse_grouped_conv_prepare_test PRIVATE NINFER_TEST_MUSE_GLIMMER=1)
+  ninfer_add_op_test(ninfer_muse_projections_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_muse_projections.cpp"
+    LIBRARIES ninfer_linear_family_support)
+endif()
+
+ninfer_add_op_test(ninfer_grouped_attention_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_grouped_attention.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_sliding_window_attention_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
   LIBRARIES ninfer_ops)

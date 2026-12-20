@@ -669,7 +669,7 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
          "Smaller formats hold more tokens but can change what the model writes.", 0, 0,
          {"bf16", "int8", "fp8", "nvfp4", "k8v4"}},
         {"--swa-kv-dtype", "swa_kv_dtype", ParamKind::Enum, "memory", "Sliding-window KV format",
-         "Inkling-2-Mini only: the format of its sliding-window layers' KV. fp8 halves that memory for more concurrent requests.",
+         "Sliding KV for Inkling-2-Mini and Muse Glimmer. Muse Glimmer requires bf16 in both caches.",
          0, 0, {"bf16", "fp8"}},
         {"--checkpoint-interval", "checkpoint_interval", ParamKind::Int, "memory",
          "Checkpoint interval", "Target spacing in tokens for reusable intermediate checkpoints.", 1, 262144, {}},
@@ -677,9 +677,9 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
          "Shared RAM budget for checkpoints, KV and paused requests. Use units such as 8GiB.", 0, 262144LL << 20, {}},
 
         {"--vision", "vision", ParamKind::Flag, "model", "Vision",
-         "Loads the vision encoder. Costs about 1.1 GiB.", 0, 0, {}},
+         "Load the vision encoder from the selected artifact. Its size depends on the model.", 0, 0, {}},
         {"--spec", "spec", ParamKind::Enum, "model", "Speculative backend",
-         "Drafts several tokens ahead and checks them in one step, which speeds up replies. MTP drafts with the model's own extra head; DFlash2 drafts with a separate small companion model artifact.", 0, 0,
+         "Verify several proposed tokens together. MTP uses a model head. DFlash2 uses an assistant, bundled in the same artifact on Muse Glimmer.", 0, 0,
          {"none", "mtp", "dflash", "dflash2", "dspark"}},
         {"--draft-model", "draft_model", ParamKind::Text, "model", "Draft model artifact",
          "Path to a companion draft model (.ninfer) for external speculative drafters such as Qwen4 DFlash2.", 0, 0, {}},
@@ -954,6 +954,7 @@ struct ArtifactPositionLimits {
     // without a public metadata name are still recognised by it.
     std::string architecture;
     std::uint32_t max_concurrency = kStandardMaximumConcurrency;
+    bool has_vision = false;
 };
 
 // The longest --max-context the model admits under the configured YaRN factor (the Engine's
@@ -975,10 +976,15 @@ inline bool is_qwen4_architecture(std::string_view architecture) noexcept {
     return architecture == "Qwen4ExpForCausalLM" || architecture == "Qwen4MoeForCausalLM";
 }
 
+inline bool is_muse_glimmer_architecture(std::string_view architecture) noexcept {
+    return architecture == "MuseGlimmerForConditionalGeneration";
+}
+
 inline bool model_accepts_spec_backend(std::string_view backend, std::string_view identity,
                                        std::string_view architecture) {
     if (backend == "none") return true;
     if (is_qwen4_architecture(architecture)) return backend == "mtp" || backend == "dflash2";
+    if (is_muse_glimmer_architecture(architecture)) return backend == "dflash2";
     if (architecture == "Inkling2ForCausalLM") return backend == "dspark";
     if (backend == "dspark") return architecture.empty();
     if (identity.empty()) return true;
@@ -988,6 +994,7 @@ inline bool model_accepts_spec_backend(std::string_view backend, std::string_vie
 }
 
 inline std::string_view lookup_draft_backend(std::string_view identity, std::string_view architecture) {
+    if (is_muse_glimmer_architecture(architecture)) return {};
     if (is_qwen4_architecture(architecture)) return "mtp";
     if (model_accepts_spec_backend("dflash2", identity, architecture)) return "dflash2";
     return {};
@@ -996,12 +1003,13 @@ inline std::string_view lookup_draft_backend(std::string_view identity, std::str
 inline bool model_accepts_lookup_draft(std::string_view backend, std::string_view identity,
                                        std::string_view architecture) {
     if (is_qwen4_architecture(architecture)) return backend == "mtp" || backend == "dflash2";
+    if (is_muse_glimmer_architecture(architecture)) return false;
     return backend == "dflash2" && model_accepts_spec_backend("dflash2", identity, architecture);
 }
 
 inline bool model_accepts_yarn(std::string_view identity, std::string_view architecture) {
     return identity != "qwen3.8-flash-next" && !is_qwen4_architecture(architecture) &&
-           architecture != "Inkling2ForCausalLM";
+           !is_muse_glimmer_architecture(architecture) && architecture != "Inkling2ForCausalLM";
 }
 
 // Cross-field rules the per-field pass cannot see.
@@ -1014,7 +1022,17 @@ inline std::vector<std::string> validate_engine_param_combination(
         errors.emplace_back("This model has no YaRN scaling");
     }
     const bool inkling = limits.architecture == "Inkling2ForCausalLM";
-    if (inkling) {
+    const bool muse = is_muse_glimmer_architecture(limits.architecture);
+    if (muse) {
+        for (const auto* key : {"kv_dtype", "swa_kv_dtype"}) {
+            if (const auto* format = find_param_value(params, key); format && *format != "bf16")
+                errors.emplace_back("Muse Glimmer requires bf16 for both global and sliding KV");
+        }
+        if (const auto* vision = find_param_value(params, "vision");
+            vision && *vision == "true" && !limits.has_vision)
+            errors.emplace_back("Select a Muse Glimmer artifact with Vision to enable media");
+    }
+    if (inkling || muse) {
         const std::string* host = find_param_value(params, "host_cache_capacity");
         bool host_nonzero       = false;
         if (host != nullptr) {
@@ -1024,10 +1042,11 @@ inline std::vector<std::string> validate_engine_param_combination(
         }
         if (host_nonzero)
             errors.emplace_back(
-                "Inkling-2-Mini keeps its context on the GPU; Host context capacity must be 0");
+                muse ? "Muse Glimmer keeps its context on the GPU. Host context capacity must be 0"
+                     : "Inkling-2-Mini keeps its context on the GPU; Host context capacity must be 0");
     } else if (const std::string* swa = find_param_value(params, "swa_kv_dtype");
                swa != nullptr && !limits.architecture.empty()) {
-        errors.emplace_back("Sliding-window KV format applies only to Inkling-2-Mini");
+        errors.emplace_back("Sliding-window KV format applies only to Inkling-2-Mini and Muse Glimmer");
     }
     long long context = 8192;
     if (const std::string* value = find_param_value(params, "max_context")) {
@@ -1037,7 +1056,8 @@ inline std::vector<std::string> validate_engine_param_combination(
         limit != 0 && static_cast<std::uint64_t>(context) > limit) {
         errors.push_back("Max context is above this model's " + std::to_string(limit) +
                          "-token limit" +
-                         (yarn == nullptr ? "; Long context (YaRN) can extend it" : ""));
+                         (yarn == nullptr && model_accepts_yarn(model_identity, limits.architecture)
+                              ? "; Long context (YaRN) can extend it" : ""));
     }
     const std::string* draft_tokens = find_param_value(params, "draft_tokens");
     const std::string* spec_backend = find_param_value(params, "spec");
@@ -1064,6 +1084,8 @@ inline std::vector<std::string> validate_engine_param_combination(
         errors.emplace_back("Flash-Next MTP requires the full output head");
     }
     const std::string* draft_model  = find_param_value(params, "draft_model");
+    if (muse && draft_model && !draft_model->empty())
+        errors.emplace_back("Muse Glimmer loads its assistant from the target artifact");
     if (draft_model != nullptr && !draft_model->empty() &&
         (spec_backend == nullptr || (*spec_backend != "dflash" && *spec_backend != "dflash2"))) {
         errors.emplace_back("Draft model artifact requires the DFlash or DFlash2 speculative backend");
@@ -1093,13 +1115,20 @@ inline std::vector<std::string> validate_engine_param_combination(
             else if (*spec_backend == "dspark") errors.emplace_back("DSpark drafts only for Inkling-2-Mini");
             else errors.emplace_back("Selected speculative backend is not supported by this model");
         }
+        if (muse && *spec_backend == "dflash2") {
+            if (!limits.draft)
+                errors.emplace_back("Select a Muse Glimmer artifact with the DFlash2 assistant");
+            if (head && *head != "full")
+                errors.emplace_back("Muse Glimmer DFlash2 requires the full output head");
+        }
         if (*spec_backend == "dspark" && head != nullptr && *head == "optimized")
             errors.emplace_back("DSpark requires the full output head");
         // The draft keeps its own RoPE, which YaRN does not stretch.
         if ((*spec_backend == "dflash" || *spec_backend == "dflash2") && limits.draft != 0 &&
             static_cast<std::uint64_t>(context) > limits.draft) {
             errors.push_back("DFlash drafts reach only " + std::to_string(limits.draft) +
-                             " tokens; use MTP or no speculation for a longer max context");
+                             (muse ? " tokens. Disable speculation for a longer max context"
+                                   : " tokens; use MTP or no speculation for a longer max context"));
         }
     }
     return errors;

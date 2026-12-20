@@ -31,6 +31,8 @@ KV representations are `bf16`, `int8`, `fp8`, `nvfp4`, and `k8v4`.
 The PPL entry defaults to FP8 KV; explicit TOML or command-line settings override it.
 Linear-attention models also accept `--linear-state-dtype fp32|bf16` (default `fp32`).
 Inkling2 models also accept `--swa-kv-dtype bf16|fp8` (default `bf16`).
+[Muse Glimmer 1.5](maintainer/muse-glimmer.md) requires `--kv-dtype bf16` and the
+default BF16 sliding cache. The FP8 default for the main cache is unsupported here.
 
 `--context` defines the metric's scoring window. `--max-context` sets the Engine capacity limit:
 it defaults to the scoring window when absent from both TOML and the command line. An explicit
@@ -103,6 +105,30 @@ aggregate.
 
 The schema-v2 report identifies the artifact's architecture, public name, actual weight formats
 and prefill signature alongside the workload and numerical results.
+
+## Muse Glimmer reference
+
+[The reference writer](../eval/kld/muse_glimmer_reference.py) loads official BF16 or
+NVFP4 safetensors one layer at a time using PyTorch and the Transformers Muse Glimmer
+decoder. Give it a small JSONL corpus with `id`, `domain` and a `tokens` array of
+integer IDs per line. It keeps all sequences on the GPU together. Use identical
+records for the BF16 and NVFP4 artifacts. See the [qualification notes](performance.md#muse-glimmer-15-30b) for versions,
+coverage and limitations.
+
+```bash
+python eval/kld/muse_glimmer_reference.py --model /models/Muse-Glimmer-1.5-30B \
+  --input muse-records.jsonl --output muse.reference
+build/apps/ninfer-perplexity out/muse-full.ninfer --reference muse.reference \
+  --context 4096 --prefill-chunk 512 --context-capacity 1GiB --kv-dtype bf16
+```
+
+For a same-checkpoint comparison, pass the official NVFP4 directory as `--model`
+and select a different reference output. The writer infers quantization from the
+head's stored scales. It unpacks the original codes, rounds calibrated MLP inputs
+to E2M1 with E4M3 block scales and uses PyTorch matrix multiplication with FP32
+output before applying global multipliers. This requires CUDA PyTorch with
+`torch.mm(out_dtype=torch.float32)` support. Use `--math-sdpa` to force PyTorch's
+math attention backend for a separate sensitivity check.
 
 ## Distribution agreement with a reference model
 

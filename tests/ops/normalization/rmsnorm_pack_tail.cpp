@@ -189,6 +189,8 @@ void add_rmsnorm_pack_tail_cases(ninfer::test::OpSuite& suite) {
               [] { return run_case(8, 8, 1801U, true, 4096, 1.e-5F); }, {{"execution", "graph"}});
     suite.add("rmsnorm_pack_tail/glm/prefix3",
               [] { return run_case(8, 4, 1820, true, 4096, 1.e-5F, 2.F, 3); });
+    suite.add("rmsnorm_pack_tail/muse/graph",
+              [] { return run_case(16, 8, 1866U, true, 6656, 1.e-5F); }, {{"execution", "graph"}});
     suite.add("rmsnorm_pack_tail/prefix1",
               [] { return run_case(16, 3, 1821, false, 5120, 1.e-6F, 2.F, 1); });
     suite.add("rmsnorm_pack_tail/glm/epsilon",

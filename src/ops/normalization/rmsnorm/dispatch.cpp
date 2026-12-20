@@ -10,6 +10,7 @@ namespace {
 
 Instance select_instance(Epilogue kind, Operands operands, std::int32_t sms) {
     const auto [d, rows, aligned] = operands;
+    if (!gated(kind) && d == 6656) return Instance::D6656;
     if (aligned < 4) return Instance::Generic;
 #if NINFER_TARGET_RTX5090
     if (!gated(kind) && aligned >= 16) {

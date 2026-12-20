@@ -6,14 +6,15 @@
 namespace ninfer::ops {
 
 /**
- * out[i] = softcap * tanh(FP32(x[i]) / softcap), rounded to the operand dtype.
- * Softcap is positive and finite. X and out have matching shapes and are
+ * out[i] = softcap * tanh(FP32(x[i]) * multiplier / softcap), rounded to the operand dtype.
+ * Softcap and multiplier are positive and finite. X and out have matching shapes and are
  * contiguous FP32 or BF16. Nonempty operands are naturally aligned and on the
  * execution device. Exact in-place alias is allowed, and partial overlap is forbidden.
  *
  * Empty tensors perform no device work. No workspace or state. Graph replay reads
  * the current values of x.
  */
-void logit_softcap(const Tensor& x, float softcap, Tensor& out, CudaExecutionView execution);
+void logit_softcap(const Tensor& x, float softcap, Tensor& out, CudaExecutionView execution,
+                   float multiplier = 1.0f);
 
 } // namespace ninfer::ops

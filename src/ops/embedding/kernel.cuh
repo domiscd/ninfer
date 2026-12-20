@@ -5,6 +5,7 @@
 #include "ops/common/numeric/math.h"
 #include "ops/common/quant/integer.cuh"
 #include "ops/common/quant/fp8.cuh"
+#include "ops/common/quant/nvfp4.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,6 +13,26 @@
 #include <cstdint>
 
 namespace ninfer::ops::detail::embedding {
+// A warp owns 16 adjacent K16 groups. Each thread reads one packed eight-value half.
+__global__ void embed_gather_nvfp4_kernel(
+    const std::int32_t* ids, const std::uint32_t* codes, const std::uint8_t* scales,
+    __nv_bfloat16* out, int width, float multiplier, float output_scale) {
+    const int t = blockIdx.x;
+    const int row = ids[t];
+    for (int i = threadIdx.x; i < width / 8; i += blockDim.x) {
+        const auto packed = codes[std::int64_t(row) * (width / 8) + i];
+        const auto scale = scales[common::nvfp4_scale_byte_offset(row, i / 2, width)];
+#pragma unroll
+        for (int pair = 0; pair < 4; ++pair) {
+            const auto bits = common::nvfp4_scaled_pair_bf16(packed >> (pair * 8), scale);
+            const float2 v = common::bf16x2_bits_to_float2(bits);
+            const auto j = std::int64_t(t) * width + i * 8 + pair * 2;
+            out[j]     = __float2bfloat16_rn(v.x * multiplier * output_scale);
+            out[j + 1] = __float2bfloat16_rn(v.y * multiplier * output_scale);
+        }
+    }
+}
+
 inline constexpr std::int32_t kEmbedGatherQ6Group = common::Q6RowSplitStorage::kGroupK;
 inline constexpr std::int32_t kEmbedGatherQ6NibbleBpr =
     common::Q6RowSplitStorage::kCodeBytesPerGroup;

@@ -11,7 +11,8 @@ namespace ninfer::ops {
  *
  * Table represents [vocab,D], ids is contiguous I32 [T] with values in [0,vocab), and out is
  * contiguous BF16 [D,T]. Supports contiguous BF16 and registered RowSplit Q6-G64/Q8-G32
- * geometries with FP16 group scales, and RowScale E4M3FN with one BF16 multiplier per row.
+ * geometries with FP16 group scales, RowScale E4M3FN with one BF16 multiplier per row,
+ * and NVFP4_MUL with tiled E4M3 block scales and a single FP32 matrix multiplier.
  * FP8 output must be four-byte aligned. Dense BF16 gathers are bit-exact; quantized gathers
  * decode and scale the stored values before the final BF16 store.
  *

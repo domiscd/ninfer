@@ -19,6 +19,8 @@ void launch_descriptors(const Tensor& q, const Tensor& k, const Tensor& v, const
     if constexpr (D == 64)
         launch_flash<Rows, Rows, 64, Rows <= 64 ? 4 : 2, 64>(q, k, v, descriptors, 0, count, out,
                                                              stream);
+    else if constexpr (D == 96)
+        launch_flash<64, 64, 96, 2, 96>(q, k, v, descriptors, 0, count, out, stream);
     else
         launch_flash<64, 64>(q, k, v, descriptors, 0, count, out, stream);
 }
@@ -27,6 +29,7 @@ void launch_descriptors(const Tensor& q, const Tensor& k, const Tensor& v, const
 void launch_packed_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                              const Tensor& cu_seqlens, Tensor* tiles, Tensor& out,
                              cudaStream_t stream) {
+    if (q.ne[0] == 96) return launch_descriptors<64, 96>(q, k, v, cu_seqlens, tiles, out, stream);
     if (q.ne[0] == 72) return launch_descriptors<64, 72>(q, k, v, cu_seqlens, tiles, out, stream);
     if (!tiles) return launch_packed_attention_uniform(q, k, v, q.ne[2], out, stream);
     switch (packed_query_rows(64, q.ne[2], cu_seqlens.ne[0] - 1)) {

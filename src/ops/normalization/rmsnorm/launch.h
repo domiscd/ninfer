@@ -11,6 +11,7 @@ enum class Instance {
     D512Warp,
     D2048,
     D5120,
+    D6656,
     D10240,
     D2048Vector,
     D8192Vector,

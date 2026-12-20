@@ -19,13 +19,14 @@ namespace operand = common::operand;
 
 template <class Scale>
 struct Softcap {
-    float cap;
+    float cap, multiplier;
     Scale reciprocal;
     Scale exponent_scale;
 };
 
 template <class T, class Scale>
 __device__ __forceinline__ float apply_softcap(float x, Softcap<Scale> p) {
+    x *= p.multiplier;
     if constexpr (std::is_same_v<T, Bf16>) {
         const float q = static_cast<float>(Scale(x) * p.reciprocal);
         float tanh_q;
@@ -114,21 +115,25 @@ void launch(const Tensor& x, Tensor& out, std::uint64_t n, Softcap<Scale> params
 }
 
 template <class T>
-void dispatch(const Tensor& x, Tensor& out, std::uint64_t n, float cap, cudaStream_t stream) {
+void dispatch(const Tensor& x, Tensor& out, std::uint64_t n, float cap, float multiplier,
+              cudaStream_t stream) {
     constexpr double minus_two_log2_e = -2.8853900817779268147;
     const double reciprocal           = 1.0 / cap;
     const double exponent_scale       = minus_two_log2_e * reciprocal;
     // Keep the reciprocal and exponent scale normal in the fast route.
     if (cap >= 0x1p-125f && cap <= 0x1p125f) {
-        launch<T>(x, out, n, Softcap<float>{cap, float(reciprocal), float(exponent_scale)}, stream);
+        launch<T>(x, out, n, Softcap<float>{cap, multiplier, float(reciprocal), float(exponent_scale)}, stream);
     } else {
-        launch<T>(x, out, n, Softcap<double>{cap, reciprocal, exponent_scale}, stream);
+        launch<T>(x, out, n, Softcap<double>{cap, multiplier, reciprocal, exponent_scale}, stream);
     }
 }
 
 } // namespace
 
-void logit_softcap(const Tensor& x, float softcap, Tensor& out, CudaExecutionView execution) {
+void logit_softcap(const Tensor& x, float softcap, Tensor& out, CudaExecutionView execution,
+                   float multiplier) {
+    if (!(multiplier > 0.f) || !std::isfinite(multiplier))
+        throw std::invalid_argument("logit_softcap: multiplier must be positive and finite");
     constexpr char op[] = "logit_softcap";
     if (!(softcap > 0.f) || !std::isfinite(softcap))
         throw std::invalid_argument("logit_softcap: softcap must be positive and finite");
@@ -150,9 +155,9 @@ void logit_softcap(const Tensor& x, float softcap, Tensor& out, CudaExecutionVie
     if (x.data != out.data) operand::disjoint(input_range, output_range, op);
 
     if (x.dtype == DType::FP32)
-        dispatch<float>(x, out, n, softcap, execution.stream());
+        dispatch<float>(x, out, n, softcap, multiplier, execution.stream());
     else
-        dispatch<Bf16>(x, out, n, softcap, execution.stream());
+        dispatch<Bf16>(x, out, n, softcap, multiplier, execution.stream());
     CUDA_CHECK(cudaGetLastError());
 }
 

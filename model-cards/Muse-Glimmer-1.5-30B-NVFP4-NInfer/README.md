@@ -25,10 +25,13 @@ for local inference on NVIDIA Blackwell. One NInfer v3 file contains the text mo
 image and video encoder, tokenizer, chat template, generation settings and the matching
 DFlash2 assistant. Text generation can run with or without Vision and speculation.
 
-**Runtime requirement.** Use a build of [igorls/ninfer](https://github.com/igorls/ninfer)
-with native `MuseGlimmerForConditionalGeneration` support. This is a preview checkpoint.
-The original `58b5d9993` base and earlier binaries lack the new model implementation.
-The file uses NInfer's own format and requires its C++/CUDA engine.
+**Compatible runtime.** This file requires NInfer's C++/CUDA engine with native
+`MuseGlimmerForConditionalGeneration` support. Use the
+[tested source revision](https://github.com/igorls/ninfer/tree/22e8bb9cbd7fbe018413dc3cb080b3d08c0aa3e9)
+from [igorls/ninfer PR #105](https://github.com/igorls/ninfer/pull/105).
+See the [build instructions](https://github.com/igorls/ninfer/blob/22e8bb9cbd7fbe018413dc3cb080b3d08c0aa3e9/docs/maintainer/build-system.md)
+and [Muse runtime guide](https://github.com/igorls/ninfer/blob/22e8bb9cbd7fbe018413dc3cb080b3d08c0aa3e9/docs/maintainer/muse-glimmer.md).
+Binaries built from the earlier `58b5d9993` base lack this model.
 
 ## Download
 

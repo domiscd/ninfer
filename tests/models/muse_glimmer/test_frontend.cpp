@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/frontend/block_decoder.h"
+#include "models/muse_glimmer/frontend/chat_template.h"
 #include "models/muse_glimmer/frontend/processor.h"
 #include "models/muse_glimmer/vision/control.h"
 #include "models/muse_glimmer/frontend/tool_contract.h"
@@ -172,6 +173,129 @@ void media_expansion() {
           "media expansion disturbed boundaries");
 }
 
+void thinking_disabled_and_boundaries() {
+    constexpr std::string_view kSnippet = R"({%- set tools = tools | default(none) -%}
+{%- set add_generation_prompt = add_generation_prompt | default(false) -%}
+{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
+    {{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort) -}}
+{%- endif -%}
+{%- macro render_valid_recipients(tools) -%}
+    {%- set rns = namespace(recipients=[]) -%}
+    {{- 'Use the appropriate recipient for each message:\n\n' -}}
+    {%- set rns.recipients = rns.recipients + ['"self"'] -%}
+    {{- '- "self": private reasoning and tool planning.\n' -}}
+    {%- if tools -%}
+        {%- set rt = namespace(first=none, names=[]) -%}
+        {%- for tool in tools -%}
+            {%- set rt.first = (tool.function if tool.function is defined else tool).name -%}
+            {%- set rt.names = rt.names + ['[func_name] (e.g., ' ~ rt.first ~ ')'] -%}
+        {%- endfor -%}
+        {%- for name in rt.names | unique(case_sensitive=true) | sort(case_sensitive=true) -%}
+            {%- set rns.recipients = rns.recipients + ['"' ~ name ~ '"'] -%}
+        {%- endfor -%}
+    {%- endif -%}
+    {%- set rns.recipients = rns.recipients + ['"user"'] -%}
+    {{- '\n# Valid recipients: ' ~ rns.recipients | join(', ') ~ '.' -}}
+{%- endmacro -%}
+{{- bos_token -}}
+{%- set ns = namespace(instructions=none, rest=messages) -%}
+{%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+    {%- set ns.instructions = messages[0]['content'] -%}
+    {%- set ns.rest = messages[1:] -%}
+{%- endif -%}
+{%- set sys = namespace(parts=['Base header']) -%}
+{%- if ns.instructions -%}{%- set sys.parts = sys.parts + [ns.instructions] -%}{%- endif -%}
+{%- set sys.parts = sys.parts + ['Reasoning strength: ' ~ reasoning_effort_map[reasoning_effort] ~ '.'] -%}
+{%- set sys.parts = sys.parts + [render_valid_recipients(tools) | trim] -%}
+{{- '<|start|>system<|message|>' ~ sys.parts | join('\n\n') ~ '<|eot|>' -}}
+{%- for message in ns.rest -%}
+    {{- '<|start|>' ~ message['role'] ~ '<|message|>' ~ message['content'] ~ '<|eot|>' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+    {{- '<|start|>assistant' -}}
+{%- endif -%})";
+
+    common::TextResources resources;
+    resources.tokenizer_config_json = R"({"bos_token":"<|bos|>"})";
+    resources.chat_template_jinja   = kSnippet;
+    CompiledChatTemplate chat(load_template(resources, {}), std::string(kDefaultImagePadToken));
+
+    const std::array<ChatMessage, 1> user_msg{
+        {{.role = ChatRole::User, .parts = {{.text = "Hello"}}}}};
+    const std::array<ChatMessage, 2> sys_user_msg{
+        {{.role = ChatRole::System, .parts = {{.text = "Be concise."}}},
+        {.role = ChatRole::User, .parts = {{.text = "Hello"}}}}};
+
+    // 1. Default (thinking enabled): Reasoning strength: 512., "self" listed, MessageHeader.
+    {
+        PromptOptions opts;
+        PromptBoundaries bounds;
+        const auto rendered = chat.render(user_msg, opts, {}, bounds);
+        check(rendered.thinking_enabled && rendered.initial_block == InitialBlock::MessageHeader,
+              "default render changed thinking mode");
+        check(rendered.output.text.find("Reasoning strength: 512.") != std::string::npos &&
+                  rendered.output.text.find("\"self\"") != std::string::npos,
+              "default render lost Reasoning strength: 512 or self recipient");
+        check(rendered.output.text.ends_with("<|start|>assistant"),
+              "default render did not end at assistant header");
+        check(bounds.structural.empty() && !bounds.rewrite.has_value(),
+              "bare user prompt emitted unnecessary structural or rewrite boundary");
+    }
+
+    // 2. enable_thinking = false without tools: strength 0, no "self", direct to=user<|message|>.
+    {
+        PromptOptions opts;
+        opts.enable_thinking = false;
+        PromptBoundaries bounds;
+        const auto rendered = chat.render(user_msg, opts, {}, bounds);
+        check(!rendered.thinking_enabled && rendered.initial_block == InitialBlock::Text,
+              "enable_thinking=false did not select direct text block");
+        check(rendered.output.text.find("Reasoning strength: 0.") != std::string::npos &&
+                  rendered.output.text.find("\"self\"") == std::string::npos,
+              "enable_thinking=false leaked strength 512 or self recipient");
+        check(rendered.output.text.ends_with(" to=user<|message|>"),
+              "enable_thinking=false missing direct user header");
+        check(bounds.structural.empty() && !bounds.rewrite.has_value(),
+              "bare non-thinking prompt emitted unnecessary structural or rewrite boundary");
+    }
+
+    // A completed empty private block leaves tool selection open with thinking off.
+    {
+        PromptOptions opts;
+        opts.reasoning_effort = ReasoningEffort::None;
+        opts.tool_jsons.emplace_back(
+            R"({"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}})");
+        PromptBoundaries bounds;
+        const auto rendered = chat.render(user_msg, opts, {}, bounds);
+        check(!rendered.thinking_enabled && rendered.initial_block == InitialBlock::MessageHeader,
+              "tools + reasoning_effort=none did not keep MessageHeader");
+        check(rendered.output.text.find("Reasoning strength: 32.") != std::string::npos &&
+                  rendered.output.text.find("\"self\"") != std::string::npos &&
+                  rendered.output.text.ends_with(
+                      "<|start|>assistant to=self<|message|><|eom|><|start|>assistant"),
+              "disabled tool prompt lost the empty private block or trained recipients");
+        opts.reasoning_effort.reset();
+        opts.enable_thinking = false;
+        PromptBoundaries alternate;
+        const auto disabled = chat.render(user_msg, opts, {}, alternate);
+        check(!disabled.thinking_enabled && disabled.output.text == rendered.output.text,
+              "disabled tool prompt depends on the spelling of the thinking option");
+        check(!bounds.structural.empty(),
+              "tool prompt dropped leading structural boundary");
+    }
+
+    // 4. Explicit system message keeps structural boundary.
+    {
+        PromptOptions opts;
+        PromptBoundaries bounds;
+        const auto rendered = chat.render(sys_user_msg, opts, {}, bounds);
+        check(rendered.thinking_enabled && !bounds.structural.empty(),
+              "system-prompt request dropped leading structural boundary");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -184,6 +308,7 @@ int main() {
         tool_call(true);
         media_expansion();
         vision_window();
+        thinking_disabled_and_boundaries();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

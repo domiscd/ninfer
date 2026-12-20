@@ -47,6 +47,9 @@ drafts, external draft artifact or host context backing is implemented for this 
   enables A4 on the target MLP. The quantizer divides by that multiplier and uses the
   rounded E4M3 block scale to form E2M1 codes. Other text projections, embedding
   lookups, the output head and the assistant retain BF16 activation inputs.
+- For narrow NVFP4 projections with BF16 input, groups of one, two or four warps
+  share one staged activation tile, depending on the output row count and alignment.
+  The 19,968-wide MLP down projection uses 32-row tiles on its short A4 path.
 - MXFP8 Vision matrices have 32-value E4M3 groups. The stored `weight_scale_inv`
   bytes are E8M0 exponents. The encoder MLP first projection uses NVFP4. The patch
   embedding, adapter and final projection use BF16.
@@ -71,7 +74,10 @@ Sliding layers apply half-rotation RoPE with theta 500,000 and attend to a causa
 prefix in 64-token pages. Both use NInfer's BF16 KV layout (BF16 keys, FP16 values).
 
 A prefill reads the old ring and current chunk before publishing the final window,
-including for chunks longer than a ring. Verification keeps tentative sliding records
+including for chunks longer than a ring. Eight warps can reuse a double-buffered
+KV tile across consecutive queries from one sequence. Blocks spanning different
+sequences or unsuitable alignments use independent loads while retaining the same
+16-key reduction order per query. Verification keeps tentative sliding records
 until settlement. Only the accepted target prefix enters the next continuation.
 The session retains paged and cyclic state with the same media-aware prefix identity.
 Under pressure a paused owner can resume from a retained prefix or replay its ledger.
@@ -117,10 +123,17 @@ generation. End-of-message (200007) keeps the turn open.
 - The four strengths are `low` (8), `medium` (32), `high` (256) and `xhigh` (512,
   default). These are template strengths. `thinking_budget_tokens` counts generated
   reasoning tokens. Budget closure injects the transition to a new recipient.
-- The checkpoint has no zero strength. With thinking disabled and no tools, the
-  frontend supplies ` to=user<|message|>`. With active tools the output grammar can
-  select a call or answer while excluding self-directed reasoning. Application
-  scores such as System One and rerank need model-specific calibration.
+- With thinking disabled and no tools, NInfer renders strength zero, removes
+  `self` from the recipient list and supplies ` to=user<|message|>`. With tools it
+  uses the trained medium header and completes an empty `self` block in the prompt.
+  This costs six prompt tokens beyond the medium header. The output grammar still
+  excludes reasoning and can select an answer or a tool under the requested policy.
+  Automatic tool choice remains probabilistic. If an action requires live data,
+  require the corresponding call and check its result before acting on the answer.
+  Application scores such as System One and rerank need model-specific calibration.
+- Prompts with caller instructions or tool definitions keep a structural cache
+  boundary after the leading system block. Bare user prompts skip that split.
+  A replay boundary is added when continuing a final assistant message.
 - The official sampling preset requests temperature 1, top-p 0.95 and top-k 64.
   NInfer limits top-k to 20. Use temperature zero for greedy generation.
 - For `POST /v1/hidden_states`, layer `-2` is the first decoder input, `0..51` are

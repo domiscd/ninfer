@@ -764,8 +764,10 @@ disabled, and records `thinking_control_reason` (`"none"`, `"budget"`, or `"loop
 `thinking_control_applied` in request logs.
 
 Muse Glimmer accepts `low`, `medium`, `high` and `xhigh` (default). `none` or
-`enable_thinking: false` directs a new assistant message to the user, or restricts the
-available recipients when tools are active. `self`, `commentary` and `user` are reserved
+`enable_thinking: false` directs a new assistant message to the user when no tools are
+available. With tools, the prompt ends with an empty private block followed by a new
+recipient header. This adds prompt tokens and generates no reasoning tokens. The tool
+choice policy still applies. `self`, `commentary` and `user` are reserved
 recipient names. ATEM function calls become typed OpenAI or Anthropic calls. Strict tools
 must specify a closed object and unambiguous string or JSON parameter types. See
 [the protocol and scoring notes](maintainer/muse-glimmer.md#frontend).

@@ -220,6 +220,148 @@ void exercise(DeviceContext& context, bool sliding, int count, int past, bool de
                                                 : value(actual[i]))) <= .02f))
             throw std::runtime_error("key/value cache mismatch");
 }
+
+// Multi-sequence ragged prefill exercises CTA boundary fallback (where one
+// 8-query CTA spans two sequences with different rows/histories/past offsets).
+void exercise_ragged_multi(DeviceContext& context, bool sliding) {
+    constexpr int window = 2048;
+    constexpr int c0 = 13, p0 = 2044, c1 = 21, p1 = 17;
+    constexpr int count = c0 + c1;
+    auto device         = context.device();
+    auto cuda           = context.execution_view();
+    std::mt19937 gen(137 + sliding);
+    std::uniform_real_distribution<float> uniform(-.75f, .75f);
+    const auto randomize = [&](std::vector<Word>& v) {
+        for (auto& word : v) word = bits(uniform(gen));
+    };
+    std::vector<Word> x(width * count), y(q * count);
+    randomize(x);
+    auto dx = upload(device, x), dy = upload(device, y);
+    Tensor input(dx.span(), DType::BF16, {width, count}), out(dy.span(), DType::BF16, {q, count});
+    std::vector<int> pos(count), segs(count);
+    for (int i = 0; i < c0; ++i) {
+        pos[i]  = p0 + i;
+        segs[i] = 0;
+        normalize(x.data() + i * width, pos[i], sliding);
+    }
+    for (int i = 0; i < c1; ++i) {
+        pos[c0 + i]  = p1 + i;
+        segs[c0 + i] = 1;
+        normalize(x.data() + (c0 + i) * width, pos[c0 + i], sliding);
+    }
+    for (int i = 0; i < count; ++i)
+        for (int j = 0; j < kv; ++j) {
+            auto& word = x[i * width + q + kv + j];
+            word       = bits(__half2float(__float2half_rn(value(word))));
+        }
+    auto dp = upload(device, pos);
+    const std::vector<int> cu{0, c0, count};
+    const std::vector<int> lens{c0, c1};
+    auto dc = upload(device, cu), dl = upload(device, lens), ds_idx = upload(device, segs);
+    auto dt = upload(device, std::vector<int>{0, 1});
+    const Tensor positions(dp.span(), DType::I32, {count}), lengths(dl.span(), DType::I32, {2});
+    const ops::RaggedSequenceView ragged{Tensor(dc.span(), DType::I32, {3}), lengths,
+                                         Tensor(ds_idx.span(), DType::I32, {count}), cu};
+    const ops::GroupedAttentionBatch batch{positions, lengths, count, &ragged};
+    const ops::GroupedAttentionNorm norm{1.e-5f, 3.87f, sliding ? 500000.f : 0.f};
+    DeviceBuffer storage(device, 256);
+    MemoryArena arena(storage.span());
+
+    const int page       = kPagedKVPageSize;
+    const int pages0     = (p0 + c0 + page - 1) / page;
+    const int pages1     = (p1 + c1 + page - 1) / page;
+    const int pitch      = std::max(pages0, pages1);
+    const int total_page = pages0 + pages1;
+    std::vector<std::int64_t> offsets(sliding ? 2 : 2 * pitch, 0);
+    StateImageBuilder builder;
+    const auto layout = plan_cyclic_kv_cache(builder, 1, window, 2, d);
+    const auto state  = builder.finish();
+    const auto pg =
+        plan_kv_page_layout({page, {{DType::BF16, d, 2, 256, 1}, {DType::FP16, d, 2, 256, 1}}});
+    if (sliding) {
+        offsets[0] = state.image_bytes;
+        offsets[1] = 0;
+    } else {
+        for (int i = 0; i < pages0; ++i) offsets[i] = (total_page - 1 - i) * pg.page_bytes;
+        for (int i = 0; i < pages1; ++i)
+            offsets[pitch + i] = (total_page - 1 - pages0 - i) * pg.page_bytes;
+    }
+    const std::size_t buf_words =
+        (sliding ? 2 * state.image_bytes : std::size_t(total_page) * pg.page_bytes) / 2;
+    std::vector<Word> history(buf_words);
+    randomize(history);
+    const auto v_start = sliding ? std::size_t(window * kv) : pg.planes[1].tensor.region.offset / 2;
+    const auto v_word  = [&](std::size_t i) {
+        const auto local = sliding ? i % (state.image_bytes / 2) : i % (pg.page_bytes / 2);
+        return local >= v_start;
+    };
+    auto represented = history;
+    for (std::size_t i = 0; i < represented.size(); ++i)
+        if (v_word(i)) {
+            represented[i] = std::bit_cast<Word>(__float2half_rn(value(history[i])));
+            history[i]     = bits(__half2float(std::bit_cast<__half>(represented[i])));
+        }
+    auto ds = upload(device, represented), mapping = upload(device, offsets);
+    const Tensor ids = sliding ? Tensor(mapping.span(), DType::I64, {2})
+                               : Tensor(mapping.span(), DType::I64, {pitch, 2});
+    CyclicKVCacheLayerView ring{};
+    if (sliding) {
+        StateImageStorage image(ds.span(), state);
+        ring = CyclicKVCacheView(image, layout).layer_view(0, ids);
+        ops::grouped_sliding_attention(input, batch, norm, ring, out, arena, cuda);
+    } else {
+        const PagedRecordView records{ds.span(), ids, page};
+        const PagedKVBatchLayerView cache{
+            {records, pg.planes[0]}, {records, pg.planes[1]}, {}, {}, d, 2,
+            KvCacheStorage::BFloat16};
+        ops::grouped_paged_attention(input, batch, norm, cache, Tensor(dt.span(), DType::I32, {2}),
+                                     out, arena, cuda);
+    }
+    context.synchronize();
+    dy.copy_to_host(y.data(), dy.size());
+    const auto index = [&](int r, int p, int h, int channel, bool v) -> std::size_t {
+        if (sliding)
+            return offsets[r] / 2 + (v ? ring.v : ring.k).field.tensor.region.offset / 2 +
+                   (h * window + p % window) * d + channel;
+        return offsets[r * pitch + p / page] / 2 + pg.planes[v].tensor.region.offset / 2 +
+               (h * page + p % page) * d + channel;
+    };
+    double error2 = 0, ref2 = 0, worst = 0;
+    for (int t = 0; t < count; ++t) {
+        const int r = segs[t], first = cu[r], past = r == 0 ? p0 : p1;
+        const int end = pos[t], begin = sliding ? std::max(0, end - window + 1) : 0;
+        const auto at = [&](int p, int h, int channel, bool v) {
+            return value(p < past ? history[index(r, p, h, channel, v)]
+                                  : x[(first + p - past) * width + q + v * kv + h * d + channel]);
+        };
+        for (int h = 0; h < 32; ++h) {
+            const auto* head = x.data() + t * width + h * d;
+            std::vector<double> logits;
+            for (int p = begin; p <= end; ++p) {
+                double dot = 0;
+                for (int i = 0; i < d; ++i) dot += double(value(head[i])) * at(p, h / 16, i, false);
+                logits.push_back(dot / std::sqrt(double(d)));
+            }
+            const double high = *std::max_element(logits.begin(), logits.end());
+            double z          = 0;
+            for (auto& l : logits) z += l = std::exp(l - high);
+            for (int i = 0; i < d; ++i) {
+                double v = 0;
+                for (int p = begin; p <= end; ++p) v += logits[p - begin] * at(p, h / 16, i, true);
+                const double g        = value(head[q + 2 * kv + i]);
+                const double expected = rounded(rounded(v / z) * rounded(1. / (1. + std::exp(-g))));
+                const double diff     = value(y[t * q + h * d + i]) - expected;
+                worst                 = std::max(worst, std::abs(diff));
+                error2 += diff * diff;
+                ref2 += expected * expected;
+            }
+        }
+    }
+    const double relative = std::sqrt(error2 / ref2);
+    std::cout << "ragged_multi " << (sliding ? "sliding" : "global") << " max_abs=" << worst
+              << " rel_l2=" << relative << '\n';
+    if (!(relative < .012 && worst < .02)) throw std::runtime_error("ragged_multi mismatch");
+}
 } // namespace
 
 int main() {
@@ -233,6 +375,8 @@ int main() {
         exercise(device, true, 8, 2046, true);
         exercise(device, true, 65, 2046, false);
         exercise(device, true, 2057, 2055, false);
+        exercise_ragged_multi(device, false);
+        exercise_ragged_multi(device, true);
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

@@ -478,7 +478,10 @@ capture, retirement, recovery and consecutive decode/terminal paths.
 ## Muse Glimmer 1.5
 
 The host-only `ninfer_muse_glimmer_frontend_test` checks message routing, transactional
-decoding, typed ATEM arguments, visual layout and timestamp expansion. The
+decoding, typed ATEM arguments, disabled reasoning with and without tools,
+prompt cache boundaries, visual layout and timestamp expansion. The HTTP check
+also compares the tool prompt with the official tokenizer IDs for an empty private
+block and verifies a required call with no generated reasoning.
 `ninfer_grouped_attention_test`, `ninfer_muse_projections_test` and
 `ninfer_muse_grouped_conv_prepare_test` exercise the production CUDA routes against
 independent numerical oracles. The sliding-cache append suite covers multiple wraps.

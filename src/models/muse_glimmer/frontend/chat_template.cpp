@@ -56,16 +56,21 @@ NormalizedParams template_parameters(const PromptOptions& options, const Json& t
             throw RequestError(RequestErrorKind::ConflictingPromptOptions,
                                "reasoning_effort conflicts with enable_thinking",
                                "reasoning_effort");
-        context.erase("reasoning_effort");
     } else if (effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh") {
         throw std::invalid_argument("Muse Glimmer supports low, medium, high and xhigh reasoning");
     } else if (context.contains("reasoning_effort") && !context.value("enable_thinking", true)) {
         throw RequestError(RequestErrorKind::ConflictingPromptOptions,
                            "reasoning_effort conflicts with enable_thinking", "reasoning_effort");
     }
+    const bool thinking_enabled =
+        effort != "none" && (enabled || options.reasoning_effort.has_value());
+    if (!thinking_enabled) {
+        // Keep the trained tool prompt. A zero-strength header with the self
+        // recipient removed can suppress the model's automatic lookups.
+        context["reasoning_effort"] = options.tool_jsons.empty() ? "none" : "medium";
+    }
     context.update(tokens);
-    return {std::move(context),
-            effort != "none" && (enabled || options.reasoning_effort.has_value()), preserve};
+    return {std::move(context), thinking_enabled, preserve};
 }
 
 std::string_view role_name(ChatRole role) {
@@ -227,16 +232,19 @@ void replace_all(std::string& source, std::string_view from, std::string_view to
 // emit these separators. Map complete messages to their final emitted block.
 void locate_boundaries(const RenderedChat& result, std::span<const ChatMessage> messages,
                        std::span<const PromptCacheMarker> markers, PromptBoundaries& bounds,
-                       std::size_t generation_begin) {
+                       std::size_t generation_begin, bool continuation) {
     const auto& out = result.output;
     std::vector<std::size_t> starts;
     for (auto at = out.text.find(kStart); at < generation_begin;
          at      = out.text.find(kStart, at + kStart.size()))
         if (!text::overlaps(out.literal_spans, at, at + kStart.size())) starts.push_back(at);
     starts.push_back(generation_begin);
-    if (starts.size() > 1) bounds.structural.push_back(starts[1]);
     const bool instructions =
         messages.front().role == ChatRole::System || messages.front().role == ChatRole::Developer;
+    // Cache the leading system block only when it carries caller instructions or tool defs;
+    // bare user-only prompts should not split prefill on the boilerplate header.
+    if (starts.size() > 1 && (instructions || !result.tools.empty()))
+        bounds.structural.push_back(starts[1]);
     std::size_t block = instructions ? 0 : 1;
     std::vector<std::optional<std::size_t>> ends(messages.size());
     for (std::size_t i = 0; i < messages.size(); ++i) {
@@ -288,7 +296,7 @@ void locate_boundaries(const RenderedChat& result, std::span<const ChatMessage> 
         }
         bounds.markers.push_back(offset);
     }
-    if (generation_begin)
+    if (continuation && generation_begin)
         bounds.rewrite = RewriteByteSpec{models::frontend::RewriteCheckpointKind::ResponseReplay,
                                          generation_begin};
 }
@@ -313,6 +321,18 @@ models::frontend::ChatTemplate load_template(const models::frontend::TextResourc
     replace_all(program, "is sameas false", "is false");
     replace_all(program, "rt.names | unique(case_sensitive=true) | sort(case_sensitive=true)",
                 "muse_recipient_names");
+    // Extend the built-in template for direct answers without tools. The four
+    // trained levels keep the publisher's system message and recipient list.
+    replace_all(program, "{'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}",
+                "{'none': 0, 'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}");
+    replace_all(program, "{%- macro render_valid_recipients(tools) -%}",
+                "{%- macro render_valid_recipients(tools, allow_self=true) -%}");
+    replace_all(program, "{%- set rns.recipients = rns.recipients + ['\"self\"'] -%}",
+                "{%- if allow_self -%}{%- set rns.recipients = rns.recipients + ['\"self\"'] -%}{%- endif -%}");
+    replace_all(program, "{{- '- \"self\": private reasoning and tool planning.\\n' -}}",
+                "{%- if allow_self -%}{{- '- \"self\": private reasoning and tool planning.\\n' -}}{%- endif -%}");
+    replace_all(program, "render_valid_recipients(tools)",
+                "render_valid_recipients(tools, reasoning_effort != 'none')");
     auto adapted                = resources;
     adapted.chat_template_jinja = program;
     auto result                 = models::frontend::load_chat_template(adapted, {});
@@ -441,12 +461,19 @@ RenderedChat CompiledChatTemplate::render_impl(std::span<const ChatMessage> mess
         result.continuation_content = output.text.substr(content + kMessage.size());
         result.initial_block        = InitialBlock::Text;
         result.thinking_enabled     = false;
-    } else if (!params.thinking_enabled && options.tool_jsons.empty()) {
-        // Muse has no zero strength. Direct generation continues a user-directed message.
-        output.text += " to=user<|message|>";
-        result.initial_block = InitialBlock::Text;
+    } else if (!params.thinking_enabled) {
+        if (options.tool_jsons.empty()) {
+            output.text += " to=user<|message|>";
+            result.initial_block = InitialBlock::Text;
+        } else {
+            // Finish an empty private block in the prompt so the model can still
+            // select either a tool or the user. The grammar forbids generated
+            // reasoning, and the block is never part of the generated response.
+            output.text += " to=self<|message|><|eom|><|start|>assistant";
+        }
     }
-    if (boundaries) locate_boundaries(result, messages, markers, *boundaries, generation_begin);
+    if (boundaries)
+        locate_boundaries(result, messages, markers, *boundaries, generation_begin, continuation);
     return result;
 }
 

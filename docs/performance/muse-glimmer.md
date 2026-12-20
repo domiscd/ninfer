@@ -205,6 +205,51 @@ rows from 9.92 to 6.88. Vector alternatives changed some BF16 words. The table
 uses the specialized scalar implementation. The mixed-load runs do not measure
 the isolated end-to-end contribution of RMSNorm.
 
+## Workstation kernel and prefill changes
+
+A second comparison on 2026-12-20 used the same four task texts below. Here A
+is the Muse implementation at `22e8bb9cb` and B adds shared KV tiles for prefill,
+different narrow NVFP4 schedules and fewer structural prompt boundaries. Both used
+the full NVFP4 file, Vision off, fixed seven-token DFlash2, one lane, graphs,
+a 4,096-token context, a 3,072-token prefill chunk, 1 GiB context pool, 8.5 GiB
+desktop reserve and no prefix reuse. Both reported 16.3 GiB weights and 1.80 GiB
+runtime. The Windows GPU was shared with other work.
+
+The first pilot above turned thinking off. This comparison uses
+`reasoning_effort="medium"` to keep input tokens identical across changes to the
+disabled-thinking template. Use the same fixed date, greedy settings, warmup,
+A-B-B-A order and forward and reverse prompt order. All 32 timed requests hit
+the 160-token cap including reasoning. The generated messages and draft counts
+matched across repetitions and builds for each task. Values are medians with
+the minimum and maximum of four requests per cell. Decode is 159 divided by
+server decode time in seconds.
+
+| Task (prompt tokens) | A decode tok/s | B decode tok/s | Median change | Accepted/proposed |
+| --- | ---: | ---: | ---: | ---: |
+| Count (170) | 216.65 [188.72, 265.80] | 201.86 [189.23, 268.66] | -6.8% | 135/161 |
+| Code (180) | 90.97 [88.33, 93.31] | 97.31 [91.32, 102.63] | +7.0% | 109/341 |
+| Story (184) | 84.18 [82.80, 85.28] | 87.71 [80.53, 122.25] | +4.2% | 105/364 |
+| Guide (2450) | 106.44 [102.01, 108.92] | 101.89 [82.22, 105.52] | -4.3% | 114/308 |
+
+| Task (prompt tokens) | A prompt ms | B prompt ms | A wall s | B wall s |
+| --- | ---: | ---: | ---: | ---: |
+| Count (170) | 95.27 [63.72, 101.30] | 88.17 [71.15, 97.53] | 0.837 [0.733, 0.951] | 0.907 [0.722, 1.269] |
+| Code (180) | 77.51 [72.75, 91.56] | 74.36 [49.58, 82.33] | 1.857 [1.795, 1.913] | 1.757 [1.632, 1.847] |
+| Story (184) | 78.66 [67.78, 89.96] | 73.97 [54.67, 82.80] | 1.998 [1.948, 2.055] | 1.909 [1.381, 2.090] |
+| Guide (2450) | 737.54 [723.33, 761.72] | 659.66 [629.80, 697.27] | 2.262 [2.241, 2.314] | 2.257 [2.178, 2.619] |
+
+Median prompt time fell by 4.1–10.6% across the four tasks. Decode improved on
+code and story but fell on counting and the padded guide. Median wall time rose
+8.4% on counting and fell 5.4%, 4.5% and 0.2% on code, story and guide. The
+ranges overlap on most measures, especially for story decode. These observations
+cannot isolate individual kernel contributions or establish a general decode gain.
+
+The full artifact reproduced the original NVFP4 per-position scores byte for byte
+on all 3,993 positions at prefill widths 512 and 3,072. The GPU checks included a
+ragged prefill block spanning sequences with different histories for both sliding
+and global attention. Real generation, cache reuse, scoring and media checks passed
+with graphs and seven drafts and in eager mode with fifteen drafts.
+
 ## Reproduction
 
 Build the [full artifact](../weight-conversion.md#muse-glimmer-15-30b) and

@@ -115,6 +115,59 @@ class HiddenStates(unittest.TestCase):
         self.assertEqual(ordered["token_ids"], reversed_ids["token_ids"])
         self.assertNotEqual(ordered["token_ids"], exchanged["token_ids"])
 
+    def test_disabled_reasoning_keeps_tool_selection(self):
+        tool = {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            },
+        }
+        options = {
+            "tools": [tool],
+            "chat_template_kwargs": {"current_date": "2026-12-19"},
+            "messages": [
+                {"role": "user", "content": "Use lookup to check the current status."}
+            ],
+        }
+        enabled, _ = read_states(**options, reasoning_effort="medium")
+        disabled, _ = read_states(**options, reasoning_effort="none")
+        flags = {**options["chat_template_kwargs"], "enable_thinking": False}
+        alternate, _ = read_states(**{**options, "chat_template_kwargs": flags})
+        self.assertEqual(alternate["token_ids"], disabled["token_ids"])
+        # Official tokenizer IDs for " to=self<|message|><|eom|><|start|>assistant".
+        suffix = [328, 19669, 200023, 200007, 200022, 140680]
+        self.assertEqual(disabled["token_ids"], enabled["token_ids"] + suffix)
+        payload = {
+            **options,
+            "model": "muse-glimmer",
+            "tool_choice": "required",
+            "parallel_tool_calls": False,
+            "reasoning_effort": "none",
+            "temperature": 0,
+            "max_tokens": 160,
+        }
+        req = Request(
+            f"{URL}/v1/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urlopen(req, timeout=120) as response:
+            result = json.load(response)
+        self.assertEqual(
+            result["usage"]["completion_tokens_details"]["reasoning_tokens"], 0
+        )
+        choice = result["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertFalse(choice["message"].get("reasoning_content"))
+        self.assertEqual(
+            [c["function"]["name"] for c in choice["message"]["tool_calls"]], ["lookup"]
+        )
+
     def test_malformed_prompt_options(self):
         for options in [
             {"tools": "invalid"},

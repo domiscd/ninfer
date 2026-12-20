@@ -474,6 +474,13 @@ candidate), which prefills and publishes the prefix once; the remaining question
 a time against that prefix, read-only in the context cache. The published prefix stays in the
 cache under normal retention, so a later call over the same `messages` starts warm.
 
+When a parallel call group is immediately followed by one result per call, Chat
+Completions matches unique, nonempty `tool_call_id` values and renders the results in
+declaration order. This keeps repeated calls to the same function distinguishable
+in templates such as Muse Glimmer's, which only print the function name. Media and
+explicit cache markers move with their result. Incomplete or ambiguous groups keep
+the input order.
+
 A string `name` on a `tool` message is accepted as an ignored, output-neutral compatibility
 extension for clients that mirror the function name onto tool results. It does not participate in
 tool identity, prompt rendering, or output. Non-string values are malformed; non-empty names on

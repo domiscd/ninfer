@@ -23,12 +23,16 @@ using namespace ninfer::test;
 
 namespace {
 
+#if defined(NINFER_TEST_MUSE_GLIMMER)
+constexpr std::int32_t kHidden          = 6656;
+#else
 constexpr std::int32_t kHidden          = 5120;
+#endif
 constexpr std::int32_t kMaximumWidth    = 16;
-constexpr std::int32_t kGroups          = 320;
+constexpr std::int32_t kGroups          = kHidden / 16;
 constexpr std::int32_t kTaps            = 2;
 constexpr std::int32_t kSides           = 2;
-constexpr std::int32_t kCoefficientRows = 1280;
+constexpr std::int32_t kCoefficientRows = kGroups * kTaps * kSides;
 constexpr std::int32_t kMaximumBatch    = 8;
 constexpr std::int32_t kMaximumTokens   = kMaximumWidth * kMaximumBatch;
 constexpr float kEps                    = 1.0e-6F;

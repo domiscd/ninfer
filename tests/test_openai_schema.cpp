@@ -830,6 +830,52 @@ int test_messages_and_media() {
     return failures;
 }
 
+int test_parallel_tool_history() {
+    int failures                 = 0;
+    Json body                    = base_request();
+    body["prompt_cache_options"] = Json{{"mode", "explicit"}};
+    auto& messages               = body["messages"];
+    messages.push_back(Json::parse(R"({
+        "role":"assistant",
+        "tool_calls":[
+            {"id":"b","type":"function","function":{"name":"stock","arguments":"{\"site\":\"East\"}"}},
+            {"id":"c","type":"function","function":{"name":"stock","arguments":"{\"site\":\"West\"}"}},
+            {"id":"a","type":"function","function":{"name":"stock","arguments":"{\"site\":\"North\"}"}}
+        ]
+    })"));
+    messages.push_back(Json::parse(R"({"role":"tool","tool_call_id":"a","content":[
+        {"type":"text","text":"15","prompt_cache_breakpoint":{"mode":"explicit"}},
+        {"type":"image_url","image_url":{"url":"https://example.test/north.png"}}
+    ]})"));
+    messages.push_back(Json{{"role", "tool"}, {"tool_call_id", "b"}, {"content", "10"}});
+    messages.push_back(Json{{"role", "tool"}, {"tool_call_id", "c"}, {"content", "14"}});
+    messages.push_back(Json{{"role", "user"}, {"content", "Compare them."}});
+
+    const auto ordered = parse(body).generation.messages;
+    failures += check(ordered.size() == 6 && ordered[2].tool_call_id == "b" &&
+                          ordered[2].content.at(0).text == "10" && ordered[3].tool_call_id == "c" &&
+                          ordered[3].content.at(0).text == "14" && ordered[4].tool_call_id == "a" &&
+                          ordered[4].content.at(0).text == "15" &&
+                          ordered[4].content.at(0).cache_boundary_after &&
+                          ordered[4].content.at(1).kind == ContentKind::Image &&
+                          ordered[5].role == ninfer::ChatRole::User,
+                      "parallel results follow call IDs with their exact parts and cache markers");
+
+    // A partial or ambiguous history must not move even the first matching result.
+    for (const auto* id : {"unknown", "b", ""}) {
+        messages[4]["tool_call_id"] = id;
+        const auto turns            = parse(body).generation.messages;
+        failures += check(turns[2].tool_call_id == "a" && turns[3].tool_call_id == "b" &&
+                              turns[4].tool_call_id == id,
+                          "unmatched and duplicate result IDs keep input order");
+    }
+    messages.erase(messages.begin() + 4);
+    const auto partial = parse(body).generation.messages;
+    failures += check(partial[2].tool_call_id == "a" && partial[3].tool_call_id == "b",
+                      "partial tool history keeps input order");
+    return failures;
+}
+
 int test_reasoning_and_extensions() {
     int failures = 0;
     Json body    = base_request();
@@ -1380,6 +1426,7 @@ int main() {
     failures += test_constrained_decoding_extensions();
     failures += test_tools();
     failures += test_messages_and_media();
+    failures += test_parallel_tool_history();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
     failures += test_aggregate_response();

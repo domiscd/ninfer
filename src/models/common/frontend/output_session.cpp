@@ -700,7 +700,12 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                     impl_->preview_semantic.in_reasoning && !impl_->preview_semantic.applied &&
                     loop_triggered;
                 if (budget_hit || loop_hit) {
-                    if (count == total_budget_remaining) {
+                    // Recipient headers consume output capacity but do not
+                    // count against the reasoning cap. Never start a partial
+                    // control suffix when the header used up the margin.
+                    if (count == total_budget_remaining ||
+                        (budget_hit && impl_->thinking_control_tokens &&
+                         total_budget_remaining - count <= impl_->thinking_control_tokens->size())) {
                         auto tail = impl_->structured->preview_finish(limit_reason);
                         terminalize_structured(impl_->preview_state, std::move(tail), impl_->policy,
                                                impl_->preview_events, count);
@@ -828,10 +833,18 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
 
 std::uint32_t
 OutputSession::model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept {
-    if (impl_ == nullptr || !impl_->semantic.in_reasoning || impl_->semantic.applied) {
+    if (!impl_ || impl_->semantic.applied) return total_budget_remaining;
+    if (impl_->semantic.control_pending) return 0;
+    // A speculative round can open a recipient-routed reasoning block and
+    // produce its entire remaining budget before the next scheduler visit.
+    // Target control may only follow a fully committed nonterminal round.
+    if (!impl_->semantic.in_reasoning &&
+        !(impl_->structured && impl_->structured->may_enter_reasoning()))
         return total_budget_remaining;
-    }
-    if (impl_->semantic.control_pending) { return 0; }
+    // Loop detection is token-dependent, so an opt-in structured guard may
+    // request control after any one of the next tokens.
+    if (impl_->structured && impl_->semantic.loop_guard)
+        return std::min(total_budget_remaining, 1U);
     if (!impl_->semantic.budget) { return total_budget_remaining; }
     if (impl_->semantic.model_thinking_tokens >= *impl_->semantic.budget) { return 0; }
     return std::min(total_budget_remaining,

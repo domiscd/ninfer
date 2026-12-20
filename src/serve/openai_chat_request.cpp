@@ -7,8 +7,10 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace ninfer::serve {
@@ -564,6 +566,42 @@ ChatTurn parse_message(const Json& item, std::size_t index) {
     return parse_regular_message(item, index, role);
 }
 
+// A tool may be called more than once in a turn. Templates such as Muse Glimmer's
+// render only the tool name, so restore declaration order while we still have
+// both IDs. Preserve partial, imported or ambiguous histories as supplied.
+void order_parallel_results(const std::vector<ToolCall>& calls, std::span<ChatTurn> results) {
+    if (calls.size() != results.size() ||
+        std::equal(calls.begin(), calls.end(), results.begin(),
+                   [](const ToolCall& call, const ChatTurn& result) {
+                       return call.id == result.tool_call_id;
+                   }))
+        return;
+
+    std::unordered_map<std::string_view, std::size_t> positions;
+    positions.reserve(calls.size());
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        if (calls[i].id.empty() || !positions.emplace(calls[i].id, i).second) return;
+    }
+    std::vector<std::size_t> destination;
+    destination.reserve(results.size());
+    for (const auto& result : results) {
+        const auto match = positions.find(result.tool_call_id);
+        if (match == positions.end()) return;
+        destination.push_back(match->second);
+        positions.erase(match);
+    }
+
+    // Every result now has a unique destination. Move complete turns, including
+    // media and explicit cache markers, before resolving automatic breakpoints.
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        while (destination[i] != i) {
+            const auto j = destination[i];
+            std::swap(results[i], results[j]);
+            std::swap(destination[i], destination[j]);
+        }
+    }
+}
+
 void parse_messages(const Json& body, GenerationRequest& output) {
     if (!body.contains("messages")) { bad_request("missing required field: messages", "messages"); }
     const Json& messages = body.at("messages");
@@ -573,6 +611,14 @@ void parse_messages(const Json& body, GenerationRequest& output) {
     output.messages.reserve(messages.size());
     for (std::size_t index = 0; index < messages.size(); ++index) {
         output.messages.push_back(parse_message(messages.at(index), index));
+    }
+    auto turns = std::span(output.messages);
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+        const auto& calls = turns[i].tool_calls;
+        if (calls.size() < 2) continue;
+        const auto first = i + 1;
+        while (i + 1 < turns.size() && turns[i + 1].role == ChatRole::Tool) ++i;
+        order_parallel_results(calls, turns.subspan(first, i + 1 - first));
     }
 }
 

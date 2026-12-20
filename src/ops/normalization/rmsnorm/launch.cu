@@ -166,6 +166,16 @@ void launch_instance(const Tensor& x, const Tensor& weight, const Tensor* gate, 
             return;
         }
         break;
+    case Instance::D6656:
+        if constexpr (!is_gated<Kind>) {
+            rmsnorm_d6656_kernel<Kind, SaveInverse>
+                <<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data),
+                    static_cast<const __nv_bfloat16*>(weight.data),
+                    static_cast<__nv_bfloat16*>(out.data), eps, saved);
+            return;
+        }
+        break;
     case Instance::D10240:
         if constexpr (Kind == Epilogue::Offset) {
             rmsnorm_cta_bf16x2_kernel<Kind, 512, 10, true, 10240, SaveInverse>

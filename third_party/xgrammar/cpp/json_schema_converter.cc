@@ -3501,13 +3501,30 @@ std::optional<std::string> JSONSchemaConverter::JSONFormatToRegexPattern(
 
 // ==================== XMLToolCallingConverter Implementation ====================
 
+std::string converter_ext::EscapeAtemAttribute(const std::string& value) {
+  std::string escaped;
+  for (char c : value) {
+    switch (c) {
+      case '&': escaped += "&amp;"; break;
+      case '"': escaped += "&quot;"; break;
+      case '\'': escaped += "&#39;"; break;
+      case '<': escaped += "&lt;"; break;
+      case '>': escaped += "&gt;"; break;
+      default: escaped += c;
+    }
+  }
+  return escaped;
+}
+
 namespace {
 
 bool LiteralParameterFormat(JSONFormat format) {
-  return format == JSONFormat::kQwenXML || format == JSONFormat::kGlmXML;
+  return format == JSONFormat::kQwenXML || format == JSONFormat::kGlmXML ||
+         format == JSONFormat::kAtemXML;
 }
 
 std::string RawParameterEnd(JSONFormat format) {
+  if (format == JSONFormat::kAtemXML) return "</atem:parameter>";
   return format == JSONFormat::kQwenXML ? "\n</parameter>" : "</arg_value>";
 }
 
@@ -3524,6 +3541,7 @@ const std::string XMLToolCallingConverter::kXMLVariableName = "xml_variable_name
 const std::unordered_map<JSONFormat, XMLToolCallingConverter::XMLWrapper>
     XMLToolCallingConverter::kKeyWrapperMap = {
         {JSONFormat::kQwenXML, converter_ext::GetQwenXMLWrapper()},
+        {JSONFormat::kAtemXML, {"<atem:parameter name=\"", "\">", "", "</atem:parameter>\n"}},
         {JSONFormat::kMiniMaxXML, converter_ext::GetMiniMaxXMLWrapper()},
         {JSONFormat::kDeepSeekXML, converter_ext::GetDeepSeekXMLWrapper()},
         {JSONFormat::kDeepSeekV41XML, converter_ext::GetDeepSeekV41XMLWrapper()},
@@ -3955,12 +3973,12 @@ int32_t XMLToolCallingConverter::FormatPropertyKey(
     if (json_format_ == JSONFormat::kKimiK3XML) {
       pinned_type = GetRenderedJSONType(schema);
     }
-    if (!IsAllowedString(LiteralParameterFormat(json_format_) ? key : EscapeAttrValue(key))) {
-      return Unsatisfiable();
-    }
+    const auto attr = json_format_ == JSONFormat::kAtemXML
+                          ? converter_ext::EscapeAtemAttribute(key)
+                          : LiteralParameterFormat(json_format_) ? key : EscapeAttrValue(key);
+    if (!IsAllowedString(attr)) return Unsatisfiable();
     return Sequence(
-        {ByteString(xml_wrapper_.key_wrapper_prefix +
-                    (LiteralParameterFormat(json_format_) ? key : EscapeAttrValue(key))),
+        {ByteString(xml_wrapper_.key_wrapper_prefix + attr),
          XMLKeySuffix(pinned_type)}
     );
   }
@@ -4362,6 +4380,7 @@ std::optional<JSONFormat> JSONFormatFromString(const std::string& format) {
   static const std::unordered_map<std::string, JSONFormat> kNameToFormat = {
       {"json", JSONFormat::kJSON},
       {"qwen_xml", JSONFormat::kQwenXML},
+      {"atem_xml", JSONFormat::kAtemXML},
       {"minimax_xml", JSONFormat::kMiniMaxXML},
       {"minimax_m3_xml", JSONFormat::kMiniMaxM3XML},
       {"deepseek_xml", JSONFormat::kDeepSeekXML},
@@ -4422,6 +4441,7 @@ Grammar JSONSchemaToGrammar(
       );
       return converter.Convert(spec);
     }
+    case JSONFormat::kAtemXML:
     case JSONFormat::kQwenXML:
     case JSONFormat::kMiniMaxXML:
     case JSONFormat::kDeepSeekXML:
@@ -4545,6 +4565,7 @@ std::string JSONSchemaToEBNF(
       );
       return GrammarNormalizer::Apply(converter.Convert(spec)).ToString();
     }
+    case JSONFormat::kAtemXML:
     case JSONFormat::kQwenXML:
     case JSONFormat::kMiniMaxXML:
     case JSONFormat::kDeepSeekXML:

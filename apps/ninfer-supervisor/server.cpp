@@ -78,11 +78,20 @@ nlohmann::json DashboardServer::config_json() const {
     // in C++ appears in the page with its own label, help text and bounds, and no
     // second description can go stale.
     nlohmann::json schema = nlohmann::json::array();
+    const bool muse = is_muse_glimmer_architecture(positions.architecture);
     for (const auto& spec : engine_param_specs()) {
+        if (muse && (spec.key == "draft_model" || spec.key == "host_cache_capacity" ||
+                     (spec.key == "vision" && !positions.has_vision)) &&
+            !find_param_value(parsed.params, spec.key))
+            continue;
         nlohmann::json choices = nlohmann::json::array();
         for (const auto& choice : spec.choices) {
             if (choice.empty()) { continue; }
             if (spec.key == "spec" && !model_accepts_spec_backend(choice, identity, positions.architecture))
+                continue;
+            if (muse && (((spec.key == "kv_dtype" || spec.key == "swa_kv_dtype") && choice != "bf16") ||
+                         (spec.key == "proposal_head" && choice != "full") ||
+                         (spec.key == "spec" && choice == "dflash2" && !positions.draft)))
                 continue;
             choices.push_back(std::string(choice));
         }

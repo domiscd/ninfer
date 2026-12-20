@@ -176,7 +176,7 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, float epsilon,
     const std::int32_t batch = input.ne[2];
     const std::int32_t width = input.ne[1];
     const int hidden         = input.ne[0];
-    if ((hidden != 2048 && hidden != 2304 && hidden != 4096 && hidden != 5120) ||
+    if ((hidden != 2048 && hidden != 2304 && hidden != 4096 && hidden != 5120 && hidden != 6656) ||
         (width < 2 || width > 16) || batch < 1 || input.ne[3] != 1) {
         throw std::invalid_argument(
             "rmsnorm_pack_tail: invalid [H,W,B] geometry or flattened output extent");
@@ -205,6 +205,8 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, float epsilon,
             launch_rmsnorm_pack_tail<4096, 128>(input, weight, epsilon, output, stream);
         else
             launch_rmsnorm_pack_tail<4096, 256>(input, weight, epsilon, output, stream);
+    } else if (hidden == 6656) {
+        launch_rmsnorm_pack_tail<6656, 256>(input, weight, epsilon, output, stream);
     } else {
         launch_rmsnorm_pack_tail<5120, 512>(input, weight, epsilon, output, stream);
     }

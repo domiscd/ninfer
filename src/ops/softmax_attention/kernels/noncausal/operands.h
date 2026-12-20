@@ -11,7 +11,7 @@ namespace ninfer::ops::detail::noncausal {
 
 inline void require_geometry(AttentionHeadGeometry geometry, const char* op) {
     if (!valid_attention_head_geometry(geometry) ||
-        (geometry.head_dim != 64 && geometry.head_dim != 72) || geometry.kv_heads != geometry.query_heads ||
+        (geometry.head_dim != 64 && geometry.head_dim != 72 && geometry.head_dim != 96) || geometry.kv_heads != geometry.query_heads ||
         (geometry.query_heads != 16 && !(geometry.head_dim == 64 && geometry.query_heads == 12))) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }
@@ -19,7 +19,7 @@ inline void require_geometry(AttentionHeadGeometry geometry, const char* op) {
 
 inline void require_profile(AttentionHeadGeometry geometry, float scale, const char* op) {
     require_geometry(geometry, op);
-    const float expected = geometry.head_dim == 64 ? 0.125F : 0.11785113019775792073F;
+    const float expected = float(1.0 / std::sqrt(double(geometry.head_dim)));
     if (!std::isfinite(scale) || std::abs(scale - expected) > 1.0e-7f) {
         throw std::invalid_argument(std::string(op) + ": scale must be 1/sqrt(head_dim)");
     }

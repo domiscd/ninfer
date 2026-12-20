@@ -445,6 +445,7 @@ inline ArtifactPositionLimits artifact_position_limits(const std::string& path) 
         } catch (const std::exception&) { return 0; }
     };
     if (!json.is_object()) return out;
+    out.has_vision = json.contains("components") && json.at("components").contains("vision");
     out.text  = positions("text");
     out.draft = std::max(positions("dflash2"), positions("dflash"));
     try {

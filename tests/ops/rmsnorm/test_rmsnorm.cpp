@@ -357,6 +357,13 @@ int main() {
     failures +=
         run_case("rmsnorm offset10240 unaligned", {10240, 1, 7}, true, 2202U, 4.f, true, true);
     failures += run_case("rmsnorm plain10240", {10240, 1, 3}, false, 2203U);
+    for (bool offset : {false, true}) {
+        for (int rows : {1, 8, 16, 257, 1024})
+            failures += run_case("rmsnorm hidden6656", {6656, 1, rows}, offset, 2300U + rows, 4.F,
+                                 0, rows <= 16, 0, false, offset ? 1.e-8F : 1.e-5F);
+        failures += run_case("rmsnorm hidden6656 unaligned", {6656, 1, 7}, offset, 2311U, 1.e-5F, 1,
+                             true, 0, false, 1.e-8F, true);
+    }
     // Whole-vector MTP residual normalization; both public gain conventions share
     // the same width. Keep shape/stress coverage compact instead of sweeping T.
     failures += run_case("whole20480 offset", {20480, 1, 1}, true, 2401U, 4.F, 0, false, 0, true);

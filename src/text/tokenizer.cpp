@@ -201,7 +201,11 @@ ParsedPipeline parse_pipeline(const Json& root, const Json& model) {
     }
     require(root.contains("decoder") && type(root["decoder"], "ByteLevel"), "decoder");
     if (root.contains("post_processor") && !root["post_processor"].is_null()) {
-        require(type(root["post_processor"], "ByteLevel"), "post_processor");
+        const auto& post = root["post_processor"];
+        if (type(post, "TemplateProcessing"))
+            parse_template_post_processor(post, parsed.post_prefix_ids, parsed.post_suffix_ids);
+        else
+            require(type(post, "ByteLevel"), "post_processor");
     }
     if (model.contains("dropout") && !model["dropout"].is_null()) {
         require(model["dropout"].is_number() && model["dropout"] == 0, "model.dropout");

@@ -30,7 +30,7 @@ __device__ __forceinline__ std::int64_t nvfp4_tiled_scale_offset(int token, int 
 }
 
 template <class Geometry, int Threads, Nvfp4ScaleLayout Layout, class Input = __nv_bfloat16,
-          bool Programmatic = false>
+          bool Programmatic = false, bool Multiplier = false>
 __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_quantize_kernel(
     const Input* __restrict__ input, std::uint8_t* __restrict__ codes,
     std::uint8_t* __restrict__ scales, std::int32_t tokens, std::int32_t written_tokens,
@@ -63,8 +63,9 @@ __global__ __launch_bounds__(Threads, 512 / Threads) void nvfp4_a4_quantize_kern
 
     const int token                           = task / kGroupsPerRow;
     const int group                           = task - token * kGroupsPerRow;
-    const common::Nvfp4QuantizedK16 quantized = common::quantize_nvfp4_k16(
-        input + static_cast<std::int64_t>(token) * Geometry::kInputRows + group * 16, input_scale);
+    const auto* source = input + static_cast<std::int64_t>(token) * Geometry::kInputRows + group * 16;
+    const auto quantized = Multiplier ? common::quantize_nvfp4_mul_k16(source, input_scale)
+                                      : common::quantize_nvfp4_k16(source, input_scale);
     auto* code_destination =
         codes + static_cast<std::int64_t>(token) * Geometry::kCodeBytesPerRow + group * 8;
     common::store_vec(code_destination, make_uint2(quantized.codes_lo, quantized.codes_hi));

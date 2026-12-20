@@ -10,6 +10,7 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/keys/entry.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/keys/dispatch.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/merge.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/vocabulary.cu"
 )
 
 if(NINFER_TARGET STREQUAL "dgx_spark")

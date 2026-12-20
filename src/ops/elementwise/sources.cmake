@@ -1,4 +1,5 @@
 target_sources(ninfer_ops PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/packed_swiglu.cu"
   "${CMAKE_CURRENT_LIST_DIR}/add_bias.cu"
   "${CMAKE_CURRENT_LIST_DIR}/cast.cu"
   "${CMAKE_CURRENT_LIST_DIR}/scalar.cu"

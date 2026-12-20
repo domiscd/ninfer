@@ -29,6 +29,8 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
          (model_type == "qwen4_moe_text" || model_type == "qwen4_moe"))) {
         return Architecture::Qwen4Exp;
     }
+    if (architecture == "MuseGlimmerForConditionalGeneration" && model_type == "muse_glimmer_text")
+        return Architecture::MuseGlimmer;
     if (architecture == "Inkling2ForCausalLM" && model_type == "inkling2_text") {
 #if NINFER_ENABLE_INKLING2
         return Architecture::Inkling2;
@@ -66,6 +68,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen3_5MoeForCausalLM";
     case Architecture::Qwen4Exp:
         return "Qwen4ExpForCausalLM";
+    case Architecture::MuseGlimmer:
+        return "MuseGlimmerForConditionalGeneration";
     case Architecture::Inkling2:
         return "Inkling2ForCausalLM";
     case Architecture::GemmaEmbedding2:

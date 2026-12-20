@@ -229,6 +229,8 @@ void launch(Plan plan, const NormSource& source, const Tensor& base, const Weigh
         launch_profile<2048>(plan, source, base, projection, partials, prepared, finish, stream);
     else if (prepared.ne[0] == 4096)
         launch_profile<4096>(plan, source, base, projection, partials, prepared, finish, stream);
+    else if (prepared.ne[0] == 6656)
+        launch_profile<6656>(plan, source, base, projection, partials, prepared, finish, stream);
     else
         launch_profile<5120>(plan, source, base, projection, partials, prepared, finish, stream);
 }

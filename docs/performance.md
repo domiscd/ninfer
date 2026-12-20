@@ -75,6 +75,16 @@ hidden widths 2,048 and 2,560. This build predates the
 [PRO 6000 runtime shortlist measurements](performance/rtx-pro-6000.md#qwen4-35b-a3b-runtime-mtp-shortlist).
 Flash Next's current execution scope is documented [here](maintainer/qwen4_exp-model.md).
 
+## Muse Glimmer 1.5 30B
+
+[Measured behavior and reproduction](performance/muse-glimmer.md) cover BF16 and
+NVFP4 text, DFlash2, Vision and video on one Windows RTX PRO 6000 Blackwell.
+With one active request and a 160-token cap, target-only median decode ranged
+from 68.62 to 71.44 tokens/s across four prompts. Seven-token drafts ranged from
+108.76 for prose to 449.25 for counting, with higher median prompt time in each
+case. Tool-history distribution outliers and accumulated Vision feature drift
+limit numerical parity claims.
+
 ## LightOnOCR-3-0.8B on RTX PRO 6000 Blackwell
 
 On 2026-12-12, a Windows Release build (local changes on `fc4bca185`, CUDA 13.3,

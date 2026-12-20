@@ -1,3 +1,5 @@
+#include "ninfer/ops/dynamic_grouped_conv.h"
+#include "ops/common/host/operands.h"
 #include "ops/common/host/launch.h"
 #include "ops/dynamic_grouped_conv/add/launch.h"
 #include "core/device.h"
@@ -126,3 +128,28 @@ void launch(Plan plan, const Tensor& x, const Weight& weight, const Tensor& base
         launch_finish<5120>(projected, base, delta, residual, x.ne[1], tokens, stream);
 }
 } // namespace ninfer::ops::detail::dynamic_grouped_conv::add
+
+namespace ninfer::ops {
+
+void dynamic_grouped_conv_finish_add(const Tensor& projected, const Tensor& base_kernel,
+                                     const Tensor& finish_delta, Tensor& residual,
+                                     CudaExecutionView execution) {
+    constexpr int h = 6656;
+    constexpr auto op = "dynamic_grouped_conv_finish_add";
+    const int w = projected.ne[1], b = projected.ne[2];
+    if (w < 2 || w > 16 || b < 1 || b > INT32_MAX / w)
+        throw std::invalid_argument("dynamic_grouped_conv_finish_add: invalid geometry");
+    const auto check = [&](const Tensor& x, std::initializer_list<int> shape, const char* name) {
+        common::operand::tensor(x, DType::BF16, shape, 16, op, name, execution.device());
+        return common::operand::range(x, op);
+    };
+    const std::array ranges{check(projected, {h, w, b}, "projected"),
+                            check(base_kernel, {h, 2, 2}, "base_kernel"),
+                            check(finish_delta, {h / 16, 2, w, b}, "finish_delta"),
+                            check(residual, {h, w, b}, "residual")};
+    common::operand::disjoint(ranges, op);
+    detail::dynamic_grouped_conv::add::launch_finish<h>(
+        projected, base_kernel, finish_delta, residual, w, w * b, execution.stream());
+}
+
+} // namespace ninfer::ops

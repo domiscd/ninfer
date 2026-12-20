@@ -27,6 +27,8 @@ Attention/GDN 分布及 expert 几何。架构入口为 `Qwen3_5ForCausalLM`、`
 与 `Qwen4ExpForCausalLM`；后者当前支持 Text/Vision/MTP。Checkpoint 与可处理的表示组合使用同一架构入口。
 本 fork 将 `Qwen4ExpForCausalLM` 绑定到 Qwen3.8-Flash-Next，并保留 Text、Vision、MTP 和
 CausalScoring。该包使用自己的 Session、RankProgram 和状态布局，不继承 Qwen3.5 执行实现。
+[Muse Glimmer 1.5](muse-glimmer.md) 以 `MuseGlimmerForConditionalGeneration` 为独立架构入口，
+支持文本、图像、视频、DFlash2 和 CausalScoring。该包将固定滑窗状态与全局分页 KV 分开管理。
 源集成与硬件资格分别记录在[移植记录](upstream-ports.md#flash-next-v3)。
 
 V3 artifact 保存配置、物理对象、逻辑参数 Binding、使用位置的 Use 和 Frontend 资源。

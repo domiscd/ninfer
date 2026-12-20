@@ -9,7 +9,11 @@ namespace ninfer::ops::detail {
 namespace {
 const Mxfp8LinearShape& shape(int n, int k, LinearPolicy policy) {
     if (!valid_linear_policy(policy)) throw std::invalid_argument("mxfp8 linear: invalid policy");
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_RTX5090
+    if (n == 4608 && k == 1536) return kMxfp8N4608K1536;
+    if (n == 1536 && k == 1536) return kMxfp8N1536K1536;
+    if (n == 1536 && k == 8960) return kMxfp8N1536K8960;
+#elif NINFER_TARGET_SPARK
     const Mxfp8LinearShape* shapes[] = {
         &kMxfp8N12288K4096, &kMxfp8N4096K4096,  &kMxfp8N4096K6144,  &kMxfp8N77440K4096,
         &kMxfp8N2048K4096,  &kMxfp8N4096K1024,  &kMxfp8N2208K4096,  &kMxfp8N2176K4096,

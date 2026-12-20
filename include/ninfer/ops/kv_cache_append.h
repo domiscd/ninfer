@@ -113,7 +113,7 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const RaggedSequenceView&
  * contiguous device I32 [N]. Each packed token t in [0,N) belongs to segment
  * s=ragged.token_to_seq[t] and is written to cyclic slot positions[t] mod capacity of record
  * cache.k.records.byte_offsets[s] (D=128, Hkv=8, capacity 1024, 2048 or 4096), storing K bit-for-bit and
- * V as FP16_RNE(BF16 input). Each segment appends at most capacity tokens, cache storage does not
+ * V as FP16_RNE(BF16 input). Only the last capacity tokens per segment are stored, cache storage does not
  * overlap inputs or record offsets, inputs are unchanged, and unaddressed slots are preserved.
  */
 void kv_cache_append(const Tensor& k, const Tensor& v, const RaggedSequenceView& ragged,

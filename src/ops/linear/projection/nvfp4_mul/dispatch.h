@@ -22,6 +22,10 @@ Nvfp4MulRoute select_nvfp4_mul_n4096_k10240(int tokens);
 
 std::size_t nvfp4_mul_linear_workspace_capacity_bytes(int rows, int k, LinearPolicy policy,
                                                       int first, int last);
-void nvfp4_mul_dispatch(const Tensor&, const Weight&, Tensor&, LinearPolicy, cudaStream_t);
+void nvfp4_mul_dispatch(const Tensor&, const Weight&, Tensor&, LinearPolicy, MemoryArena*,
+                        cudaStream_t);
+Nvfp4MulRoute select_nvfp4_mul_blackwell(int k, int tokens);
+struct Nvfp4A4Workspace;
+void nvfp4_mul_a4(const Tensor&, const Weight&, Tensor&, Nvfp4A4Workspace, cudaStream_t);
 
 } // namespace ninfer::ops::detail

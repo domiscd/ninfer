@@ -5,6 +5,12 @@
 
 namespace ninfer::ops {
 
+/** Weightless RMS norm over width D, contiguous BF16 [D,M]. D is a multiple of 8.
+ * Uses FP32 reduction. Input and output may alias exactly or be disjoint.
+ * No auxiliary storage. Empty batches perform no device work. */
+void unweighted_rmsnorm(const Tensor& x, float epsilon, Tensor& out, CudaExecutionView execution);
+
+
 /**
  * Applies RMSNorm over the fastest dimension D=ne[0]. For each logical row r:
  *

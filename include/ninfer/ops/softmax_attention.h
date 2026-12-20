@@ -35,7 +35,7 @@ inline constexpr std::uint32_t kCausalAttentionMaximumVisibleKeys =
 /**
  * Dense, non-causal single-segment attention.
  *
- * The profiles are [D,H]=[64,12], [64,16] and [72,16], scale=1/sqrt(D). q/k/v are BF16 [D,H,T]
+ * The profiles are [D,H]=[64,12], [64,16], [72,16] and [96,16], scale=1/sqrt(D). q/k/v are BF16 [D,H,T]
  * with contiguous feature and head dimensions; their token stride may be padded. out is contiguous
  * BF16 [D,H,T], with T>0. Every query attends all T keys. q/k/v/out are mutually non-overlapping,
  * inputs are unchanged, out is completely overwritten, and the Op has no persistent state side

@@ -254,6 +254,7 @@ public:
     using GenerationCore = runtime::EngineCore<Qwen35>;
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
 #endif
+    using MuseGlimmer = runtime::InferenceInstance<models::muse_glimmer::RuntimeTypes>;
     using Qwen4 = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
 #if NINFER_ENABLE_INKLING2
     using Inkling = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
@@ -267,6 +268,8 @@ public:
                               std::unique_ptr<runtime::EngineCore<Inkling>>,
                               std::unique_ptr<runtime::CausalScoreCore<Inkling>>,
 #endif
+                              std::unique_ptr<runtime::EngineCore<MuseGlimmer>>,
+                              std::unique_ptr<runtime::CausalScoreCore<MuseGlimmer>>,
                               std::unique_ptr<runtime::EngineCore<Qwen4>>,
                               std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
                               std::unique_ptr<runtime::EmbeddingCore<GemmaEmbed2>>>;

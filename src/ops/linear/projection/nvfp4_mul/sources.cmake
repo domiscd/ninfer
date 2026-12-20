@@ -1,5 +1,9 @@
 target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/dispatch.cpp")
 
+if(NINFER_TARGET STREQUAL "rtx5090")
+  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/rtx5090.cu")
+endif()
+
 if(NINFER_TARGET STREQUAL "dgx_spark")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/dgx_spark/shapes/n8192_k1024.cu"

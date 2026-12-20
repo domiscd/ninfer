@@ -8,6 +8,7 @@
 #    include "models/qwen3_5/runtime_types.h"
 #endif
 #include "models/qwen4_exp/runtime_types.h"
+#include "models/muse_glimmer/runtime_types.h"
 #if NINFER_ENABLE_INKLING2
 #    include "models/inkling2/runtime_types.h"
 #endif
@@ -25,6 +26,7 @@ using ActiveModel = std::variant<
 #if NINFER_ENABLE_QWEN3_5
     std::unique_ptr<InferenceInstance<models::qwen3_5::RuntimeTypes>>,
 #endif
+    std::unique_ptr<InferenceInstance<models::muse_glimmer::RuntimeTypes>>,
 #if NINFER_ENABLE_INKLING2
     std::unique_ptr<InferenceInstance<models::inkling2::RuntimeTypes>>,
 #endif

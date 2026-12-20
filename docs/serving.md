@@ -58,6 +58,11 @@ Vision is disabled by default: its weights and Vision-specific unified-workspace
 allocated, and media requests and token-count requests fail with HTTP 400 `vision_disabled`. Add
 `--vision` when the server must accept image or video input. Speculative residency is likewise
 frozen by `--spec mtp|dflash|dflash2|dspark` and `--draft-tokens`; omitting `--spec` loads no speculative backend.
+[Muse Glimmer 1.5](maintainer/muse-glimmer.md) supports `--spec dflash2` with 1 to 15
+draft tokens and `--proposal-head full`, optionally together with `--vision` for images
+or video. Its global and sliding KV caches both require `bf16`. Set Host context capacity
+to zero. The model uses up to 20 sampling candidates in NInfer (the checkpoint specifies 64).
+
 `dspark` is Inkling-2-Mini's backend and uses `--proposal-head full`. Verification length follows
 `--spec-length-policy`: the fork defaults to `fixed` on every entry point, while `adaptive` adds a
 startup cost calibration and lets the Engine shorten or bypass verification per row.
@@ -474,6 +479,13 @@ candidate), which prefills and publishes the prefix once; the remaining question
 a time against that prefix, read-only in the context cache. The published prefix stays in the
 cache under normal retention, so a later call over the same `messages` starts warm.
 
+When a parallel call group is immediately followed by one result per call, Chat
+Completions matches unique, nonempty `tool_call_id` values and renders the results in
+declaration order. This keeps repeated calls to the same function distinguishable
+in templates such as Muse Glimmer's, which only print the function name. Media and
+explicit cache markers move with their result. Incomplete or ambiguous groups keep
+the input order.
+
 A string `name` on a `tool` message is accepted as an ignored, output-neutral compatibility
 extension for clients that mirror the function name onto tool results. It does not participate in
 tool identity, prompt rendering, or output. Non-string values are malformed; non-empty names on
@@ -548,7 +560,10 @@ and vision encoder.
 
 `messages` is in Chat Completions format, including image parts, and goes through the model's
 chat template. `model` is optional. `enable_thinking` defaults to `false`; a
-`chat_template_kwargs` object replaces it when present.
+`chat_template_kwargs` object replaces it when present. Tool definitions (`tools`),
+`tool_choice`, `parallel_tool_calls` and `reasoning_effort` follow Chat Completions
+validation and contribute to the rendered prompt. Supply the same options when
+matching a generation request to its hidden states.
 
 Name the layers with `layers`, an array of 1 to 8 integers, or with a single `layer`; sending
 both is an error, and sending neither reads the final normalized state (when `tap_point` is
@@ -565,7 +580,10 @@ An optional `tap_point` field selects which per-block hook point is captured:
 | `"mlp_output"` | FFN / MoE output (after active overlays) | `0..N-1` (explicit) | `hidden_size` |
 
 Block tap points (`attn_input`, `attn_output`, `mlp_input`, `mlp_output`) require explicit
-non-negative block indices (`0..N-1`) and are currently supported on Qwen4Exp models.
+non-negative block indices (`0..N-1`) and are supported on Qwen4Exp and Muse Glimmer.
+On Muse Glimmer all taps have 6,656 values. `-2` returns the normalized embedding or
+injected visual feature. Projection output taps precede their sandwich post-normalization.
+The final norm (`-1`) can be combined with any other post-layer tap.
 
 | Layer | Hidden state (`tap_point: "post_layer"`) |
 |---|---|
@@ -744,6 +762,13 @@ output/context limit instead of inserting partial control. `thinking_loop_guard`
 `thinking_budget_tokens` (whichever fires first closes reasoning), is ignored when thinking is
 disabled, and records `thinking_control_reason` (`"none"`, `"budget"`, or `"loop_guard"`) alongside
 `thinking_control_applied` in request logs.
+
+Muse Glimmer accepts `low`, `medium`, `high` and `xhigh` (default). `none` or
+`enable_thinking: false` directs a new assistant message to the user, or restricts the
+available recipients when tools are active. `self`, `commentary` and `user` are reserved
+recipient names. ATEM function calls become typed OpenAI or Anthropic calls. Strict tools
+must specify a closed object and unambiguous string or JSON parameter types. See
+[the protocol and scoring notes](maintainer/muse-glimmer.md#frontend).
 
 For Chat Completions, top-level `reasoning_effort` and `chat_template_kwargs.reasoning_effort` name
 the same option and must agree. `reasoning_effort: "none"` requests disabled thinking with any

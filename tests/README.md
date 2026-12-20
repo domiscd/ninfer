@@ -475,6 +475,57 @@ StateImage/KV snapshot at frontier 7, where `tokens_per_row=4` leaves one valid 
 three-entry raw tail. Native transaction tests exercise the corresponding model-owned source,
 capture, retirement, recovery and consecutive decode/terminal paths.
 
+## Muse Glimmer 1.5
+
+The host-only `ninfer_muse_glimmer_frontend_test` checks message routing, transactional
+decoding, typed ATEM arguments, visual layout and timestamp expansion. The
+`ninfer_grouped_attention_test`, `ninfer_muse_projections_test` and
+`ninfer_muse_grouped_conv_prepare_test` exercise the production CUDA routes against
+independent numerical oracles. The sliding-cache append suite covers multiple wraps.
+
+The optional real-model test uses the [full NVFP4 artifact](../docs/weight-conversion.md#muse-glimmer-15-30b).
+It skips without `NINFER_TEST_MUSE_GLIMMER_ARTIFACT`. Run one GPU test at a time.
+
+```bash
+export NINFER_TEST_MUSE_GLIMMER_ARTIFACT=/models/muse-full.ninfer
+build/tests/ninfer_muse_glimmer_real_test
+build/tests/ninfer_muse_glimmer_real_test 0 15
+build/tests/ninfer_muse_glimmer_real_test invariance
+build/tests/ninfer_muse_glimmer_real_test invariance 7
+build/tests/ninfer_muse_glimmer_real_test pressure
+build/tests/ninfer_muse_glimmer_real_test pressure dflash2
+```
+
+The first two invocations select graph with seven draft tokens and eager with fifteen.
+They compare all 794 prompt IDs in a typed tool history against the official NVFP4
+chat template and tokenizer (Transformers 5.19, revision
+`10be8b0abc62ea899ac715f7d9ad29517b203604`). They also cover reasoning budgets,
+seeded sampling, mixed requests, a prefill longer than the
+sliding window, video reuse, prompt taps, and an independent CausalScoring instance.
+The invariance cases compare greedy IDs and raw token logprobs across solo and paired
+decode, graph and eager execution, and 256- and 3,072-position prefill chunks. They test
+target-only and seven-token speculation separately.
+The last two force preemption with two private histories in small device pools and verify
+that replay preserves output and prompt readout counts. See [qualification](../docs/performance.md#muse-glimmer-15-30b)
+for the reference comparison and hardware actually tested.
+
+To check every quantized binding and activation multiplier against the original local
+safetensors, keep the full artifact variable set and provide both source directories.
+
+```bash
+export NINFER_TEST_MUSE_GLIMMER_NVFP4=/models/Muse-Glimmer-1.5-30B-NVFP4
+export NINFER_TEST_MUSE_GLIMMER_ASSISTANT=/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+python -m pytest tests/convert/test_muse_glimmer_real.py
+```
+
+To verify the same token IDs and request validation over HTTP, start the
+[example server](../docs/maintainer/muse-glimmer.md#serving) and run the test with
+Python 3.11. It uses the standard library.
+
+```bash
+NINFER_TEST_MUSE_GLIMMER_URL=http://127.0.0.1:18015 python tests/models/muse_glimmer/test_http_real.py
+```
+
 ## DFlash2 Engine integration
 
 The DFlash prefill regression checks actual KV contents after a StateImage fork and a conflicting

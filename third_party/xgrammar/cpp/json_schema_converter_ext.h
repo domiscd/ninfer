@@ -371,6 +371,7 @@ class GemmaToolCallingConverter : public JSONSchemaConverter {
 
 namespace converter_ext {
 
+std::string EscapeAtemAttribute(const std::string& value);
 XMLWrapper GetQwenXMLWrapper();
 XMLWrapper GetMiniMaxXMLWrapper();
 XMLWrapper GetDeepSeekXMLWrapper();

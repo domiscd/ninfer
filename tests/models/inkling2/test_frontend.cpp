@@ -719,6 +719,8 @@ void test_streaming_decoder(const inkling::Frontend& frontend, const text::Token
         auto session = frontend.make_output_session(
             prompt, {}, {}, {.budget = 2}, {}, {.constraints = ToolConstraintMode::Automatic});
         session.validate_generation_capacity(6); // budget(2) + control(3) + post(1)
+        require(session.model_token_budget_remaining(100) == 2,
+                "a speculative round may enter reasoning before the next scheduling point");
         bool rejected_small = false;
         try {
             session.validate_generation_capacity(5);

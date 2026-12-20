@@ -113,7 +113,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::fp8_block_dispatch(x, w, out, policy, workspace, stream);
         return;
     case QType::NVFP4_MUL:
-        detail::nvfp4_mul_dispatch(x, w, out, policy, stream);
+        detail::nvfp4_mul_dispatch(x, w, out, policy, workspace, stream);
         return;
     case QType::FP32:
     case QType::INT32:

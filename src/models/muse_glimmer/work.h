@@ -9,6 +9,7 @@
 #include "models/common/token_input.h"
 #include "models/muse_glimmer/execution_shape.h"
 #include "models/muse_glimmer/vision/control.h"
+#include "ninfer/ops/overlay.h"
 #include "runtime/executor/contract.h"
 
 #include <map>
@@ -36,6 +37,8 @@ struct WorkRow {
     bool sample                     = false;
     // Fork: distribution readout of this row's sampled tokens.
     TokenLogprobOptions logprobs;
+    // Runtime overlay binding (subspace_v1) for this row; disabled by default (Stock).
+    ops::RowOverlayBinding overlay{};
 };
 
 // Fork: prompt-position distribution readouts of one exclusive prefill window.

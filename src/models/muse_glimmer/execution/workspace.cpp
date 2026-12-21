@@ -7,6 +7,7 @@
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_topk.h"
+#include "ninfer/ops/packed_swiglu.h"
 #include "ninfer/ops/sliding_window_attention.h"
 #include "ninfer/ops/grouped_attention.h"
 #include "ninfer/ops/sampling.h"
@@ -30,9 +31,16 @@ std::size_t main_body_bytes(const ModelProfile& p, int columns, bool decode) {
     WorkspaceLayoutBuilder a;
     (void)workspace::text(a, p.config.text, columns);
     if (decode) scratch(a, ops::grouped_attention_decode_workspace_bytes(columns));
-    for (const auto& layer : p.text.layers)
+    for (const auto& layer : p.text.layers) {
         for (const auto* proj : {&layer.qkvg, &layer.output, &layer.gate_up, &layer.down})
             scratch(a, linear_bytes(*proj, 1, columns));
+        if (columns > 128 && layer.gate_up.qtype == QType::NVFP4_MUL &&
+            layer.down.qtype == QType::NVFP4_MUL && ops::allows_a4(layer.gate_up.policy) &&
+            ops::allows_a4(layer.down.policy)) {
+            scratch(a, ops::gate_up_swiglu_down_workspace_bytes(columns, layer.gate_up.k,
+                                                                layer.down.k));
+        }
+    }
     return a.peak_bytes();
 }
 

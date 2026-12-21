@@ -1,4 +1,5 @@
 #include "ninfer/ops/overlay.h"
+#include "ninfer/ops/residual_add_rmsnorm.h"
 
 #include "cuda_fixture.h"
 #include "ops/op_tester.h"
@@ -1357,10 +1358,388 @@ int test_lora_moe_down_combine(int H, int I, int E, int K) {
     return failures;
 }
 
+int test_h6656_subspace_paths() {
+    int failures    = 0;
+    auto& env       = cuda_environment();
+    const auto exec = env.default_execution;
+    constexpr int H = 6656;
+    constexpr int B = 4;
+    constexpr int T = 2;
+    constexpr int M = B * T;
+    constexpr int Layer = 14;
+
+    const auto q_r3 = make_orthonormal_q(H, 3, 1401);
+    const auto q_r8 = make_orthonormal_q(H, 8, 1402);
+    std::vector<float> d_scale(H);
+    fill_uniform(d_scale, 1403, 0.96F, 1.04F);
+
+    GuardedDeviceBuffer dev_q3(q_r3.size() * sizeof(float));
+    GuardedDeviceBuffer dev_q8(q_r8.size() * sizeof(float));
+    GuardedDeviceBuffer dev_d(d_scale.size() * sizeof(float));
+    dev_q3.copy_from_host(q_r3.data(), dev_q3.bytes());
+    dev_q8.copy_from_host(q_r8.data(), dev_q8.bytes());
+    dev_d.copy_from_host(d_scale.data(), dev_d.bytes());
+
+    std::vector<ops::SubspaceOverlayDeviceSlot> slots(ops::kMaxOverlaySlots);
+    // Slot 0: :unbound shape (H=6656, rank=3, d_ptr=nullptr)
+    slots[0].active      = 1;
+    slots[0].hidden_size = H;
+    slots[0].num_layers  = 52;
+    slots[0].num_experts = 0;
+    auto& s0             = slots[0].layers[Layer];
+    s0.q_cols            = static_cast<const float*>(dev_q3.data());
+    s0.rank              = 3;
+    s0.has_attn          = 1;
+    s0.has_shared        = 1;
+    s0.has_routed        = 1;
+    for (int k = 0; k < 3; ++k) {
+        s0.w_attn[k]       = 1.05F - 0.17F * k;
+        s0.w_shared_mlp[k] = 0.95F - 0.13F * k;
+        s0.w_routed_mlp[k] = 0.85F - 0.11F * k;
+    }
+
+    // Slot 1: rank=3 with non-null d_ptr (row_norm_scale)
+    slots[1].active      = 1;
+    slots[1].hidden_size = H;
+    slots[1].num_layers  = 52;
+    auto& s1             = slots[1].layers[Layer];
+    s1.q_cols            = static_cast<const float*>(dev_q3.data());
+    s1.attn_row_norm_scale = static_cast<const float*>(dev_d.data());
+    s1.shared_mlp_row_norm_scale = static_cast<const float*>(dev_d.data());
+    s1.rank              = 3;
+    s1.has_attn          = 1;
+    s1.has_shared        = 1;
+    s1.has_routed        = 1;
+    for (int k = 0; k < 3; ++k) {
+        s1.w_attn[k]       = 0.90F - 0.10F * k;
+        s1.w_shared_mlp[k] = 1.15F - 0.20F * k;
+        s1.w_routed_mlp[k] = 0.75F + 0.05F * k;
+    }
+
+    // Slot 2: rank=8 (5..16 L2-re-read path)
+    slots[2].active      = 1;
+    slots[2].hidden_size = H;
+    slots[2].num_layers  = 52;
+    auto& s2             = slots[2].layers[Layer];
+    s2.q_cols            = static_cast<const float*>(dev_q8.data());
+    s2.rank              = 8;
+    s2.has_attn          = 1;
+    s2.has_shared        = 1;
+    for (int k = 0; k < 8; ++k) {
+        s2.w_attn[k]       = 1.0F / (1.0F + 0.2F * k);
+        s2.w_shared_mlp[k] = 0.9F / (1.0F + 0.15F * k);
+    }
+
+    GuardedDeviceBuffer dev_slots(slots.size() * sizeof(ops::SubspaceOverlayDeviceSlot));
+    dev_slots.copy_from_host(slots.data(), dev_slots.bytes());
+
+    std::array<ops::RowOverlayBinding, B> bindings{};
+    bindings[0] = {.subspace_slot = -1, .subspace_scale = 0.0F};
+    bindings[1] = {.subspace_slot = 0, .subspace_scale = 1.0F};
+    bindings[2] = {.subspace_slot = 1, .subspace_scale = 0.65F};
+    bindings[3] = {.subspace_slot = 0, .subspace_scale = 0.0F};
+    GuardedDeviceBuffer dev_bindings(bindings.size() * sizeof(ops::RowOverlayBinding));
+    dev_bindings.copy_from_host(bindings.data(), dev_bindings.bytes());
+
+    const auto* d_sl = static_cast<const ops::SubspaceOverlayDeviceSlot*>(dev_slots.data());
+    const auto* d_bd = static_cast<const ops::RowOverlayBinding*>(dev_bindings.data());
+
+    std::vector<float> y_host(std::size_t(H) * M);
+    fill_uniform(y_host, 1410, -4.0F, 4.0F);
+    round_to_bf16(y_host);
+    const auto y_bits = encode_bf16(y_host);
+    GuardedDeviceBuffer dev_y(y_bits.size() * sizeof(std::uint16_t));
+    GuardedDeviceBuffer dev_acc(y_bits.size() * sizeof(std::uint16_t));
+    Tensor t_y(dev_y.span(), DType::BF16, {H, M});
+    Tensor t_acc(dev_acc.span(), DType::BF16, {H, M});
+
+    // 1. Dense [T=2, B=4] AttnOut (rank=3 d_ptr=nullptr + rank=3 d_ptr!=nullptr + stock/scale=0)
+    dev_y.copy_from_host(y_bits.data(), dev_y.bytes());
+    ops::subspace_project(t_y, nullptr, ops::SubspaceTarget::AttnOut, Layer, d_sl, d_bd, T,
+                          nullptr, exec);
+    cuda_synchronize();
+    {
+        const auto got_bits = from_device<std::uint16_t>(dev_y.data(), y_bits.size());
+        const auto got_f32  = from_device_bf16(dev_y.data(), y_bits.size());
+        for (int col = 0; col < M; ++col) {
+            const int row         = col / T;
+            const std::size_t off = std::size_t(col) * H;
+            if (row == 0 || row == 3) {
+                std::vector<std::uint16_t> g(got_bits.begin() + off, got_bits.begin() + off + H);
+                std::vector<std::uint16_t> e(y_bits.begin() + off, y_bits.begin() + off + H);
+                failures += verify_exact("h6656 AttnOut stock/scale0 bit-exact", g, e);
+            } else {
+                const int slot_id = bindings[row].subspace_slot;
+                const auto& ld    = slots[slot_id].layers[Layer];
+                const float* d    = (slot_id == 1) ? d_scale.data() : nullptr;
+                const auto exp    = project_column_fp64(y_host.data() + off, H, 3, q_r3.data(),
+                                                        ld.w_attn, d, bindings[row].subspace_scale);
+                std::vector<double> got_col(got_f32.begin() + off, got_f32.begin() + off + H);
+                failures += verify_pointwise("h6656 AttnOut active", got_col, exp,
+                                             bf16_subspace_criterion());
+            }
+        }
+    }
+
+    // 2. Ragged token_to_row SharedMlp in-place + RoutedMlp accumulate
+    const std::vector<std::int32_t> tok2row{0, 1, 2, 1, 3, 2, 0, 1};
+    GuardedDeviceBuffer dev_t2r(tok2row.size() * sizeof(std::int32_t));
+    dev_t2r.copy_from_host(tok2row.data(), dev_t2r.bytes());
+    const auto* d_tr = static_cast<const std::int32_t*>(dev_t2r.data());
+
+    std::vector<float> acc_host(std::size_t(H) * M);
+    fill_uniform(acc_host, 1411, -3.0F, 3.0F);
+    round_to_bf16(acc_host);
+    const auto acc_bits = encode_bf16(acc_host);
+
+    dev_acc.copy_from_host(acc_bits.data(), dev_acc.bytes());
+    dev_y.copy_from_host(y_bits.data(), dev_y.bytes());
+    ops::subspace_project(t_acc, nullptr, ops::SubspaceTarget::SharedMlp, Layer, d_sl, d_bd, 0,
+                          d_tr, exec);
+    ops::subspace_project(t_y, &t_acc, ops::SubspaceTarget::RoutedMlp, Layer, d_sl, d_bd, 0, d_tr,
+                          exec);
+    cuda_synchronize();
+    {
+        const auto got_f32 = from_device_bf16(dev_acc.data(), acc_bits.size());
+        for (int col = 0; col < M; ++col) {
+            const int row         = tok2row[col];
+            const std::size_t off = std::size_t(col) * H;
+            std::vector<double> exp(H, 0.0);
+            if (row == 0 || row == 3) {
+                for (int i = 0; i < H; ++i)
+                    exp[i] = static_cast<double>(acc_host[off + i]) + static_cast<double>(y_host[off + i]);
+            } else {
+                const int slot_id = bindings[row].subspace_slot;
+                const auto& ld    = slots[slot_id].layers[Layer];
+                const float* d    = (slot_id == 1) ? d_scale.data() : nullptr;
+                const auto es     = project_column_fp64(acc_host.data() + off, H, 3, q_r3.data(),
+                                                        ld.w_shared_mlp, d,
+                                                        bindings[row].subspace_scale);
+                const auto er     = project_column_fp64(y_host.data() + off, H, 3, q_r3.data(),
+                                                        ld.w_routed_mlp, nullptr,
+                                                        bindings[row].subspace_scale);
+                for (int i = 0; i < H; ++i) exp[i] = es[i] + er[i];
+            }
+            std::vector<double> got_col(got_f32.begin() + off, got_f32.begin() + off + H);
+            failures += verify_pointwise("h6656 ragged Shared+Routed", got_col, exp,
+                                         PointwiseCriterion{2.5e-2, 1.0e-2});
+        }
+    }
+
+    // 3. Fixed-rank paths (rank=1, 2, 4) and rank=8 (5..16 L2-re-read path) at H=6656
+    for (int rank : {1, 2, 4, 8}) {
+        auto sl_copy             = slots;
+        auto& ld                 = sl_copy[2].layers[Layer];
+        ld.rank                  = rank;
+        ld.q_cols                = static_cast<const float*>(dev_q8.data());
+        ld.has_attn              = 1;
+        for (int k = 0; k < rank; ++k) ld.w_attn[k] = 1.0F / (1.0F + 0.2F * k);
+        dev_slots.copy_from_host(sl_copy.data(), dev_slots.bytes());
+
+        std::array<ops::RowOverlayBinding, B> bd_r{};
+        bd_r[0] = {.subspace_slot = 2, .subspace_scale = 1.0F};
+        bd_r[1] = {.subspace_slot = 2, .subspace_scale = 0.75F};
+        bd_r[2] = {.subspace_slot = -1, .subspace_scale = 0.0F};
+        bd_r[3] = {.subspace_slot = 2, .subspace_scale = 0.0F};
+        dev_bindings.copy_from_host(bd_r.data(), dev_bindings.bytes());
+        dev_y.copy_from_host(y_bits.data(), dev_y.bytes());
+
+        ops::subspace_project(t_y, nullptr, ops::SubspaceTarget::AttnOut, Layer, d_sl, d_bd, T,
+                              nullptr, exec);
+        cuda_synchronize();
+        const auto got_bits = from_device<std::uint16_t>(dev_y.data(), y_bits.size());
+        const auto got_f32  = from_device_bf16(dev_y.data(), y_bits.size());
+        for (int col = 0; col < M; ++col) {
+            const int row         = col / T;
+            const std::size_t off = std::size_t(col) * H;
+            const std::string lbl = "h6656 rank=" + std::to_string(rank);
+            if (row == 2 || row == 3) {
+                std::vector<std::uint16_t> g(got_bits.begin() + off, got_bits.begin() + off + H);
+                std::vector<std::uint16_t> e(y_bits.begin() + off, y_bits.begin() + off + H);
+                failures += verify_exact((lbl + " exact").c_str(), g, e);
+            } else {
+                const auto exp = project_column_fp64(y_host.data() + off, H, rank, q_r8.data(),
+                                                     ld.w_attn, nullptr, bd_r[row].subspace_scale);
+                std::vector<double> got_col(got_f32.begin() + off, got_f32.begin() + off + H);
+                failures += verify_pointwise(lbl, got_col, exp, bf16_subspace_criterion());
+            }
+        }
+    }
+
+    failures += dev_q3.verify_guards("h6656_q3") + dev_q8.verify_guards("h6656_q8") +
+                dev_d.verify_guards("h6656_d") + dev_slots.verify_guards("h6656_slots") +
+                dev_bindings.verify_guards("h6656_bindings") + dev_t2r.verify_guards("h6656_t2r") +
+                dev_y.verify_guards("h6656_y") + dev_acc.verify_guards("h6656_acc");
+    return failures;
+}
+
+int test_h6656_fused_post_residual_subspace() {
+    int failures    = 0;
+    auto& env       = cuda_environment();
+    const auto exec = env.default_execution;
+    constexpr int H = 6656;
+    constexpr int Layer = 14;
+
+    const auto q_r3 = make_orthonormal_q(H, 3, 1501);
+    std::vector<float> d_scale(H);
+    fill_uniform(d_scale, 1502, 0.96F, 1.04F);
+    GuardedDeviceBuffer dev_q3(q_r3.size() * sizeof(float));
+    GuardedDeviceBuffer dev_d(d_scale.size() * sizeof(float));
+    dev_q3.copy_from_host(q_r3.data(), dev_q3.bytes());
+    dev_d.copy_from_host(d_scale.data(), dev_d.bytes());
+
+    std::vector<ops::SubspaceOverlayDeviceSlot> slots(ops::kMaxOverlaySlots);
+    slots[0].active      = 1;
+    slots[0].hidden_size = H;
+    slots[0].num_layers  = 52;
+    auto& s0             = slots[0].layers[Layer];
+    s0.q_cols            = static_cast<const float*>(dev_q3.data());
+    s0.rank              = 3;
+    s0.has_attn          = 1;
+    s0.has_shared        = 1;
+    for (int k = 0; k < 3; ++k) {
+        s0.w_attn[k]       = 1.05F - 0.17F * k;
+        s0.w_shared_mlp[k] = 0.95F - 0.13F * k;
+    }
+    slots[1] = slots[0];
+    slots[1].layers[Layer].attn_row_norm_scale = static_cast<const float*>(dev_d.data());
+    slots[1].layers[Layer].shared_mlp_row_norm_scale = static_cast<const float*>(dev_d.data());
+    GuardedDeviceBuffer dev_slots(slots.size() * sizeof(ops::SubspaceOverlayDeviceSlot));
+    dev_slots.copy_from_host(slots.data(), dev_slots.bytes());
+
+    std::vector<float> pw(H), nw(H);
+    fill_uniform(pw, 1503, 0.8F, 1.2F);
+    fill_uniform(nw, 1504, 0.8F, 1.2F);
+    round_to_bf16(pw);
+    round_to_bf16(nw);
+    const auto pw_bits = encode_bf16(pw);
+    const auto nw_bits = encode_bf16(nw);
+    GuardedDeviceBuffer dev_pw(pw_bits.size() * 2), dev_nw(nw_bits.size() * 2);
+    dev_pw.copy_from_host(pw_bits.data(), dev_pw.bytes());
+    dev_nw.copy_from_host(nw_bits.data(), dev_nw.bytes());
+    Tensor t_pw(dev_pw.span(), DType::BF16, {H});
+    Tensor t_nw(dev_nw.span(), DType::BF16, {H});
+
+    // Chunk invariance check: col 0 at T=1 vs T=8 vs T=257 must be bit-exact.
+    constexpr int maxT = 257;
+    std::vector<float> res_h(std::size_t(H) * maxT), br_h(std::size_t(H) * maxT);
+    fill_uniform(res_h, 1505, -2.0F, 2.0F);
+    fill_uniform(br_h, 1506, -2.0F, 2.0F);
+    round_to_bf16(res_h);
+    round_to_bf16(br_h);
+    const auto res_bits = encode_bf16(res_h);
+    const auto br_bits  = encode_bf16(br_h);
+    GuardedDeviceBuffer dev_res(res_bits.size() * 2), dev_br(br_bits.size() * 2),
+        dev_norm(res_bits.size() * 2);
+    GuardedDeviceBuffer dev_res_ref(res_bits.size() * 2), dev_br_ref(br_bits.size() * 2),
+        dev_norm_ref(res_bits.size() * 2);
+    std::array<ops::RowOverlayBinding, 4> bd{};
+    bd[0] = {.subspace_slot = 0, .subspace_scale = 1.0F};
+    bd[1] = {.subspace_slot = 1, .subspace_scale = 0.65F};
+    bd[2] = {.subspace_slot = -1, .subspace_scale = 0.0F};
+    bd[3] = {.subspace_slot = 0, .subspace_scale = 0.0F};
+    GuardedDeviceBuffer dev_bd(bd.size() * sizeof(ops::RowOverlayBinding));
+    dev_bd.copy_from_host(bd.data(), dev_bd.bytes());
+
+    const auto* d_sl = static_cast<const ops::SubspaceOverlayDeviceSlot*>(dev_slots.data());
+    const auto* d_bd = static_cast<const ops::RowOverlayBinding*>(dev_bd.data());
+    std::vector<std::uint16_t> col0_res, col0_norm;
+    for (int t : {1, 8, 257}) {
+        const std::size_t elems = std::size_t(H) * t;
+        dev_res.copy_from_host(res_bits.data(), elems * 2);
+        dev_br.copy_from_host(br_bits.data(), elems * 2);
+        dev_res_ref.copy_from_host(res_bits.data(), elems * 2);
+        dev_br_ref.copy_from_host(br_bits.data(), elems * 2);
+        Tensor tr(dev_res.span(), DType::BF16, {H, t});
+        Tensor tb(dev_br.span(), DType::BF16, {H, t});
+        Tensor tn(dev_norm.span(), DType::BF16, {H, t});
+        Tensor trr(dev_res_ref.span(), DType::BF16, {H, t});
+        Tensor tbr(dev_br_ref.span(), DType::BF16, {H, t});
+        Tensor tnr(dev_norm_ref.span(), DType::BF16, {H, t});
+        ops::subspace_project(tbr, nullptr, ops::SubspaceTarget::AttnOut, Layer, d_sl, d_bd, t,
+                              nullptr, exec);
+        ops::post_rmsnorm_residual_add_rmsnorm(trr, tbr, t_pw, 1e-5F, true, t_nw, 1e-5F, true, trr,
+                                               tnr, exec);
+        ops::post_rmsnorm_residual_add_rmsnorm_subspace(
+            tr, tb, t_pw, 1e-5F, true, t_nw, 1e-5F, true, tr, tn, ops::SubspaceTarget::AttnOut,
+            Layer, d_sl, d_bd, t, nullptr, exec);
+        cuda_synchronize();
+        const auto br_after = from_device<std::uint16_t>(dev_br.data(), elems);
+        std::vector<std::uint16_t> br_exp(br_bits.begin(), br_bits.begin() + elems);
+        failures += verify_exact("fused_post branch immutable", br_after, br_exp);
+        const auto rf = from_device<std::uint16_t>(dev_res.data(), elems);
+        const auto nf = from_device<std::uint16_t>(dev_norm.data(), elems);
+        const auto rrf = from_device_bf16(dev_res_ref.data(), elems);
+        const auto nrf = from_device_bf16(dev_norm_ref.data(), elems);
+        const auto rf_f = from_device_bf16(dev_res.data(), elems);
+        const auto nf_f = from_device_bf16(dev_norm.data(), elems);
+        std::vector<double> rref_d(rrf.begin(), rrf.end()), nref_d(nrf.begin(), nrf.end());
+        std::vector<double> rfg_d(rf_f.begin(), rf_f.end()), nfg_d(nf_f.begin(), nf_f.end());
+        failures += verify_pointwise("fused_post res equiv", rfg_d, rref_d, bf16_subspace_criterion());
+        failures += verify_pointwise("fused_post norm equiv", nfg_d, nref_d, bf16_subspace_criterion());
+        std::vector<std::uint16_t> c0r(rf.begin(), rf.begin() + H);
+        std::vector<std::uint16_t> c0n(nf.begin(), nf.begin() + H);
+        if (col0_res.empty()) {
+            col0_res  = std::move(c0r);
+            col0_norm = std::move(c0n);
+        } else {
+            failures += verify_exact("fused_post col0 res invariance", c0r, col0_res);
+            failures += verify_exact("fused_post col0 norm invariance", c0n, col0_norm);
+        }
+    }
+
+    // Ragged batch (slot 0, slot 1 w/ d_ptr, stock -1, scale=0) + SharedMlp NextOff=false
+    const std::vector<std::int32_t> tok2row{0, 1, 2, 3, 1, 0, 2, 1};
+    GuardedDeviceBuffer dev_t2r(tok2row.size() * 4);
+    dev_t2r.copy_from_host(tok2row.data(), dev_t2r.bytes());
+    const auto* d_tr = static_cast<const std::int32_t*>(dev_t2r.data());
+    {
+        constexpr int M = 8;
+        const std::size_t elems = std::size_t(H) * M;
+        dev_res.copy_from_host(res_bits.data(), elems * 2);
+        dev_br.copy_from_host(br_bits.data(), elems * 2);
+        dev_res_ref.copy_from_host(res_bits.data(), elems * 2);
+        dev_br_ref.copy_from_host(br_bits.data(), elems * 2);
+        Tensor tr(dev_res.span(), DType::BF16, {H, M}), tb(dev_br.span(), DType::BF16, {H, M}),
+            tn(dev_norm.span(), DType::BF16, {H, M});
+        Tensor trr(dev_res_ref.span(), DType::BF16, {H, M}),
+            tbr(dev_br_ref.span(), DType::BF16, {H, M}),
+            tnr(dev_norm_ref.span(), DType::BF16, {H, M});
+        ops::subspace_project(tbr, nullptr, ops::SubspaceTarget::SharedMlp, Layer, d_sl, d_bd, 0,
+                              d_tr, exec);
+        ops::post_rmsnorm_residual_add_rmsnorm(trr, tbr, t_pw, 1e-5F, true, t_nw, 1e-5F, false, trr,
+                                               tnr, exec);
+        ops::post_rmsnorm_residual_add_rmsnorm_subspace(
+            tr, tb, t_pw, 1e-5F, true, t_nw, 1e-5F, false, tr, tn, ops::SubspaceTarget::SharedMlp,
+            Layer, d_sl, d_bd, 0, d_tr, exec);
+        cuda_synchronize();
+        const auto rf = from_device_bf16(dev_res.data(), elems);
+        const auto nf = from_device_bf16(dev_norm.data(), elems);
+        const auto rrf = from_device_bf16(dev_res_ref.data(), elems);
+        const auto nrf = from_device_bf16(dev_norm_ref.data(), elems);
+        failures += verify_pointwise("fused_post ragged res",
+                                     std::vector<double>(rf.begin(), rf.end()),
+                                     std::vector<double>(rrf.begin(), rrf.end()),
+                                     bf16_subspace_criterion());
+        failures += verify_pointwise("fused_post ragged norm",
+                                     std::vector<double>(nf.begin(), nf.end()),
+                                     std::vector<double>(nrf.begin(), nrf.end()),
+                                     bf16_subspace_criterion());
+    }
+    failures += dev_q3.verify_guards("fp_q3") + dev_d.verify_guards("fp_d") +
+                dev_slots.verify_guards("fp_slots") + dev_pw.verify_guards("fp_pw") +
+                dev_nw.verify_guards("fp_nw") + dev_res.verify_guards("fp_res") +
+                dev_br.verify_guards("fp_br") + dev_norm.verify_guards("fp_norm") +
+                dev_bd.verify_guards("fp_bd") + dev_t2r.verify_guards("fp_t2r");
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = test_mixed_batch_dense_and_ragged();
+    failures += test_h6656_subspace_paths();
+    failures += test_h6656_fused_post_residual_subspace();
     failures += test_lora_residual_add_for_hidden(2048); // fast register-cached path
     failures += test_lora_residual_add_for_hidden(256);  // general H % 8 == 0 path
     failures += test_lora_attn_out_projection(4096, 2048); // QSA AttnOut fast path + MPOA

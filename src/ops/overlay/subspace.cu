@@ -16,10 +16,24 @@ constexpr const char* kOp = "subspace_project";
 constexpr int kThreads    = 256;
 constexpr int kWarps      = kThreads / 32;
 
+constexpr int kHiddenH6656  = 6656;
+constexpr int kThreadsH6656 = 832;
+constexpr int kWarpsH6656   = kThreadsH6656 / 32;
+static_assert(kThreadsH6656 * 8 == kHiddenH6656, "H=6656 must map exactly to 832 threads x 8 BF16");
+static_assert(kWarpsH6656 <= 32, "H=6656 warp count must fit in one warp-level reduction");
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_down_sync(0xffffffffU, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_allreduce_sum(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffU, v, offset);
     }
     return v;
 }
@@ -304,6 +318,239 @@ __global__ __launch_bounds__(kThreads) void subspace_project_kernel(
         } else {
             *reinterpret_cast<uint4*>(y_col + base) = f32_to_bf16_8(yv);
         }
+    }
+}
+
+template <int FixedRank>
+__device__ __forceinline__ void apply_h6656_fixed_rank(
+    float (&yv)[8], const float* __restrict__ q_cols, const float* __restrict__ w_ptr,
+    float req_scale, int base, int warp, int lane,
+    float (&warp_dots)[kMaxSubspaceRank][kWarpsH6656]) {
+    float4 q0_reg[FixedRank];
+    float4 q1_reg[FixedRank];
+#pragma unroll
+    for (int k = 0; k < FixedRank; ++k) {
+        const float* qk = q_cols + std::int64_t(k) * kHiddenH6656 + base;
+        q0_reg[k]       = __ldg(reinterpret_cast<const float4*>(qk));
+        q1_reg[k]       = __ldg(reinterpret_cast<const float4*>(qk + 4));
+    }
+
+    float acc[FixedRank];
+#pragma unroll
+    for (int k = 0; k < FixedRank; ++k) {
+        const float4 q0 = q0_reg[k];
+        const float4 q1 = q1_reg[k];
+        float a         = fmaf(q0.x, yv[0], 0.0F);
+        a               = fmaf(q0.y, yv[1], a);
+        a               = fmaf(q0.z, yv[2], a);
+        a               = fmaf(q0.w, yv[3], a);
+        a               = fmaf(q1.x, yv[4], a);
+        a               = fmaf(q1.y, yv[5], a);
+        a               = fmaf(q1.z, yv[6], a);
+        a               = fmaf(q1.w, yv[7], a);
+        acc[k]          = a;
+    }
+
+#pragma unroll
+    for (int k = 0; k < FixedRank; ++k) {
+        const float sum = warp_sum(acc[k]);
+        if (lane == 0) warp_dots[k][warp] = sum;
+    }
+    __syncthreads();
+
+    float partial[FixedRank];
+#pragma unroll
+    for (int k = 0; k < FixedRank; ++k) {
+        partial[k] = (lane < kWarpsH6656) ? warp_dots[k][lane] : 0.0F;
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+#pragma unroll
+        for (int k = 0; k < FixedRank; ++k) {
+            partial[k] += __shfl_xor_sync(0xffffffffU, partial[k], offset);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < FixedRank; ++k) {
+        const float ck = req_scale * __ldg(w_ptr + k) * partial[k];
+        if (ck == 0.0F) continue;
+        const float4 q0 = q0_reg[k];
+        const float4 q1 = q1_reg[k];
+        yv[0]           = fmaf(-ck, q0.x, yv[0]);
+        yv[1]           = fmaf(-ck, q0.y, yv[1]);
+        yv[2]           = fmaf(-ck, q0.z, yv[2]);
+        yv[3]           = fmaf(-ck, q0.w, yv[3]);
+        yv[4]           = fmaf(-ck, q1.x, yv[4]);
+        yv[5]           = fmaf(-ck, q1.y, yv[5]);
+        yv[6]           = fmaf(-ck, q1.z, yv[6]);
+        yv[7]           = fmaf(-ck, q1.w, yv[7]);
+    }
+}
+
+// Fast 1-pass H=6656 specialization (Muse Glimmer):
+// 6656 = 832 threads (26 warps) x 8 BF16 elements = exact single-CTA fit with no loop.
+// - rank <= 4 (including :unbound rank=3): 1 read of y, 1 read of Q (cached in registers),
+//   1 single __syncthreads() (second stage uses warp_allreduce_sum across 26 warps), 1 write of y.
+// - rank 5..16: 1 read of y (held in registers), 2 L2 reads of Q, 1 __syncthreads(), 1 write of y.
+template <bool Accumulate>
+__global__ __launch_bounds__(kThreadsH6656, 1) void subspace_project_h6656_kernel(
+    __nv_bfloat16* __restrict__ y_data, __nv_bfloat16* __restrict__ acc_data, int columns,
+    int tokens_per_row, const std::int32_t* __restrict__ token_to_row, SubspaceTarget target,
+    std::uint32_t layer, const SubspaceOverlayDeviceSlot* __restrict__ device_slots,
+    const RowOverlayBinding* __restrict__ row_bindings) {
+    const int col = static_cast<int>(blockIdx.x);
+    if (col >= columns) return;
+
+    const int row                   = token_to_row ? __ldg(token_to_row + col) : (col / tokens_per_row);
+    const std::int32_t slot_idx     = __ldg(&row_bindings[row].subspace_slot);
+    const float req_scale           = __ldg(&row_bindings[row].subspace_scale);
+
+    bool apply = (slot_idx >= 0 && slot_idx < static_cast<std::int32_t>(kMaxOverlaySlots) &&
+                  req_scale != 0.0F);
+    const SubspaceLayerDevice* layer_desc = nullptr;
+    const float* w_ptr                    = nullptr;
+    const float* d_ptr                    = nullptr;
+    const float* q_cols                   = nullptr;
+    int rank                              = 0;
+
+    if (apply) {
+        const SubspaceOverlayDeviceSlot* slot = device_slots + slot_idx;
+        if (!__ldg(&slot->active) || layer >= __ldg(&slot->num_layers) ||
+            static_cast<int>(__ldg(&slot->hidden_size)) != kHiddenH6656) {
+            apply = false;
+        } else {
+            layer_desc = &slot->layers[layer];
+            rank       = __ldg(&layer_desc->rank);
+            q_cols     = layer_desc->q_cols;
+            if (rank <= 0 || rank > static_cast<int>(kMaxSubspaceRank) || !q_cols) {
+                apply = false;
+            } else {
+                const std::uint8_t has_attn   = __ldg(&layer_desc->has_attn);
+                const std::uint8_t has_shared = __ldg(&layer_desc->has_shared);
+                const std::uint8_t has_routed = __ldg(&layer_desc->has_routed);
+                const std::uint8_t has_mask   = __ldg(&layer_desc->has_mask);
+                switch (target) {
+                case SubspaceTarget::AttnOut:
+                    apply = (has_attn != 0) || (layer_desc->attn_row_norm_scale != nullptr);
+                    w_ptr = has_attn ? layer_desc->w_attn : nullptr;
+                    d_ptr = layer_desc->attn_row_norm_scale;
+                    break;
+                case SubspaceTarget::SharedMlp:
+                    apply = (has_shared != 0) || (layer_desc->shared_mlp_row_norm_scale != nullptr);
+                    w_ptr = has_shared ? layer_desc->w_shared_mlp : nullptr;
+                    d_ptr = layer_desc->shared_mlp_row_norm_scale;
+                    break;
+                case SubspaceTarget::RoutedMlp:
+                    apply = (has_routed != 0);
+                    w_ptr = layer_desc->w_routed_mlp;
+                    d_ptr = nullptr;
+                    break;
+                case SubspaceTarget::RoutedMlpUnmasked:
+                    apply = (has_routed != 0) && (has_mask == 0);
+                    w_ptr = layer_desc->w_routed_mlp;
+                    d_ptr = nullptr;
+                    break;
+                }
+            }
+        }
+    }
+
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int base         = tid * 8;
+    __nv_bfloat16* y_col   = y_data + std::int64_t(col) * kHiddenH6656;
+    __nv_bfloat16* acc_col = Accumulate ? (acc_data + std::int64_t(col) * kHiddenH6656) : nullptr;
+
+    if (!apply) {
+        if constexpr (Accumulate) {
+            const uint4 y_raw   = *reinterpret_cast<const uint4*>(y_col + base);
+            const uint4 acc_raw = *reinterpret_cast<const uint4*>(acc_col + base);
+            float yv[8], av[8];
+            bf16_8_to_f32(y_raw, yv);
+            bf16_8_to_f32(acc_raw, av);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) av[j] += yv[j];
+            *reinterpret_cast<uint4*>(acc_col + base) = f32_to_bf16_8(av);
+        }
+        return;
+    }
+
+    const uint4 y_raw = *reinterpret_cast<const uint4*>(y_col + base);
+    float yv[8];
+    bf16_8_to_f32(y_raw, yv);
+
+    __shared__ float warp_dots[kMaxSubspaceRank][kWarpsH6656];
+
+    if (w_ptr != nullptr) {
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        if (rank == 3) {
+            apply_h6656_fixed_rank<3>(yv, q_cols, w_ptr, req_scale, base, warp, lane, warp_dots);
+        } else if (rank == 1) {
+            apply_h6656_fixed_rank<1>(yv, q_cols, w_ptr, req_scale, base, warp, lane, warp_dots);
+        } else if (rank == 2) {
+            apply_h6656_fixed_rank<2>(yv, q_cols, w_ptr, req_scale, base, warp, lane, warp_dots);
+        } else if (rank == 4) {
+            apply_h6656_fixed_rank<4>(yv, q_cols, w_ptr, req_scale, base, warp, lane, warp_dots);
+        } else {
+            // Rank 5..16: keep yv[8] in registers (1 read of y), re-read L2-hot Q.
+            for (int k = 0; k < rank; ++k) {
+                const float* qk = q_cols + std::int64_t(k) * kHiddenH6656 + base;
+                const float4 q0 = __ldg(reinterpret_cast<const float4*>(qk));
+                const float4 q1 = __ldg(reinterpret_cast<const float4*>(qk + 4));
+                float a         = fmaf(q0.x, yv[0], 0.0F);
+                a               = fmaf(q0.y, yv[1], a);
+                a               = fmaf(q0.z, yv[2], a);
+                a               = fmaf(q0.w, yv[3], a);
+                a               = fmaf(q1.x, yv[4], a);
+                a               = fmaf(q1.y, yv[5], a);
+                a               = fmaf(q1.z, yv[6], a);
+                a               = fmaf(q1.w, yv[7], a);
+                const float sum = warp_sum(a);
+                if (lane == 0) warp_dots[k][warp] = sum;
+            }
+            __syncthreads();
+            for (int k = 0; k < rank; ++k) {
+                const float partial = (lane < kWarpsH6656) ? warp_dots[k][lane] : 0.0F;
+                const float total   = warp_allreduce_sum(partial);
+                const float ck      = req_scale * __ldg(w_ptr + k) * total;
+                if (ck == 0.0F) continue;
+                const float* qk = q_cols + std::int64_t(k) * kHiddenH6656 + base;
+                const float4 q0 = __ldg(reinterpret_cast<const float4*>(qk));
+                const float4 q1 = __ldg(reinterpret_cast<const float4*>(qk + 4));
+                yv[0]           = fmaf(-ck, q0.x, yv[0]);
+                yv[1]           = fmaf(-ck, q0.y, yv[1]);
+                yv[2]           = fmaf(-ck, q0.z, yv[2]);
+                yv[3]           = fmaf(-ck, q0.w, yv[3]);
+                yv[4]           = fmaf(-ck, q1.x, yv[4]);
+                yv[5]           = fmaf(-ck, q1.y, yv[5]);
+                yv[6]           = fmaf(-ck, q1.z, yv[6]);
+                yv[7]           = fmaf(-ck, q1.w, yv[7]);
+            }
+        }
+    }
+
+    if (d_ptr != nullptr) {
+        const float4 d0 = __ldg(reinterpret_cast<const float4*>(d_ptr + base));
+        const float4 d1 = __ldg(reinterpret_cast<const float4*>(d_ptr + base + 4));
+        yv[0] *= fmaf(req_scale, d0.x - 1.0F, 1.0F);
+        yv[1] *= fmaf(req_scale, d0.y - 1.0F, 1.0F);
+        yv[2] *= fmaf(req_scale, d0.z - 1.0F, 1.0F);
+        yv[3] *= fmaf(req_scale, d0.w - 1.0F, 1.0F);
+        yv[4] *= fmaf(req_scale, d1.x - 1.0F, 1.0F);
+        yv[5] *= fmaf(req_scale, d1.y - 1.0F, 1.0F);
+        yv[6] *= fmaf(req_scale, d1.z - 1.0F, 1.0F);
+        yv[7] *= fmaf(req_scale, d1.w - 1.0F, 1.0F);
+    }
+
+    if constexpr (Accumulate) {
+        const uint4 acc_raw = *reinterpret_cast<const uint4*>(acc_col + base);
+        float av[8];
+        bf16_8_to_f32(acc_raw, av);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) av[j] += yv[j];
+        *reinterpret_cast<uint4*>(acc_col + base) = f32_to_bf16_8(av);
+    } else {
+        *reinterpret_cast<uint4*>(y_col + base) = f32_to_bf16_8(yv);
     }
 }
 
@@ -711,14 +958,27 @@ void subspace_project(Tensor& y, Tensor* accumulate_into, SubspaceTarget target,
         operand::tensor(*accumulate_into, DType::BF16, {hidden, columns}, 16, kOp,
                         "accumulate_into", execution.device());
         operand::disjoint(operand::range(y, kOp), operand::range(*accumulate_into, kOp), kOp);
-        subspace_project_kernel<true><<<columns, kThreads, 0, execution.stream()>>>(
-            static_cast<__nv_bfloat16*>(y.data),
-            static_cast<__nv_bfloat16*>(accumulate_into->data), hidden, columns, tokens_per_row,
-            token_to_row, target, layer, device_slots, row_bindings);
+        if (hidden == kHiddenH6656) {
+            subspace_project_h6656_kernel<true><<<columns, kThreadsH6656, 0, execution.stream()>>>(
+                static_cast<__nv_bfloat16*>(y.data),
+                static_cast<__nv_bfloat16*>(accumulate_into->data), columns, tokens_per_row,
+                token_to_row, target, layer, device_slots, row_bindings);
+        } else {
+            subspace_project_kernel<true><<<columns, kThreads, 0, execution.stream()>>>(
+                static_cast<__nv_bfloat16*>(y.data),
+                static_cast<__nv_bfloat16*>(accumulate_into->data), hidden, columns, tokens_per_row,
+                token_to_row, target, layer, device_slots, row_bindings);
+        }
     } else {
-        subspace_project_kernel<false><<<columns, kThreads, 0, execution.stream()>>>(
-            static_cast<__nv_bfloat16*>(y.data), nullptr, hidden, columns, tokens_per_row,
-            token_to_row, target, layer, device_slots, row_bindings);
+        if (hidden == kHiddenH6656) {
+            subspace_project_h6656_kernel<false><<<columns, kThreadsH6656, 0, execution.stream()>>>(
+                static_cast<__nv_bfloat16*>(y.data), nullptr, columns, tokens_per_row, token_to_row,
+                target, layer, device_slots, row_bindings);
+        } else {
+            subspace_project_kernel<false><<<columns, kThreads, 0, execution.stream()>>>(
+                static_cast<__nv_bfloat16*>(y.data), nullptr, hidden, columns, tokens_per_row,
+                token_to_row, target, layer, device_slots, row_bindings);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

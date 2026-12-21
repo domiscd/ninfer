@@ -30,7 +30,8 @@ private:
 } // namespace
 
 Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfile> profile)
-    : profile(std::move(profile)), device_weight_bytes(model.storage_stats().device_capacity_bytes),
+    : profile(std::move(profile)), overlays(model.overlays()),
+      device_weight_bytes(model.storage_stats().device_capacity_bytes),
       host_weight_bytes(model.storage_stats().host_capacity_bytes) {
     if (!this->profile || this->profile->local.rank != model.rank_plan().rank ||
         this->profile->local.size != model.rank_plan().size ||

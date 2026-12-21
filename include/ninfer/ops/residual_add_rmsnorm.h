@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/tensor.h"
+#include "ninfer/ops/overlay.h"
 
 namespace ninfer::ops {
 
@@ -62,5 +63,50 @@ void post_rmsnorm_residual_add_rmsnorm(const Tensor& residual, const Tensor& bra
                                        const Tensor& post_weight, const Tensor& next_weight,
                                        float epsilon, float output_scale, Tensor& residual_out,
                                        Tensor& normalized_out, CudaExecutionView execution);
+
+/**
+ * Fused post-norm (with BF16 intermediate rounding), residual add, and chained next norm:
+ *
+ *   norm1[d,m]          = RN_BF16(FP32(branch[d,m]) * rsqrt(mean_d(FP32(branch[:,m])^2) + post_epsilon) * post_gain[d])
+ *   r[d,m]              = RN_BF16(FP32(residual[d,m]) + FP32(norm1[d,m]))
+ *   normalized_out[d,m] = RN_BF16(FP32(r[d,m]) * rsqrt(mean_d(FP32(r[:,m])^2) + next_epsilon) * next_gain[d])
+ *
+ * where gain[d] = unit_offset ? 1 + FP32(weight[d]) : FP32(weight[d]).
+ * Preserves both BF16 rounding boundaries (`norm1` and `r`) identically to calling
+ * ops::rmsnorm(), ops::residual_add(), and ops::rmsnorm() sequentially.
+ */
+void post_rmsnorm_residual_add_rmsnorm(const Tensor& residual, const Tensor& branch,
+                                       const Tensor& post_weight, float post_epsilon,
+                                       bool post_unit_offset, const Tensor& next_weight,
+                                       float next_epsilon, bool next_unit_offset,
+                                       Tensor& residual_out, Tensor& normalized_out,
+                                       CudaExecutionView execution);
+
+/**
+ * Fused subspace_v1 projection into post-norm (with BF16 intermediate rounding), residual add,
+ * and chained next norm for D == 6656 (Muse Glimmer).
+ *
+ * Preserves all intermediate BF16 semantic boundaries identically to calling:
+ *   1. ops::subspace_project(branch, nullptr, target, layer, device_slots, row_bindings,
+ *                            tokens_per_row, token_to_row, execution)
+ *   2. ops::post_rmsnorm_residual_add_rmsnorm(residual, branch, post_weight, post_epsilon,
+ *                                             post_unit_offset, next_weight, next_epsilon,
+ *                                             next_unit_offset, residual_out, normalized_out,
+ *                                             execution)
+ *
+ * Executes as a single 832-thread uint4-vectorized kernel without writing the projected branch
+ * back to global memory (`branch` is never modified). Untouched rows (slot < 0, scale == 0,
+ * layer untouched, or target disabled) skip all Q loads. Strictly per-column deterministic across
+ * arbitrary M / chunk sizes.
+ *
+ * Requires D == 6656 and 16-byte alignment on all BF16 tensors. residual_out may exactly alias
+ * residual; normalized_out must be disjoint from residual_out and all inputs.
+ */
+void post_rmsnorm_residual_add_rmsnorm_subspace(
+    const Tensor& residual, const Tensor& branch, const Tensor& post_weight, float post_epsilon,
+    bool post_unit_offset, const Tensor& next_weight, float next_epsilon, bool next_unit_offset,
+    Tensor& residual_out, Tensor& normalized_out, SubspaceTarget target, std::uint32_t layer,
+    const SubspaceOverlayDeviceSlot* device_slots, const RowOverlayBinding* row_bindings,
+    std::int32_t tokens_per_row, const std::int32_t* token_to_row, CudaExecutionView execution);
 
 } // namespace ninfer::ops

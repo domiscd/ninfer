@@ -24,6 +24,7 @@ struct RowLayout {
     TensorRegion sampling_positions;
     TensorRegion count_columns;
     TensorRegion anchors;
+    TensorRegion row_overlays;
 };
 
 struct RaggedLayout {
@@ -38,6 +39,7 @@ struct PackedPrefillLayout {
     TensorRegion destination_offsets;
     TensorRegion tables;
     TensorRegion sampled_offsets;
+    TensorRegion row_overlays;
 };
 
 struct VerifyLayerLayout {

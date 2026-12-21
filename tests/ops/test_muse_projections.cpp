@@ -7,6 +7,8 @@
 #include "ninfer/ops/linear_topk.h"
 #include "ninfer/ops/logit_softcap.h"
 #include "ninfer/ops/packed_swiglu.h"
+#include "ninfer/ops/residual_add.h"
+#include "ninfer/ops/residual_add_rmsnorm.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ops/linear/weights.h"
 #include "ops/quantized_weight.h"
@@ -215,6 +217,147 @@ void pointwise(DeviceContext& ctx) {
     swiglu.require("packed swiglu", .003);
 }
 
+void fused_post_norm_exact(DeviceContext& ctx) {
+    constexpr int d = 6656;
+    const auto g1_h = random_input(d, 701), g2_h = random_input(d, 702);
+    auto dg1 = upload(ctx, g1_h), dg2 = upload(ctx, g2_h);
+    Tensor w1(dg1.span(), DType::BF16, {d}), w2(dg2.span(), DType::BF16, {d});
+    for (int t : {1, 8, 17, 129}) {
+        const auto res_h = random_input(std::size_t(d) * t, 710 + t);
+        const auto br_h  = random_input(std::size_t(d) * t, 730 + t);
+        for (bool next_offset : {true, false}) {
+            auto dr_ref = upload(ctx, res_h), db_ref = upload(ctx, br_h);
+            auto dr_fus = upload(ctx, res_h), db_fus = upload(ctx, br_h);
+            DeviceBuffer dt(ctx.device(), std::size_t(d) * t * 2);
+            DeviceBuffer do_ref(ctx.device(), std::size_t(d) * t * 2);
+            DeviceBuffer do_fus(ctx.device(), std::size_t(d) * t * 2);
+            Tensor r_ref(dr_ref.span(), DType::BF16, {d, t}),
+                b_ref(db_ref.span(), DType::BF16, {d, t}), tmp(dt.span(), DType::BF16, {d, t}),
+                o_ref(do_ref.span(), DType::BF16, {d, t});
+            Tensor r_fus(dr_fus.span(), DType::BF16, {d, t}),
+                b_fus(db_fus.span(), DType::BF16, {d, t}),
+                o_fus(do_fus.span(), DType::BF16, {d, t});
+            ops::rmsnorm(b_ref, w1, 1.e-5f, true, tmp, ctx.execution_view());
+            ops::residual_add(tmp, r_ref, ctx.execution_view());
+            ops::rmsnorm(r_ref, w2, 1.e-6f, next_offset, o_ref, ctx.execution_view());
+            ops::post_rmsnorm_residual_add_rmsnorm(r_fus, b_fus, w1, 1.e-5f, true, w2, 1.e-6f,
+                                                   next_offset, r_fus, o_fus, ctx.execution_view());
+            ctx.synchronize();
+            std::vector<Word> hr1(std::size_t(d) * t), hr2(hr1.size()), ho1(hr1.size()),
+                ho2(hr1.size());
+            dr_ref.copy_to_host(hr1.data(), dr_ref.size());
+            dr_fus.copy_to_host(hr2.data(), dr_fus.size());
+            do_ref.copy_to_host(ho1.data(), do_ref.size());
+            do_fus.copy_to_host(ho2.data(), do_fus.size());
+            if (hr1 != hr2 || ho1 != ho2)
+                throw std::runtime_error("fused post_rmsnorm_residual_add_rmsnorm mismatch");
+        }
+    }
+    std::cout << "fused post_rmsnorm_residual_add_rmsnorm exact=0-bit" << std::endl;
+}
+
+void fused_swiglu_linear_exact(DeviceContext& ctx) {
+    constexpr int n = 6656, k = 19968;
+    oracle::PatternedWeightOptions options;
+    options.weight_scale = .003713f;
+    options.input_scale  = .001931f;
+    auto host            = oracle::make_patterned_weight(QType::NVFP4_MUL, n, k, 441U, options);
+    auto data            = upload(ctx, host.payload);
+    const auto w         = host.device_weight(data.span());
+    const auto max_t     = 257;
+    const auto gu_h      = random_input(std::size_t(2 * k) * max_t, 801);
+    auto dgu             = upload(ctx, gu_h);
+    const auto ws_bytes =
+        ops::linear_workspace_capacity_bytes(QType::NVFP4_MUL, n, k, ops::LinearPolicy::AllowA4, 1,
+                                             max_t);
+    DeviceBuffer backing(ctx.device(), std::max<std::size_t>(256, ws_bytes));
+    MemoryArena scratch(backing.span());
+    DeviceBuffer dact(ctx.device(), std::size_t(k) * max_t * 2);
+    DeviceBuffer do_ref(ctx.device(), std::size_t(n) * max_t * 2);
+    DeviceBuffer do_fus(ctx.device(), std::size_t(n) * max_t * 2);
+    std::vector<Word> first_col;
+    for (int t : {1, 8, 16, 32, 129, 257}) {
+        Tensor gu(dgu.span(), DType::BF16, {2 * k, t});
+        Tensor act(dact.span(), DType::BF16, {k, t});
+        Tensor o_ref(do_ref.span(), DType::BF16, {n, t});
+        Tensor o_fus(do_fus.span(), DType::BF16, {n, t});
+        ops::packed_swiglu(gu, act, ctx.execution_view());
+        ops::linear(act, w, o_ref, ops::LinearPolicy::AllowA4, scratch, ctx.execution_view());
+        ops::packed_swiglu_linear(gu, act, w, o_fus, ops::LinearPolicy::AllowA4, scratch,
+                                  ctx.execution_view());
+        ctx.synchronize();
+        std::vector<Word> h_ref(std::size_t(n) * t), h_fus(std::size_t(n) * t);
+        do_ref.copy_to_host(h_ref.data(), h_ref.size() * 2);
+        do_fus.copy_to_host(h_fus.data(), h_fus.size() * 2);
+        if (h_ref != h_fus)
+            throw std::runtime_error("fused packed_swiglu_linear mismatch at t=" +
+                                     std::to_string(t));
+        std::vector<Word> col0(h_fus.begin(), h_fus.begin() + n);
+        if (first_col.empty()) first_col = std::move(col0);
+        else if (col0 != first_col)
+            throw std::runtime_error("fused packed_swiglu_linear col-0 drift at t=" +
+                                     std::to_string(t));
+    }
+    std::cout << "fused packed_swiglu_linear exact=0-bit" << std::endl;
+}
+
+void fused_gate_up_swiglu_down_exact(DeviceContext& ctx) {
+    constexpr int gu_n = 39936, gu_k = 6656, dn_n = 6656, dn_k = 19968;
+    oracle::PatternedWeightOptions opt_gu, opt_dn;
+    opt_gu.weight_scale = .003713f;
+    opt_gu.input_scale  = .001931f;
+    opt_dn.weight_scale = .002917f;
+    opt_dn.input_scale  = .002113f;
+    auto h_gu = oracle::make_patterned_weight(QType::NVFP4_MUL, gu_n, gu_k, 501U, opt_gu);
+    auto h_dn = oracle::make_patterned_weight(QType::NVFP4_MUL, dn_n, dn_k, 502U, opt_dn);
+    auto d_gu_w = upload(ctx, h_gu.payload);
+    auto d_dn_w = upload(ctx, h_dn.payload);
+    const auto w_gu = h_gu.device_weight(d_gu_w.span());
+    const auto w_dn = h_dn.device_weight(d_dn_w.span());
+
+    constexpr int max_t = 1024;
+    const auto x_h = random_input(std::size_t(gu_k) * max_t, 901);
+    auto dx = upload(ctx, x_h);
+    const auto ws_bytes = std::max(
+        ops::gate_up_swiglu_down_workspace_bytes(max_t, gu_k, dn_k),
+        std::max(ops::linear_workspace_capacity_bytes(QType::NVFP4_MUL, gu_n, gu_k,
+                                                      ops::LinearPolicy::AllowA4, 1, max_t),
+                 ops::linear_workspace_capacity_bytes(QType::NVFP4_MUL, dn_n, dn_k,
+                                                      ops::LinearPolicy::AllowA4, 1, max_t)));
+    DeviceBuffer backing(ctx.device(), ws_bytes);
+    MemoryArena scratch(backing.span());
+    DeviceBuffer dgu(ctx.device(), std::size_t(gu_n) * max_t * 2);
+    DeviceBuffer dact(ctx.device(), std::size_t(dn_k) * max_t * 2);
+    DeviceBuffer do_ref(ctx.device(), std::size_t(dn_n) * max_t * 2);
+    DeviceBuffer do_fus(ctx.device(), std::size_t(dn_n) * max_t * 2);
+
+    std::vector<Word> first_col;
+    for (int t : {129, 256, 257, 384, 512, 1024}) {
+        Tensor x(dx.span(), DType::BF16, {gu_k, t});
+        Tensor gu(dgu.span(), DType::BF16, {gu_n, t});
+        Tensor act(dact.span(), DType::BF16, {dn_k, t});
+        Tensor o_ref(do_ref.span(), DType::BF16, {dn_n, t});
+        Tensor o_fus(do_fus.span(), DType::BF16, {dn_n, t});
+        ops::linear(x, w_gu, gu, ops::LinearPolicy::AllowA4, scratch, ctx.execution_view());
+        ops::packed_swiglu_linear(gu, act, w_dn, o_ref, ops::LinearPolicy::AllowA4, scratch,
+                                  ctx.execution_view());
+        ops::gate_up_swiglu_down_linear(x, w_gu, w_dn, o_fus, scratch, ctx.execution_view());
+        ctx.synchronize();
+        std::vector<Word> h_ref(std::size_t(dn_n) * t), h_fus(std::size_t(dn_n) * t);
+        do_ref.copy_to_host(h_ref.data(), h_ref.size() * 2);
+        do_fus.copy_to_host(h_fus.data(), h_fus.size() * 2);
+        if (h_ref != h_fus)
+            throw std::runtime_error("fused gate_up_swiglu_down_linear mismatch at t=" +
+                                     std::to_string(t));
+        std::vector<Word> col0(h_fus.begin(), h_fus.begin() + dn_n);
+        if (first_col.empty()) first_col = std::move(col0);
+        else if (col0 != first_col)
+            throw std::runtime_error("fused gate_up_swiglu_down_linear col-0 drift at t=" +
+                                     std::to_string(t));
+    }
+    std::cout << "fused gate_up_swiglu_down_linear exact=0-bit" << std::endl;
+}
+
 void finish_conv(DeviceContext& ctx, int width) {
     constexpr int h = 6656, g = h / 16, b = 3;
     const int count = width * b;
@@ -335,6 +478,9 @@ int main() {
     try {
         DeviceContext ctx;
         pointwise(ctx);
+        fused_post_norm_exact(ctx);
+        fused_swiglu_linear_exact(ctx);
+        fused_gate_up_swiglu_down_exact(ctx);
         for (int w : {2, 8, 16}) finish_conv(ctx, w);
         vision_patch(ctx);
         selector(ctx);

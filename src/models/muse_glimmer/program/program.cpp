@@ -36,6 +36,8 @@ RankProgramImpl::~RankProgramImpl() {
         drain();
     } catch (const std::logic_error&) { std::terminate(); } catch (...) {
     }
+    overlay_graphs.reset();
+    overlay_graph_plan.reset();
     graphs.reset();
     graph_inputs.reset();
 }
@@ -182,12 +184,18 @@ std::optional<runtime::ExecutionEvent<ExecutionTypes>> RankProgramImpl::poll() {
     return out;
 }
 
-// Sleeps on the active stream rather than occupying a core while the GPU works.
+// Sleeps on the active stream (or the draft-readback event while waiting to request
+// constrained grammar masks, so mask evaluation overlaps the in-flight target forward).
 void RankProgramImpl::wait_for_device() const {
-    if (compute)
-        device.synchronize();
-    else if (context)
+    if (compute) {
+        if (compute->phase == ComputePhase::Decision && !compute->requested && !compute->decision &&
+            std::holds_alternative<SpeculativeWork>(compute->request.work.operation))
+            drafts_done.synchronize();
+        else
+            device.synchronize();
+    } else if (context) {
         CUDA_CHECK(cudaStreamSynchronize(device.transfer_stream()));
+    }
 }
 
 void RankProgramImpl::advance_context() {
@@ -249,7 +257,8 @@ RankExecutionObservation RankProgramImpl::observation() const {
     RankExecutionObservation out;
     const auto peak            = std::max({resources.workspace.peak_used(),
                                 resources.vision ? resources.vision->workspace_peak_bytes() : 0,
-                                graphs ? graphs->workspace_peak() : 0});
+                                graphs ? graphs->workspace_peak() : 0,
+                                overlay_graphs ? overlay_graphs->workspace_peak() : 0});
     out.workspace_peak_bytes   = std::max(lifetime_peak, peak);
     out.measurement_peak_bytes = peak;
     return out;
@@ -281,6 +290,7 @@ void RankProgramImpl::reset_peaks() {
     resources.workspace.reset_peak();
     if (resources.vision) resources.vision->reset_peaks();
     if (graphs) graphs->reset_workspace_peak();
+    if (overlay_graphs) overlay_graphs->reset_workspace_peak();
 }
 
 } // namespace ninfer::models::muse_glimmer::detail
@@ -346,6 +356,16 @@ GraphPreparationSample RankProgram::prepare_execution(GraphPreparationMode mode)
 }
 
 void RankProgram::release_execution() { impl_->release_graphs(); }
+
+bool RankProgram::needs_overlay_graph_refresh() const {
+    return impl_->needs_overlay_graph_refresh();
+}
+
+void RankProgram::prepare_overlay_graphs() { impl_->prepare_overlay_graphs(); }
+
+void RankProgram::release_overlay_graphs_if_unused() {
+    impl_->release_overlay_graphs_if_unused();
+}
 
 void RankProgram::reset_measurement_peaks() noexcept { impl_->reset_peaks(); }
 

@@ -98,6 +98,7 @@ execution::BatchView RankProgramImpl::decode_batch(std::int32_t t, std::int32_t 
         .live_rows           = row(g.live_rows, b),
         .main_tables         = row(g.main_tables, b),
         .max_visible_tokens  = visible,
+        .row_overlays        = resources.tensor(g.row_overlays).slice(1, 0, b),
     };
 }
 
@@ -124,12 +125,14 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
         i64(frame.packed.source_offsets)[0]      = offsets.source;
         i64(frame.packed.destination_offsets)[0] = offsets.destination;
         i32(frame.packed.tables)[0]              = r.main_table.index;
+        static_cast<ops::RowOverlayBinding*>(host(frame.packed.row_overlays).data)[0] = r.overlay;
 
         upload_region(frame.main.ids.region, std::size_t(len) * sizeof(std::int32_t));
         upload_region(frame.main.positions.region, std::size_t(len) * sizeof(std::int32_t));
         upload_region(frame.packed.source_offsets.region, sizeof(std::int64_t));
         upload_region(frame.packed.destination_offsets.region, sizeof(std::int64_t));
         upload_region(frame.packed.tables.region, sizeof(std::int32_t));
+        upload_region(frame.packed.row_overlays.region, sizeof(ops::RowOverlayBinding));
         f.sequence_ragged = upload_ragged(frame.packed.ragged, 1);
 
         if (frame.sampling) {
@@ -160,6 +163,7 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
             .live_rows           = {},
             .main_tables         = row(frame.packed.tables, 1),
             .max_visible_tokens  = visible,
+            .row_overlays        = resources.tensor(frame.packed.row_overlays).slice(1, 0, 1),
         };
         return;
     }
@@ -181,6 +185,8 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
                 0);
     std::fill_n(i64(g.source_offsets) + live, b - live, -1);
     std::fill_n(i64(g.destination_offsets) + live, b - live, -1);
+    auto* overlay_dst = static_cast<ops::RowOverlayBinding*>(host(g.row_overlays).data);
+    std::fill_n(overlay_dst + live, b - live, ops::RowOverlayBinding{});
     if (frame.dflash2) {
         pad(g.base_positions, 0);
         pad(g.proposal_rows, 0);
@@ -205,6 +211,7 @@ void RankProgramImpl::prepare_inputs(std::span<const WorkRow> rows, const BatchP
         i32(g.count_slots)[idx]         = r.member.residency.lane.value;
         i32(g.sampling_positions)[idx]  = r.sampling_position;
         i32(g.anchors)[idx]             = count ? r.ids.front() : 0;
+        overlay_dst[idx]                = r.overlay;
         if (frame.dflash2) {
             i32(g.base_positions)[idx] = r.main_frontier;
             i32(g.proposal_rows)[idx]  = depth != 0;
@@ -263,6 +270,7 @@ void RankProgramImpl::prepare_packed_inputs(const ForwardWork& work) {
 
     int tokens = 0, segments = 0;
     std::uint32_t visible = 0;
+    auto* overlay_dst     = static_cast<ops::RowOverlayBinding*>(host(layout.row_overlays).data);
     for (const auto member : plan.members) {
         const auto& input               = work.rows[member];
         const auto offsets              = input.states.at(rank);
@@ -285,6 +293,7 @@ void RankProgramImpl::prepare_packed_inputs(const ForwardWork& work) {
         i64(layout.source_offsets)[segments]      = offsets.source;
         i64(layout.destination_offsets)[segments] = offsets.destination;
         i32(layout.tables)[segments]              = input.main_table.index;
+        overlay_dst[segments]                     = input.overlay;
         visible = std::max(visible, input.main_frontier + static_cast<std::uint32_t>(len));
         tokens += len;
         ++segments;
@@ -307,6 +316,8 @@ void RankProgramImpl::prepare_packed_inputs(const ForwardWork& work) {
     upload(layout.source_offsets, segments);
     upload(layout.destination_offsets, segments);
     upload(layout.tables, segments);
+    upload_region(layout.row_overlays.region,
+                  std::size_t(segments) * sizeof(ops::RowOverlayBinding));
     packed.update.ragged = upload_ragged(layout.ragged, segments);
 
     ++f.attention.forwards;
@@ -325,6 +336,7 @@ void RankProgramImpl::prepare_packed_inputs(const ForwardWork& work) {
         .live_rows           = {},
         .main_tables         = row(layout.tables, segments),
         .max_visible_tokens  = visible,
+        .row_overlays        = resources.tensor(layout.row_overlays).slice(1, 0, segments),
     };
 }
 
@@ -339,30 +351,38 @@ void RankProgramImpl::request_decision() {
     } else if (!forward || forward->sample == SampleKind::None) {
         return;
     }
-    runtime::DecisionRequest request;
-    request.vocabulary  = parameters.profile->public_tokens;
     const auto rows     = work_rows(f.request.work);
     const auto& members = work_batch(f.request.work).members;
+    const auto is_needed = [&](std::uint32_t i) {
+        return rows[i].constrained &&
+               !(forward && forward->kind == ForwardKind::Prefill && !rows[i].sample);
+    };
+    std::size_t constrained_count = 0;
+    for (const auto i : members) {
+        if (is_needed(i)) ++constrained_count;
+    }
+    if (!constrained_count) {
+        f.decision.emplace();
+        return;
+    }
+    runtime::DecisionRequest request;
+    request.vocabulary = parameters.profile->public_tokens;
+    request.rows.reserve(constrained_count);
+    const auto* draft_ids =
+        spec ? static_cast<const TokenId*>(host_output(frame.dflash2->draft_ids).data) : nullptr;
     for (std::size_t physical = 0; physical < members.size(); ++physical) {
         const auto i = members[physical];
-        if (!rows[i].constrained ||
-            (forward && forward->kind == ForwardKind::Prefill && !rows[i].sample))
-            continue;
-        runtime::DecisionRequest::Row input{i, {}};
+        if (!is_needed(i)) continue;
+        auto& input  = request.rows.emplace_back();
+        input.member = i;
         if (spec) {
-            const auto* ids =
-                static_cast<const TokenId*>(host_output(frame.dflash2->draft_ids).data);
-            for (std::uint32_t step = 0; step < spec->draft_extents[i]; ++step)
-                input.drafts.push_back(ids[physical * spec->speculative->head_columns + step]);
+            const auto count  = spec->draft_extents[i];
+            const auto* begin = draft_ids + physical * spec->speculative->head_columns;
+            input.drafts.assign(begin, begin + count);
         }
-        request.rows.push_back(std::move(input));
     }
-    if (request.rows.empty()) {
-        f.decision.emplace();
-    } else {
-        f.requested = request;
-        events.emplace_back(runtime::DecisionNeeded{f.request.ticket, std::move(request)});
-    }
+    f.requested = request;
+    events.emplace_back(runtime::DecisionNeeded{f.request.ticket, std::move(request)});
 }
 
 void RankProgramImpl::upload_sampling(bool pre_ingress) {
@@ -375,8 +395,9 @@ void RankProgramImpl::upload_sampling(bool pre_ingress) {
     auto mask_device = resources.tensor(*frame.grammar_masks);
     const auto words = static_cast<std::size_t>(frame.grammar_masks->shape[0]);
     runtime::DecisionConsumed consumed{f.request.ticket, f.decision->stage, {}};
-    std::vector<const runtime::DecisionInput::Row*> masks(rows.size());
-    for (const auto& mask : f.decision->rows) masks.at(mask.member) = &mask;
+    consumed.rows.reserve(f.decision->rows.size());
+    masks_scratch_.assign(rows.size(), nullptr);
+    for (const auto& mask : f.decision->rows) masks_scratch_.at(mask.member) = &mask;
     bool any_constrained = false;
     auto* host_configs =
         frame.sampling ? static_cast<ops::SamplingConfig*>(host(*frame.sampling).data) : nullptr;
@@ -390,7 +411,7 @@ void RankProgramImpl::upload_sampling(bool pre_ingress) {
         const auto& r      = rows[logical];
         if (r.constrained) {
             any_constrained  = true;
-            const auto* mask = masks[logical];
+            const auto* mask = masks_scratch_[logical];
             if (!mask) throw std::logic_error("MuseGlimmer missing decision mask");
             auto dst           = mask_device.slice(2, b, 1);
             auto src           = mask_host.slice(2, b, 1);

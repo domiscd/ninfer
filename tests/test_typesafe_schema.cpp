@@ -2,6 +2,7 @@
 #include "serve/branch_fanout.h"
 #include "serve/http_server.h"
 #include "serve/openai_chat.h"
+#include "serve/translate.h"
 #include "text/grammar.h"
 
 #include <nlohmann/json.hpp>
@@ -1016,8 +1017,11 @@ int main() {
                 distributions.push_back(marker);
             }
             const auto path = read_box_path(digits, distributions);
+            const auto coords = read_box_coordinates(digits);
             failures += check(path && path->edges == std::array<std::string, 4>{"123", "45", "6", "1000"},
                               "greedy coordinates");
+            failures += check(coords && *coords == path->edges,
+                              "read_box_coordinates matches read_box_path without distributions");
             failures += check(path && path->path[0].size() == 4 && path->path[1].size() == 3 &&
                                   path->path[2].size() == 2 && path->path[3].size() == 5 &&
                                   close_to(path->path[0][3][0], 0.03) && close_to(path->path[1][0][0], 0.05) &&
@@ -1026,8 +1030,25 @@ int main() {
                               "each edge's path distributions");
             digits.resize(15);
             distributions.resize(15);
-            failures += check(!read_box_path(digits, distributions),
+            failures += check(!read_box_path(digits, distributions) && !read_box_coordinates(digits),
                               "a generation cut inside the last number has no box");
+            failures += check(!read_box_coordinates({1, 10, std::nullopt, 2, std::nullopt, 3,
+                                                     std::nullopt, 4, std::nullopt}),
+                              "read_box_coordinates rejects out-of-range digit values");
+            const std::vector<std::vector<std::optional<int>>> malformed_coords{
+                {},
+                {0, 0, 5, std::nullopt, 1, std::nullopt, 2, std::nullopt, 3, std::nullopt},
+                {1, 0, 0, 1, std::nullopt, 1, std::nullopt, 2, std::nullopt, 3, std::nullopt},
+                {9, 9, 9, 9, 9, 9, 9, 9, 9, 9, std::nullopt, 1, std::nullopt, 2, std::nullopt, 3,
+                 std::nullopt},
+                {1, std::nullopt, 2, std::nullopt, 3, std::nullopt, 4, std::nullopt, 5,
+                 std::nullopt},
+            };
+            for (const auto& bad : malformed_coords) {
+                std::vector<SystemOneDigits> dummy_dists(bad.size());
+                failures += check(!read_box_coordinates(bad) && !read_box_path(bad, dummy_dists),
+                                  "read_box_coordinates and read_box_path reject empty, leading-zero, >1000, overflow, and 5th-number streams");
+            }
         }
 
         // The digit tree against an explicit value distribution: the oracle derives each node's
@@ -1131,37 +1152,73 @@ int main() {
                                                    {"criteria", Json::array({"Calm", "Annoyed", "Hostile"})}}}}}};
         const SystemOneRequest plain = parse_systemone_request(body);
         failures += check(!plain.policy.active() &&
-                              plain.policy.readout == ninfer::product::SystemOnePolicy::Readout::Single,
-                          "no policy field keeps the single readout");
+                              plain.policy.readout == ninfer::product::SystemOnePolicy::Readout::Single &&
+                              plain.policy.box_confidence ==
+                                  ninfer::product::SystemOnePolicy::BoxConfidence::Tree,
+                          "no policy field keeps single readout and tree box confidence");
         ninfer::product::SystemOnePolicy defaults;
         defaults.readout          = ninfer::product::SystemOnePolicy::Readout::Averaged;
+        defaults.box_confidence   = ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath;
         defaults.reasoning_budget = 1024;
         const SystemOneRequest defaulted = parse_systemone_request(body, defaults);
         failures += check(defaulted.policy.readout == ninfer::product::SystemOnePolicy::Readout::Averaged &&
+                              defaulted.policy.box_confidence ==
+                                  ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath &&
                               defaulted.policy.reasoning_budget == 1024,
                           "server defaults apply when policy is omitted");
         body["policy"] = Json{{"readout", "averaged"}, {"reasoning_budget", 512},
-                              {"escalate_entropy", 0.5}, {"answer_weight", 0.8}};
+                              {"escalate_entropy", 0.5}, {"answer_weight", 0.8},
+                              {"box_confidence", "none"}};
         const SystemOneRequest explicit_policy = parse_systemone_request(body, defaults);
         failures += check(explicit_policy.policy.reasoning_budget == 512 &&
+                              explicit_policy.policy.box_confidence ==
+                                  ninfer::product::SystemOnePolicy::BoxConfidence::None &&
                               close_to(explicit_policy.policy.escalate_entropy, 0.5) &&
                               close_to(explicit_policy.policy.answer_weight, 0.8),
                           "explicit policy overrides the defaults");
-        body["policy"] = Json{{"readout", "single"}};
-        failures += check(parse_systemone_request(body, defaults).policy.readout ==
-                              ninfer::product::SystemOnePolicy::Readout::Single,
-                          "explicit single readout overrides an averaged default");
+        body["policy"] = Json{{"readout", "single"}, {"box_confidence", "tree"}};
+        const SystemOneRequest single_tree = parse_systemone_request(body, defaults);
+        failures += check(single_tree.policy.readout == ninfer::product::SystemOnePolicy::Readout::Single &&
+                              single_tree.policy.box_confidence ==
+                                  ninfer::product::SystemOnePolicy::BoxConfidence::Tree,
+                          "explicit single readout and tree box_confidence override defaults");
+        for (const auto& [wire, expected_mode] :
+             std::vector<std::pair<const char*, ninfer::product::SystemOnePolicy::BoxConfidence>>{
+                 {"tree", ninfer::product::SystemOnePolicy::BoxConfidence::Tree},
+                 {"greedy_path", ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath},
+                 {"none", ninfer::product::SystemOnePolicy::BoxConfidence::None}}) {
+            body["policy"] = Json{{"box_confidence", wire}};
+            const SystemOneRequest mode_req = parse_systemone_request(body);
+            failures += check(mode_req.policy.box_confidence == expected_mode &&
+                                  !mode_req.policy.active(),
+                              std::string("policy.box_confidence=") + wire +
+                                  " parses cleanly without activating decision policy");
+        }
         for (const auto& invalid : std::vector<Json>{"averaged", Json{{"readout", "triple"}},
                                                      Json{{"reasoning_budget", -1}},
                                                      Json{{"escalate_entropy", 1.5}},
                                                      Json{{"answer_weight", "high"}},
+                                                     Json{{"box_confidence", "fast"}},
+                                                     Json{{"box_confidence", "Tree"}},
+                                                     Json{{"box_confidence", ""}},
+                                                     Json{{"box_confidence", nullptr}},
+                                                     Json{{"box_confidence", 0}},
+                                                     Json{{"box_confidence", true}},
                                                      Json{{"unknown", 1}}}) {
             body["policy"] = invalid;
             try {
                 (void)parse_systemone_request(body);
                 failures += check(false, "invalid policy rejected");
             } catch (const SystemOneError& error) {
-                failures += check(error.status() == 400, "invalid policy is a usage error");
+                const bool bad_box_conf = invalid.is_object() && invalid.contains("box_confidence");
+                const bool message_ok =
+                    !bad_box_conf ||
+                    (error.detail().is_object() &&
+                     error.detail()["error_type"] == "api_usage_error" &&
+                     error.detail()["message"] ==
+                         "policy.box_confidence must be \"tree\", \"greedy_path\" or \"none\"");
+                failures += check(error.status() == 400 && message_ok,
+                                  "invalid policy is a usage error");
             }
         }
         body.erase("policy");
@@ -1279,6 +1336,306 @@ int main() {
                               should_split_systemone_state_prefix(req_img, false) &&
                               !should_split_systemone_state_prefix(req_img, true),
                           "1Q with image publishes and splits unless read_only");
+
+        // Box state publish, mid-prompt prefix split, and kBoxAnswerHead checkpoint gating.
+        const auto box_body = [&](const char* confidence_mode, bool multi_q) {
+            Json questions{{"b1", Json{{"type", "box"}, {"instructions", "the button"}}}};
+            if (multi_q) {
+                questions["q2"] = Json{{"type", "noul"}, {"instructions", "Is it visible?"}};
+            }
+            Json b{{"state", "img-ref"},
+                   {"model", "jev-latest"},
+                   {"assets",
+                    Json{{"img-ref", Json{{"format", "png"}, {"data_base64", encode64(png_bytes)}}}}},
+                   {"questions", std::move(questions)}};
+            if (confidence_mode != nullptr) {
+                b["policy"] = Json{{"box_confidence", confidence_mode}};
+            }
+            return b;
+        };
+        const SystemOneRequest box_1q_tree =
+            parse_systemone_request(box_body(nullptr, false), {}, images_on);
+        failures += check(should_publish_systemone_state(box_1q_tree, false) &&
+                              should_split_systemone_state_prefix(box_1q_tree, false) &&
+                              should_publish_systemone_box_head(box_1q_tree, false) &&
+                              !should_publish_systemone_state(box_1q_tree, true) &&
+                              !should_split_systemone_state_prefix(box_1q_tree, true) &&
+                              !should_publish_systemone_box_head(box_1q_tree, true),
+                          "1Q Box default tree mode publishes state, splits prefix, and checkpoints box head");
+        for (const char* fast_mode : {"greedy_path", "none"}) {
+            const SystemOneRequest box_1q_fast =
+                parse_systemone_request(box_body(fast_mode, false), {}, images_on);
+            failures += check(!should_publish_systemone_state(box_1q_fast, false) &&
+                                  !should_split_systemone_state_prefix(box_1q_fast, false) &&
+                                  !should_publish_systemone_box_head(box_1q_fast, false),
+                              std::string("unkeyed 1Q Box with box_confidence=") + fast_mode +
+                                  " skips state publish, state split, and box head checkpoint");
+
+            const SystemOneTransport keyed_images{.images_enabled   = true,
+                                                  .prompt_cache_key = "frame-42"};
+            const SystemOneRequest box_1q_keyed =
+                parse_systemone_request(box_body(fast_mode, false), {}, keyed_images);
+            failures += check(should_publish_systemone_state(box_1q_keyed, false) &&
+                                  should_split_systemone_state_prefix(box_1q_keyed, false) &&
+                                  !should_publish_systemone_box_head(box_1q_keyed, false) &&
+                                  !should_publish_systemone_state(box_1q_keyed, true),
+                              std::string("keyed 1Q Box with box_confidence=") + fast_mode +
+                                  " publishes and splits state without checkpointing box head");
+
+            const SystemOneRequest box_multi_fast =
+                parse_systemone_request(box_body(fast_mode, true), {}, images_on);
+            failures += check(should_publish_systemone_state(box_multi_fast, false) &&
+                                  should_split_systemone_state_prefix(box_multi_fast, false) &&
+                                  !should_publish_systemone_box_head(box_multi_fast, false),
+                              std::string("multi-Q with Box box_confidence=") + fast_mode +
+                                  " still publishes and splits shared state");
+        }
+    }
+
+    // Fast 0-extra-read Box greedy_path confidence against an independent closed-form oracle,
+    // plus response JSON shape for none/greedy_path.
+    {
+        constexpr double kUniformSpread =
+            static_cast<double>((1001ULL * 1001ULL) / 4ULL) / 1001.0;
+        const auto single_edge_certain = [](std::string_view edge) {
+            std::vector<SystemOneDigits> p(edge.size() + 1, SystemOneDigits{});
+            for (std::size_t k = 0; k < edge.size(); ++k) {
+                p[k][static_cast<std::size_t>(edge[k] - '0')] = 1.0;
+            }
+            return p;
+        };
+        const auto make_certain_box = [&](std::array<std::string, 4> edges) {
+            SystemOneBoxPath path;
+            path.edges = edges;
+            for (std::size_t e = 0; e < 4; ++e) { path.path[e] = single_edge_certain(edges[e]); }
+            return path;
+        };
+
+        // 1) Certain 4-edge box has confidence 1.0.
+        failures += check(close_to(calculate_greedy_box_confidence(
+                                       make_certain_box({"120", "47", "890", "1000"})),
+                                   1.0, 1e-12),
+                          "greedy_path confidence is 1.0 for a certain 4-edge box");
+
+        // 2) Degenerate all-zero edge or empty edge string yields 0.0 cleanly.
+        SystemOneBoxPath zero_path = make_certain_box({"500", "500", "600", "600"});
+        zero_path.path[2]          = {SystemOneDigits{}, SystemOneDigits{}, SystemOneDigits{},
+                                      SystemOneDigits{}};
+        failures += check(close_to(calculate_greedy_box_confidence(zero_path), 0.0, 1e-12),
+                          "greedy_path confidence returns 0.0 on all-zero edge distributions");
+        SystemOneBoxPath empty_edge = make_certain_box({"500", "500", "600", "600"});
+        empty_edge.edges[0].clear();
+        failures += check(close_to(calculate_greedy_box_confidence(empty_edge), 0.0, 1e-12),
+                          "greedy_path confidence returns 0.0 on empty edge string");
+
+        // 2b) Non-canonical/out-of-range edges ("005", "1001", "9999", "4294967296"),
+        //     overflowing finite probabilities (1e200 * 1e200 -> +inf), NaN/Inf entries, and
+        //     sum(p) != 1 distributions never produce NaN, wrap around, or mask broken edges.
+        {
+            for (const char* bad_edge : {"005", "1001", "9999", "4294967296"}) {
+                SystemOneBoxPath bad = make_certain_box({"500", "500", "600", "600"});
+                bad.edges[0]         = bad_edge;
+                bad.path[0]          = single_edge_certain(bad_edge);
+                const double c       = calculate_greedy_box_confidence(bad);
+                failures += check(std::isfinite(c) && close_to(c, 0.0, 1e-12),
+                                  std::string("greedy_path rejects invalid edge ") + bad_edge);
+            }
+
+            // Overflowing child mass (1e200 * 1e200 -> +inf) must yield 0.0 (not NaN or 1.0).
+            SystemOneBoxPath overflow_box = make_certain_box({"516", "200", "700", "800"});
+            SystemOneDigits ov0{}, ov1{}, ov2{}, ov3{};
+            ov0[5] = 1e200;
+            ov1[1] = 1e200;
+            ov2[6] = 1.0;
+            overflow_box.path[0] = {ov0, ov1, ov2, ov3};
+            const double ov_conf = calculate_greedy_box_confidence(overflow_box);
+            failures += check(std::isfinite(ov_conf) && close_to(ov_conf, 0.0, 1e-12),
+                              "greedy_path overflow mass returns 0.0 without NaN or min-masking");
+
+            // Total-sum overflow across finite sibling masses (1e308 + 1e308 -> +inf) -> 0.0.
+            SystemOneBoxPath sum_ov = make_certain_box({"500", "200", "700", "800"});
+            SystemOneDigits sv0{}, sv1{}, sv2{}, sv3{};
+            sv0[5] = 1e308;
+            sv0[4] = 1e308;
+            sv1[0] = 1.0;
+            sv2[0] = 1.0;
+            sum_ov.path[0] = {sv0, sv1, sv2, sv3};
+            const double sum_ov_conf = calculate_greedy_box_confidence(sum_ov);
+            failures += check(std::isfinite(sum_ov_conf) && close_to(sum_ov_conf, 0.0, 1e-12),
+                              "greedy_path total overflow returns 0.0");
+
+            // NaN / +Inf / -Inf digit probabilities sanitize cleanly without producing NaN.
+            SystemOneBoxPath nan_box = make_certain_box({"516", "200", "700", "800"});
+            SystemOneDigits nd0{};
+            nd0[5] = std::numeric_limits<double>::quiet_NaN();
+            nd0[4] = std::numeric_limits<double>::infinity();
+            nd0[3] = -std::numeric_limits<double>::infinity();
+            nan_box.path[0][0] = nd0;
+            const double nan_conf = calculate_greedy_box_confidence(nan_box);
+            failures += check(std::isfinite(nan_conf) && close_to(nan_conf, 0.0, 1e-12),
+                              "greedy_path all-NaN/Inf edge returns 0.0");
+
+            // Non-unit sum(p) != 1 (< 1 and > 1): normalized cleanly by total mass.
+            SystemOneBoxPath sub_sum = make_certain_box({"516", "200", "700", "800"});
+            SystemOneDigits s0{}, s1{}, s2{}, s3{};
+            s0[5] = 0.40;
+            s0[4] = 0.10; // sum = 0.50 at root; non-digit mass at "" is ignored
+            s1[1] = 1.0;
+            s2[6] = 1.0;
+            sub_sum.path[0] = {s0, s1, s2, s3};
+            const double exp_sub = 1.0 - ((0.10 * 66.5) / 0.50) / kUniformSpread;
+            failures += check(close_to(calculate_greedy_box_confidence(sub_sum), exp_sub, 1e-12),
+                              "greedy_path normalizes sum(p) < 1 cleanly");
+
+            SystemOneBoxPath sup_sum = make_certain_box({"516", "200", "700", "800"});
+            SystemOneDigits u0{}, u1{}, u2{}, u3{};
+            u0[5] = 0.60;
+            u0[4] = 0.60; // sum = 1.20 > 1
+            u1[1] = 1.0;
+            u2[6] = 1.0;
+            sup_sum.path[0] = {u0, u1, u2, u3};
+            const double exp_sup = 1.0 - ((0.60 * 66.5) / 1.20) / kUniformSpread;
+            failures += check(close_to(calculate_greedy_box_confidence(sup_sum), exp_sup, 1e-12),
+                              "greedy_path normalizes sum(p) > 1 cleanly");
+        }
+
+        // 3) 3-digit edge "516" mixing exact ones-digit leaves (515/516/517), tens sibling ("52" ->
+        //    524.5), hundreds sibling ("4" -> 449.5), and early stop at "5" (0.05) vs independent
+        //    closed-form oracle.
+        {
+            SystemOneBoxPath p = make_certain_box({"516", "100", "800", "900"});
+            SystemOneDigits d0{}, d1{}, d2{}, d3{};
+            d0[5] = 0.90;
+            d0[4] = 0.10;
+            d1[1] = 0.75;
+            d1[2] = 0.20; // leaves 0.05 stopping mass at value 5
+            d2[6] = 0.60;
+            d2[5] = 0.30;
+            d2[7] = 0.10;
+            p.path[0] = {d0, d1, d2, d3};
+
+            // Independent closed-form oracle:
+            const double m_4   = 0.10;                       // rep = 449.5, |449.5 - 516| = 66.5
+            const double m_5   = 0.90 * 0.05;                // exact = 5,   |5 - 516|     = 511
+            const double m_52  = 0.90 * 0.20;                // rep = 524.5, |524.5 - 516| = 8.5
+            const double m_515 = 0.90 * 0.75 * 0.30;         // exact = 515, |515 - 516|   = 1
+            const double m_516 = 0.90 * 0.75 * 0.60;         // exact = 516, |516 - 516|   = 0
+            const double m_517 = 0.90 * 0.75 * 0.10;         // exact = 517, |517 - 516|   = 1
+            const double total = m_4 + m_5 + m_52 + m_515 + m_516 + m_517;
+            const double spread =
+                m_4 * 66.5 + m_5 * 511.0 + m_52 * 8.5 + m_515 * 1.0 + m_517 * 1.0;
+            const double expected = std::clamp(1.0 - (spread / total) / kUniformSpread, 0.0, 1.0);
+            failures += check(close_to(calculate_greedy_box_confidence(p), expected, 1e-12),
+                              "greedy_path 3-digit edge matches independent closed-form oracle");
+        }
+
+        // 4) Bimodal hundreds split anchored at greedy value ("501" vs "2...") vs tight +/-1px
+        //    jitter ("501" vs "502"): proves bucket aggregation never distorts the mode and bimodal
+        //    uncertainty drops sharply while tight jitter stays near 1.0.
+        {
+            SystemOneBoxPath bimodal = make_certain_box({"501", "200", "700", "800"});
+            SystemOneDigits d0{}, d1{}, d2{}, d3{};
+            d0[5] = 0.50;
+            d0[2] = 0.50; // unexpanded "2" -> 249.5, |249.5 - 501| = 251.5
+            d1[0] = 1.0;
+            d2[1] = 1.0;
+            bimodal.path[0]          = {d0, d1, d2, d3};
+            const double exp_bimodal = 1.0 - (0.50 * 251.5) / kUniformSpread;
+
+            SystemOneBoxPath tight = make_certain_box({"501", "200", "700", "800"});
+            SystemOneDigits t0{}, t1{}, t2{}, t3{};
+            t0[5] = 1.0;
+            t1[0] = 1.0;
+            t2[1] = 0.50;
+            t2[2] = 0.50; // exact leaf 502, |502 - 501| = 1.0
+            tight.path[0]          = {t0, t1, t2, t3};
+            const double exp_tight = 1.0 - (0.50 * 1.0) / kUniformSpread;
+
+            const double got_bimodal = calculate_greedy_box_confidence(bimodal);
+            const double got_tight   = calculate_greedy_box_confidence(tight);
+            failures += check(close_to(got_bimodal, exp_bimodal, 1e-12) &&
+                                  close_to(got_tight, exp_tight, 1e-12) &&
+                                  got_bimodal < 0.55 && got_tight > 0.995,
+                              "greedy_path distinguishes bimodal hundreds split from +/-1px jitter");
+        }
+
+        // 5) 1-digit ("0"), 2-digit ("47"), "100" (100 vs 1000), "1000", and min-over-4-edges.
+        {
+            SystemOneBoxPath edge_cases = make_certain_box({"0", "47", "100", "1000"});
+            // Edge 0 ("0", scale_len=1): 0.8 on 0, 0.2 on "1" (rep 1.0, dist 1).
+            edge_cases.path[0][0][0] = 0.8;
+            edge_cases.path[0][0][1] = 0.2;
+            const double exp_e0 = 1.0 - (0.2 * 1.0) / kUniformSpread;
+
+            // Edge 1 ("47", scale_len=2): 0.7 on "4" (0.6 on "47", 0.4 on "48" -> rep 48, dist 1),
+            // 0.3 on "5" (rep 54.5, dist 7.5).
+            edge_cases.path[1] = {SystemOneDigits{}, SystemOneDigits{}, SystemOneDigits{}};
+            edge_cases.path[1][0][4] = 0.7;
+            edge_cases.path[1][0][5] = 0.3;
+            edge_cases.path[1][1][7] = 0.6;
+            edge_cases.path[1][1][8] = 0.4;
+            const double exp_e1 = 1.0 - (0.7 * 0.4 * 1.0 + 0.3 * 7.5) / kUniformSpread;
+
+            // Edge 2 ("100", scale_len=3): 0.9 on 100, 0.1 on 1000 (dist 900).
+            edge_cases.path[2][3][0] = 0.1;
+            const double exp_e2 = 1.0 - (0.1 * 900.0) / kUniformSpread;
+
+            // Edge 3 ("1000", scale_len=3): 0.8 on 1000, 0.2 on 100 (dist 900).
+            edge_cases.path[3][3][0] = 0.8;
+            const double exp_e3 = 1.0 - (0.2 * 900.0) / kUniformSpread;
+
+            auto edge_conf = [&](std::size_t idx) {
+                SystemOneEdgeTree t(0.0);
+                t.seed_greedy_path(edge_cases.edges[idx], edge_cases.path[idx]);
+                return t.greedy_confidence(edge_cases.edges[idx]);
+            };
+            failures += check(close_to(edge_conf(0), exp_e0, 1e-12) &&
+                                  close_to(edge_conf(1), exp_e1, 1e-12) &&
+                                  close_to(edge_conf(2), exp_e2, 1e-12) &&
+                                  close_to(edge_conf(3), exp_e3, 1e-12) &&
+                                  close_to(calculate_greedy_box_confidence(edge_cases), exp_e3,
+                                           1e-12),
+                              "greedy_path handles 0, 2-digit, 100, 1000, and min-over-4-edges");
+        }
+
+        // 6) Response JSON with box_confidence none vs greedy_path omits usage.policy when only
+        //    box_confidence is configured.
+        {
+            const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + "pixels";
+            const SystemOneTransport images_on{.images_enabled = true};
+            const auto make_box_req = [&](const char* mode) {
+                return parse_systemone_request(
+                    Json{{"model", "jev-latest"},
+                         {"state", "frame"},
+                         {"assets",
+                          Json{{"frame",
+                                Json{{"format", "png"}, {"data_base64", encode64(png)}}}}},
+                         {"questions",
+                          Json{{"btn", Json{{"type", "box"}, {"instructions", "Submit"}}}}},
+                         {"policy", Json{{"box_confidence", mode}}}},
+                    {}, images_on);
+            };
+            const SystemOneRequest req_none   = make_box_req("none");
+            const SystemOneRequest req_greedy = make_box_req("greedy_path");
+            std::vector<SystemOneAnswer> ans_none(1);
+            ans_none[0].box = box_from_coordinates({100, 200, 300, 400});
+            const Json out_none = make_systemone_response_json(
+                req_none, "qwen3.8-27b", ans_none,
+                SystemOneUsage{.input_tokens = 400, .output_tokens = 15, .policy = req_none.policy.active()});
+            std::vector<SystemOneAnswer> ans_greedy = ans_none;
+            ans_greedy[0].confidence =
+                calculate_greedy_box_confidence(make_certain_box({"100", "200", "300", "400"}));
+            const Json out_greedy = make_systemone_response_json(
+                req_greedy, "qwen3.8-27b", ans_greedy,
+                SystemOneUsage{
+                    .input_tokens = 400, .output_tokens = 15, .policy = req_greedy.policy.active()});
+            failures += check(out_none["answers"]["btn"]["confidence"].is_null() &&
+                                  !out_none["usage"].contains("policy") &&
+                                  close_to(out_greedy["answers"]["btn"]["confidence"].get<double>(),
+                                           1.0, 1e-12) &&
+                                  !out_greedy["usage"].contains("policy"),
+                              "box_confidence none/greedy_path emit expected confidence and omit usage.policy");
+        }
     }
 
     // Box cross-edge BFS wave planner: determinism, exact equivalence to serial 4-edge tree,
@@ -1428,6 +1785,27 @@ int main() {
             pub_opts.allow_packed_prefill = true;
             const GenerationRequest gen_pub =
                 build_systemone_generation_request(lp.messages, req_mm.images, pub_opts);
+            failures += check(gen_pub.sampling.temperature == std::optional<double>(0.0) &&
+                                  gen_pub.sampling.presence_penalty == std::optional<double>(0.0) &&
+                                  gen_pub.sampling.frequency_penalty == std::optional<double>(0.0) &&
+                                  gen_pub.sampling.repetition_penalty == std::optional<double>(1.0),
+                              "build_systemone_generation_request explicitly zeros sampling penalties");
+            ninfer::product::ServeOptions server_with_penalties;
+            server_with_penalties.launch.generation.sampling.temperature        = 0.7F;
+            server_with_penalties.launch.generation.sampling.presence_penalty   = 1.5F;
+            server_with_penalties.launch.generation.sampling.frequency_penalty  = 0.7F;
+            server_with_penalties.launch.generation.sampling.repetition_penalty = 1.2F;
+            const ninfer::RequestOptions translated =
+                to_request_options(gen_pub, server_with_penalties, PromptOptionInputs{}, true);
+            failures +=
+                check(translated.execution.sampling.temperature == std::optional<float>(0.0F) &&
+                          translated.execution.sampling.presence_penalty ==
+                              std::optional<float>(0.0F) &&
+                          translated.execution.sampling.frequency_penalty ==
+                              std::optional<float>(0.0F) &&
+                          translated.execution.sampling.repetition_penalty ==
+                              std::optional<float>(1.0F),
+                      "to_request_options neutralizes non-zero server sampling penalties for System One");
 
             SystemOneBranchOptions ro_opts = pub_opts;
             ro_opts.publish                = false;
@@ -2030,6 +2408,117 @@ int main() {
         } catch (const std::runtime_error& ex) { short_box_err = ex.what(); }
         failures += check(short_box_err == "System One box read returned no digit distribution",
                           "non-cancelled box read with short candidates preserves genuine error");
+    }
+
+    // Multi-digit Box helpers (`\p{N}{1,3}` tokenizers: 0..999 single-token, 1000 = 100+0 or 1 tok).
+    {
+        const std::array<std::optional<std::string_view>, 8> canonical{
+            "12", std::nullopt, "345", std::nullopt, "678", std::nullopt, "999", std::nullopt};
+        const auto coords = read_multidigit_box_coordinates(canonical);
+        failures += check(coords.has_value() && (*coords)[0] == "12" && (*coords)[1] == "345" &&
+                              (*coords)[2] == "678" && (*coords)[3] == "999",
+                          "multidigit box parses canonical 1-token coordinates");
+
+        const std::array<std::optional<std::string_view>, 9> with_1000{
+            "0", std::nullopt, "100", "0", std::nullopt, "77", "0", std::nullopt, "1000"};
+        const auto coords_1000 = read_multidigit_box_coordinates(with_1000);
+        failures += check(coords_1000.has_value() && (*coords_1000)[0] == "0" &&
+                              (*coords_1000)[1] == "1000" && (*coords_1000)[2] == "770" &&
+                              (*coords_1000)[3] == "1000",
+                          "multidigit box parses split 1000 and multi-token integers without trailing delim");
+
+        const std::array<std::optional<std::string_view>, 7> bad_leading_zero{
+            "05", std::nullopt, "10", std::nullopt, "20", std::nullopt, "30"};
+        failures += check(!read_multidigit_box_coordinates(bad_leading_zero).has_value(),
+                          "multidigit box rejects leading-zero coordinate");
+
+        const std::array<std::optional<std::string_view>, 7> bad_oob{
+            "1001", std::nullopt, "10", std::nullopt, "20", std::nullopt, "30"};
+        failures += check(!read_multidigit_box_coordinates(bad_oob).has_value(),
+                          "multidigit box rejects coordinate > 1000");
+
+        const std::array<std::optional<std::string_view>, 5> too_few{
+            "10", std::nullopt, "20", std::nullopt, "30"};
+        failures += check(!read_multidigit_box_coordinates(too_few).has_value(),
+                          "multidigit box rejects fewer than four edges");
+
+        std::array<double, kBoxCoordinateScale + 1> spike{};
+        spike[420] = 1.0;
+        failures += check(std::abs(calculate_multidigit_edge_confidence(spike) - 1.0) < 1e-12,
+                          "multidigit edge confidence is 1.0 for delta distribution");
+
+        std::array<double, kBoxCoordinateScale + 1> uniform{};
+        uniform.fill(1.0 / static_cast<double>(uniform.size()));
+        failures += check(std::abs(calculate_multidigit_edge_confidence(uniform) - 0.0) < 1e-12,
+                          "multidigit edge confidence is 0.0 for uniform 0..1000 distribution");
+
+        // Exact parity with SystemOneEdgeTree::confidence() on a two-point distribution.
+        SystemOneEdgeTree tree(0.0);
+        SystemOneDigits d0{};
+        d0[5] = 1.0;
+        tree.supply("", d0);
+        SystemOneDigits d5{};
+        d5[0] = 1.0;
+        tree.supply("5", d5);
+        SystemOneDigits d50{};
+        d50[0] = 0.7;
+        d50[5] = 0.3;
+        tree.supply("50", d50);
+        std::array<double, kBoxCoordinateScale + 1> two_point{};
+        two_point[500] = 0.7;
+        two_point[505] = 0.3;
+        failures += check(std::abs(calculate_multidigit_edge_confidence(two_point) -
+                                   tree.confidence()) < 1e-12,
+                          "multidigit edge confidence matches SystemOneEdgeTree exactly");
+
+        // Test read_multidigit_box_path including Pass 1 inline 100 vs 1000 split.
+        auto make_pos = [](std::initializer_list<std::pair<std::size_t, float>> entries,
+                           std::size_t count = kBoxCoordinateScale) {
+            TokenLogprobPosition pos;
+            pos.candidates.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                pos.candidates.push_back(TokenLogprobEntry{
+                    .token_id = static_cast<ninfer::TokenId>(i), .raw_logprob = -100.0F});
+            }
+            for (const auto& [idx, lp] : entries) { pos.candidates[idx].raw_logprob = lp; }
+            return pos;
+        };
+        const std::array<std::optional<std::string_view>, 8> path_toks{
+            "100", "0", std::nullopt, "200", std::nullopt, "500", std::nullopt, "800"};
+        const std::vector<TokenLogprobPosition> path_pos{
+            make_pos({{100, std::log(0.8F)}, {99, std::log(0.2F)}}),
+            make_pos({{0, std::log(0.75F)}}),
+            make_pos({}),
+            make_pos({{200, std::log(1.0F)}}),
+            make_pos({}),
+            make_pos({{500, std::log(0.9F)}, {100, std::log(0.1F)}}),
+            make_pos({}),
+            make_pos({{800, std::log(1.0F)}}),
+        };
+        const auto readout =
+            read_multidigit_box_path(path_toks, path_pos, kBoxCoordinateScale, 100, 0);
+        failures += check(readout.has_value() && readout->edges[0] == "1000" &&
+                              readout->hundred_resolved[0] &&
+                              std::abs(readout->masses[0][1000] - 0.6) < 1e-5 &&
+                              std::abs(readout->masses[0][100] - 0.2) < 1e-5 &&
+                              !readout->hundred_resolved[2] &&
+                              std::abs(readout->hundred_mass[2] - 0.1) < 1e-5,
+                          "multidigit box path splits greedy 100/1000 inline and flags off-greedy 100");
+        if (readout) {
+            // Edge 0 has bimodal mass across 99 (0.2), 100 (0.2), and 1000 (0.6): L1 spread from
+            // mode 1000 is 360.2 > uniform spread 250.25, so Score dispersion clamps to 0.0.
+            const double bimodal_conf = calculate_multidigit_box_confidence(readout->masses);
+            failures += check(bimodal_conf == 0.0,
+                              "multidigit box confidence clamps bimodal 99/100/1000 spread to 0.0");
+            // Replacing edge 0 with tight mass around 500/505 yields confidence strictly in (0, 1).
+            auto tight_masses = readout->masses;
+            tight_masses[0].fill(0.0);
+            tight_masses[0][500] = 0.7;
+            tight_masses[0][505] = 0.3;
+            const double tight_conf = calculate_multidigit_box_confidence(tight_masses);
+            failures += check(std::isfinite(tight_conf) && tight_conf > 0.0 && tight_conf < 1.0,
+                              "multidigit box confidence is finite in (0, 1) for tight spread");
+        }
     }
 
     if (failures == 0) {

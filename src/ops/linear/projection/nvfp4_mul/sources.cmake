@@ -1,7 +1,9 @@
 target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/dispatch.cpp")
 
 if(NINFER_TARGET STREQUAL "rtx5090")
-  target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/rtx5090.cu")
+  # Build rtx5090.cu non-RDC (-rdc=false): CUDA 13.3 sm_120a silently drops setmaxnreg
+  # (USETMAXREG) under -rdc=true, spilling Tma256/P128 inside the hot K-loop.
+  target_sources(ninfer_ops_non_rdc PRIVATE "${CMAKE_CURRENT_LIST_DIR}/rtx5090.cu")
 endif()
 
 if(NINFER_TARGET STREQUAL "dgx_spark")

@@ -867,6 +867,21 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
                 request.policy.escalate_entropy = unit(value, "policy.escalate_entropy");
             } else if (key == "answer_weight") {
                 request.policy.answer_weight = unit(value, "policy.answer_weight");
+            } else if (key == "box_confidence") {
+                const std::string text = value.is_string() ? value.get<std::string>() : "";
+                if (text == "tree") {
+                    request.policy.box_confidence =
+                        ninfer::product::SystemOnePolicy::BoxConfidence::Tree;
+                } else if (text == "greedy_path") {
+                    request.policy.box_confidence =
+                        ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath;
+                } else if (text == "none") {
+                    request.policy.box_confidence =
+                        ninfer::product::SystemOnePolicy::BoxConfidence::None;
+                } else {
+                    systemone_usage_error(
+                        "policy.box_confidence must be \"tree\", \"greedy_path\" or \"none\"");
+                }
             } else {
                 systemone_usage_error("Invalid request.");
             }
@@ -906,17 +921,32 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
     return request;
 }
 
+namespace {
+
+bool is_unkeyed_single_fast_box(const SystemOneRequest& request) noexcept {
+    return request.questions.size() == 1 && request.prompt_cache_key.empty() &&
+           request.questions[0].type == SystemOneQuestionType::Box &&
+           request.policy.box_confidence != ninfer::product::SystemOnePolicy::BoxConfidence::Tree;
+}
+
+} // namespace
+
 bool should_publish_systemone_state(const SystemOneRequest& request, bool read_only) noexcept {
-    if (read_only) { return false; }
+    if (read_only || is_unkeyed_single_fast_box(request)) { return false; }
     return request.questions.size() > 1 || !request.images.empty() ||
            !request.prompt_cache_key.empty();
 }
 
 bool should_split_systemone_state_prefix(const SystemOneRequest& request,
                                          bool read_only) noexcept {
-    if (read_only) { return false; }
+    if (read_only || is_unkeyed_single_fast_box(request)) { return false; }
     return request.questions.size() > 1 || !request.images.empty() ||
            !request.prompt_cache_key.empty();
+}
+
+bool should_publish_systemone_box_head(const SystemOneRequest& request, bool read_only) noexcept {
+    if (read_only) { return false; }
+    return request.policy.box_confidence == ninfer::product::SystemOnePolicy::BoxConfidence::Tree;
 }
 
 namespace {
@@ -1027,6 +1057,9 @@ GenerationRequest build_systemone_generation_request(const SystemOneMessages& me
     GenerationRequest req;
     req.max_tokens                             = options.max_tokens;
     req.sampling.temperature                   = 0.0;
+    req.sampling.presence_penalty              = 0.0;
+    req.sampling.frequency_penalty             = 0.0;
+    req.sampling.repetition_penalty            = 1.0;
     req.enable_thinking                        = options.enable_thinking;
     req.thinking_budget                        = options.thinking_budget;
     req.continuation                           = options.continuation;
@@ -1162,23 +1195,185 @@ SystemOneBox box_from_coordinates(const std::array<std::uint32_t, 4>& xyxy) {
     return SystemOneBox{.top = top, .bottom = bottom, .left = left, .right = right};
 }
 
+namespace {
+
+constexpr double kBoxUniformSpread =
+    static_cast<double>(((kBoxCoordinateScale + 1ULL) * (kBoxCoordinateScale + 1ULL)) / 4ULL) /
+    static_cast<double>(kBoxCoordinateScale + 1ULL);
+
+std::optional<std::uint32_t> parse_box_coordinate(std::string_view text) noexcept {
+    if (text.empty() || text.size() > 4U) { return std::nullopt; }
+    if (text.size() > 1U && text.front() == '0') { return std::nullopt; }
+    std::uint32_t value = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') { return std::nullopt; }
+        value = value * 10U + static_cast<std::uint32_t>(ch - '0');
+    }
+    if (value > kBoxCoordinateScale) { return std::nullopt; }
+    return value;
+}
+
+} // namespace
+
 std::optional<SystemOneBoxPath> read_box_path(const std::vector<std::optional<int>>& digits,
                                               const std::vector<SystemOneDigits>& distributions) {
     if (digits.size() != distributions.size()) { return std::nullopt; }
     SystemOneBoxPath path;
     std::size_t edge = 0;
-    for (std::size_t i = 0; i < digits.size() && edge < path.edges.size(); ++i) {
+    for (std::size_t i = 0; i < digits.size(); ++i) {
         if (digits[i]) {
-            if (*digits[i] < 0 || *digits[i] > 9) { return std::nullopt; }
+            if (edge >= path.edges.size() || *digits[i] < 0 || *digits[i] > 9) {
+                return std::nullopt;
+            }
+            if (path.edges[edge].size() >= 4U) { return std::nullopt; }
             path.path[edge].push_back(distributions[i]);
             path.edges[edge] += static_cast<char>('0' + *digits[i]);
-        } else if (!path.edges[edge].empty()) {
+        } else if (edge < path.edges.size() && !path.edges[edge].empty()) {
+            if (!parse_box_coordinate(path.edges[edge])) { return std::nullopt; }
             path.path[edge].push_back(distributions[i]); // whether the number goes on
             ++edge;
         }
     }
     if (edge != path.edges.size()) { return std::nullopt; }
     return path;
+}
+
+std::optional<std::array<std::string, 4>>
+read_box_coordinates(const std::vector<std::optional<int>>& digits) {
+    std::array<std::string, 4> edges;
+    std::size_t edge = 0;
+    for (std::size_t i = 0; i < digits.size(); ++i) {
+        if (digits[i]) {
+            if (edge >= edges.size() || *digits[i] < 0 || *digits[i] > 9) { return std::nullopt; }
+            if (edges[edge].size() >= 4U) { return std::nullopt; }
+            edges[edge] += static_cast<char>('0' + *digits[i]);
+        } else if (edge < edges.size() && !edges[edge].empty()) {
+            if (!parse_box_coordinate(edges[edge])) { return std::nullopt; }
+            ++edge;
+        }
+    }
+    if (edge != edges.size()) { return std::nullopt; }
+    return edges;
+}
+
+std::optional<std::array<std::string, 4>>
+read_multidigit_box_coordinates(std::span<const std::optional<std::string_view>> token_digits) {
+    std::array<std::string, 4> edges;
+    std::size_t edge = 0;
+    for (const std::optional<std::string_view>& piece : token_digits) {
+        if (piece && !piece->empty()) {
+            if (edge >= edges.size()) { return std::nullopt; }
+            for (const char ch : *piece) {
+                if (ch < '0' || ch > '9') { return std::nullopt; }
+            }
+            if (edges[edge].size() + piece->size() > 4U) { return std::nullopt; }
+            edges[edge].append(*piece);
+        } else if (edge < edges.size() && !edges[edge].empty()) {
+            if (!parse_box_coordinate(edges[edge])) { return std::nullopt; }
+            ++edge;
+        }
+    }
+    if (edge < edges.size() && !edges[edge].empty()) {
+        if (!parse_box_coordinate(edges[edge])) { return std::nullopt; }
+        ++edge;
+    }
+    if (edge != edges.size()) { return std::nullopt; }
+    return edges;
+}
+
+std::optional<SystemOneMultiDigitBoxReadout>
+read_multidigit_box_path(std::span<const std::optional<std::string_view>> token_digits,
+                         std::span<const TokenLogprobPosition> positions,
+                         std::size_t candidate_count, std::size_t hundred_index,
+                         std::size_t zero_index) {
+    if (token_digits.size() != positions.size()) { return std::nullopt; }
+    if (candidate_count < kBoxCoordinateScale || candidate_count > kBoxCoordinateScale + 1) {
+        return std::nullopt;
+    }
+    if (hundred_index >= candidate_count || zero_index >= candidate_count) { return std::nullopt; }
+    SystemOneMultiDigitBoxReadout readout;
+    std::size_t edge = 0;
+    for (std::size_t i = 0; i < token_digits.size(); ++i) {
+        const auto& piece = token_digits[i];
+        if (piece && !piece->empty()) {
+            if (edge >= readout.edges.size()) { return std::nullopt; }
+            for (const char ch : *piece) {
+                if (ch < '0' || ch > '9') { return std::nullopt; }
+            }
+            const bool is_first = readout.edges[edge].empty();
+            if (readout.edges[edge].size() + piece->size() > 4U) { return std::nullopt; }
+            if (is_first) {
+                const auto& cands = positions[i].candidates;
+                if (cands.size() != candidate_count) { return std::nullopt; }
+                for (std::size_t v = 0; v < candidate_count; ++v) {
+                    const double raw = cands[v].raw_logprob;
+                    const double p   = std::isfinite(raw) ? std::exp(raw) : 0.0;
+                    readout.masses[edge][v] = (std::isfinite(p) && p > 0.0) ? p : 0.0;
+                }
+                readout.hundred_mass[edge] = readout.masses[edge][hundred_index];
+                if (*piece == "100" && candidate_count == kBoxCoordinateScale &&
+                    i + 1 < positions.size()) {
+                    const auto& next_cands = positions[i + 1].candidates;
+                    if (next_cands.size() != candidate_count) { return std::nullopt; }
+                    const double raw_zero = next_cands[zero_index].raw_logprob;
+                    const double p_zero =
+                        std::isfinite(raw_zero) ? std::clamp(std::exp(raw_zero), 0.0, 1.0) : 0.0;
+                    const double p100               = readout.masses[edge][hundred_index];
+                    readout.masses[edge][kBoxCoordinateScale] = p100 * p_zero;
+                    readout.masses[edge][hundred_index]       = p100 * (1.0 - p_zero);
+                    readout.hundred_resolved[edge]            = true;
+                }
+            }
+            readout.edges[edge].append(*piece);
+        } else if (edge < readout.edges.size() && !readout.edges[edge].empty()) {
+            if (!parse_box_coordinate(readout.edges[edge])) { return std::nullopt; }
+            ++edge;
+        }
+    }
+    if (edge < readout.edges.size() && !readout.edges[edge].empty()) {
+        if (!parse_box_coordinate(readout.edges[edge])) { return std::nullopt; }
+        ++edge;
+    }
+    if (edge != readout.edges.size()) { return std::nullopt; }
+    return readout;
+}
+
+double calculate_multidigit_edge_confidence(std::span<const double> masses) {
+    if (masses.empty()) { return 0.0; }
+    double total       = 0.0;
+    std::size_t mode   = 0;
+    double best        = -1.0;
+    for (std::size_t v = 0; v < masses.size(); ++v) {
+        const double m = masses[v];
+        if (!std::isfinite(m)) { return 0.0; }
+        if (!(m > 0.0)) { continue; }
+        total += m;
+        if (m > best || (m == best && v < mode)) {
+            best = m;
+            mode = v;
+        }
+    }
+    if (!std::isfinite(total) || !(total > 0.0)) { return 0.0; }
+    double spread = 0.0;
+    for (std::size_t v = 0; v < masses.size(); ++v) {
+        const double m = masses[v];
+        if (!(m > 0.0)) { continue; }
+        spread += m * static_cast<double>(v > mode ? v - mode : mode - v);
+    }
+    if (!std::isfinite(spread)) { return 0.0; }
+    const double score = 1.0 - spread / total / kBoxUniformSpread;
+    return std::isfinite(score) ? std::clamp(score, 0.0, 1.0) : 0.0;
+}
+
+double calculate_multidigit_box_confidence(
+    const std::array<std::array<double, kBoxCoordinateScale + 1>, 4>& masses) {
+    double result = 1.0;
+    for (const auto& edge_masses : masses) {
+        const double edge_conf = calculate_multidigit_edge_confidence(edge_masses);
+        if (!std::isfinite(edge_conf)) { return 0.0; }
+        result = std::min(result, edge_conf);
+    }
+    return std::clamp(result, 0.0, 1.0);
 }
 
 SystemOneEdgeTree::SystemOneEdgeTree(double prune) : prune_(prune) { pending_.emplace_back("", 1.0); }
@@ -1189,10 +1384,15 @@ std::optional<std::string> SystemOneEdgeTree::next() const {
 }
 
 void SystemOneEdgeTree::add_value(std::uint32_t value, double mass) {
+    if (!std::isfinite(mass)) {
+        overflowed_ = true;
+        return;
+    }
     if (!(mass > 0.0)) { return; }
     for (auto& [known, total] : values_) {
         if (known == value) {
             total += mass;
+            if (!std::isfinite(total)) { overflowed_ = true; }
             return;
         }
     }
@@ -1201,13 +1401,18 @@ void SystemOneEdgeTree::add_value(std::uint32_t value, double mass) {
 
 void SystemOneEdgeTree::expand(const std::string& node, double mass, const SystemOneDigits& digits) {
     ++supplied_;
+    if (!std::isfinite(mass)) {
+        overflowed_ = true;
+        return;
+    }
+    if (!(mass > 0.0)) { return; }
     SystemOneDigits p{};
     for (std::size_t d = 0; d < p.size(); ++d) {
         p[d] = std::isfinite(digits[d]) && digits[d] > 0.0 ? digits[d] : 0.0;
     }
     if (!node.empty()) {
-        add_value(static_cast<std::uint32_t>(std::stoul(node)),
-                  mass * std::max(0.0, 1.0 - digit_mass(p)));
+        const double stop_mass = mass * std::max(0.0, 1.0 - digit_mass(p));
+        add_value(static_cast<std::uint32_t>(std::stoul(node)), stop_mass);
     }
     if (node == "100") { // only 1000 lies beyond
         add_value(kBoxCoordinateScale, mass * p[0]);
@@ -1215,6 +1420,10 @@ void SystemOneEdgeTree::expand(const std::string& node, double mass, const Syste
     }
     for (std::size_t d = 0; d < p.size(); ++d) {
         const double child_mass = mass * p[d];
+        if (!std::isfinite(child_mass)) {
+            overflowed_ = true;
+            continue;
+        }
         if (!(child_mass > 0.0)) { continue; }
         const std::string child = node + static_cast<char>('0' + d);
         if (child == "0") { // no leading zeros
@@ -1295,24 +1504,74 @@ void SystemOneEdgeTree::supply_wave(const std::vector<std::string>& nodes,
 }
 
 double SystemOneEdgeTree::confidence() const {
+    if (overflowed_) { return 0.0; }
     double total = 0.0;
     std::uint32_t mode = 0;
     double best        = -1.0;
     for (const auto& [value, mass] : values_) {
+        if (!std::isfinite(mass)) { return 0.0; }
         total += mass;
         if (mass > best || (mass == best && value < mode)) {
             best = mass;
             mode = value;
         }
     }
-    if (!(total > 0.0)) { return 0.0; }
+    if (!std::isfinite(total) || !(total > 0.0)) { return 0.0; }
     double spread = 0.0;
     for (const auto& [value, mass] : values_) {
         spread += mass * (value > mode ? value - mode : mode - value);
     }
-    constexpr std::uint64_t levels = kBoxCoordinateScale + 1;
-    const double uniform = static_cast<double>((levels * levels) / 4) / static_cast<double>(levels);
-    return std::clamp(1.0 - spread / total / uniform, 0.0, 1.0);
+    if (!std::isfinite(spread)) { return 0.0; }
+    const double score   = 1.0 - spread / total / kBoxUniformSpread;
+    return std::isfinite(score) ? std::clamp(score, 0.0, 1.0) : 0.0;
+}
+
+double SystemOneEdgeTree::greedy_confidence(std::string_view greedy) const {
+    if (overflowed_) { return 0.0; }
+    const std::optional<std::uint32_t> parsed_greedy = parse_box_coordinate(greedy);
+    if (!parsed_greedy) { return 0.0; }
+    const double anchor         = static_cast<double>(*parsed_greedy);
+    const std::size_t scale_len = std::min<std::size_t>(greedy.size(), 3U);
+
+    double total  = 0.0;
+    double spread = 0.0;
+    for (const auto& [value, mass] : values_) {
+        if (!std::isfinite(mass)) { return 0.0; }
+        if (!(mass > 0.0)) { continue; }
+        total += mass;
+        spread += mass * std::abs(static_cast<double>(value) - anchor);
+    }
+    for (std::size_t i = front_; i < pending_.size(); ++i) {
+        const auto& [node, mass] = pending_[i];
+        if (!std::isfinite(mass)) { return 0.0; }
+        if (!(mass > 0.0) || node.empty()) { continue; }
+        const std::optional<std::uint32_t> prefix_val = parse_box_coordinate(node);
+        if (!prefix_val) { return 0.0; }
+        double representative = static_cast<double>(*prefix_val);
+        if (node.size() < scale_len) {
+            double p10 = 1.0;
+            for (std::size_t k = node.size(); k < scale_len; ++k) { p10 *= 10.0; }
+            representative = representative * p10 + 0.5 * (p10 - 1.0);
+        }
+        total += mass;
+        spread += mass * std::abs(representative - anchor);
+    }
+    if (!std::isfinite(total) || !(total > 0.0) || !std::isfinite(spread)) { return 0.0; }
+    const double score   = 1.0 - spread / total / kBoxUniformSpread;
+    return std::isfinite(score) ? std::clamp(score, 0.0, 1.0) : 0.0;
+}
+
+double calculate_greedy_box_confidence(const SystemOneBoxPath& path) {
+    double result = 1.0;
+    for (std::size_t e = 0; e < path.edges.size(); ++e) {
+        if (!parse_box_coordinate(path.edges[e])) { return 0.0; }
+        SystemOneEdgeTree tree(0.0);
+        tree.seed_greedy_path(path.edges[e], path.path[e]);
+        const double edge_conf = tree.greedy_confidence(path.edges[e]);
+        if (!std::isfinite(edge_conf)) { return 0.0; }
+        result = std::min(result, edge_conf);
+    }
+    return std::clamp(result, 0.0, 1.0);
 }
 
 SystemOneBoxConfidencePlanner::SystemOneBoxConfidencePlanner(std::string_view head,

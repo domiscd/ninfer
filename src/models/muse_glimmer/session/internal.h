@@ -8,7 +8,9 @@
 #include <array>
 #include <deque>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +52,9 @@ struct RequestPlan {
     std::vector<std::uint8_t> token_types;
     std::uint32_t maximum_reuse = std::numeric_limits<std::uint32_t>::max();
     bool reuse                  = true;
+    ops::RowOverlayBinding overlay_binding{};
+    std::array<std::uint64_t, 2> overlay_signature{0, 0};
+    std::shared_ptr<void> overlay_lease;
 
     [[nodiscard]] bool can_checkpoint(std::uint32_t frontier) const;
 };
@@ -364,6 +369,9 @@ public:
     std::optional<runtime::ExecutionTicket> release_ticket;
     std::uint64_t next_sequence       = 1;
     std::uint64_t identity_generation = 0;
+    mutable std::mutex overlay_domains_mutex;
+    std::map<std::array<std::uint64_t, 2>, std::uint32_t> overlay_domains;
+    std::uint32_t next_overlay_domain = 1;
 };
 
 [[nodiscard]] std::vector<runtime::ContextTransferRequirement>

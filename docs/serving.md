@@ -1533,29 +1533,45 @@ How the answer is produced:
    `Locate the object described as "<instructions>" in this image, and output its bbox
    coordinates in JSON format.` (`the main object` without instructions). The model answers
    `[{"bbox_2d": [x1, y1, x2, y2], ...}]` with integers 0 to 1000 relative to the image.
-2. One greedy generation, thinking off, continues the assistant turn after
-   ```` ```json\n[\n\t{"bbox_2d": [ ```` and is held by a regex constraint to four integers 0 to
-   1000 and the closing bracket, so it always parses. The box is left = x1/1000, top = y1/1000,
-   right = x2/1000, bottom = y2/1000, swapped into order; an edge pair of zero width is widened by
-   1/1000.
-3. `confidence` measures how spread each edge's value is. Every digit is one token, so an edge's
-   distribution over 0 to 1000 is a digit tree: a node's next-digit probabilities are read over
-   the whole vocabulary at one position, and the remaining mass ends the number (`100` may still
-   become `1000`). The generation's own candidate logprobs give every node on the greedy path;
-   each other node with path mass of at least 0.01 costs one one-token read from the cached
-   prefix. Each edge is scored with the Score confidence over 1,001 levels,
-   $1 - E|v - k| \,/\, (\lfloor 1001^2/4 \rfloor / 1001)$ with $k$ the edge's mode, and the box
-   takes its least certain edge. It ranks boxes; it is not a calibrated probability.
+2. One greedy generation, thinking off, with explicit neutral sampling penalties
+   (`presence_penalty = 0`, `frequency_penalty = 0`, `repetition_penalty = 1`) continues the
+   assistant turn after ```` ```json\n[\n\t{"bbox_2d": [ ```` and is held by a regex constraint to
+   four integers 0 to 1000 and the closing bracket, so it always parses. The box is left = x1/1000,
+   top = y1/1000, right = x2/1000, bottom = y2/1000, swapped into order; an edge pair of zero width
+   is widened by 1/1000.
+3. `confidence` measures how spread each edge's value is and is controlled by the NInfer
+   `policy.box_confidence` extension:
+   - `"tree"` (default): every digit is one token, so an edge's distribution over 0 to 1000 is a
+     digit tree where a node's next-digit probabilities are read over the whole vocabulary at one
+     position and the remaining mass ends the number (`100` may still become `1000`). The
+     generation's own candidate logprobs give every node on the greedy path; each other node with
+     path mass of at least 0.01 costs one one-token read from the cached prefix. Each edge is scored
+     with the Score confidence over 1,001 levels,
+     $1 - E|v - k| \,/\, (\lfloor 1001^2/4 \rfloor / 1001)$ with $k$ the edge's mode, and the box
+     takes its least certain edge. It ranks boxes; it is not a calibrated probability.
+   - `"greedy_path"`: zero extra continuation reads. Computes the same 1,001-level dispersion score
+     directly from the Pass 1 greedy-path digit distributions, keeping exact terminal leaves,
+     projecting each unexpanded prefix node to its same-scale midpoint at $\min(|g|, 3)$ digits,
+     anchored at the greedy coordinate $g$, and taking the minimum across the four edges.
+   - `"none"`: zero extra continuation reads and no Pass 1 logprob readout; returns
+     `"confidence": null`.
 4. `usage.output_tokens` counts the generated coordinate tokens. `usage.input_tokens` bills the
-   generation prompt and every read past its prefix-cache hit.
+   generation prompt and, in `"tree"` mode, every read past its prefix-cache hit.
 
-Box questions run after the other questions of a call and are not read through a `policy`. On 100
+Box questions run after the other questions of a call and do not use the Choice/Noul/Score
+`readout` or `reasoning_budget` decision policy (setting only `policy.box_confidence` does not emit
+`usage.policy`). On 100
 RefCOCO validation boxes the Qwen3.8-27B NVFP4 artifact answered with mean IoU 0.834, the same as
 its unconstrained Chat answer, in a median of 0.91 s per one-question call; see
-[Box measurements](decision-arcade.md#box-measurements). Box reads every coordinate one digit
-token at a time, as Qwen's tokenizer writes numbers. A model whose tokenizer merges digits, such
-as Inkling-2-Mini, answers a request with Box questions HTTP 400 `api_usage_error` ("Box
-questions need a model that writes numbers one digit per token") before running anything.
+[Box measurements](decision-arcade.md#box-measurements). For tokenizers that write digits one token
+at a time (Qwen), Box reads every coordinate through the digit tree. For `\p{N}{1,3}` tokenizers
+where every integer `0`..`999` is one token and `1000` is either one token or `["100", "0"]`
+(Muse Glimmer 1.5, Inkling-2-Mini), Box reads the full `0`..`999` (or `0`..`1000`) distribution
+directly in Pass 1 via NInfer's 1,024-candidate readout — adding at most one continuation read per
+edge when `"100"` has mass >= `0.01` and was not chosen greedily — using the same 1,001-level
+dispersion confidence. Any other tokenizer answers HTTP 400 `api_usage_error` ("Box questions need
+a model whose tokenizer writes 0..1000 as single-digit or 1-to-3-digit integer tokens") before
+running anything.
 
 ### Response
 
@@ -1643,6 +1659,12 @@ improvements for questions with at most 26 options (a Noul, a Choice of up to 26
   any other outcome leaves the distribution as it was. An escalated question costs seconds, so
   the budget is a per-request or per-deployment latency decision.
 
+- `"box_confidence": "tree" | "greedy_path" | "none"` (default `"tree"`, request-only) selects how
+  Box questions compute `confidence`: full cross-edge digit-tree reads (`"tree"`), zero-extra-read
+  uncertainty from the Pass 1 greedy digit logprobs (`"greedy_path"`), or skipping confidence
+  altogether with `"confidence": null` (`"none"`). Setting only `box_confidence` does not mark the
+  decision policy active or add `usage.policy`.
+
 `usage.policy` reports `readout`, the number of `escalated` questions and their
 `reasoning_tokens` whenever a policy was active. `usage.input_tokens` bills every readout and
 escalation prompt. On the 231 public JevBench items the averaged readout alone moved the
@@ -1658,7 +1680,7 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 |---|---|---|
 | 422 | list of `{"type", "loc", "msg", "input"}` (and `"ctx"`) | the body is not valid JSON or is empty, or violates the schema: a missing or mistyped field, empty `questions`, a Score without levels, a null level, `assets` that is not a nonempty map of objects with string fields. Every violation is listed. |
 | 400 | message | `Question key cannot be empty.`, `Noul question must have criteria or instructions: <id>`, `Choice question must have at least one choice: <id>`, `Too many choices. Must have at most 255 choices.`, `Too many score levels. Must have at most 10 levels.`, `Too many box questions. Must have at most 64 box questions.` |
-| 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field or question type, an empty `model`, an invalid `temperature`; assets or a Box question without the `TypeSafe-Danger-Zone-Images: true` header, a Box without an image, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
+| 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field, `policy` field, or question type, an empty `model`, an invalid `temperature` or `policy` value (including `policy.box_confidence` outside `"tree"`, `"greedy_path"`, `"none"`); assets or a Box question without the `TypeSafe-Danger-Zone-Images: true` header, a Box without an image, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
 | 400 | `{"error_type": "max_tokens_exceeded"}` | a branch longer than `--max-context`, or more than 8,192 questions |
 | 413 | `{"error_type": "api_usage_error", "message"}` | an image over 16 MiB (after base64 decoding); images over 32 MiB together, or over 32 MiB with every reference expanded (`state` counted once); more than 1,024 references to images; a reference over 1,024 UTF-8 bytes, references over 65,536 bytes together; or a body over `--max-request-size` |
 | 401, 403 | `{"error_type": "authentication_error", "message"}` | with `--api-key`: a wrong key (401) or none (403) |
@@ -1680,8 +1702,12 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
    prefills it once and publishes it. Later branches read it and prefill only their own question.
 4. A Choice with letter-digit labels also publishes its question, so each letter branch prefills
    only the answer opener and one letter.
-5. Box questions run after the others. A Box generation publishes its question, image included,
-   and each confidence read prefills only the answer head, the earlier coordinates and its digits.
+5. Box questions run after the others. In `"tree"` mode, a Box generation checkpoints its answer
+   head so each confidence read prefills only the earlier coordinates and its digits. When
+   `policy.box_confidence` is `"greedy_path"` or `"none"`, Pass 2 tree reads and the answer-head
+   checkpoint are skipped; an unkeyed single-question Box call also runs read-only without a
+   mid-prompt `state` split (while multi-question calls and calls carrying `X-Prompt-Cache-Key`
+   still publish the shared `state` prefix).
 6. Branches run one after another as separate Engine requests, so a call's latency grows with its
    question count, with the letters of a large Choice and with a Box's confidence reads. Jev
    evaluates a whole call in one pass.

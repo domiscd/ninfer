@@ -44,6 +44,7 @@ struct ComputeFrame {
     ops::RaggedSequenceView sequence_ragged;
     BatchPlan physical;
     std::optional<speculative::RoundRoute> graph_route;
+    models::DecodeGraphSuite* active_graphs = nullptr;
     std::uint32_t control_row = 0, control_offset = 0, tokens = 0;
     std::uint32_t score_at = 0, score_count = 0;
     CausalScores scores;
@@ -97,13 +98,19 @@ public:
     void retire_vision(runtime::ResidencyId) noexcept;
     GraphPreparationSample prepare_graphs(GraphPreparationMode);
     void release_graphs();
+    [[nodiscard]] bool needs_overlay_graph_refresh() const;
+    void prepare_overlay_graphs();
+    void release_overlay_graphs_if_unused();
 
-    void execute_target(const execution::BatchView&, bool head);
+    void execute_target(const execution::BatchView&, bool head,
+                        const SubspaceLayerPlan* overlay_plan = nullptr);
     void begin_target(const execution::BatchView&, bool capture);
     [[nodiscard]] Tensor target_hidden(const execution::BatchView&);
-    void target_forward(const execution::BatchView&, Tensor hidden);
+    void target_forward(const execution::BatchView&, Tensor hidden,
+                        const SubspaceLayerPlan* overlay_plan = nullptr);
     void main_forward(const execution::BatchView&, execution::StateUpdate, Tensor hidden,
-                      std::optional<models::vision::EmbeddingView> = {});
+                      std::optional<models::vision::EmbeddingView> = {},
+                      const SubspaceLayerPlan* overlay_plan        = nullptr);
     void project_head(Tensor hidden);
 
     [[nodiscard]] execution::StateUpdate target_update(const execution::BatchView&);
@@ -165,6 +172,8 @@ public:
     FrameLayout frame;
     std::unique_ptr<GraphInputs> graph_inputs;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
+    std::unique_ptr<models::DecodeGraphSuite> overlay_graphs;
+    std::optional<SubspaceLayerPlan> overlay_graph_plan;
     GraphMemorySummary graph_memory;
     std::unique_ptr<ComputeFrame> compute;
     std::unique_ptr<ContextFrame> context;
@@ -172,6 +181,7 @@ public:
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
     models::GrammarMaskUploadCache mask_cache;
     PinnedHostBuffer sampling_config_staging;
+    std::vector<const runtime::DecisionInput::Row*> masks_scratch_;
     runtime::ExecutionGpuTimer timer;
     std::optional<CudaEventTimer> prefill_timer;
     CudaCompletionEvent compute_done, context_done, drafts_done;

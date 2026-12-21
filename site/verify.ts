@@ -95,6 +95,12 @@ if (!fs.existsSync(searchIndexPath)) {
   if (searchCount === 0) broken.push('search-index.json empty');
 }
 
+// Verify og-image.png
+const ogImagePath = path.join(DIST_DIR, 'og-image.png');
+if (!fs.existsSync(ogImagePath) || fs.statSync(ogImagePath).size === 0) {
+  broken.push('og-image.png missing or empty');
+}
+
 console.log(`Verified ${htmlFiles.length} HTML files, ${checkedRefs} internal links/assets, ${searchCount} search records.`);
 if (rawMdLinks.length > 0) {
   console.error(`Raw .md links found (${rawMdLinks.length}):`);

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ALL_DOCS, DEMO_FILES, GROUP_BY_SOURCE, SOURCE_TO_ROUTE } from './src/nav';
 import { renderMarkdownDoc } from './src/markdown';
-import { renderDocPage, escapeAttr, renderHeader, renderFooter, renderSearchModal, THEME_BOOTSTRAP_INLINE } from './src/docs-layout';
+import { renderDocPage, escapeAttr, renderHeader, renderFooter, renderSearchModal, renderSocialMeta, THEME_BOOTSTRAP_INLINE } from './src/docs-layout';
 import { renderLandingPage } from './src/landing';
 
 const SITE_DIR = path.resolve(import.meta.dir);
@@ -40,7 +40,7 @@ function ensureDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function rewriteDemoHtmlLinks(html: string, isIndex: boolean): string {
+function rewriteDemoHtmlLinks(html: string, isIndex: boolean, basePath: string): string {
   // Rewrite .md references in copied demo HTML pages to compiled ../docs/<route>/
   let out = html.replace(/href="([^"#]+\.md)(#[^"]*)?"/g, (full, mdTarget: string, hash = '') => {
     const norm = path.posix.normalize(path.posix.join('docs', mdTarget));
@@ -54,6 +54,15 @@ function rewriteDemoHtmlLinks(html: string, isIndex: boolean): string {
       /(<nav class="switch"[^>]*>\s*)/,
       '$1<a href="../">WORKSTATION</a>\n        ',
     );
+  }
+  if (isIndex && out.includes('</head>')) {
+    const meta = renderSocialMeta({
+      basePath,
+      routePath: 'demos/',
+      title: 'NInfer · Decision Arcade & Demos',
+      description: 'Nine live interactive browser demos and logit readouts powered by NInfer Workstation.',
+    });
+    out = out.replace('</head>', `  ${meta}\n</head>`);
   }
   return out;
 }
@@ -82,6 +91,7 @@ async function build(): Promise<void> {
   fs.rmSync(DIST_DIR, { recursive: true, force: true });
   ensureDir(path.join(DIST_DIR, 'assets'));
   fs.copyFileSync(path.join(SITE_DIR, 'src', 'favicon.ico'), path.join(DIST_DIR, 'favicon.ico'));
+  fs.copyFileSync(path.join(SITE_DIR, 'src', 'og-image.png'), path.join(DIST_DIR, 'og-image.png'));
 
   // 1. Copy CSS stylesheets
   for (const cssFile of ['tokens.css', 'landing.css', 'docs.css']) {
@@ -178,7 +188,7 @@ async function build(): Promise<void> {
     const srcFile = path.join(REPO_ROOT, 'docs', name);
     if (!fs.existsSync(srcFile)) continue;
     const raw = fs.readFileSync(srcFile, 'utf8');
-    fs.writeFileSync(path.join(demosOut, name), rewriteDemoHtmlLinks(raw, name === 'index.html'), 'utf8');
+    fs.writeFileSync(path.join(demosOut, name), rewriteDemoHtmlLinks(raw, name === 'index.html', basePath), 'utf8');
   }
 
   // 8. Emit search index, .nojekyll, and 404.html
@@ -191,6 +201,12 @@ async function build(): Promise<void> {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Page not found · NInfer Workstation</title>
+  ${renderSocialMeta({
+    basePath,
+    routePath: '404.html',
+    title: 'Page not found · NInfer Workstation',
+    description: 'Documentation and interactive site for NInfer Workstation.',
+  })}
   ${THEME_BOOTSTRAP_INLINE}
   <link rel="stylesheet" href="${basePath}assets/tokens.css" />
   <link rel="stylesheet" href="${basePath}assets/landing.css" />

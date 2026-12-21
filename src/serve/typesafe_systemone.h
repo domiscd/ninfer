@@ -193,15 +193,21 @@ struct SystemOneRequest {
 };
 
 // Whether the first branch should publish the shared `state` prefix checkpoint. Always false for
-// read-only callers (e.g. `/v1/rerank`) and unkeyed single-question text-only requests (which have
-// no sibling questions, images, or `X-Prompt-Cache-Key` to amortize checkpoint storage).
+// read-only callers (e.g. `/v1/rerank`), unkeyed single-question text-only requests, and unkeyed
+// single-question Box requests whose Pass 2 confidence tree is disabled (none of which have sibling
+// questions or an `X-Prompt-Cache-Key` to amortize checkpoint storage).
 [[nodiscard]] bool should_publish_systemone_state(const SystemOneRequest& request,
                                                   bool read_only) noexcept;
 // Whether to place a mid-prompt cache breakpoint right after `state` (splitting prefill into
-// state + question passes). Only warranted when sibling questions, images, or an explicit cache
-// key can reuse the shared `state` prefix; unkeyed text-only 1Q stays a single unsplit forward.
+// state + question passes). Only warranted when sibling questions, a reusable image state, or an
+// explicit cache key can reuse the shared `state` prefix; unkeyed text-only 1Q and unkeyed fast
+// 1Q Box stay a single unsplit forward.
 [[nodiscard]] bool should_split_systemone_state_prefix(const SystemOneRequest& request,
                                                        bool read_only) noexcept;
+// Whether a Box question's Pass 1 generation should checkpoint `kBoxAnswerHead` so Pass 2
+// confidence tree reads can resume from it.
+[[nodiscard]] bool should_publish_systemone_box_head(const SystemOneRequest& request,
+                                                     bool read_only) noexcept;
 
 // Parses the JSON body text; malformed or empty bodies fail with Jev's 422 `json_invalid`/`missing`.
 [[nodiscard]] SystemOneJson parse_systemone_body(std::string_view text);
@@ -344,6 +350,40 @@ struct SystemOneBoxPath {
 [[nodiscard]] std::optional<SystemOneBoxPath>
 read_box_path(const std::vector<std::optional<int>>& digits,
               const std::vector<SystemOneDigits>& distributions);
+// Reads the four coordinate strings from a generation without digit distributions (used when
+// `policy.box_confidence == "none"`). Nullopt unless four numbers are complete.
+[[nodiscard]] std::optional<std::array<std::string, 4>>
+read_box_coordinates(const std::vector<std::optional<int>>& digits);
+
+// Multi-digit Box readout for `\p{N}{1,3}` tokenizers (e.g. o200k / Muse Glimmer / Inkling-2-Mini)
+// where every integer "0".."999" is a single native token and "1000" is either one token or
+// {"100", "0"}. One Pass 1 generation reads the exact full coordinate distribution per edge.
+struct SystemOneMultiDigitBoxReadout {
+    std::array<std::string, 4> edges;
+    std::array<std::array<double, kBoxCoordinateScale + 1>, 4> masses{};
+    std::array<bool, 4> hundred_resolved{};
+    std::array<double, 4> hundred_mass{};
+};
+
+// Concatenates consecutive numeric token strings into four coordinates ("0".."1000"). Handles
+// canonical 1-token "0".."999", 2-token "100"+"0", and rare multi-token splits. Nullopt unless
+// exactly four valid coordinates are complete.
+[[nodiscard]] std::optional<std::array<std::string, 4>>
+read_multidigit_box_coordinates(std::span<const std::optional<std::string_view>> token_digits);
+
+// Extracts the four edge coordinate distributions from Pass 1 `positions` (indexed 0..999 or
+// 0..1000 matching `candidate_count`). When an edge starts with token "100" and a following position
+// exists, splits mass[100] using P("0" | next) and marks `hundred_resolved[e] = true`.
+[[nodiscard]] std::optional<SystemOneMultiDigitBoxReadout>
+read_multidigit_box_path(std::span<const std::optional<std::string_view>> token_digits,
+                         std::span<const TokenLogprobPosition> positions,
+                         std::size_t candidate_count, std::size_t hundred_index = 100,
+                         std::size_t zero_index = 0);
+
+// Exact 1,001-level dispersion confidence, identical formula to `SystemOneEdgeTree::confidence()`.
+[[nodiscard]] double calculate_multidigit_edge_confidence(std::span<const double> masses);
+[[nodiscard]] double calculate_multidigit_box_confidence(
+    const std::array<std::array<double, kBoxCoordinateScale + 1>, 4>& masses);
 
 // Box confidence: each edge's distribution over 0..1000 is read as a digit tree and scored with
 // the Score confidence over 1001 levels, 1 - E|v - mode| / (floor(1001^2 / 4) / 1001); the box
@@ -377,6 +417,11 @@ public:
         return values_;
     }
     [[nodiscard]] double confidence() const;
+    // Fast 0-extra-read confidence after seeding the greedy path with prune = 0: keeps exact
+    // terminal leaves in `values_`, projects each unexpanded prefix node in `pending_` to its
+    // same-scale midpoint at `min(greedy.size(), 3)` digits, and scores expected L1 distance
+    // anchored at `greedy` on the 1,001-level Score scale.
+    [[nodiscard]] double greedy_confidence(std::string_view greedy) const;
     [[nodiscard]] std::size_t supplied() const noexcept { return supplied_; }
 
 private:
@@ -389,7 +434,12 @@ private:
     std::vector<std::pair<std::string, double>> active_wave_;
     std::vector<std::pair<std::uint32_t, double>> values_;
     std::size_t supplied_ = 0;
+    bool overflowed_      = false;
 };
+
+// Fast Box confidence from Pass 1 greedy digit distributions alone (0 Pass 2 reads):
+// takes the minimum `SystemOneEdgeTree::greedy_confidence` across all four edges.
+[[nodiscard]] double calculate_greedy_box_confidence(const SystemOneBoxPath& path);
 
 struct SystemOneBoxRead {
     std::size_t edge = 0;

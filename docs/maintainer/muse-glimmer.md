@@ -131,6 +131,11 @@ generation. End-of-message (200007) keeps the turn open.
   Automatic tool choice remains probabilistic. If an action requires live data,
   require the corresponding call and check its result before acting on the answer.
   Application scores such as System One and rerank need model-specific calibration.
+  System One `Box` uses the single-pass 1,000-candidate `0..999` readout (`1000` splits as
+  `["100", "0"]` with inline Pass 1 resolution or at most one continuation read per edge when
+  `"100"` has mass >= 0.01). On the 231-item public JevBench sweep, Muse Glimmer 1.5 NVFP4
+  (BF16 KV) scored `100.0%` easy, `93.1%` standard, `82.9%` hard (`ECE 0.0952` at `T=1.0`,
+  `0.0867` at `T=1.4`, lowest hard NLL `0.7102` at `T=2.0`).
 - Prompts with caller instructions or tool definitions keep a structural cache
   boundary after the leading system block. Bare user prompts skip that split.
   A replay boundary is added when continuing a final assistant message.

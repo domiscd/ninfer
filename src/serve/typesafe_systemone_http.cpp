@@ -170,9 +170,15 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         }
         return found->second;
     };
-    // Box reads every coordinate one digit token at a time, as Qwen's tokenizer writes numbers.
-    // A tokenizer that merges digits (o200k, for example) leaves nothing to read, so such a
-    // model refuses Box questions before any work runs.
+    // Box reads every coordinate through the digit tree when the tokenizer emits one token per
+    // digit (Qwen), or directly from 1,000/1,001 candidate logprobs in one Pass 1 generation when
+    // the tokenizer writes 0..999 as single integer tokens (o200k / Muse Glimmer / Inkling-2-Mini).
+    enum class BoxTokenizerMode : std::uint8_t { None, PerDigit, ThreeDigit };
+    BoxTokenizerMode box_mode = BoxTokenizerMode::None;
+    std::vector<ninfer::TokenId> box_coord_ids;
+    std::vector<std::string> box_coord_texts;
+    std::unordered_map<ninfer::TokenId, std::size_t> box_coord_index;
+    bool box_split_1000 = false;
     const bool has_box_questions = std::any_of(
         request.questions.begin(), request.questions.end(),
         [](const SystemOneQuestion& q) { return q.type == SystemOneQuestionType::Box; });
@@ -182,9 +188,52 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         bool per_digit                    = tokens.size() == kProbe.size();
         for (std::size_t i = 0; per_digit && i < kProbe.size(); ++i)
             per_digit = tokens[i] == token_id(std::string(1, kProbe[i]));
-        if (!per_digit)
-            systemone_usage_error("Box questions need a model that writes numbers one digit per "
-                                  "token; this model does not");
+        if (per_digit) {
+            box_mode = BoxTokenizerMode::PerDigit;
+        } else {
+            bool three_digit = true;
+            box_coord_ids.reserve(kBoxCoordinateScale + 1);
+            box_coord_texts.reserve(kBoxCoordinateScale + 1);
+            for (std::uint32_t v = 0; v < kBoxCoordinateScale; ++v) {
+                std::string text = std::to_string(v);
+                const auto enc   = service_->tokenize_text(text);
+                if (enc.size() != 1) {
+                    three_digit = false;
+                    break;
+                }
+                if (box_coord_index.find(enc.front()) != box_coord_index.end()) {
+                    three_digit = false;
+                    break;
+                }
+                box_coord_index.emplace(enc.front(), box_coord_ids.size());
+                box_coord_ids.push_back(enc.front());
+                box_coord_texts.push_back(std::move(text));
+            }
+            if (three_digit) {
+                if (tokens.size() == 1 &&
+                    box_coord_index.find(tokens.front()) == box_coord_index.end()) {
+                    box_coord_index.emplace(tokens.front(), box_coord_ids.size());
+                    box_coord_ids.push_back(tokens.front());
+                    box_coord_texts.emplace_back("1000");
+                    box_split_1000 = false;
+                } else if (tokens.size() == 2 && tokens[0] == box_coord_ids[100] &&
+                           tokens[1] == box_coord_ids[0]) {
+                    box_split_1000 = true;
+                } else {
+                    three_digit = false;
+                }
+            }
+            if (three_digit) {
+                box_mode = BoxTokenizerMode::ThreeDigit;
+            } else {
+                box_coord_ids.clear();
+                box_coord_texts.clear();
+                box_coord_index.clear();
+                systemone_usage_error(
+                    "Box questions need a model whose tokenizer writes 0..1000 as single-digit or "
+                    "1-to-3-digit integer tokens; this model does not");
+            }
+        }
     }
 
     const auto letter_ids = [&](const SystemOneLetterPrompt& prompt) {
@@ -750,8 +799,192 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
         // integers by the regex constraint. Candidate logprobs give the digit distribution at every
         // generated position, so the greedy path of every edge's digit tree is already read; only
         // nodes off that path cost a one-token continuation read.
-        if (!box_questions.empty()) {
+        if (!box_questions.empty() && box_mode == BoxTokenizerMode::ThreeDigit) {
             const std::string head(kBoxAnswerHead);
+            const bool run_box_tree =
+                policy.box_confidence == ninfer::product::SystemOnePolicy::BoxConfidence::Tree;
+            const bool need_box_logprobs =
+                policy.box_confidence != ninfer::product::SystemOnePolicy::BoxConfidence::None;
+            const bool need_split_head_checkpoint =
+                run_box_tree && box_split_1000 && !read_only;
+            bool billed_first      = !branches.empty();
+            std::size_t reads_left = kMaximumBoxReads;
+            for (const std::size_t q : box_questions) {
+                if (is_client_cancelled()) { abort_cancelled(); }
+                const SystemOneQuestion& question      = request.questions[q];
+                const SystemOneContent question_prompt = build_question_prompt(question);
+                const bool state_here                  = std::exchange(state_unpublished, false);
+                SystemOneMessages messages             = base;
+                messages.back().cache_breakpoint       = state_here && split_state_prefix;
+                messages.push_back(
+                    SystemOneTurn{.role = SystemOneTurn::Role::User, .content = question_prompt});
+                SystemOneMessages generation = messages;
+                generation.push_back(SystemOneTurn{.role             = SystemOneTurn::Role::Assistant,
+                                                   .content          = head,
+                                                   .cache_breakpoint = need_split_head_checkpoint});
+                SystemOneBranchOptions gen_opts;
+                gen_opts.max_tokens           = 40;
+                gen_opts.logprobs             = need_box_logprobs;
+                if (need_box_logprobs) { gen_opts.candidates = box_coord_ids; }
+                gen_opts.publish              = state_here || need_split_head_checkpoint;
+                gen_opts.explicit_cache_hint  = explicit_cache_hint;
+                gen_opts.allow_packed_prefill = false;
+                gen_opts.enable_thinking      = false;
+                gen_opts.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+                gen_opts.constraint   = ninfer::OutputConstraint::regex(box_output_regex());
+                gen_opts.constraint_param = "structured_outputs.regex";
+                const GenerationRequest gen_req =
+                    build_systemone_generation_request(generation, request.images, gen_opts);
+
+                const bool is_primary = !std::exchange(billed_first, true);
+                GenerationOutcome outcome =
+                    run_generation_with_control(gen_req, false, nullptr, is_primary);
+                if (outcome.finish_reason == ninfer::FinishReason::Cancelled ||
+                    is_client_cancelled()) {
+                    abort_cancelled();
+                }
+                usage.input_tokens += systemone_billed_input_tokens(
+                    outcome.prompt_tokens, outcome.stats.reused_prompt_tokens, is_primary);
+                usage.output_tokens += std::max(0, outcome.completion_tokens);
+
+                std::array<std::string, 4> coord_edges;
+                std::optional<SystemOneMultiDigitBoxReadout> readout;
+                if (need_box_logprobs) {
+                    std::vector<std::optional<std::string_view>> token_digits;
+                    token_digits.reserve(outcome.token_logprobs.size());
+                    for (const TokenLogprobPosition& position : outcome.token_logprobs) {
+                        const auto found = box_coord_index.find(position.sampled.token_id);
+                        token_digits.push_back(
+                            found == box_coord_index.end()
+                                ? std::nullopt
+                                : std::optional<std::string_view>(box_coord_texts[found->second]));
+                    }
+                    readout = read_multidigit_box_path(token_digits, outcome.token_logprobs,
+                                                       box_coord_ids.size(), 100, 0);
+                    if (!readout) {
+                        throw std::runtime_error(
+                            "System One box generation did not produce four coordinates");
+                    }
+                    coord_edges = readout->edges;
+                } else {
+                    std::vector<std::optional<std::string_view>> token_digits;
+                    token_digits.reserve(outcome.generated_token_ids.size());
+                    for (const ninfer::TokenId id : outcome.generated_token_ids) {
+                        const auto found = box_coord_index.find(id);
+                        token_digits.push_back(
+                            found == box_coord_index.end()
+                                ? std::nullopt
+                                : std::optional<std::string_view>(box_coord_texts[found->second]));
+                    }
+                    const auto parsed_edges = read_multidigit_box_coordinates(token_digits);
+                    if (!parsed_edges) {
+                        throw std::runtime_error(
+                            "System One box generation did not produce four coordinates");
+                    }
+                    coord_edges = *parsed_edges;
+                }
+                std::array<std::uint32_t, 4> xyxy{};
+                for (std::size_t e = 0; e < xyxy.size(); ++e) {
+                    xyxy[e] = static_cast<std::uint32_t>(std::stoul(coord_edges[e]));
+                }
+                answers[q].box = box_from_coordinates(xyxy);
+
+                if (policy.box_confidence ==
+                    ninfer::product::SystemOnePolicy::BoxConfidence::None) {
+                    continue;
+                }
+                if (run_box_tree && box_split_1000) {
+                    std::array<std::string, 4> prefixes;
+                    std::string prefix(head);
+                    std::vector<std::size_t> split_edges;
+                    for (std::size_t e = 0; e < 4; ++e) {
+                        prefixes[e] = prefix;
+                        if (!readout->hundred_resolved[e] &&
+                            readout->hundred_mass[e] >= kBoxTreePrune) {
+                            split_edges.push_back(e);
+                        }
+                        prefix += readout->edges[e] + ", ";
+                    }
+                    if (!split_edges.empty()) {
+                        if (split_edges.size() > reads_left) {
+                            reads_left = 0;
+                            continue;
+                        }
+                        reads_left -= split_edges.size();
+                        SystemOneBranchOptions split_opts;
+                        split_opts.max_tokens           = 1;
+                        split_opts.logprobs             = true;
+                        split_opts.candidates           = {box_coord_ids[0]};
+                        split_opts.publish              = false;
+                        split_opts.allow_packed_prefill = true;
+                        split_opts.enable_thinking      = false;
+                        split_opts.continuation =
+                            ninfer::PromptContinuationMode::ContinueFinalAssistant;
+                        std::vector<std::optional<GenerationOutcome>> split_outcomes(
+                            split_edges.size());
+                        std::vector<PreparedBranchSlot> slots(split_edges.size());
+                        auto lease = service_->try_acquire_branch_fanout(split_edges.size() - 1);
+                        run_branch_wave(
+                            split_edges.size(), lease.width(),
+                            [&](std::size_t idx, const std::atomic<bool>& aborted) {
+                                SystemOneMessages read = base;
+                                read.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::User,
+                                                             .content = question_prompt});
+                                read.push_back(
+                                    SystemOneTurn{.role    = SystemOneTurn::Role::Assistant,
+                                                  .content = prefixes[split_edges[idx]] + "100"});
+                                slots[idx].gen_req = build_systemone_generation_request(
+                                    read, request.images, split_opts);
+                                slots[idx].prompt =
+                                    prepare_prompt_with_control(slots[idx].gen_req, &aborted);
+                            },
+                            [&](std::size_t idx, bool is_extra, const std::atomic<bool>& aborted) {
+                                slots[idx].prepared = submit_prompt_with_control(
+                                    slots[idx].gen_req, std::move(slots[idx].prompt), is_extra,
+                                    &aborted);
+                            },
+                            [&](std::size_t idx, bool, const std::atomic<bool>& aborted) {
+                                PreparedRequest prepared = std::move(*slots[idx].prepared);
+                                slots[idx].prepared.reset();
+                                split_outcomes[idx] =
+                                    run_prepared(slots[idx].gen_req, std::move(prepared),
+                                                 cancelled_check(&aborted), false, &aborted);
+                            },
+                            is_transient_overload);
+                        if (is_client_cancelled()) { abort_cancelled(); }
+                        for (std::size_t idx = 0; idx < split_edges.size(); ++idx) {
+                            const auto& so = split_outcomes[idx];
+                            if (!so || so->finish_reason == ninfer::FinishReason::Cancelled) {
+                                abort_cancelled();
+                            }
+                            usage.input_tokens += systemone_billed_input_tokens(
+                                so->prompt_tokens, so->stats.reused_prompt_tokens, false);
+                            double p_zero = 0.0;
+                            if (!so->token_logprobs.empty() &&
+                                so->token_logprobs.front().candidates.size() == 1) {
+                                const double raw =
+                                    so->token_logprobs.front().candidates[0].raw_logprob;
+                                if (std::isfinite(raw)) {
+                                    p_zero = std::clamp(std::exp(raw), 0.0, 1.0);
+                                }
+                            }
+                            const std::size_t e = split_edges[idx];
+                            const double p100   = readout->hundred_mass[e];
+                            readout->masses[e][kBoxCoordinateScale] = p100 * p_zero;
+                            readout->masses[e][100]                 = p100 * (1.0 - p_zero);
+                            readout->hundred_resolved[e]            = true;
+                        }
+                    }
+                }
+                answers[q].confidence = calculate_multidigit_box_confidence(readout->masses);
+            }
+        } else if (!box_questions.empty()) {
+            const std::string head(kBoxAnswerHead);
+            const bool run_box_tree =
+                policy.box_confidence == ninfer::product::SystemOnePolicy::BoxConfidence::Tree;
+            const bool need_box_logprobs =
+                policy.box_confidence != ninfer::product::SystemOnePolicy::BoxConfidence::None;
+            const bool head_checkpoint = should_publish_systemone_box_head(request, read_only);
             std::vector<ninfer::TokenId> digit_ids;
             digit_ids.reserve(10);
             std::unordered_map<ninfer::TokenId, int> digit_of;
@@ -762,7 +995,8 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
             }
             // Verify once that `head` and ", " never merge across a BPE boundary with any digit so
             // Box tree nodes can clone `head_prompt` and append raw tokens with 100% token identity.
-            bool can_append_box_tokens = service_->supports_continuation_token_append();
+            bool can_append_box_tokens =
+                run_box_tree && service_->supports_continuation_token_append();
             std::vector<ninfer::TokenId> comma_space_tokens;
             if (can_append_box_tokens) {
                 const auto head_tokens = service_->tokenize_text(head);
@@ -789,15 +1023,17 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                 }
             }
             SystemOneBranchOptions tree_opts;
-            tree_opts.max_tokens           = 1;
-            tree_opts.logprobs             = true;
-            tree_opts.candidates           = digit_ids;
-            tree_opts.publish              = false;
-            tree_opts.allow_packed_prefill = true;
-            tree_opts.enable_thinking      = false;
-            tree_opts.continuation         = ninfer::PromptContinuationMode::ContinueFinalAssistant;
-            const GenerationRequest tree_req_template =
-                build_systemone_generation_request({}, {}, tree_opts);
+            GenerationRequest tree_req_template;
+            if (run_box_tree) {
+                tree_opts.max_tokens           = 1;
+                tree_opts.logprobs             = true;
+                tree_opts.candidates           = digit_ids;
+                tree_opts.publish              = false;
+                tree_opts.allow_packed_prefill = true;
+                tree_opts.enable_thinking      = false;
+                tree_opts.continuation         = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+                tree_req_template              = build_systemone_generation_request({}, {}, tree_opts);
+            }
 
             bool billed_first      = !branches.empty();
             std::size_t reads_left = kMaximumBoxReads;
@@ -805,22 +1041,22 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                 if (is_client_cancelled()) { abort_cancelled(); }
                 const SystemOneQuestion& question      = request.questions[q];
                 const SystemOneContent question_prompt = build_question_prompt(question);
+                const bool state_here                  = std::exchange(state_unpublished, false);
                 SystemOneMessages messages             = base;
-                messages.back().cache_breakpoint =
-                    std::exchange(state_unpublished, false) && split_state_prefix;
+                messages.back().cache_breakpoint       = state_here && split_state_prefix;
                 messages.push_back(
                     SystemOneTurn{.role = SystemOneTurn::Role::User, .content = question_prompt});
                 SystemOneMessages generation = messages;
-                // Checkpoint right after `kBoxAnswerHead` so both warm repeats and every
-                // confidence tree read skip re-prefilling the JSON head.
+                // Checkpoint right after `kBoxAnswerHead` only when Pass 2 confidence tree reads
+                // will resume from it.
                 generation.push_back(SystemOneTurn{.role             = SystemOneTurn::Role::Assistant,
                                                    .content          = head,
-                                                   .cache_breakpoint = !read_only});
+                                                   .cache_breakpoint = head_checkpoint});
                 SystemOneBranchOptions gen_opts;
                 gen_opts.max_tokens           = kBoxGenerationTokens;
-                gen_opts.logprobs             = true;
-                gen_opts.candidates           = digit_ids;
-                gen_opts.publish              = !read_only;
+                gen_opts.logprobs             = need_box_logprobs;
+                if (need_box_logprobs) { gen_opts.candidates = digit_ids; }
+                gen_opts.publish              = state_here || head_checkpoint;
                 gen_opts.explicit_cache_hint  = explicit_cache_hint;
                 gen_opts.allow_packed_prefill = false;
                 gen_opts.enable_thinking      = false;
@@ -855,24 +1091,58 @@ SystemOneExecution HttpServer::execute_systemone(const SystemOneRequest& request
                     outcome.prompt_tokens, outcome.stats.reused_prompt_tokens, is_primary);
                 usage.output_tokens += std::max(0, outcome.completion_tokens);
 
-                std::vector<std::optional<int>> generated;
-                std::vector<SystemOneDigits> distributions;
-                for (const TokenLogprobPosition& position : outcome.token_logprobs) {
-                    const auto digit = digit_of.find(position.sampled.token_id);
-                    generated.push_back(digit == digit_of.end() ? std::nullopt
-                                                                : std::optional<int>(digit->second));
-                    distributions.push_back(extract_systemone_box_digits(position));
-                }
-                const std::optional<SystemOneBoxPath> path = read_box_path(generated, distributions);
-                if (!path) {
-                    throw std::runtime_error(
-                        "System One box generation did not produce four coordinates");
+                std::array<std::string, 4> coord_edges;
+                std::optional<SystemOneBoxPath> path;
+                if (need_box_logprobs) {
+                    std::vector<std::optional<int>> generated;
+                    std::vector<SystemOneDigits> distributions;
+                    generated.reserve(outcome.token_logprobs.size());
+                    distributions.reserve(outcome.token_logprobs.size());
+                    for (const TokenLogprobPosition& position : outcome.token_logprobs) {
+                        const auto digit = digit_of.find(position.sampled.token_id);
+                        generated.push_back(digit == digit_of.end()
+                                                ? std::nullopt
+                                                : std::optional<int>(digit->second));
+                        distributions.push_back(extract_systemone_box_digits(position));
+                    }
+                    path = read_box_path(generated, distributions);
+                    if (!path) {
+                        throw std::runtime_error(
+                            "System One box generation did not produce four coordinates");
+                    }
+                    coord_edges = path->edges;
+                } else {
+                    std::vector<std::optional<int>> generated;
+                    generated.reserve(outcome.generated_token_ids.size());
+                    for (const ninfer::TokenId id : outcome.generated_token_ids) {
+                        const auto digit = digit_of.find(id);
+                        generated.push_back(digit == digit_of.end()
+                                                ? std::nullopt
+                                                : std::optional<int>(digit->second));
+                    }
+                    const std::optional<std::array<std::string, 4>> parsed_edges =
+                        read_box_coordinates(generated);
+                    if (!parsed_edges) {
+                        throw std::runtime_error(
+                            "System One box generation did not produce four coordinates");
+                    }
+                    coord_edges = *parsed_edges;
                 }
                 std::array<std::uint32_t, 4> xyxy{};
                 for (std::size_t e = 0; e < xyxy.size(); ++e) {
-                    xyxy[e] = static_cast<std::uint32_t>(std::stoul(path->edges[e]));
+                    xyxy[e] = static_cast<std::uint32_t>(std::stoul(coord_edges[e]));
                 }
                 answers[q].box = box_from_coordinates(xyxy);
+
+                if (policy.box_confidence ==
+                    ninfer::product::SystemOnePolicy::BoxConfidence::None) {
+                    continue;
+                }
+                if (policy.box_confidence ==
+                    ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath) {
+                    answers[q].confidence = calculate_greedy_box_confidence(*path);
+                    continue;
+                }
 
                 std::array<std::vector<ninfer::TokenId>, 4> edge_suffix_tokens;
                 if (can_append_box_tokens) {

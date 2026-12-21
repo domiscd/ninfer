@@ -1,6 +1,38 @@
 import { DOC_GROUPS, type NavItem } from './nav';
 import type { HeadingEntry } from './markdown';
 
+export const SITE_ORIGIN = 'https://igorls.github.io';
+const OG_IMAGE_ALT = 'NInfer Workstation Blackwell Memory Plinth showing model weights, paged KV cache, and protected desktop reserve';
+
+export function renderSocialMeta(opts: {
+  basePath: string;
+  routePath: string;
+  title: string;
+  description: string;
+}): string {
+  const { basePath, routePath, title, description } = opts;
+  const pageUrl = `${SITE_ORIGIN}${basePath}${routePath}`;
+  const imageUrl = `${SITE_ORIGIN}${basePath}og-image.png`;
+  return `<link rel="icon" href="${basePath}favicon.ico" />
+  <meta name="theme-color" content="#111111" />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="NInfer Workstation" />
+  <meta property="og:title" content="${escapeAttr(title)}" />
+  <meta property="og:description" content="${escapeAttr(description)}" />
+  <meta property="og:url" content="${escapeAttr(pageUrl)}" />
+  <meta property="og:image" content="${escapeAttr(imageUrl)}" />
+  <meta property="og:image:secure_url" content="${escapeAttr(imageUrl)}" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="${OG_IMAGE_ALT}" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="${escapeAttr(title)}" />
+  <meta name="twitter:description" content="${escapeAttr(description)}" />
+  <meta name="twitter:image" content="${escapeAttr(imageUrl)}" />
+  <meta name="twitter:image:alt" content="${OG_IMAGE_ALT}" />`;
+}
+
 export function escapeAttr(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -144,13 +176,16 @@ export function renderDocPage(input: DocPageInput): string {
     ? `<script type="module" src="${basePath}assets/mermaid.js"></script>`
     : '';
 
+  const docTitle = `${title} · NInfer Workstation`;
+  const docDescription = `${title} documentation for NInfer Workstation (${groupTitle}).`;
   return `<!doctype html>
 <html lang="en" data-base="${escapeAttr(basePath)}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${escapeAttr(title)} · NInfer Workstation</title>
-  <meta name="description" content="${escapeAttr(title)} documentation for NInfer Workstation (${escapeAttr(groupTitle)})." />
+  <title>${escapeAttr(docTitle)}</title>
+  <meta name="description" content="${escapeAttr(docDescription)}" />
+  ${renderSocialMeta({ basePath, routePath: item.route, title: docTitle, description: docDescription })}
   ${THEME_BOOTSTRAP_INLINE}
   <link rel="stylesheet" href="${basePath}assets/tokens.css" />
   <link rel="stylesheet" href="${basePath}assets/docs.css" />

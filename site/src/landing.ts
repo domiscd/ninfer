@@ -1,5 +1,5 @@
 import { ALL_DOCS, DEMO_FILES, DOC_GROUPS } from './nav';
-import { escapeAttr, renderFooter, renderHeader, renderSearchModal, THEME_BOOTSTRAP_INLINE } from './docs-layout';
+import { escapeAttr, renderFooter, renderHeader, renderSearchModal, renderSocialMeta, THEME_BOOTSTRAP_INLINE } from './docs-layout';
 import { getSharedHighlighter, renderCodeWell } from './markdown';
 import { benchmarks, capacity, devices } from './landing-models';
 
@@ -303,8 +303,13 @@ export async function renderLandingPage(basePath: string): Promise<string> {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>NInfer Workstation · Single-GPU Blackwell Inference</title>
-  <link rel="icon" href="${basePath}favicon.ico">
   <meta name="description" content="Native Windows 11 and Linux C++/CUDA inference engine for RTX 5090 and RTX PRO 6000 Blackwell with visible memory accounting, Supervisor dashboard, and local APIs." />
+  ${renderSocialMeta({
+    basePath,
+    routePath: '',
+    title: 'NInfer Workstation · Single-GPU Blackwell Inference',
+    description: 'Native Windows 11 and Linux C++/CUDA inference engine for RTX 5090 and RTX PRO 6000 Blackwell with visible memory accounting, Supervisor dashboard, and local APIs.',
+  })}
   ${THEME_BOOTSTRAP_INLINE}
   <link rel="stylesheet" href="${basePath}assets/tokens.css" />
   <link rel="stylesheet" href="${basePath}assets/landing.css" />

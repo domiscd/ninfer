@@ -553,6 +553,7 @@ struct MockSession {
     std::uint32_t prefill_chunk = 512;
     std::chrono::milliseconds prepare_capture_delay{0};
     std::chrono::milliseconds start_prefill_delay{0};
+    std::atomic<std::int64_t> block_next_prefill_ms{0};
     std::atomic<std::int64_t> release_checkpoint_delay_ms{0};
     std::atomic<std::int64_t> decode_step_delay_ms{0};
     std::atomic<std::size_t> bind_device_demand{1}; // bytes needed to bind a fresh sequence
@@ -563,6 +564,7 @@ struct MockSession {
     std::atomic<std::uint64_t> first_tokens_emitted{0};
     std::atomic<std::uint64_t> finish_calls{0};
     std::atomic<std::uint64_t> abort_calls{0};
+    std::atomic<std::uint32_t> prefill_calls{0};
     std::atomic<std::uint64_t> decode_steps{0};
     std::atomic<std::uint64_t> release_calls{0};
     std::atomic<std::uint64_t> release_calls_before_first_token{0};
@@ -570,6 +572,8 @@ struct MockSession {
     std::mutex trace_mutex;
     std::vector<std::string> timeline;
     std::vector<std::uint32_t> published_capture_frontiers;
+    std::vector<std::size_t> prefill_batch_sizes;
+    std::vector<std::size_t> decode_batch_sizes;
 
     // Internal state
     struct PlacementDesc {
@@ -1198,6 +1202,15 @@ struct MockSession {
     [[nodiscard]] std::optional<rt::ExecutionTicket>
     start_prefill(std::span<const SequenceHandle> members,
                   std::span<const rt::PrefillGrant> grants) {
+        {
+            std::lock_guard lock(trace_mutex);
+            prefill_batch_sizes.push_back(members.size());
+        }
+        prefill_calls.fetch_add(1, std::memory_order_release);
+        if (const auto once_ms = block_next_prefill_ms.exchange(0, std::memory_order_acq_rel);
+            once_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(once_ms));
+        }
         if (start_prefill_delay.count() > 0) {
             std::this_thread::sleep_for(start_prefill_delay);
         }
@@ -1276,6 +1289,10 @@ struct MockSession {
             pending.add_row(h, 43);
         }
         const auto step = decode_steps.fetch_add(1, std::memory_order_relaxed) + 1;
+        {
+            std::lock_guard lock(trace_mutex);
+            decode_batch_sizes.push_back(members.size());
+        }
         record_timeline("decode:" + std::to_string(step));
         events.push_back({ticket, member_vec, std::move(pending)});
         return ticket;
@@ -2038,6 +2055,77 @@ void test_compute_shadow_proactive_demote() {
     require(r_hot.generated_token_ids.size() == 1, "7 hot follow-up failed");
 }
 
+// 8) Idle burst of C=4 requests arriving simultaneously on a full cache admits all 4 in one
+//    begin_cycle() (not breaking after request #0 while it is only in Prefill), packs them into
+//    one prefill, and drains all 4 post-TTFT prompt-end captures in one begin_cycle() so the
+//    very first decode round executes at batch=4.
+void test_idle_full_cache_burst_packs_prefill_and_drains_captures() {
+    EngineFixture fx([](MockSession& s) { s.device_capacity.store(64); });
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        fx.run(MockPreparedPrompt{.tokens = make_seq(40, 1000 + i)}, 1);
+    }
+    const std::size_t fillers = fx.instance.session->occupied_device();
+    require(fillers >= 16, "8 expected >= 16 tracked filler checkpoints");
+
+    fx.instance.session->device_capacity.store(fillers + 1);
+    fx.instance.session->bind_device_demand.store(1);
+    fx.instance.session->prefill_calls.store(0, std::memory_order_release);
+    fx.instance.session->block_next_prefill_ms.store(30, std::memory_order_release);
+    fx.core->set_admission_reclaim_budgets(std::chrono::milliseconds(2),
+                                           std::chrono::milliseconds(50));
+
+    // Pause the worker thread inside start_prefill() so all 4 burst submissions queue together.
+    auto blocker = fx.submit(MockPreparedPrompt{.tokens = make_seq(32, 1050)}, 1, false);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (fx.instance.session->prefill_calls.load(std::memory_order_acquire) < 1 &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    require(fx.instance.session->prefill_calls.load(std::memory_order_acquire) >= 1,
+            "8 blocker did not enter start_prefill");
+
+    fx.instance.session->bind_device_demand.store(2);
+    fx.instance.session->release_calls.store(0, std::memory_order_relaxed);
+    fx.instance.session->post_ttft_captures.store(0, std::memory_order_relaxed);
+    fx.instance.session->first_tokens_emitted.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(fx.instance.session->trace_mutex);
+        fx.instance.session->prefill_batch_sizes.clear();
+        fx.instance.session->decode_batch_sizes.clear();
+    }
+
+    std::vector<rt::EngineCore<MockInstance>::Submission> burst;
+    burst.reserve(4);
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        burst.push_back(fx.submit(MockPreparedPrompt{.tokens = make_seq(128, 1100 + i)}, 4, true));
+    }
+
+    const auto rb = blocker.wait(nullptr, {});
+    require(rb.generated_token_ids.size() == 1, "8 blocker did not finish cleanly");
+    for (std::size_t i = 0; i < burst.size(); ++i) {
+        const auto r = burst[i].wait(nullptr, {});
+        require(r.generated_token_ids.size() == 4, "8 burst request did not generate 4 tokens");
+        require(r.stats.engine_timing.prefill_units == 1,
+                "8 burst request did not complete prefill in 1 unit");
+    }
+
+    std::vector<std::size_t> prefills;
+    std::vector<std::size_t> decodes;
+    {
+        std::lock_guard lock(fx.instance.session->trace_mutex);
+        prefills = fx.instance.session->prefill_batch_sizes;
+        decodes  = fx.instance.session->decode_batch_sizes;
+    }
+    require(fx.instance.session->release_calls.load(std::memory_order_relaxed) >= 7,
+            "8 expected full-cache burst admissions to reclaim filler checkpoints");
+    require(prefills.size() == 1 && prefills[0] == 4,
+            "8 idle full-cache burst did not admit and pack all 4 requests into one prefill");
+    require(fx.instance.session->post_ttft_captures.load(std::memory_order_relaxed) >= 4,
+            "8 expected all 4 post-TTFT prompt-end captures to publish");
+    require(!decodes.empty() && decodes[0] == 4,
+            "8 post-TTFT captures did not drain in one cycle before the first decode round");
+}
+
 } // namespace
 
 int main() {
@@ -2049,6 +2137,7 @@ int main() {
         test_bounded_admission_reclaim_yields_to_active_decode();
         test_yielded_admission_interruption_and_idle_non_spin();
         test_compute_shadow_proactive_demote();
+        test_idle_full_cache_burst_packs_prefill_and_drains_captures();
         std::cout << "ok\n";
         return 0;
     } catch (const std::exception& error) {

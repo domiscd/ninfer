@@ -118,6 +118,8 @@ void GraphInputs::set(std::int32_t rows, std::int32_t width, std::int32_t steps)
         }
         for (int k = 0; k < width; ++k) i32(io.decode.positions)[j * width + k] = base + k;
     }
+    auto* overlay_dst = static_cast<ops::RowOverlayBinding*>(p.host(g.row_overlays).data);
+    for (int j = 0; j < rows; ++j) overlay_dst[j] = ops::RowOverlayBinding{};
     auto* configs = static_cast<ops::SamplingConfig*>(p.host(*io.sampling).data);
     for (int j = 0; j < rows; ++j) configs[j] = {.temperature = 0, .top_k = 1, .top_p = 1};
     p.upload_region(io.ingress, io.ingress.bytes);

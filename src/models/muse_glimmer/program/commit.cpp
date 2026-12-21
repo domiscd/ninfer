@@ -84,7 +84,7 @@ void RankProgramImpl::commit_speculative(const Commit& commit) {
         upload_region(frame.rows.count_columns.region, b * sizeof(int));
     }
     if (f.graph_route)
-        graphs->commit(*f.graph_route, false, count);
+        f.active_graphs->commit(*f.graph_route, false, count);
     else
         execute_speculative_commit(f.batch, count);
 }

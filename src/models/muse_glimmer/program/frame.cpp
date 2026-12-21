@@ -2,6 +2,7 @@
 
 #include "core/paged_kv_storage.h"
 
+#include "ninfer/ops/overlay.h"
 #include "ninfer/ops/sampling.h"
 
 #include <algorithm>
@@ -35,6 +36,10 @@ void control_layout(LayoutBuilder& b, FrameLayout& out, PhysicalBatchShape shape
     }
     g.count_slots        = rows();
     g.sampling_positions = rows();
+    g.row_overlays       = tensor(
+        DType::I32,
+        {static_cast<int>(sizeof(ops::RowOverlayBinding) / sizeof(std::int32_t)), n_rows},
+        "row overlays");
     if (out.sampling) {
         out.sampling =
             tensor(DType::I32, {sizeof(ops::SamplingConfig) / sizeof(std::int32_t), n_rows},
@@ -112,6 +117,10 @@ FrameLayout plan_frame(LayoutBuilder& b, const execution::ModelProfile& p,
     out.packed.destination_offsets = tensor(DType::I64, {batch}, "packed destination offsets");
     out.packed.tables              = rows();
     out.packed.sampled_offsets     = tensor(DType::I64, {batch}, "packed sampled offsets");
+    out.packed.row_overlays        = tensor(
+        DType::I32,
+        {static_cast<int>(sizeof(ops::RowOverlayBinding) / sizeof(std::int32_t)), batch},
+        "packed row overlays");
 
     if (p.vision) out.visual_indices = tensor(DType::I32, {chunk}, "visual embedding indices");
 

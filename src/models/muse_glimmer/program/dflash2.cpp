@@ -91,12 +91,17 @@ void RankProgramImpl::prepare_speculative(const SpeculativeWork& work) {
     }
     const auto draft_bucket = ops::select_context_bucket(visible);
     const bool readback     = !f.decision;
-    if (graphs) {
+    const bool any_subspace = std::ranges::any_of(work.rows, [](const WorkRow& r) {
+        return r.overlay.subspace_slot >= 0 && r.overlay.subspace_scale != 0.0F;
+    });
+    models::DecodeGraphSuite* suite = any_subspace ? overlay_graphs.get() : graphs.get();
+    if (suite) {
+        f.active_graphs          = suite;
         const auto& route        = f.graph_route.emplace(f.physical.shape, g.verify_width, 0,
                                                          g.head_columns, g.graph_entry);
         const auto target_bucket = ops::select_context_bucket(f.batch.max_visible_tokens);
         if (!readback) upload_sampling(/*pre_ingress=*/true);
-        (void)graphs->start_target(
+        (void)f.active_graphs->start_target(
             route, {
                        .bucket   = target_bucket,
                        .head     = true,

@@ -11,10 +11,11 @@
 
 namespace ninfer::models::muse_glimmer::detail {
 
-void RankProgramImpl::execute_target(const execution::BatchView& main, bool head) {
+void RankProgramImpl::execute_target(const execution::BatchView& main, bool head,
+                                     const SubspaceLayerPlan* overlay_plan) {
     auto hidden = target_hidden(main);
     begin_target(main, /*capture=*/false);
-    target_forward(main, hidden);
+    target_forward(main, hidden, overlay_plan);
     if (head) project_head(hidden.view({hidden.ne[0], main.tokens * main.rows}));
     timer.end_target();
 }
@@ -29,8 +30,9 @@ Tensor RankProgramImpl::target_hidden(const execution::BatchView& main) {
     return resources.packed(frame.pending_hidden, {h, main.tokens, main.rows});
 }
 
-void RankProgramImpl::target_forward(const execution::BatchView& main, Tensor hidden) {
-    main_forward(main, target_update(main), hidden);
+void RankProgramImpl::target_forward(const execution::BatchView& main, Tensor hidden,
+                                     const SubspaceLayerPlan* overlay_plan) {
+    main_forward(main, target_update(main), hidden, {}, overlay_plan);
     if (main.tokens > 1) return;
     ops::scatter(hidden.view({hidden.ne[0], main.rows}),
                  resources.states.hidden(main.destination_offsets), main.live_rows, cuda);
@@ -80,15 +82,20 @@ void RankProgramImpl::forward() {
             static_cast<std::uint32_t>(rows[i].ids.size());
 
     if (!f.sequence && f.tokens == 1) {
-        const bool do_sample = forward && forward->sample != SampleKind::None;
-        if (graphs && forward && forward->kind == ForwardKind::Ordinary) {
+        const bool do_sample    = forward && forward->sample != SampleKind::None;
+        const bool any_subspace = std::ranges::any_of(rows, [](const WorkRow& r) {
+            return r.overlay.subspace_slot >= 0 && r.overlay.subspace_scale != 0.0F;
+        });
+        models::DecodeGraphSuite* suite = any_subspace ? overlay_graphs.get() : graphs.get();
+        if (suite && forward && forward->kind == ForwardKind::Ordinary) {
+            f.active_graphs = suite;
             f.graph_route =
                 resources.plan.decode_routes->select_route(f.physical.shape, shape.speculative, 0);
             const auto bucket =
                 ops::select_context_bucket(std::max(1U, f.batch.max_visible_tokens));
             const bool device_decision = do_sample && f.decision.has_value();
             if (device_decision) upload_sampling(/*pre_ingress=*/true);
-            (void)graphs->start_target(
+            (void)f.active_graphs->start_target(
                 *f.graph_route, {.bucket = bucket, .head = do_sample, .decision = device_decision});
             if (device_decision) {
                 await_result();
@@ -168,7 +175,8 @@ void RankProgramImpl::forward_packed_prefill(const ForwardWork& work) {
 
 void RankProgramImpl::main_forward(const execution::BatchView& call, execution::StateUpdate update,
                                    Tensor hidden,
-                                   std::optional<models::vision::EmbeddingView> visual) {
+                                   std::optional<models::vision::EmbeddingView> visual,
+                                   const SubspaceLayerPlan* overlay_plan) {
     const auto* packed = std::get_if<execution::PackedPrefillUpdate>(&update);
     const auto aux     = target_aux(call, packed != nullptr);
     execution::HiddenCapture capture;
@@ -183,8 +191,29 @@ void RankProgramImpl::main_forward(const execution::BatchView& call, execution::
             capture = {read.hidden_layers, read.hidden_tap_point, compute->hidden_capture};
         }
     }
+    execution::SubspaceExecution subspace_exec;
+    const execution::SubspaceExecution* subspace_ptr = nullptr;
+    if (parameters.overlays) {
+        if (overlay_plan != nullptr) {
+            if (overlay_plan->any_loaded) {
+                subspace_exec.slots = parameters.overlays->subspace_device_slots();
+                subspace_exec.plan  = *overlay_plan;
+                subspace_ptr        = &subspace_exec;
+            }
+        } else if (compute) {
+            const auto rows         = work_rows(compute->request.work);
+            const bool any_subspace = std::ranges::any_of(rows, [](const WorkRow& r) {
+                return r.overlay.subspace_slot >= 0 && r.overlay.subspace_scale != 0.0F;
+            });
+            if (any_subspace) {
+                subspace_exec.slots = parameters.overlays->subspace_device_slots();
+                subspace_exec.plan  = parameters.overlays->subspace_layer_plan();
+                if (subspace_exec.plan.any_loaded) subspace_ptr = &subspace_exec;
+            }
+        }
+    }
     execution::forward_text(parameters, resources.workspace, resources.states, resources.main, call,
-                            update, hidden, visual, aux, cuda, capture);
+                            update, hidden, visual, aux, cuda, capture, subspace_ptr);
     if (parameters.dflash2 && (packed || call.tokens == 1))
         execution::append_dflash2(parameters, dflash2_execution(), call, aux, call.valid_columns,
                                   packed ? &packed->ragged : nullptr, cuda);
@@ -245,7 +274,7 @@ void RankProgramImpl::decide() {
     upload_sampling();
     const int b = f.packed ? extent(f.sampling_members().size()) : f.batch.rows;
     if (f.graph_route) {
-        graphs->decide(*f.graph_route);
+        f.active_graphs->decide(*f.graph_route);
     } else if (spec) {
         accept_dflash2(b, f.batch.tokens, dimension(spec->speculative->head_columns));
         copy_result(b, f.batch.tokens);

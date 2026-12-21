@@ -36,6 +36,9 @@ public:
     void wait_for_device() const;
     GraphPreparationSample prepare_execution(GraphPreparationMode = GraphPreparationMode::Complete);
     void release_execution();
+    [[nodiscard]] bool needs_overlay_graph_refresh() const;
+    void prepare_overlay_graphs();
+    void release_overlay_graphs_if_unused();
     [[nodiscard]] const ExecutionPlan& plan() const;
     [[nodiscard]] MemorySpan input_storage();
     [[nodiscard]] RankMemoryUsage observe_resources() const;

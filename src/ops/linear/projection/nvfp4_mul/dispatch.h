@@ -26,6 +26,14 @@ void nvfp4_mul_dispatch(const Tensor&, const Weight&, Tensor&, LinearPolicy, Mem
                         cudaStream_t);
 Nvfp4MulRoute select_nvfp4_mul_blackwell(int k, int tokens);
 struct Nvfp4A4Workspace;
+std::size_t nvfp4_w4a8_workspace_capacity_bytes_host(int tokens, int k);
+void nvfp4_mul_w4a8(const Tensor&, const Weight&, Tensor&, MemoryArena&, cudaStream_t);
 void nvfp4_mul_a4(const Tensor&, const Weight&, Tensor&, Nvfp4A4Workspace, cudaStream_t);
+void nvfp4_mul_packed_swiglu_a4(const Tensor& gate_up, const Weight&, Tensor& out,
+                                Nvfp4A4Workspace, cudaStream_t);
+void nvfp4_mul_gate_up_swiglu_down_a4(const Tensor& x, const Weight& w_gate_up,
+                                      const Weight& w_down, Tensor& out,
+                                      Nvfp4A4Workspace gate_up_scratch,
+                                      Nvfp4A4Workspace down_scratch, cudaStream_t stream);
 
 } // namespace ninfer::ops::detail

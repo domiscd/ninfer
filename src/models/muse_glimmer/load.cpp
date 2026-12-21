@@ -42,8 +42,10 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
     auto requests           = std::move(plan.materialization_.requests);
     auto backing            = artifact::materialize(*plan.reader_, std::move(plan.materialization_),
                                                     device.transfer_view(), observer);
-    auto out                = std::unique_ptr<ModelShard>(
-        new ModelShard(std::move(definition), std::move(plan.rank_), std::move(backing)));
+    auto overlays = std::make_unique<OverlayRegistry>(definition->config(),
+                                                      definition->artifact_id(), device);
+    auto out = std::unique_ptr<ModelShard>(new ModelShard(
+        std::move(definition), std::move(plan.rank_), std::move(backing), std::move(overlays)));
     out->parents_.reserve(parent_count);
     for (std::size_t i = 0; i < parent_count; ++i)
         out->parents_.push_back(out->backing_.parent({i}, device.device()));

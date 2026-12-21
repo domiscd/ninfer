@@ -55,6 +55,7 @@ struct Parameters {
     Parameters(const ModelShard&, std::shared_ptr<const ModelProfile>);
 
     std::shared_ptr<const ModelProfile> profile;
+    const OverlayRegistry* overlays = nullptr;
     std::size_t device_weight_bytes = 0;
     std::size_t host_weight_bytes   = 0;
     TextParameters text;

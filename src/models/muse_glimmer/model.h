@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/muse_glimmer/overlays.h"
 #include "models/muse_glimmer/parallel/plan.h"
 
 namespace ninfer::models::muse_glimmer {
@@ -30,15 +31,23 @@ public:
         return backing_.stats();
     }
 
+    [[nodiscard]] const OverlayRegistry* overlays() const noexcept { return overlays_.get(); }
+
+    [[nodiscard]] OverlaySlotInfo load_overlay(std::string_view id, const std::string& path,
+                                               CudaExecutionView transfer);
+    void unload_overlay(std::string_view id, CudaExecutionView transfer);
+    [[nodiscard]] std::vector<OverlaySlotInfo> list_overlays() const;
 
 private:
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
-    ModelShard(std::shared_ptr<const ModelDefinition>, RankPlan, artifact::MaterializedArtifact);
+    ModelShard(std::shared_ptr<const ModelDefinition>, RankPlan, artifact::MaterializedArtifact,
+               std::unique_ptr<OverlayRegistry>);
 
     std::shared_ptr<const ModelDefinition> definition_;
     RankPlan rank_;
     artifact::MaterializedArtifact backing_;
+    std::unique_ptr<OverlayRegistry> overlays_;
     std::vector<WeightParent> parents_;
     std::vector<BoundWeight> weights_;
 };

@@ -81,6 +81,7 @@ WorkRow SessionImpl::work_row(const Sequence& s, std::uint32_t tokens) const {
     row.attention_rank    = m.placement.value;
     row.sampling          = s.request->sampling;
     row.sampling_position = m.main_frontier;
+    row.overlay           = s.request->overlay_binding;
     // Fork: sampled-token readouts; prompt positions travel only with their prefill window.
     if (const auto& readout = s.request->logprobs; readout.enabled)
         row.logprobs = {true, readout.top, readout.candidates, {}};

@@ -1527,11 +1527,15 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
     (void)settle_terminal_requests(boundary);
     cancel_active_requests(snapshot_cancellations(), boundary);
     if (!instance_.session->has_context_operation()) {
-        for (const auto& request : slots_) {
+        for (std::size_t lane = 0; lane < slots_.size(); ++lane) {
+            const auto request = slots_[lane];
             if (request && request->capture_pending &&
                 !instance_.session->execution_pending(*request->sequence)) {
                 reserve_active_capture(request, request->post_capture_state);
-                break;
+                if (instance_.session->has_context_operation()) {
+                    (void)poll_execution(boundary);
+                }
+                if (instance_.session->has_context_operation()) break;
             }
         }
     }
@@ -1577,15 +1581,15 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
             ++admission_generation_;
             scheduler_.begin_admission_scan();
         }
-        const auto any_resident_active = [&]() noexcept {
+        const auto any_resident_decode_active = [&]() noexcept {
             return std::any_of(slots_.begin(), slots_.end(), [](const auto& r) {
                 return r && r->sequence && !r->cancelled.load(std::memory_order_acquire) &&
-                       !r->is_model_finished();
+                       (r->is_decode_ready() || r->is_control_ready());
             });
         };
-        const bool initial_resident_active = any_resident_active();
+        const bool initial_resident_decode_active = any_resident_decode_active();
         const auto budget_ns =
-            initial_resident_active
+            initial_resident_decode_active
                 ? active_admission_reclaim_budget_ns_.load(std::memory_order_relaxed)
                 : idle_admission_reclaim_budget_ns_.load(std::memory_order_relaxed);
         const auto reclaim_deadline =
@@ -1617,7 +1621,7 @@ void EngineCore<Instance>::begin_cycle(HostPhaseMeasurement& boundary) {
             }
             if (!attempt.progressed) break;
             reserve_resident_units();
-            if (reclaimed_in_cycle && any_resident_active()) break;
+            if (reclaimed_in_cycle && any_resident_decode_active()) break;
         }
     } else if (admission_decision_ && !admission_decision_->restoring) {
         // Clear any yielded fresh-admission cursor while pressure, pause, active capture, or

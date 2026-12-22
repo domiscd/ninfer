@@ -147,13 +147,24 @@ std::size_t gate_up_swiglu_down_workspace_bytes(int tokens, int gate_up_k, int d
                                       256);
     const std::size_t act_bytes = arc_b70_linear::align_up_size(
         static_cast<std::size_t>(down_k) * static_cast<std::size_t>(chunk) * 2ULL, 256);
-    // Reserve upper bound over any linear format (BF16 / Q4 / Q8 / NVFP4) for a single chunk.
+    // Reserve upper bound over any linear format (BF16 / Q4 / Q8 / NVFP4) for a single chunk,
+    // including Split-K FP32 partials for T in [5, 16] on either gate_up (N <= 16368) or down.
     const std::size_t max_k = static_cast<std::size_t>(std::max(gate_up_k, down_k));
-    const std::size_t lin_bytes =
+    const std::size_t max_sk_n =
+        arc_b70_linear::align_up_size(static_cast<std::size_t>(std::max(
+                                          gate_up_k, std::min(2 * down_k, 16384))),
+                                      16);
+    const std::size_t sk_small_bytes =
         arc_b70_linear::align_up_size(
-            arc_b70_linear::align_up_size(max_k, 128) *
-                static_cast<std::size_t>(arc_b70_linear::padded_t_stride(chunk)) * 2ULL,
-            256) +
+            8ULL * static_cast<std::size_t>(std::min(chunk, 16)) * max_sk_n * sizeof(float), 256) +
+        arc_b70_linear::align_up_size(arc_b70_linear::align_up_size(max_k, 64) * 16ULL, 256) +
+        arc_b70_linear::align_up_size(((max_k + 31ULL) / 32ULL) * 16ULL * sizeof(float), 256);
+    const std::size_t lin_bytes =
+        std::max(arc_b70_linear::align_up_size(
+                     arc_b70_linear::align_up_size(max_k, 128) *
+                         static_cast<std::size_t>(arc_b70_linear::padded_t_stride(chunk)) * 2ULL,
+                     256),
+                 sk_small_bytes) +
         512;
     return gu_bytes + act_bytes + lin_bytes + 512;
 }

@@ -16,9 +16,8 @@ struct ArcB70Q4G64AluGemvKernel;
 template <int Bm, int Bn, int SgM, int SgN>
 struct ArcB70Q4G64W4A8SyclKernel;
 
-void validate_q4_g64_weight(const Weight& w, const Tensor& x, const Tensor& out) {
-    namespace op        = common::operand;
-    constexpr auto name = "Q4_G64_FP16 linear";
+void validate_q4_g64_weight_core(const Weight& w, const Tensor& out, const char* name) {
+    namespace op = common::operand;
     if (w.qtype != QType::Q4_G64_FP16 || w.layout != QuantLayout::RowSplit ||
         w.scale_dtype != DType::FP16 || w.group != 64 || w.group_size != 64 || w.ndim != 2 ||
         w.n <= 0 || w.k <= 0 || w.shape[0] != w.n || w.shape[1] != w.k || w.shape[2] != 1 ||
@@ -40,8 +39,14 @@ void validate_q4_g64_weight(const Weight& w, const Tensor& x, const Tensor& out)
         throw std::invalid_argument("Q4_G64_FP16 linear: weight planes exceed backing");
     }
     const auto out_range = op::range(out, name);
-    op::disjoint(out_range, op::range(x, name), name);
     op::disjoint(out_range, backing, name);
+}
+
+void validate_q4_g64_weight(const Weight& w, const Tensor& x, const Tensor& out) {
+    namespace op        = common::operand;
+    constexpr auto name = "Q4_G64_FP16 linear";
+    validate_q4_g64_weight_core(w, out, name);
+    op::disjoint(op::range(out, name), op::range(x, name), name);
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +234,7 @@ template <int Bm, int Bn, int SgM, int SgN>
 void launch_q4_g64_w4a8_sycl(sycl::queue& q, const std::uint8_t* w_codes,
                              const sycl::half* w_scales, const std::int8_t* x_i8,
                              const float* x_scale, std::uint16_t* out, int n, int k, int padded_k,
-                             int t, int t_stride) {
+                             int t, int t_stride, int split_k) {
     static constexpr int kNumSgs       = SgM * SgN;
     static constexpr int kWgThreads    = kNumSgs * kSubGroupSize;
     static constexpr int kMt           = (Bm / SgM) / 8;
@@ -266,12 +271,16 @@ void launch_q4_g64_w4a8_sycl(sycl::queue& q, const std::uint8_t* w_codes,
                                                        sycl::access::decorated::no>(x_nc);
 
                 float acc[kMt][kNt][8];
+                float part[kMt][kNt][8];
 #pragma unroll
                 for (int mi = 0; mi < kMt; ++mi) {
 #pragma unroll
                     for (int ni = 0; ni < kNt; ++ni) {
 #pragma unroll
-                        for (int r = 0; r < 8; ++r) acc[mi][ni][r] = 0.0f;
+                        for (int r = 0; r < 8; ++r) {
+                            acc[mi][ni][r]  = 0.0f;
+                            part[mi][ni][r] = 0.0f;
+                        }
                     }
                 }
 
@@ -298,6 +307,13 @@ void launch_q4_g64_w4a8_sycl(sycl::queue& q, const std::uint8_t* w_codes,
 
                 load_a_slot(0, 0);
                 sycl::group_barrier(wg);
+
+                int cur_s     = 0;
+                int cur_begin = 0;
+                int cur_end   = logical_groups;
+                if (split_k > 1) {
+                    split_k_group_range(logical_groups, split_k, 0, cur_begin, cur_end);
+                }
 
                 for (int g = 0; g < logical_groups; ++g) {
                     const int cur = g & 1;
@@ -362,10 +378,29 @@ void launch_q4_g64_w4a8_sycl(sycl::queue& q, const std::uint8_t* w_codes,
                             for (int r = 0; r < 8; ++r) {
                                 const float ws_r = sycl::select_from_group(
                                     sg, ws_lane, static_cast<std::uint32_t>(mi * 8 + r));
-                                acc[mi][0][r] = sycl::fma(
-                                    static_cast<float>(static_cast<std::int32_t>(wi[r])),
-                                    ws_r * xs0, acc[mi][0][r]);
+                                const float prod_a =
+                                    static_cast<float>(static_cast<std::int32_t>(wi[r]));
+                                if (split_k > 1) {
+                                    part[mi][0][r] = sycl::fma(prod_a, ws_r * xs0, part[mi][0][r]);
+                                } else {
+                                    acc[mi][0][r] = sycl::fma(prod_a, ws_r * xs0, acc[mi][0][r]);
+                                }
                             }
+                        }
+                    }
+                    if (split_k > 1 && g + 1 == cur_end) {
+#pragma unroll
+                        for (int mi = 0; mi < kMt; ++mi) {
+#pragma unroll
+                            for (int r = 0; r < 8; ++r) {
+                                acc[mi][0][r] =
+                                    (cur_s == 0) ? part[mi][0][r] : (acc[mi][0][r] + part[mi][0][r]);
+                                part[mi][0][r] = 0.0f;
+                            }
+                        }
+                        ++cur_s;
+                        if (cur_s < split_k) {
+                            split_k_group_range(logical_groups, split_k, cur_s, cur_begin, cur_end);
                         }
                     }
                     if (g + 1 < logical_groups) sycl::group_barrier(wg);
@@ -394,6 +429,86 @@ void launch_q4_g64_w4a8_sycl(sycl::queue& q, const std::uint8_t* w_codes,
     });
 }
 
+template <bool FusedSwiGLU>
+void run_q4_a8_chunk(sycl::queue& q, const std::uint8_t* w_codes, const sycl::half* w_scales,
+                     const std::uint16_t* x_ptr, std::uint16_t* out_ptr, int n, int k, int padded_k,
+                     int t, MemoryArena* workspace) {
+    if (workspace == nullptr) {
+        throw std::invalid_argument("Q4_G64_FP16 AllowA8 linear requires caller workspace");
+    }
+    const int logical_groups = (k + 63) / 64;
+    const int k_pad64        = logical_groups * 64;
+    const int split_k        = select_esimd_split_k(n, k, 64);
+    const bool esimd_ok =
+        ((reinterpret_cast<std::uintptr_t>(w_codes) & 63u) == 0u) && (padded_k >= 128);
+
+    auto scope = workspace->scope();
+    if (t <= 16 && esimd_ok) {
+        const int k_stride       = small_t_k_stride(k);
+        const int t_scale_stride = small_t_scale_stride(t);
+        const int n_pad16        = align_up_int(n, 16);
+        const std::size_t i8_bytes =
+            align_up_size(static_cast<std::size_t>(t) * static_cast<std::size_t>(k_stride), 256);
+        const std::size_t sc_bytes = align_up_size(
+            static_cast<std::size_t>(logical_groups) * static_cast<std::size_t>(t_scale_stride) *
+                sizeof(float),
+            256);
+        auto* x_i8    = static_cast<std::int8_t*>(workspace->alloc_bytes(i8_bytes, 256).data);
+        auto* x_scale = static_cast<float*>(workspace->alloc_bytes(sc_bytes, 256).data);
+        float* partial = nullptr;
+        if (split_k > 1) {
+            const std::size_t part_bytes =
+                align_up_size(static_cast<std::size_t>(split_k) * static_cast<std::size_t>(t) *
+                                  static_cast<std::size_t>(n_pad16) * sizeof(float),
+                              256);
+            partial = static_cast<float*>(workspace->alloc_bytes(part_bytes, 256).data);
+        }
+
+        if constexpr (FusedSwiGLU) {
+            launch_fused_swiglu_quant_x_to_i8_tokmajor<64>(q, x_ptr, x_i8, x_scale, k, k_stride, t,
+                                                           t_scale_stride);
+        } else {
+            launch_quant_x_bf16_to_i8_tokmajor<64>(q, x_ptr, x_i8, x_scale, k, k_stride, t,
+                                                   t_scale_stride);
+        }
+        launch_q4_g64_w4a8_esimd_small_t(q, w_codes, w_scales, x_i8, x_scale, partial, out_ptr, n,
+                                         n_pad16, k, padded_k, k_stride, t, t_scale_stride,
+                                         split_k);
+        if (split_k > 1) {
+            launch_split_k_reduce_f32_to_bf16(q, partial, out_ptr, n, n_pad16, t, split_k);
+        }
+        return;
+    }
+
+    const int ts = padded_t_stride(t);
+    const std::size_t i8_bytes =
+        align_up_size(static_cast<std::size_t>(k_pad64) * static_cast<std::size_t>(ts), 256);
+    const std::size_t sc_bytes = align_up_size(
+        static_cast<std::size_t>(logical_groups) * static_cast<std::size_t>(ts) * sizeof(float),
+        256);
+    auto* x_i8    = static_cast<std::int8_t*>(workspace->alloc_bytes(i8_bytes, 256).data);
+    auto* x_scale = static_cast<float*>(workspace->alloc_bytes(sc_bytes, 256).data);
+
+    if constexpr (FusedSwiGLU) {
+        launch_fused_swiglu_quant_x_to_i8<64>(q, x_ptr, x_i8, x_scale, k, t, ts);
+    } else {
+        launch_quant_x_bf16_to_i8<64>(q, x_ptr, x_i8, x_scale, k, t, ts);
+    }
+
+    if (esimd_ok) {
+        launch_q4_g64_w4a8_esimd_dispatch(q, w_codes, w_scales, x_i8, x_scale, out_ptr, n, k,
+                                          padded_k, t, ts, split_k);
+    } else {
+        if (t <= 16) {
+            launch_q4_g64_w4a8_sycl<64, 16, 8, 1>(q, w_codes, w_scales, x_i8, x_scale, out_ptr, n,
+                                                  k, padded_k, t, ts, split_k);
+        } else {
+            launch_q4_g64_w4a8_sycl<64, 64, 4, 4>(q, w_codes, w_scales, x_i8, x_scale, out_ptr, n,
+                                                  k, padded_k, t, ts, split_k);
+        }
+    }
+}
+
 void run_q4_chunk(sycl::queue& q, const std::uint8_t* w_codes, const sycl::half* w_scales,
                   const std::uint16_t* x_ptr, std::uint16_t* out_ptr, int n, int k, int padded_k,
                   int t, LinearPolicy policy, MemoryArena* workspace) {
@@ -408,41 +523,14 @@ void run_q4_chunk(sycl::queue& q, const std::uint8_t* w_codes, const sycl::half*
         return;
     }
 
+    if (allows_a8(policy)) {
+        run_q4_a8_chunk<false>(q, w_codes, w_scales, x_ptr, out_ptr, n, k, padded_k, t, workspace);
+        return;
+    }
+
     const int logical_groups = (k + 63) / 64;
     const int k_pad64        = logical_groups * 64;
     const int ts             = padded_t_stride(t);
-
-    if (allows_a8(policy)) {
-        if (workspace == nullptr) {
-            throw std::invalid_argument("Q4_G64_FP16 AllowA8 linear requires caller workspace");
-        }
-        auto scope = workspace->scope();
-        const std::size_t i8_bytes =
-            align_up_size(static_cast<std::size_t>(k_pad64) * static_cast<std::size_t>(ts), 256);
-        const std::size_t sc_bytes = align_up_size(
-            static_cast<std::size_t>(logical_groups) * static_cast<std::size_t>(ts) * sizeof(float),
-            256);
-        auto* x_i8    = static_cast<std::int8_t*>(workspace->alloc_bytes(i8_bytes, 256).data);
-        auto* x_scale = static_cast<float*>(workspace->alloc_bytes(sc_bytes, 256).data);
-
-        launch_quant_x_bf16_to_i8<64>(q, x_ptr, x_i8, x_scale, k, t, ts);
-
-        const bool esimd_ok =
-            ((reinterpret_cast<std::uintptr_t>(w_codes) & 63u) == 0u) && (padded_k >= 128);
-        if (esimd_ok) {
-            launch_q4_g64_w4a8_esimd_dispatch(q, w_codes, w_scales, x_i8, x_scale, out_ptr, n, k,
-                                              padded_k, t, ts);
-        } else {
-            if (t <= 16) {
-                launch_q4_g64_w4a8_sycl<64, 16, 8, 1>(q, w_codes, w_scales, x_i8, x_scale, out_ptr,
-                                                      n, k, padded_k, t, ts);
-            } else {
-                launch_q4_g64_w4a8_sycl<64, 64, 4, 4>(q, w_codes, w_scales, x_i8, x_scale, out_ptr,
-                                                      n, k, padded_k, t, ts);
-            }
-        }
-        return;
-    }
 
     // A16Only (T >= 5)
     if (workspace != nullptr) {
@@ -469,21 +557,66 @@ std::size_t q4_g64_workspace_bytes(int n, int k, LinearPolicy policy, int min_to
         throw std::invalid_argument("Q4_G64_FP16 linear workspace: invalid arguments");
     }
     if (max_tokens <= 4) return 0;
-    const int capped_t       = std::min(max_tokens, kMaxScratchTokens);
-    const int ts             = padded_t_stride(capped_t);
     const int logical_groups = (k + 63) / 64;
     const int k_pad64        = logical_groups * 64;
     if (allows_a8(policy)) {
-        const std::size_t i8_bytes =
-            align_up_size(static_cast<std::size_t>(k_pad64) * static_cast<std::size_t>(ts), 256);
-        const std::size_t sc_bytes = align_up_size(
-            static_cast<std::size_t>(logical_groups) * static_cast<std::size_t>(ts) * sizeof(float),
-            256);
-        return i8_bytes + sc_bytes + 256;
+        std::size_t peak = 0;
+        if ((min_tokens <= 16 || max_tokens > kMaxScratchTokens) && max_tokens >= 5) {
+            const int t_sk     = std::min(max_tokens, 16);
+            const int split_k  = select_esimd_split_k(n, k, 64);
+            const int k_stride = small_t_k_stride(k);
+            const int t_sc     = small_t_scale_stride(t_sk);
+            const int n_pad16  = align_up_int(n, 16);
+            std::size_t esimd_small =
+                align_up_size(static_cast<std::size_t>(t_sk) * static_cast<std::size_t>(k_stride),
+                              256) +
+                align_up_size(static_cast<std::size_t>(logical_groups) *
+                                  static_cast<std::size_t>(t_sc) * sizeof(float),
+                              256) +
+                256;
+            if (split_k > 1) {
+                esimd_small += align_up_size(static_cast<std::size_t>(split_k) *
+                                                 static_cast<std::size_t>(t_sk) *
+                                                 static_cast<std::size_t>(n_pad16) * sizeof(float),
+                                             256);
+            }
+            const std::size_t sycl_small =
+                align_up_size(static_cast<std::size_t>(k_pad64) * 64u, 256) +
+                align_up_size(static_cast<std::size_t>(logical_groups) * 64u * sizeof(float), 256) +
+                256;
+            peak = std::max(esimd_small, sycl_small);
+        }
+        if (max_tokens > 16) {
+            const int capped_t = std::min(max_tokens, kMaxScratchTokens);
+            const int ts       = padded_t_stride(capped_t);
+            const std::size_t req_large =
+                align_up_size(static_cast<std::size_t>(k_pad64) * static_cast<std::size_t>(ts),
+                              256) +
+                align_up_size(static_cast<std::size_t>(logical_groups) *
+                                  static_cast<std::size_t>(ts) * sizeof(float),
+                              256) +
+                256;
+            peak = std::max(peak, req_large);
+        }
+        return peak;
     }
+    const int capped_t = std::min(max_tokens, kMaxScratchTokens);
+    const int ts       = padded_t_stride(capped_t);
     return align_up_size(
                static_cast<std::size_t>(k_pad64) * static_cast<std::size_t>(ts) * sizeof(bf16), 256) +
            256;
+}
+
+void q4_g64_dispatch_fused_swiglu(const Tensor& gate_up, const Weight& w, Tensor& out,
+                                  MemoryArena& workspace, CudaExecutionView execution) {
+    validate_q4_g64_weight_core(w, out, "Q4_G64_FP16 packed_swiglu_linear");
+    sycl::queue& q       = sycl_detail::queue_from(execution);
+    const auto* w_codes  = static_cast<const std::uint8_t*>(w.qdata);
+    const auto* w_scales = static_cast<const sycl::half*>(w.scales);
+    const auto* gu_base  = static_cast<const std::uint16_t*>(gate_up.data);
+    auto* out_base       = static_cast<std::uint16_t*>(out.data);
+    run_q4_a8_chunk<true>(q, w_codes, w_scales, gu_base, out_base, w.n, w.k, w.padded_shape[1],
+                          out.ne[1], &workspace);
 }
 
 void q4_g64_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,

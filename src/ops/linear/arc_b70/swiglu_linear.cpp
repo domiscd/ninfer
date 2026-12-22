@@ -11,6 +11,35 @@ namespace ninfer::ops {
 void packed_swiglu_linear(const Tensor& gate_up, Tensor& activated_scratch, const Weight& weight,
                           Tensor& out, LinearPolicy policy, MemoryArena& workspace,
                           CudaExecutionView execution) {
+    namespace op        = common::operand;
+    constexpr auto name = "packed_swiglu_linear";
+    const int total_t   = out.ne[1];
+    if (valid_linear_policy(policy) && allows_a8(policy) &&
+        (weight.qtype == QType::Q4_G64_FP16 || weight.qtype == QType::Q8_G32_FP16) &&
+        weight.n > 0 && weight.k > 0 && (weight.k % 2) == 0 && total_t >= 5 &&
+        total_t <= arc_b70_linear::kMaxScratchTokens) {
+        if (weight.device != execution.device() || workspace.device() != execution.device()) {
+            throw std::invalid_argument("packed_swiglu_linear: operand device mismatch");
+        }
+        op::tensor(gate_up, DType::BF16, {2 * weight.k, total_t}, 2, name, "gate_up",
+                   execution.device());
+        op::tensor(activated_scratch, DType::BF16, {weight.k, total_t}, 16, name, "activated",
+                   execution.device());
+        op::tensor(out, DType::BF16, {weight.n, total_t}, 16, name, "output", execution.device());
+        op::disjoint(op::range(gate_up, name), op::range(activated_scratch, name), name);
+        op::disjoint(op::range(gate_up, name), op::range(out, name), name);
+        op::disjoint(op::range(activated_scratch, name), op::range(out, name), name);
+
+        if (weight.qtype == QType::Q4_G64_FP16) {
+            arc_b70_linear::q4_g64_dispatch_fused_swiglu(gate_up, weight, out, workspace,
+                                                         execution);
+        } else {
+            arc_b70_linear::q8_g32_dispatch_fused_swiglu(gate_up, weight, out, workspace,
+                                                         execution);
+        }
+        return;
+    }
+
     packed_swiglu(gate_up, activated_scratch, execution);
     linear(activated_scratch, weight, out, policy, workspace, execution);
 }

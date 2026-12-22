@@ -105,8 +105,9 @@ const char* policy_name(ops::LinearPolicy p) {
 }
 
 void verify_workspace_envelope(QType qtype, int n, int k, ops::LinearPolicy policy) {
-    for (auto [lo, hi] : {std::pair{1, 4}, std::pair{1, 16}, std::pair{5, 64}, std::pair{1, 512},
-                          std::pair{1, 2050}}) {
+    for (auto [lo, hi] :
+         {std::pair{1, 4}, std::pair{5, 8}, std::pair{5, 16}, std::pair{1, 16}, std::pair{5, 64},
+          std::pair{1, 512}, std::pair{1, 2050}}) {
         const auto cap = ops::linear_workspace_capacity_bytes(qtype, n, k, policy, lo, hi);
         for (int t : {lo, (lo + hi) / 2, hi}) {
             const auto pt = ops::linear_workspace_capacity_bytes(qtype, n, k, policy, t, t);
@@ -437,6 +438,98 @@ void verify_contracts_and_preparation(DeviceContext& ctx) {
     std::cout << "[PASS] Contract, weight preparation & error-rejection checks passed\n";
 }
 
+void verify_fused_packed_swiglu_linear(DeviceContext& ctx) {
+    struct SwiGluCase {
+        QType qtype;
+        int n;
+        int k;
+    };
+    const std::array<SwiGluCase, 4> cases{{
+        {QType::Q4_G64_FP16, 6656, 19968},
+        {QType::Q8_G32_FP16, 6656, 19968},
+        {QType::Q4_G64_FP16, 128, 320},
+        {QType::Q8_G32_FP16, 256, 512},
+    }};
+    const std::vector<int> token_counts{1, 4, 5, 7, 8, 9, 14, 16, 17, 64, 128};
+    const int max_t = token_counts.back();
+
+    for (const auto& tc : cases) {
+        auto host = make_weight(tc.qtype, tc.n, tc.k,
+                                static_cast<std::uint32_t>(tc.n * 11 + tc.k * 5 + 7));
+        auto dw   = upload_vec(ctx, host.payload);
+        const Weight w = host.device_weight(dw.span());
+
+        const auto h_gu =
+            make_activations(2 * tc.k, max_t, static_cast<std::uint32_t>(tc.n + tc.k + 99));
+        auto d_gu = upload_vec(ctx, h_gu);
+
+        const std::size_t ws_cap = ops::linear_workspace_capacity_bytes(
+            tc.qtype, tc.n, tc.k, ops::LinearPolicy::AllowA8, 1, max_t);
+        DeviceBuffer ws_buf(ctx.device(), std::max<std::size_t>(256, ws_cap));
+        MemoryArena scratch(ws_buf.span());
+        DeviceBuffer d_act_ref(ctx.device(), std::size_t(tc.k) * max_t * sizeof(Word));
+        DeviceBuffer d_act_fus(ctx.device(), std::size_t(tc.k) * max_t * sizeof(Word));
+
+        std::vector<Word> col0_xmx_ref;
+        for (int t : token_counts) {
+            const std::size_t out_elems = static_cast<std::size_t>(tc.n) * static_cast<std::size_t>(t);
+            test::GuardedDeviceBuffer d_out_ref(out_elems * sizeof(Word));
+            test::GuardedDeviceBuffer d_out_fus(out_elems * sizeof(Word));
+            d_out_ref.fill(0xee);
+            d_out_fus.fill(0xdd);
+            d_act_fus.fill(0x5a);
+
+            Tensor gu(d_gu.span(), DType::BF16, {2 * tc.k, t});
+            Tensor act_ref(d_act_ref.span(), DType::BF16, {tc.k, t});
+            Tensor act_fus(d_act_fus.span(), DType::BF16, {tc.k, t});
+            Tensor y_ref(d_out_ref.span(), DType::BF16, {tc.n, t});
+            Tensor y_fus(d_out_fus.span(), DType::BF16, {tc.n, t});
+
+            ops::packed_swiglu(gu, act_ref, ctx.execution_view());
+            ops::linear(act_ref, w, y_ref, ops::LinearPolicy::AllowA8, scratch,
+                        ctx.execution_view());
+            ops::packed_swiglu_linear(gu, act_fus, w, y_fus, ops::LinearPolicy::AllowA8, scratch,
+                                      ctx.execution_view());
+            ctx.synchronize();
+
+            if (scratch.used() != 0 || scratch.peak_used() > ws_cap) {
+                throw std::runtime_error("packed_swiglu_linear workspace leak/overflow");
+            }
+            if (d_out_fus.verify_guards("packed_swiglu_linear") != 0) {
+                throw std::runtime_error("packed_swiglu_linear guard overwrite");
+            }
+            std::vector<Word> h_ref(out_elems), h_fus(out_elems);
+            d_out_ref.copy_to_host(h_ref.data(), out_elems * sizeof(Word));
+            d_out_fus.copy_to_host(h_fus.data(), out_elems * sizeof(Word));
+            if (h_ref != h_fus) {
+                throw std::runtime_error(std::string("fused packed_swiglu_linear 0-bit mismatch on ") +
+                                         qtype_name(tc.qtype) + " [" + std::to_string(tc.n) + "," +
+                                         std::to_string(tc.k) + "] T=" + std::to_string(t));
+            }
+            if (t >= 5) {
+                // Fused AllowA8 path must not touch activated_scratch.
+                std::vector<Word> sentinel(std::size_t(tc.k));
+                d_act_fus.copy_to_host(sentinel.data(), sentinel.size() * sizeof(Word));
+                for (Word w_s : sentinel) {
+                    if (w_s != 0x5a5au) {
+                        throw std::runtime_error("fused packed_swiglu_linear modified activated_scratch");
+                    }
+                }
+                std::vector<Word> col0(h_fus.begin(), h_fus.begin() + tc.n);
+                if (col0_xmx_ref.empty()) {
+                    col0_xmx_ref = std::move(col0);
+                } else if (col0 != col0_xmx_ref) {
+                    throw std::runtime_error(
+                        std::string("fused packed_swiglu_linear col-0 drift on ") +
+                        qtype_name(tc.qtype) + " T=" + std::to_string(t));
+                }
+            }
+        }
+        std::cout << "[PASS] fused packed_swiglu_linear " << qtype_name(tc.qtype) << " [" << tc.n
+                  << "," << tc.k << "] exact=0-bit col0_inv=0-bit\n";
+    }
+}
+
 } // namespace
 
 int main() {
@@ -444,10 +537,11 @@ int main() {
         DeviceContext ctx;
         verify_contracts_and_preparation(ctx);
         verify_nan_quieting(ctx);
+        verify_fused_packed_swiglu_linear(ctx);
 
-        const std::vector<int> full_t{1, 2, 4, 5, 8, 16, 17, 64, 65, 128, 256, 512};
-        const std::vector<int> med_t{1, 2, 4, 8, 16, 64, 65, 256, 512};
-        const std::vector<int> head_t{1, 4, 8, 16, 64, 256};
+        const std::vector<int> full_t{1, 2, 4, 5, 7, 8, 9, 14, 15, 16, 17, 64, 65, 128, 256, 512};
+        const std::vector<int> med_t{1, 2, 4, 7, 8, 9, 14, 16, 64, 65, 256, 512};
+        const std::vector<int> head_t{1, 4, 7, 8, 14, 16, 64, 256};
 
         // 1. Q4_G64_FP16 (Primary Text + DFlash2 + Vision + General + Chunked >2048 + Unaligned)
         verify_shape(ctx, QType::Q4_G64_FP16, 8704, 6656, ops::LinearPolicy::AllowA8, full_t);
@@ -478,6 +572,10 @@ int main() {
         verify_shape(ctx, QType::Q8_G32_FP16, 4096, 6144, ops::LinearPolicy::AllowA8, med_t);
         verify_shape(ctx, QType::Q8_G32_FP16, 4096, 4096, ops::LinearPolicy::AllowA8, med_t);
         verify_shape(ctx, QType::Q8_G32_FP16, 6656, 4096, ops::LinearPolicy::AllowA8, med_t);
+        verify_shape(ctx, QType::Q8_G32_FP16, 6144, 6656, ops::LinearPolicy::AllowA8, med_t);
+        verify_shape(ctx, QType::Q8_G32_FP16, 2048, 6656, ops::LinearPolicy::AllowA8, med_t);
+        verify_shape(ctx, QType::Q8_G32_FP16, 39936, 6656, ops::LinearPolicy::AllowA8, head_t);
+        verify_shape(ctx, QType::Q8_G32_FP16, 6656, 19968, ops::LinearPolicy::AllowA8, med_t);
         verify_shape(ctx, QType::Q8_G32_FP16, 6656, 33280, ops::LinearPolicy::AllowA8, head_t);
         verify_shape(ctx, QType::Q8_G32_FP16, 202112, 6656, ops::LinearPolicy::AllowA8, head_t);
         verify_shape(ctx, QType::Q8_G32_FP16, 37, 131, ops::LinearPolicy::AllowA8, med_t);

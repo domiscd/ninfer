@@ -302,12 +302,15 @@ void launch_quant_x_tokmajor_impl(sycl::queue& q, const std::uint16_t* src, std:
                     x_scale[static_cast<std::size_t>(g) *
                                 static_cast<std::size_t>(t_scale_stride) +
                             static_cast<std::size_t>(col)] = sx;
-                } else if (col == 0 && lane >= t && lane < t_scale_stride) {
+                }
+                if (col == 0) {
                     // Zero inactive scale slots [t..t_scale_stride) so stale arena NaN cannot
-                    // contaminate padded DPAS rows.
-                    x_scale[static_cast<std::size_t>(g) *
-                                static_cast<std::size_t>(t_scale_stride) +
-                            static_cast<std::size_t>(lane)] = 0.0f;
+                    // contaminate padded DPAS rows (works for both small-T and prefill T >= 17).
+                    for (int p = t + lane; p < t_scale_stride; p += kSubGroupSize) {
+                        x_scale[static_cast<std::size_t>(g) *
+                                    static_cast<std::size_t>(t_scale_stride) +
+                                static_cast<std::size_t>(p)] = 0.0f;
+                    }
                 }
             });
     });

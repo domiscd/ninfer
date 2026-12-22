@@ -997,6 +997,27 @@ void run_q8_a8_chunk(sycl::queue& q, const std::int8_t* w_codes, const sycl::hal
         return;
     }
 
+    if (esimd_ok && t > 16) {
+        const int k_stride = small_t_k_stride(k);
+        const int ts       = padded_t_stride(t);
+        const std::size_t i8_bytes =
+            align_up_size(static_cast<std::size_t>(t) * static_cast<std::size_t>(k_stride), 256);
+        const std::size_t sc_bytes = align_up_size(
+            static_cast<std::size_t>(logical_groups) * static_cast<std::size_t>(ts) * sizeof(float),
+            256);
+        auto* x_i8    = static_cast<std::int8_t*>(workspace->alloc_bytes(i8_bytes, 256).data);
+        auto* x_scale = static_cast<float*>(workspace->alloc_bytes(sc_bytes, 256).data);
+        if constexpr (FusedSwiGLU) {
+            launch_fused_swiglu_quant_x_to_i8_tokmajor<32>(q, x_ptr, x_i8, x_scale, k, k_stride, t,
+                                                           ts);
+        } else {
+            launch_quant_x_bf16_to_i8_tokmajor<32>(q, x_ptr, x_i8, x_scale, k, k_stride, t, ts);
+        }
+        launch_q8_g32_w8a8_esimd_dispatch(q, w_codes, w_scales, x_i8, x_scale, out_ptr, n, k,
+                                          padded_k, k_stride, t, ts, split_k);
+        return;
+    }
+
     const int ts = padded_t_stride(t);
     const std::size_t i8_bytes =
         align_up_size(static_cast<std::size_t>(k_pad32) * static_cast<std::size_t>(ts), 256);
@@ -1023,9 +1044,6 @@ void run_q8_a8_chunk(sycl::queue& q, const std::int8_t* w_codes, const sycl::hal
             launch_q8_g32_w8a8_sycl<64, 128, 4, 4>(q, w_codes, w_scales, x_i8, x_scale, out_ptr, n,
                                                    k, padded_k, t, ts, split_k);
         }
-    } else if (esimd_ok) {
-        launch_q8_g32_w8a8_esimd_dispatch(q, w_codes, w_scales, x_i8, x_scale, out_ptr, n, k,
-                                          padded_k, t, ts, split_k);
     } else {
         launch_q8_g32_w8a8_slm_sycl<64, 64, 4, 4>(q, w_codes, w_scales, x_i8, x_scale, out_ptr, n, k,
                                                   padded_k, t, ts, split_k);
@@ -1124,9 +1142,13 @@ std::size_t q8_g32_workspace_bytes(int n, int k, LinearPolicy policy, int min_to
         if (max_tokens > 16) {
             const int capped_t = std::min(max_tokens, kMaxScratchTokens);
             const int ts       = padded_t_stride(capped_t);
+            const int k_stride = small_t_k_stride(k);
+            const std::size_t i8_req = std::max(
+                align_up_size(static_cast<std::size_t>(k_pad32) * static_cast<std::size_t>(ts), 256),
+                align_up_size(static_cast<std::size_t>(capped_t) * static_cast<std::size_t>(k_stride),
+                              256));
             const std::size_t req_large =
-                align_up_size(static_cast<std::size_t>(k_pad32) * static_cast<std::size_t>(ts),
-                              256) +
+                i8_req +
                 align_up_size(static_cast<std::size_t>(logical_groups) *
                                   static_cast<std::size_t>(ts) * sizeof(float),
                               256) +

@@ -71,8 +71,9 @@ inline int select_esimd_split_k(int n, int k, int group_size) noexcept {
     return s;
 }
 
-// Partition [0, logical_groups) into split_k deterministic slices with even interior boundaries
-// (2-group = 4B aligned for uint32_t 2D block loads on FP16 w_scales).
+// Partition [0, logical_groups) into split_k deterministic slices aligned to 8-group
+// boundaries when logical_groups >= split_k * 8 (else 2-group boundaries), keeping
+// 2D FP16 w_scales loads aligned and avoiding scalar tail loops across K-slices.
 inline void split_k_group_range(int logical_groups, int split_k, int s, int& g_begin,
                                 int& g_end) noexcept {
     if (split_k <= 1) {
@@ -80,13 +81,14 @@ inline void split_k_group_range(int logical_groups, int split_k, int s, int& g_b
         g_end   = logical_groups;
         return;
     }
-    const int total_pairs = logical_groups / 2;
-    const int base_pairs  = total_pairs / split_k;
-    const int rem_pairs   = total_pairs % split_k;
-    const int p_begin     = s * base_pairs + (s < rem_pairs ? s : rem_pairs);
-    const int p_end       = p_begin + base_pairs + (s < rem_pairs ? 1 : 0);
-    g_begin               = p_begin * 2;
-    g_end                 = (s + 1 == split_k) ? logical_groups : (p_end * 2);
+    const int unit    = (logical_groups >= split_k * 8) ? 8 : 2;
+    const int total_u = logical_groups / unit;
+    const int base_u  = total_u / split_k;
+    const int rem_u   = total_u % split_k;
+    const int u_begin = s * base_u + (s < rem_u ? s : rem_u);
+    const int u_end   = u_begin + base_u + (s < rem_u ? 1 : 0);
+    g_begin           = u_begin * unit;
+    g_end             = (s + 1 == split_k) ? logical_groups : (u_end * unit);
 }
 
 // Choose chunk size <= max_chunk while avoiding a tiny tail chunk in [1, 4] that
@@ -322,7 +324,8 @@ void launch_q4_g64_w4a8_esimd_small_t(sycl::queue& q, const std::uint8_t* w_code
 void launch_q4_g64_w4a8_esimd_dispatch(sycl::queue& q, const std::uint8_t* w_codes,
                                        const sycl::half* w_scales, const std::int8_t* x_i8,
                                        const float* x_scale, std::uint16_t* out, int n, int k,
-                                       int padded_k, int t, int t_stride, int split_k);
+                                       int padded_k, int k_stride, int t, int t_scale_stride,
+                                       int split_k);
 
 void launch_q4_g64_w4a16_xmx_dispatch(sycl::queue& q, const std::uint8_t* w_codes,
                                       const sycl::half* w_scales, const bf16* x_rm,
@@ -342,7 +345,8 @@ void launch_q8_g32_w8a8_esimd_small_t(sycl::queue& q, const std::int8_t* w_codes
 void launch_q8_g32_w8a8_esimd_dispatch(sycl::queue& q, const std::int8_t* w_codes,
                                        const sycl::half* w_scales, const std::int8_t* x_i8,
                                        const float* x_scale, std::uint16_t* out, int n, int k,
-                                       int padded_k, int t, int t_stride, int split_k);
+                                       int padded_k, int k_stride, int t, int t_scale_stride,
+                                       int split_k);
 
 [[nodiscard]] std::size_t q4_g64_workspace_bytes(int n, int k, LinearPolicy policy, int min_tokens,
                                                  int max_tokens);

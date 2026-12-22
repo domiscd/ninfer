@@ -27,10 +27,11 @@ function(ninfer_sycl_library target)
     $<$<COMPILE_LANGUAGE:CXX>:-fsycl>
     $<$<COMPILE_LANGUAGE:CXX>:-fsycl-targets=${NINFER_SYCL_TARGET}>)
   # Propagate AOT device-link flags (including >4 GiB stateless addressing for contiguous
-  # weight arenas) to linked consumers without leaking -fsycl compile flags to host C++ TUs.
+  # weight arenas and automatic 128/256-GRF selection for spill-free ESIMD XMX kernels)
+  # to linked consumers without leaking -fsycl compile flags to host C++ TUs.
   target_link_options(${target} PUBLIC
     -fsycl
     -fsycl-targets=${NINFER_SYCL_TARGET}
-    "SHELL:-Xs \"-options -cl-intel-greater-than-4GB-buffer-required\"")
+    "SHELL:-Xs \"-options -cl-intel-greater-than-4GB-buffer-required -options -ze-intel-enable-auto-large-GRF-mode\"")
   target_link_libraries(${target} PRIVATE IntelSYCL::SYCL_CXX)
 endfunction()

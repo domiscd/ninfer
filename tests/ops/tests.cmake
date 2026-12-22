@@ -44,6 +44,11 @@ if(NOT NINFER_BACKEND_CUDA)
     include("${CMAKE_CURRENT_LIST_DIR}/elementwise/tests.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm/tests.cmake")
 
+    # Linear SYCL/ESIMD op qualification suite for arc_b70.
+    ninfer_add_op_test(ninfer_arc_b70_linear_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear/test_arc_b70_linear.cpp"
+      LIBRARIES ninfer_ops)
+
     # Attention & Vision patch SYCL op qualification suites for arc_b70.
     ninfer_add_op_test(ninfer_grouped_attention_test
       SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_grouped_attention.cpp"

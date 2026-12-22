@@ -18,6 +18,7 @@
 //                                op_bf16_criterion());
 
 #include "core/buffer.h"
+#include "core/platform.h"
 #include "core/transfer.h"
 #include "cuda_fixture.h"
 #include "core/arena.h"

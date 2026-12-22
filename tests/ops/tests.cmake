@@ -9,18 +9,56 @@ target_link_libraries(ninfer_op_suite PUBLIC ninfer_core)
 
 if(NOT NINFER_BACKEND_CUDA)
   # Phase 2-4 SYCL op families register their qualification suites explicitly here as they land.
-  set(ninfer_arc_b70_sampling_overlay_tests
-    candidate_logprobs
-    target_logprobs
-    prepare_verify
-    prepare_masked_block)
-  foreach(op IN LISTS ninfer_arc_b70_sampling_overlay_tests)
-    ninfer_add_op_test(ninfer_${op}_test
-      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
-      LIBRARIES ninfer_ops ninfer_op_suite)
-  endforeach()
-  include("${CMAKE_CURRENT_LIST_DIR}/sampling/tests.cmake")
-  include("${CMAKE_CURRENT_LIST_DIR}/overlay/tests.cmake")
+  if(NINFER_TARGET STREQUAL "arc_b70")
+    set(ninfer_arc_b70_sampling_overlay_tests
+      candidate_logprobs
+      target_logprobs
+      prepare_verify
+      prepare_masked_block)
+    foreach(op IN LISTS ninfer_arc_b70_sampling_overlay_tests)
+      ninfer_add_op_test(ninfer_${op}_test
+        SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
+        LIBRARIES ninfer_ops ninfer_op_suite)
+    endforeach()
+    include("${CMAKE_CURRENT_LIST_DIR}/sampling/tests.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/overlay/tests.cmake")
+
+    set(ninfer_arc_b70_elem_norm_tests
+      add_bias
+      gelu
+      residual_add
+      layer_norm
+      embedding
+      embedding_interpolate_add
+      scatter
+      scatter_bf16_batch
+      scatter_columns
+      scatter_state_fields
+      mtp_pack
+      muse_elem_norm)
+    foreach(op IN LISTS ninfer_arc_b70_elem_norm_tests)
+      ninfer_add_op_test(ninfer_${op}_test
+        SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
+        LIBRARIES ninfer_ops)
+    endforeach()
+    include("${CMAKE_CURRENT_LIST_DIR}/elementwise/tests.cmake")
+    include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm/tests.cmake")
+
+    # Intel icx defaults to /fp:fast; ensure host FP64 oracles keep IEEE subnormals/NaNs.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+      set(_ninfer_oracle_precise_flag -fp-model=precise)
+      if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+        set(_ninfer_oracle_precise_flag /fp:precise)
+      endif()
+      target_compile_options(ninfer_op_suite PRIVATE ${_ninfer_oracle_precise_flag})
+      target_compile_options(ninfer_elementwise_test PRIVATE ${_ninfer_oracle_precise_flag})
+      target_compile_options(ninfer_rmsnorm_test PRIVATE ${_ninfer_oracle_precise_flag})
+      target_compile_options(ninfer_gated_rmsnorm_test PRIVATE ${_ninfer_oracle_precise_flag})
+      foreach(op IN LISTS ninfer_arc_b70_elem_norm_tests)
+        target_compile_options(ninfer_${op}_test PRIVATE ${_ninfer_oracle_precise_flag})
+      endforeach()
+    endif()
+  endif()
   return()
 endif()
 

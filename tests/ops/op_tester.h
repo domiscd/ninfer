@@ -166,8 +166,8 @@ inline std::vector<T> from_device(const void* device, std::size_t n) {
         cuda_check(cudaMemcpy(out.data(), device, n * sizeof(T), cudaMemcpyDeviceToHost),
                    "cudaMemcpy device-to-host");
 #else
-        copy_bytes({out.data(), n * sizeof(T), Device::cpu()},
-                   {device, n * sizeof(T), cuda_environment().context.device()},
+        copy_bytes(MemorySpan{out.data(), n * sizeof(T), Device::cpu()},
+                   ConstMemorySpan{device, n * sizeof(T), cuda_environment().context.device()},
                    cuda_environment().default_execution);
 #endif
     }

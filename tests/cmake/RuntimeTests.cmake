@@ -25,6 +25,11 @@ ninfer_add_test(ninfer_context_capacity_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_capacity.cpp"
   LIBRARIES ninfer_runtime_support)
 
+ninfer_add_test(ninfer_prepared_startup_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prepared_startup.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/registry.cpp"
+  LIBRARIES ninfer_runtime_support ninfer_artifact)
+
 ninfer_add_test(ninfer_sampling_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sampling_defaults.cpp"
   LIBRARIES ninfer_engine ninfer_core)

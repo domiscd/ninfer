@@ -3,7 +3,9 @@
 #include "core/sycl_interop.h"
 #include "ops/common/host/operands.h"
 
-#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
 
 #include <algorithm>
 #include <climits>
@@ -19,14 +21,9 @@ namespace {
 using Bf16 = sycl::ext::oneapi::bfloat16;
 using Fp16 = sycl::half;
 namespace op        = common::operand;
-namespace sycl_mat  = sycl::ext::oneapi::experimental::matrix;
-namespace intel_mat = sycl::ext::intel::experimental::matrix;
-namespace oneapi_ex = sycl::ext::oneapi::experimental;
-namespace intel_ex  = sycl::ext::intel::experimental;
-
-template <typename T>
-using LocalPtr =
-    sycl::multi_ptr<T, sycl::access::address_space::local_space, sycl::access::decorated::no>;
+namespace esimd     = sycl::ext::intel::esimd;
+namespace esimd_xmx = sycl::ext::intel::esimd::xmx;
+namespace esimd_lsc = sycl::ext::intel::experimental::esimd;
 
 constexpr int kDim           = 128;
 constexpr int kQueries       = 32;
@@ -44,18 +41,20 @@ constexpr float kNegInf      = -std::numeric_limits<float>::infinity();
 constexpr const char* kName  = "grouped_attention";
 
 // Fixed per-layer max split counts keep decode reduction order independent of batch size.
-// Sliding (W=2048): max 16 parts (<=128 keys/part; 32 WGs at C=1, 64 WGs = 1 wave at C=2).
-// Global T>=2 (GRF-256, 2 WGs/core = 64 WGs/wave): max 32 parts (L2-resident scratch, 1 wave C=1).
+// Sliding (W=2048): max 32 parts (<=64 keys/part; 64 WGs at C=1, 128 WGs at C=2 -> full 256-GRF).
+// Global T>=2 (ESIMD XMX GRF-256, 4 WGs/core = 128 WGs/wave): max 64 parts (hides GDDR6 at 16K-21K).
 // Global T=1 (GRF-128, 4 WGs/core = 128 WGs/wave): max 64 parts (hides GDDR6 latency at 16K-64K).
-// Inside each kernel, active_parts adapts purely from each row's own visible token length so
-// DecodeGraph replays stay optimal across context lengths with 0-bit batch invariance.
+// Inside each kernel, active_parts adapts purely from each row's own past length so
+// DecodeGraph replays stay optimal across context lengths with 0-bit batch & chunk-prefix invariance.
 constexpr int kGlobalSingleDecodeParts  = 64;
-constexpr int kGlobalGroupedDecodeParts = 32;
-constexpr int kSlidingDecodeParts       = 16;
+constexpr int kGlobalGroupedDecodeParts = 64;
+constexpr int kSlidingSingleDecodeParts = 16;
+constexpr int kSlidingGroupedDecodeParts = 16;
 constexpr int kMaxDecodeParts           = 64;
 static_assert(kGlobalSingleDecodeParts <= kMaxDecodeParts &&
               kGlobalGroupedDecodeParts <= kMaxDecodeParts &&
-              kSlidingDecodeParts <= kMaxDecodeParts);
+              kSlidingSingleDecodeParts <= kMaxDecodeParts &&
+              kSlidingGroupedDecodeParts <= kMaxDecodeParts);
 
 inline int decode_single_active_parts(int tiles, int max_parts) noexcept {
     int p = 64;
@@ -73,33 +72,21 @@ inline int decode_single_active_parts(int tiles, int max_parts) noexcept {
     return sycl::min(p, max_parts);
 }
 
-inline int decode_grouped_active_parts(int row_tiles, int max_parts) noexcept {
-    int p = 32;
-    if (row_tiles <= 2) {
+inline int decode_grouped_active_parts(int tiles32, int max_parts) noexcept {
+    int p = 64;
+    if (tiles32 <= 2) {
         p = 1;
-    } else if (row_tiles <= 8) {
-        p = sycl::min(row_tiles, 4);
-    } else if (row_tiles <= 32) {
+    } else if (tiles32 <= 4) {
+        p = tiles32;
+    } else if (tiles32 <= 16) {
         p = 8;
-    } else if (row_tiles <= 128) {
+    } else if (tiles32 <= 32) {
         p = 16;
+    } else if (tiles32 <= 128) {
+        p = 32;
     }
-    return sycl::min(p, max_parts);
+    return p < max_parts ? p : max_parts;
 }
-
-template <typename KernelFn>
-struct Sg16Grf256Kernel {
-    KernelFn fn;
-    auto get(oneapi_ex::properties_tag) const {
-        return oneapi_ex::properties{oneapi_ex::sub_group_size<16>, intel_ex::grf_size<256>};
-    }
-    template <typename Item>
-    void operator()(Item item) const {
-        fn(item);
-    }
-};
-template <typename KernelFn>
-Sg16Grf256Kernel(KernelFn) -> Sg16Grf256Kernel<KernelFn>;
 
 struct Batch {
     const int* pos;
@@ -123,14 +110,12 @@ inline int decode_single_col_active_parts(const Batch& batch, int col, int max_p
 }
 
 template <bool Sliding>
-inline int decode_grouped_row_active_parts(const Batch& batch, int r, int row_len_cols,
-                                           int max_parts) noexcept {
-    const int first      = r * batch.width;
-    const int valid_cols = sycl::min(batch.width, row_len_cols);
-    const int row_end    = batch.pos[first + valid_cols - 1] + 1;
-    const int row_begin  = Sliding ? sycl::max(0, row_end - kWindow) : 0;
-    const int row_tiles  = (row_end - row_begin + 15) / 16;
-    return decode_grouped_active_parts(row_tiles, max_parts);
+inline int decode_grouped_row_active_parts(const Batch& batch, int r, int max_parts) noexcept {
+    const int first        = r * batch.width;
+    const int past         = batch.pos[first];
+    const int visible_base = Sliding ? (past + 1 < kWindow ? past + 1 : kWindow) : (past + 1);
+    const int tiles32      = (visible_base + 31) / 32;
+    return decode_grouped_active_parts(tiles32, max_parts);
 }
 
 struct KvStore {
@@ -230,73 +215,722 @@ inline sycl::uint4 bf16x8_to_fp16x8_rne_u4(sycl::uint4 packed) noexcept {
     return sycl::bit_cast<sycl::uint4>(out);
 }
 
-// Coalesced 256B uint4 VNNI K staging into pure local_space Bf16 SLM (zero generic casts!).
-template <bool Aligned16, int VnniStrideBf16>
-inline void stage_k_vnni_row(LocalPtr<Bf16> k_vnni_slm, int kr, const Bf16* src_bf16,
-                             int lane) noexcept {
-    if constexpr (Aligned16) {
-        const sycl::uint4 vec = *reinterpret_cast<const sycl::uint4*>(src_bf16 + lane * 8);
-        const auto u16        = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(vec);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int p = lane * 4 + j;
-            k_vnni_slm[p * VnniStrideBf16 + 2 * kr + 0] = sycl::bit_cast<Bf16>(u16[2 * j + 0]);
-            k_vnni_slm[p * VnniStrideBf16 + 2 * kr + 1] = sycl::bit_cast<Bf16>(u16[2 * j + 1]);
-        }
+inline SYCL_ESIMD_FUNCTION int esimd_decode_grouped_active_parts(int tiles32,
+                                                                 int max_parts) noexcept {
+    int p = 64;
+    if (tiles32 <= 2) {
+        p = 1;
+    } else if (tiles32 <= 4) {
+        p = tiles32;
+    } else if (tiles32 <= 16) {
+        p = 8;
+    } else if (tiles32 <= 32) {
+        p = 16;
+    } else if (tiles32 <= 128) {
+        p = 32;
+    }
+    return p < max_parts ? p : max_parts;
+}
+
+template <bool Sliding>
+inline SYCL_ESIMD_FUNCTION int esimd_decode_grouped_row_active_parts(const Batch& batch, int r,
+                                                                     int max_parts) noexcept {
+    const int first        = r * batch.width;
+    const int past         = batch.pos[first];
+    const int visible_base = Sliding ? (past + 1 < kWindow ? past + 1 : kWindow) : (past + 1);
+    const int tiles32      = (visible_base + 31) / 32;
+    return esimd_decode_grouped_active_parts(tiles32, max_parts);
+}
+
+template <bool Sliding>
+inline SYCL_ESIMD_FUNCTION std::int64_t esimd_kv_offset(const KvStore& cache, int r, int h,
+                                                        int p) noexcept {
+    if constexpr (Sliding) {
+        return cache.offsets[r] / 2 +
+               static_cast<std::int64_t>(h * kWindow + (p & (kWindow - 1))) * kDim;
     } else {
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int p = lane * 4 + j;
-            k_vnni_slm[p * VnniStrideBf16 + 2 * kr + 0] = src_bf16[2 * p + 0];
-            k_vnni_slm[p * VnniStrideBf16 + 2 * kr + 1] = src_bf16[2 * p + 1];
-        }
+        const auto index = static_cast<std::int64_t>(cache.tables[r]) * cache.pitch + (p >> 6);
+        return cache.offsets[index] / 2 + static_cast<std::int64_t>(h * kPage + (p & 63)) * kDim;
     }
 }
 
-template <bool Aligned16>
-inline sycl::vec<Fp16, 8> load_v_row_fp16(const Bf16* src_bf16, const Fp16* src_fp16, bool is_fp16,
-                                          int lane) noexcept {
-    sycl::vec<Fp16, 8> out;
-    if (is_fp16) {
-        if constexpr (Aligned16) {
-            out = sycl::bit_cast<sycl::vec<Fp16, 8>>(
-                *reinterpret_cast<const sycl::uint4*>(src_fp16 + lane * 8));
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<float, N> esimd_bf16_bits_to_f32(
+    esimd::simd<std::uint16_t, N> bits) noexcept {
+    esimd::simd<std::uint32_t, N> u = esimd::convert<std::uint32_t>(bits) << 16;
+    return u.template bit_cast_view<float>().read();
+}
+
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint16_t, N> esimd_f32_to_bf16_bits(
+    esimd::simd<float, N> v) noexcept {
+    esimd::simd<std::uint32_t, N> u       = v.template bit_cast_view<std::uint32_t>().read();
+    esimd::simd_mask<N> is_nan            = (u & 0x7fffffffu) > 0x7f800000u;
+    esimd::simd<std::uint32_t, N> rounded = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+    esimd::simd<std::uint32_t, N> qnan    = (u >> 16) | 0x0040u;
+    rounded.merge(qnan, is_nan);
+    return esimd::convert<std::uint16_t>(rounded);
+}
+
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<float, N> esimd_round_bf16(
+    esimd::simd<float, N> v) noexcept {
+    return esimd_bf16_bits_to_f32<N>(esimd_f32_to_bf16_bits<N>(v));
+}
+
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint16_t, N> esimd_gated_bf16(
+    esimd::simd<float, N> x, esimd::simd<std::uint16_t, N> g_bits) noexcept {
+    constexpr float kLog2E = 1.4426950408889634074f;
+    const auto g           = esimd_bf16_bits_to_f32<N>(g_bits);
+    const auto sig         = esimd_round_bf16<N>(1.0f / (1.0f + esimd::exp2(-g * kLog2E)));
+    return esimd_f32_to_bf16_bits<N>(esimd_round_bf16<N>(x) * sig);
+}
+
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint32_t, 128> esimd_vnni_bf16_to_fp16(
+    esimd::simd<std::uint16_t, 256> v_bf16_u16) noexcept {
+    esimd::simd<sycl::half, 256> v_fp16;
+#pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        auto f = esimd_bf16_bits_to_f32<32>(v_bf16_u16.template select<32, 1>(c * 32).read());
+        v_fp16.template select<32, 1>(c * 32) = esimd::convert<sycl::half>(f);
+    }
+    return v_fp16.template bit_cast_view<std::uint32_t>().read();
+}
+
+template <bool Sliding>
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint32_t, 128> esimd_load_k_tile_fallback(
+    const Bf16* data, const KvStore& cache, int r, int first, int past, int kv_h, int k0, int end,
+    int dt) noexcept {
+    esimd::simd<std::uint32_t, 128> out(0u);
+    auto out2d = out.template bit_cast_view<std::uint32_t, 8, 16>();
+    for (int j = 0; j < 16; ++j) {
+        const int p = k0 + j;
+        if (p >= end) { break; }
+        const Bf16* row_ptr = nullptr;
+        if (p < past || !Sliding) {
+            row_ptr = cache.k + esimd_kv_offset<Sliding>(cache, r, kv_h, p);
         } else {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) { out[i] = src_fp16[lane * 8 + i]; }
+            row_ptr =
+                data + static_cast<std::int64_t>(first + p - past) * kStride + kQDim + kv_h * kDim;
         }
-    } else {
-        if constexpr (Aligned16) {
-            const auto u16 = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
-                *reinterpret_cast<const sycl::uint4*>(src_bf16 + lane * 8));
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                out[i] = static_cast<Fp16>(bf16_bits_to_f32(u16[i]));
-            }
-        } else {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                out[i] = static_cast<Fp16>(bf16_to_f32(src_bf16[lane * 8 + i]));
-            }
-        }
+        esimd::simd<std::uint32_t, 8> v = esimd::block_load<std::uint32_t, 8>(
+            reinterpret_cast<const std::uint32_t*>(row_ptr + dt * 16),
+            esimd::properties{esimd::alignment<4>});
+        out2d.template select<8, 1, 1, 1>(0, j) = v;
     }
     return out;
 }
 
-template <bool Aligned16>
-inline void stage_v_row_slm(LocalPtr<Fp16> v_slm, int kr, const Bf16* vs, const Fp16* vf,
-                            bool is_fp16, bool vnni, int lane) noexcept {
-    const auto vals = load_v_row_fp16<Aligned16>(vs, vf, is_fp16, lane);
-    if (vnni) {
-        const int p   = kr >> 1;
-        const int odd = kr & 1;
-        auto dst      = v_slm + p * (2 * kDim) + lane * 16 + odd;
+template <bool Sliding>
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint32_t, 128> esimd_load_v_tile_fallback(
+    const Bf16* data, const KvStore& cache, int r, int first, int past, int kv_h, int k0, int end,
+    int dt) noexcept {
+    auto load_v_half16 = [&](int p) SYCL_ESIMD_FUNCTION -> esimd::simd<std::uint16_t, 16> {
+        if (p >= end) { return esimd::simd<std::uint16_t, 16>(0u); }
+        if (p < past || !Sliding) {
+            return esimd::block_load<std::uint16_t, 16>(
+                reinterpret_cast<const std::uint16_t*>(
+                    cache.v + esimd_kv_offset<Sliding>(cache, r, kv_h, p) + dt * 16),
+                esimd::properties{esimd::alignment<4>});
+        }
+        const Bf16* vs = data + static_cast<std::int64_t>(first + p - past) * kStride + kQDim +
+                         kKvDim + kv_h * kDim + dt * 16;
+        const auto v_bf16 = esimd::block_load<std::uint16_t, 16>(
+            reinterpret_cast<const std::uint16_t*>(vs), esimd::properties{esimd::alignment<4>});
+        const auto v_f32  = esimd_bf16_bits_to_f32<16>(v_bf16);
+        auto v_fp16 = esimd::convert<sycl::half>(v_f32);
+        return v_fp16.template bit_cast_view<std::uint16_t>().read();
+    };
+
+    esimd::simd<std::uint16_t, 256> out_u16(0u);
+    auto out2d = out_u16.template bit_cast_view<std::uint16_t, 8, 32>();
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { dst[2 * i] = vals[i]; }
+    for (int kp = 0; kp < 8; ++kp) {
+        const auto v_even                         = load_v_half16(k0 + 2 * kp + 0);
+        const auto v_odd                          = load_v_half16(k0 + 2 * kp + 1);
+        out2d.template select<1, 1, 16, 2>(kp, 0) = v_even;
+        out2d.template select<1, 1, 16, 2>(kp, 1) = v_odd;
+    }
+    return out_u16.template bit_cast_view<std::uint32_t>().read();
+}
+
+template <bool Aligned64>
+inline SYCL_ESIMD_FUNCTION void esimd_load_q_m8(const Bf16* q_gmem,
+                                                esimd::simd<std::uint32_t, 64> (&q_reg)[8]) noexcept {
+    if constexpr (Aligned64) {
+        esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 8, 2> cfg_q(
+            reinterpret_cast<const std::uint32_t*>(q_gmem), 255u, 7u, 255u, 0, 0);
+#pragma unroll
+        for (int dt2 = 0; dt2 < 4; ++dt2) {
+            cfg_q.set_x(dt2 * 16);
+            auto qr            = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 8, 2, false, false>(cfg_q);
+            q_reg[dt2 * 2 + 0] = qr.template select<64, 1>(0).read();
+            q_reg[dt2 * 2 + 1] = qr.template select<64, 1>(64).read();
+        }
     } else {
-        auto dst = v_slm + kr * kDim + lane * 8;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) { dst[i] = vals[i]; }
+        for (int rr = 0; rr < 8; ++rr) {
+            const auto* row_u32 = reinterpret_cast<const std::uint32_t*>(q_gmem + rr * kDim);
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                q_reg[dt].template select<8, 1>(rr * 8) = esimd::block_load<std::uint32_t, 8>(
+                    row_u32 + dt * 8, esimd::properties{esimd::alignment<4>});
+            }
+        }
+    }
+}
+
+template <bool Aligned64>
+inline SYCL_ESIMD_FUNCTION void esimd_write_gated_out_m8(
+    const Bf16* data, Bf16* out, int col, int kv_h, int m_half,
+    esimd::simd<float, 128> (&o_reg)[8], const esimd::simd<float, 8>& z_vec) noexcept {
+    const int head_base = kv_h * kGroup + m_half * 8;
+    const std::uint16_t* g_base =
+        reinterpret_cast<const std::uint16_t*>(data + static_cast<std::int64_t>(col) * kStride +
+                                               kGateOff + head_base * kDim);
+    std::uint16_t* o_base = reinterpret_cast<std::uint16_t*>(
+        out + (static_cast<std::int64_t>(col) * kQueries + head_base) * kDim);
+
+#pragma unroll
+    for (int rr = 0; rr < 8; ++rr) {
+        const float zv            = z_vec[rr];
+        const float inv_z         = zv > 0.0f ? (1.0f / zv) : 0.0f;
+        const std::size_t row_off = static_cast<std::size_t>(rr) * kDim;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            const auto o_row =
+                o_reg[dt].template bit_cast_view<float, 8, 16>().row(rr).read();
+            const auto g_u16 = esimd::block_load<std::uint16_t, 16>(
+                g_base + row_off + dt * 16,
+                esimd::properties{esimd::alignment<Aligned64 ? 32 : 4>});
+            const auto out_u16 = esimd_gated_bf16<16>(o_row * inv_z, g_u16);
+            esimd::block_store<std::uint16_t, 16>(
+                o_base + row_off + dt * 16, out_u16,
+                esimd::properties{esimd::alignment<Aligned64 ? 32 : 4>});
+        }
+    }
+}
+
+// Core Xe2 ESIMD XMX FlashAttention inner engine (M=8 per HW thread -> 0 spills in GRF-256!):
+// - 1 ESIMD HW thread = 1 token x 8 Q heads (1 DPAS M=8 row tile); 2 threads/token cover all 16 Q heads.
+// - Live state = q_reg[8] (32 GRF) + o_reg[8] (64 GRF) + s0/s1 (16 GRF) + p0/p1 (8 GRF) = ~140 GRF (0 spills!).
+// - Zero SLM, zero workgroup barriers -> entire 256 KiB/Xe2-Core SRAM acts as L1 cache shared by all
+//   16 HW threads in the Bq=8 workgroup!
+// - Hardware 2D transposed K loads (d32t) + 2-block VNNI V loads (d16v2) + cooperative lsc_prefetch_2d.
+template <bool Sliding, bool Aligned64, esimd_lsc::cache_hint L1H, esimd_lsc::cache_hint L2H>
+inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
+    const Bf16* data, const KvStore& cache, int r, int first, int past, int kv_h, int begin,
+    int tile_begin, int tile_end, int end, int wg_lane,
+    const esimd::simd<std::uint32_t, 64> (&q_reg)[8], esimd::simd<float, 128> (&o_reg)[8],
+    esimd::simd<float, 8>& m_vec, esimd::simd<float, 8>& z_vec) noexcept {
+    const std::int64_t ring_off_bytes = Sliding ? cache.offsets[r] : 0;
+    const bool ring_2d_ok             = Sliding && Aligned64 && ((ring_off_bytes & 63) == 0);
+    const std::uint32_t* k_ring_base  = Sliding
+                                            ? reinterpret_cast<const std::uint32_t*>(
+                                                  cache.k + (ring_off_bytes >> 1) +
+                                                  static_cast<std::int64_t>(kv_h) * kWindow * kDim)
+                                            : nullptr;
+    const std::uint16_t* v_ring_base  = Sliding
+                                            ? reinterpret_cast<const std::uint16_t*>(
+                                                  cache.v + (ring_off_bytes >> 1) +
+                                                  static_cast<std::int64_t>(kv_h) * kWindow * kDim)
+                                            : nullptr;
+    const std::uint32_t* k_live_base  = Sliding
+                                            ? reinterpret_cast<const std::uint32_t*>(
+                                                  data + static_cast<std::int64_t>(first) * kStride +
+                                                  kQDim + kv_h * kDim)
+                                            : nullptr;
+    const std::uint16_t* v_live_base  = Sliding
+                                            ? reinterpret_cast<const std::uint16_t*>(
+                                                  data + static_cast<std::int64_t>(first) * kStride +
+                                                  kQDim + kKvDim + kv_h * kDim)
+                                            : nullptr;
+    const std::uint32_t live_pitch_m1 = static_cast<std::uint32_t>(kStride * 2 - 1);
+    const std::uint32_t live_h_m1 =
+        static_cast<std::uint32_t>((end > past ? (end - past) : 1) - 1);
+
+    const std::int64_t table_base =
+        Sliding ? 0 : static_cast<std::int64_t>(cache.tables[r]) * cache.pitch;
+
+    for (int tile = tile_begin; tile < tile_end; tile += 32) {
+        if (tile >= end) { break; }
+        const bool has_kt1    = (tile + 16) < end;
+        const bool full_block = (tile >= begin) && ((tile + 32) <= end);
+
+        esimd::simd<float, 128> s0(0.0f);
+        esimd::simd<float, 128> s1(0.0f);
+
+        int mode0 = 2, mode1 = 2;
+        const std::uint16_t* v_page_ptr = nullptr;
+        std::uint32_t page_h_m1         = 63u;
+        int row_in_page                 = 0;
+
+        if constexpr (!Sliding) {
+            const int page_idx           = tile >> 6;
+            row_in_page                  = tile & 63;
+            const std::int64_t off_bytes = cache.offsets[table_base + page_idx];
+            const int valid_rows         = end - (page_idx << 6);
+            page_h_m1 = static_cast<std::uint32_t>((valid_rows < kPage ? valid_rows : kPage) - 1);
+            const std::uint32_t* k_page_ptr = reinterpret_cast<const std::uint32_t*>(
+                cache.k + (off_bytes >> 1) + static_cast<std::int64_t>(kv_h) * kPage * kDim);
+            v_page_ptr = reinterpret_cast<const std::uint16_t*>(
+                cache.v + (off_bytes >> 1) + static_cast<std::int64_t>(kv_h) * kPage * kDim);
+
+            if (Aligned64 && ((off_bytes & 63) == 0)) {
+                mode0 = 0;
+                mode1 = has_kt1 ? 0 : 2;
+                // Cooperative L1/L2 prefetch of this 32-key block's V while QK^T runs!
+                {
+                    const int pf_x = (wg_lane & 3) * 32;
+                    const int pf_y = row_in_page + (((wg_lane >> 2) & 1) && has_kt1 ? 16 : 0);
+                    esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_vpf(
+                        v_page_ptr, 255u, page_h_m1, 255u, pf_x, pf_y);
+                    esimd_lsc::lsc_prefetch_2d<std::uint16_t, 16, 16, 2, false, false, L1H, L2H>(
+                        cfg_vpf);
+                }
+                esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_k(
+                    k_page_ptr, 255u, page_h_m1, 255u, 0, row_in_page);
+                if (has_kt1) {
+#pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) {
+                        cfg_k.set_x(dt * 8);
+                        cfg_k.set_y(row_in_page);
+                        auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
+                                                         L2H>(cfg_k);
+                        cfg_k.set_y(row_in_page + 16);
+                        auto k1 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
+                                                         L2H>(cfg_k);
+                        if (dt == 0) {
+                            s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+                            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+                        } else {
+                            s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(s0, k0,
+                                                                                      q_reg[dt]);
+                            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1,
+                                                                                      q_reg[dt]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) {
+                        cfg_k.set_x(dt * 8);
+                        auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
+                                                         L2H>(cfg_k);
+                        if (dt == 0) {
+                            s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+                        } else {
+                            s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(s0, k0,
+                                                                                      q_reg[dt]);
+                        }
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    auto k0 = esimd_load_k_tile_fallback<false>(data, cache, r, first, past, kv_h,
+                                                                tile, end, dt);
+                    if (dt == 0) {
+                        s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+                    } else {
+                        s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
+                    }
+                    if (has_kt1) {
+                        auto k1 = esimd_load_k_tile_fallback<false>(data, cache, r, first, past,
+                                                                    kv_h, tile + 16, end, dt);
+                        if (dt == 0) {
+                            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+                        } else {
+                            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1,
+                                                                                      q_reg[dt]);
+                        }
+                    }
+                }
+            }
+        } else {
+            const int r0        = tile & (kWindow - 1);
+            const bool hist0_ok = ring_2d_ok && (tile + 16 <= past) && (r0 + 16 <= kWindow);
+            const bool live0_ok = Aligned64 && (tile >= past);
+            const int r1        = (tile + 16) & (kWindow - 1);
+            const bool hist1_ok =
+                has_kt1 && ring_2d_ok && (tile + 32 <= past) && (r1 + 16 <= kWindow);
+            const bool live1_ok = has_kt1 && Aligned64 && (tile + 16 >= past);
+            mode0               = hist0_ok ? 0 : (live0_ok ? 1 : 2);
+            mode1               = hist1_ok ? 0 : (live1_ok ? 1 : 2);
+
+            if (mode0 == 0 && mode1 == 0) {
+                {
+                    const int pf_x = (wg_lane & 3) * 32;
+                    const int pf_y = ((wg_lane >> 2) & 1) ? r1 : r0;
+                    esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_vpf(
+                        v_ring_base, 255u, static_cast<std::uint32_t>(kWindow - 1), 255u, pf_x,
+                        pf_y);
+                    esimd_lsc::lsc_prefetch_2d<std::uint16_t, 16, 16, 2, false, false, L1H, L2H>(
+                        cfg_vpf);
+                }
+                esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_k(
+                    k_ring_base, 255u, static_cast<std::uint32_t>(kWindow - 1), 255u, 0, r0);
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    cfg_k.set_x(dt * 8);
+                    cfg_k.set_y(r0);
+                    auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
+                                                     L2H>(cfg_k);
+                    cfg_k.set_y(r1);
+                    auto k1 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
+                                                     L2H>(cfg_k);
+                    if (dt == 0) {
+                        s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+                        s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+                    } else {
+                        s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
+                        s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(s1, k1, q_reg[dt]);
+                    }
+                }
+            } else if (mode0 == 1 && (!has_kt1 || mode1 == 1)) {
+                esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_kl(
+                    k_live_base, 255u, live_h_m1, live_pitch_m1, 0, tile - past);
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    cfg_kl.set_x(dt * 8);
+                    cfg_kl.set_y(tile - past);
+                    auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
+                                                     L2H>(cfg_kl);
+                    if (dt == 0) {
+                        s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+                    } else {
+                        s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
+                    }
+                    if (has_kt1) {
+                        cfg_kl.set_y(tile + 16 - past);
+                        auto k1 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
+                                                         L2H>(cfg_kl);
+                        if (dt == 0) {
+                            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+                        } else {
+                            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1,
+                                                                                      q_reg[dt]);
+                        }
+                    }
+                }
+            } else {
+                mode0 = 2;
+                mode1 = 2;
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    auto k0 = esimd_load_k_tile_fallback<true>(data, cache, r, first, past, kv_h,
+                                                               tile, end, dt);
+                    if (dt == 0) {
+                        s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+                    } else {
+                        s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             esimd_xmx::dpas_argument_type::bf16,
+                                             esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
+                    }
+                    if (has_kt1) {
+                        auto k1 = esimd_load_k_tile_fallback<true>(data, cache, r, first, past,
+                                                                   kv_h, tile + 16, end, dt);
+                        if (dt == 0) {
+                            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+                        } else {
+                            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                                 esimd_xmx::dpas_argument_type::bf16,
+                                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1,
+                                                                                      q_reg[dt]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2: Pure in-register Online Softmax across Bc=32 keys (8 Q heads).
+        esimd::simd<std::uint32_t, 64> p0(0u);
+        esimd::simd<std::uint32_t, 64> p1(0u);
+
+        esimd::simd<float, 8> bmax_vec;
+        esimd::simd_mask<16> mask0(0), mask1(0);
+        if (!full_block) {
+            esimd::simd<int, 16> k_idx0(tile, 1);
+            mask0 = (k_idx0 < begin) | (k_idx0 >= end);
+            if (has_kt1) {
+                esimd::simd<int, 16> k_idx1(tile + 16, 1);
+                mask1 = (k_idx1 < begin) | (k_idx1 >= end);
+            }
+        }
+
+        auto s0_2d = s0.template bit_cast_view<float, 8, 16>();
+        auto s1_2d = s1.template bit_cast_view<float, 8, 16>();
+        if (full_block) {
+#pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                bmax_vec[rr] =
+                    esimd::hmax<float>(esimd::max(s0_2d.row(rr).read(), s1_2d.row(rr).read()));
+            }
+        } else {
+#pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                esimd::simd<float, 16> r0 = s0_2d.row(rr).read();
+                r0.merge(kNegInf, mask0);
+                s0_2d.row(rr) = r0;
+                if (has_kt1) {
+                    esimd::simd<float, 16> r1 = s1_2d.row(rr).read();
+                    r1.merge(kNegInf, mask1);
+                    s1_2d.row(rr) = r1;
+                    bmax_vec[rr]  = esimd::hmax<float>(esimd::max(r0, r1));
+                } else {
+                    bmax_vec[rr] = esimd::hmax<float>(r0);
+                }
+            }
+        }
+
+        esimd::simd<float, 8> bmax_l2 = bmax_vec * kScaleLog2E;
+        bmax_l2.merge(kNegInf, bmax_vec <= kNegInf);
+        const esimd::simd<float, 8> prev_m = m_vec;
+        const esimd::simd<float, 8> next_m = esimd::max(prev_m, bmax_l2);
+        const esimd::simd_mask<8> is_first = (prev_m == kNegInf);
+        const esimd::simd_mask<8> grew     = (next_m > prev_m) & (~is_first);
+        esimd::simd<float, 8> alpha_vec(1.0f);
+        alpha_vec.merge(0.0f, is_first);
+        if (grew.any()) {
+            const esimd::simd<float, 8> exp_diff = esimd::exp2(prev_m - next_m);
+            alpha_vec.merge(exp_diff, grew);
+#pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                const float a = alpha_vec[rr];
+                if (a != 1.0f && prev_m[rr] != kNegInf) {
+#pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) {
+                        auto o2d    = o_reg[dt].template bit_cast_view<float, 8, 16>();
+                        o2d.row(rr) = o2d.row(rr).read() * a;
+                    }
+                }
+            }
+        }
+        m_vec = next_m;
+
+        const esimd::simd<float, 16> scale_v(kScaleLog2E);
+        esimd::simd<float, 8> bsum_vec;
+        auto p0_h = p0.template bit_cast_view<sycl::half, 8, 16>();
+        auto p1_h = p1.template bit_cast_view<sycl::half, 8, 16>();
+        if (full_block) {
+#pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                const esimd::simd<float, 16> neg_nm(-next_m[rr]);
+                esimd::simd<float, 16> e0 =
+                    esimd::exp2(esimd_lsc::fma(s0_2d.row(rr).read(), scale_v, neg_nm));
+                esimd::simd<float, 16> e1 =
+                    esimd::exp2(esimd_lsc::fma(s1_2d.row(rr).read(), scale_v, neg_nm));
+                p0_h.row(rr) = esimd::convert<sycl::half>(e0);
+                p1_h.row(rr) = esimd::convert<sycl::half>(e1);
+                bsum_vec[rr] = esimd::reduce<float>(e0 + e1, std::plus<>{});
+            }
+        } else {
+#pragma unroll
+            for (int rr = 0; rr < 8; ++rr) {
+                const esimd::simd<float, 16> neg_nm(-next_m[rr]);
+                esimd::simd<float, 16> e0 =
+                    esimd::exp2(esimd_lsc::fma(s0_2d.row(rr).read(), scale_v, neg_nm));
+                e0.merge(0.0f, mask0);
+                p0_h.row(rr) = esimd::convert<sycl::half>(e0);
+                if (has_kt1) {
+                    esimd::simd<float, 16> e1 =
+                        esimd::exp2(esimd_lsc::fma(s1_2d.row(rr).read(), scale_v, neg_nm));
+                    e1.merge(0.0f, mask1);
+                    p1_h.row(rr) = esimd::convert<sycl::half>(e1);
+                    bsum_vec[rr] = esimd::reduce<float>(e0 + e1, std::plus<>{});
+                } else {
+                    bsum_vec[rr] = esimd::reduce<float>(e0, std::plus<>{});
+                }
+            }
+        }
+        z_vec = esimd_lsc::fma(z_vec, alpha_vec, bsum_vec);
+
+        // Cooperative prefetch of NEXT 32-key block's K while P@V runs!
+        const int next_tile = tile + 32;
+        if (Aligned64 && next_tile < tile_end && next_tile < end) {
+            if constexpr (!Sliding) {
+                const int np_idx        = next_tile >> 6;
+                const int nrow          = next_tile & 63;
+                const std::int64_t noff = cache.offsets[table_base + np_idx];
+                if ((noff & 63) == 0) {
+                    const int nvalid = end - (np_idx << 6);
+                    const std::uint32_t nh_m1 =
+                        static_cast<std::uint32_t>((nvalid < kPage ? nvalid : kPage) - 1);
+                    const std::uint32_t* nk_ptr = reinterpret_cast<const std::uint32_t*>(
+                        cache.k + (noff >> 1) + static_cast<std::int64_t>(kv_h) * kPage * kDim);
+                    const int pf_x = (wg_lane & 3) * 16;
+                    esimd_lsc::config_2d_mem_access<std::uint32_t, 16, 32, 1> cfg_kpf(
+                        nk_ptr, 255u, nh_m1, 255u, pf_x, nrow);
+                    esimd_lsc::lsc_prefetch_2d<std::uint32_t, 16, 32, 1, false, false, L1H, L2H>(
+                        cfg_kpf);
+                }
+            } else if (ring_2d_ok && (next_tile + 32 <= past)) {
+                const int nr0 = next_tile & (kWindow - 1);
+                if (nr0 + 32 <= kWindow) {
+                    const int pf_x = (wg_lane & 3) * 16;
+                    esimd_lsc::config_2d_mem_access<std::uint32_t, 16, 32, 1> cfg_kpf(
+                        k_ring_base, 255u, static_cast<std::uint32_t>(kWindow - 1), 255u, pf_x,
+                        nr0);
+                    esimd_lsc::lsc_prefetch_2d<std::uint32_t, 16, 32, 1, false, false, L1H, L2H>(
+                        cfg_kpf);
+                }
+            }
+        }
+
+        // Stage 3: P @ V -> o_reg[8] (hardware VNNI d16v2 2-block loads).
+        if (mode0 == 0 && (!has_kt1 || mode1 == 0)) {
+            const std::uint16_t* v_base = Sliding ? v_ring_base : v_page_ptr;
+            const std::uint32_t v_h_m1 =
+                Sliding ? static_cast<std::uint32_t>(kWindow - 1) : page_h_m1;
+            const int vy0 = Sliding ? (tile & (kWindow - 1)) : row_in_page;
+            const int vy1 = Sliding ? ((tile + 16) & (kWindow - 1)) : (row_in_page + 16);
+            esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_v(
+                v_base, 255u, v_h_m1, 255u, 0, vy0);
+#pragma unroll
+            for (int dt2 = 0; dt2 < 4; ++dt2) {
+                cfg_v.set_x(dt2 * 32);
+                cfg_v.set_y(vy0);
+                auto v0_raw =
+                    esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+                auto v0_u32 = v0_raw.template bit_cast_view<std::uint32_t>();
+                auto v0_a   = v0_u32.template select<128, 1>(0).read();
+                auto v0_b   = v0_u32.template select<128, 1>(128).read();
+                o_reg[dt2 * 2 + 0] =
+                    esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                    esimd_xmx::dpas_argument_type::fp16,
+                                    esimd_xmx::dpas_argument_type::fp16>(o_reg[dt2 * 2 + 0], v0_a,
+                                                                         p0);
+                o_reg[dt2 * 2 + 1] =
+                    esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                    esimd_xmx::dpas_argument_type::fp16,
+                                    esimd_xmx::dpas_argument_type::fp16>(o_reg[dt2 * 2 + 1], v0_b,
+                                                                         p0);
+                if (has_kt1) {
+                    cfg_v.set_y(vy1);
+                    auto v1_raw =
+                        esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(
+                            cfg_v);
+                    auto v1_u32 = v1_raw.template bit_cast_view<std::uint32_t>();
+                    auto v1_a   = v1_u32.template select<128, 1>(0).read();
+                    auto v1_b   = v1_u32.template select<128, 1>(128).read();
+                    o_reg[dt2 * 2 + 0] =
+                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                        esimd_xmx::dpas_argument_type::fp16,
+                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt2 * 2 + 0],
+                                                                             v1_a, p1);
+                    o_reg[dt2 * 2 + 1] =
+                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                        esimd_xmx::dpas_argument_type::fp16,
+                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt2 * 2 + 1],
+                                                                             v1_b, p1);
+                }
+            }
+        } else if constexpr (Sliding) {
+            if (mode0 == 1 && (!has_kt1 || mode1 == 1)) {
+                esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 1> cfg_vl(
+                    v_live_base, 255u, live_h_m1, live_pitch_m1, 0, tile - past);
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    cfg_vl.set_x(dt * 16);
+                    cfg_vl.set_y(tile - past);
+                    auto v0_bf =
+                        esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 1, false, true, L1H, L2H>(
+                            cfg_vl);
+                    auto v0_fp = esimd_vnni_bf16_to_fp16(v0_bf);
+                    o_reg[dt] =
+                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                        esimd_xmx::dpas_argument_type::fp16,
+                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v0_fp, p0);
+                    if (has_kt1) {
+                        cfg_vl.set_y(tile + 16 - past);
+                        auto v1_bf =
+                            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 1, false, true, L1H, L2H>(
+                                cfg_vl);
+                        auto v1_fp = esimd_vnni_bf16_to_fp16(v1_bf);
+                        o_reg[dt] =
+                            esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                            esimd_xmx::dpas_argument_type::fp16,
+                                            esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v1_fp,
+                                                                                 p1);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    auto v0 = esimd_load_v_tile_fallback<true>(data, cache, r, first, past, kv_h,
+                                                               tile, end, dt);
+                    o_reg[dt] =
+                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                        esimd_xmx::dpas_argument_type::fp16,
+                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v0, p0);
+                    if (has_kt1) {
+                        auto v1 = esimd_load_v_tile_fallback<true>(data, cache, r, first, past,
+                                                                   kv_h, tile + 16, end, dt);
+                        o_reg[dt] =
+                            esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                            esimd_xmx::dpas_argument_type::fp16,
+                                            esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v1, p1);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+                auto v0 = esimd_load_v_tile_fallback<false>(data, cache, r, first, past, kv_h, tile,
+                                                            end, dt);
+                o_reg[dt] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                            esimd_xmx::dpas_argument_type::fp16,
+                                            esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v0, p0);
+                if (has_kt1) {
+                    auto v1 = esimd_load_v_tile_fallback<false>(data, cache, r, first, past, kv_h,
+                                                                tile + 16, end, dt);
+                    o_reg[dt] =
+                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                        esimd_xmx::dpas_argument_type::fp16,
+                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v1, p1);
+                }
+            }
+        }
     }
 }
 
@@ -720,918 +1354,164 @@ void launch_attend_decode_single(sycl::queue& queue, const Bf16* data, Batch bat
 }
 
 // Multi-token shared-KV split decode (width >= 2, e.g., DFlash2 verify T=2..16):
-// 16 SG16s (256 threads) per WG = Bq=8 verify tokens x 2 head-halves (M=8 Q heads per SG16).
-// - Q[8,128] stays permanently resident in 256-GRF registers (0 spills, 0 RetryManager!).
-// - Bank-conflict-free 32-bit VNNI K SLM + paired uint4 VNNI FP16 V SLM / direct 2D global V.
-template <bool Sliding, bool Aligned16>
+// Pure Xe2 ESIMD XMX kernel (M=8 per thread -> GRF-256, 0 spills, 0 SLM, 0 barriers):
+// - 2 ESIMD HW threads per token cover all 16 Q heads; wg_toks (up to 8) tokens = up to 16 threads
+//   sharing 1 KV head & 1 split-KV part in 256 KiB L1 cache.
+// - 0-bit batch invariance, 0-bit chunk-prefix invariance, 100% SYCL DecodeGraph-safe.
+template <bool Sliding, bool Aligned64>
 void launch_attend_decode_grouped(sycl::queue& queue, const Bf16* data, Batch batch, KvStore cache,
                                   int num_rows, int parts, float* scratch, Bf16* out) {
-    constexpr int kBq          = 8;
-    constexpr int kSgs         = kBq * 2;   // 16 SG16s (2 head-halves per token)
-    constexpr int kThreads     = kSgs * 16; // 256
-    constexpr int kStageKeys   = Sliding ? 40 : 32;
-    constexpr int kKVnniStrU32 = kStageKeys; // 16B/64B-aligned stride for LSC block joint_matrix_load!
-    constexpr int kKVnniStr    = 2 * kKVnniStrU32;
-    constexpr int kVVnniStr    = 2 * kDim;
-    constexpr int kDTiles      = kDim / 16; // 8
-    const int width_groups     = (batch.width + kBq - 1) / kBq;
+    constexpr int kBq      = 8;
+    const int wg_toks      = batch.width < kBq ? batch.width : kBq;
+    const int wg_threads   = wg_toks * 2;
+    const int width_groups = (batch.width + wg_toks - 1) / wg_toks;
 
     queue.submit([&](sycl::handler& h) {
-        sycl::local_accessor<Bf16, 1> k_vnni_slm(sycl::range<1>((kDim / 2) * kKVnniStr), h);
-        sycl::local_accessor<Fp16, 1> v_slm(sycl::range<1>(kStageKeys * kDim), h);
-        sycl::local_accessor<Fp16, 1> p_slm(sycl::range<1>(kSgs * 8 * 16), h);
-        sycl::local_accessor<int, 1> meta_slm(sycl::range<1>(5 * kBq), h);
-
-        h.parallel_for<AttendDecodeGroupedKernel<Sliding, Aligned16>>(
+        h.parallel_for<AttendDecodeGroupedKernel<Sliding, Aligned64>>(
             sycl::nd_range<3>(sycl::range<3>(static_cast<std::size_t>(num_rows * width_groups),
                                              static_cast<std::size_t>(kHeads),
-                                             static_cast<std::size_t>(parts) * kThreads),
-                              sycl::range<3>(1, 1, kThreads)),
-            Sg16Grf256Kernel{[=](sycl::nd_item<3> item) {
-                const int wg_idx = static_cast<int>(item.get_group(0));
-                const int r      = wg_idx / width_groups;
-                const int wg     = wg_idx % width_groups;
-                const int kv_h   = static_cast<int>(item.get_group(1));
-                const int part   = static_cast<int>(item.get_group(2));
+                                             static_cast<std::size_t>(parts) *
+                                                 static_cast<std::size_t>(wg_threads)),
+                              sycl::range<3>(1, 1, static_cast<std::size_t>(wg_threads))),
+            [=](sycl::nd_item<3> item) SYCL_ESIMD_KERNEL {
+                const int wg_idx  = static_cast<int>(item.get_group(0));
+                const int r       = wg_idx / width_groups;
+                const int wg      = wg_idx % width_groups;
+                const int kv_h    = static_cast<int>(item.get_group(1));
+                const int part    = static_cast<int>(item.get_group(2));
+                const int wg_lane = static_cast<int>(item.get_local_id(2));
+                const int tok_w   = wg_lane >> 1;
+                const int m_half  = wg_lane & 1;
 
                 const int row_len_cols = batch.lengths[r];
                 if (row_len_cols <= 0) { return; }
-                const int valid_cols = sycl::min(batch.width, row_len_cols);
-                if (wg * kBq >= valid_cols) { return; }
+                const int valid_cols = batch.width < row_len_cols ? batch.width : row_len_cols;
+                const int local      = wg * wg_toks + tok_w;
+                if (local >= valid_cols) { return; }
 
                 const int active_parts =
-                    decode_grouped_row_active_parts<Sliding>(batch, r, row_len_cols, parts);
+                    esimd_decode_grouped_row_active_parts<Sliding>(batch, r, parts);
                 if (part >= active_parts) { return; }
 
-                auto sg         = item.get_sub_group();
-                const int sg_id = static_cast<int>(sg.get_group_linear_id()); // 0..15
-                const int tok_w = sg_id >> 1;                                 // 0..7
-                const int mh    = sg_id & 1;                                  // 0..1
-                const int lane  = static_cast<int>(sg.get_local_linear_id());
+                const int first      = r * batch.width;
+                const int col        = first + local;
+                const int past       = batch.pos[first];
+                const int pos        = batch.pos[col];
+                const int end        = pos + 1;
+                const int begin      = Sliding ? (end > kWindow ? (end - kWindow) : 0) : 0;
+                const int align_beg  = Sliding ? (begin & ~31) : 0;
+                const int tiles32    = (end - align_beg + 31) / 32;
+                const int tile_begin = align_beg + 32 * (tiles32 * part / active_parts);
+                const int tile_end   = align_beg + 32 * (tiles32 * (part + 1) / active_parts);
 
-                const int local = wg * kBq + tok_w;
-                const int first = r * batch.width;
-                const int col   = first + local;
-
-                const bool active = local < valid_cols;
-                bool has_work     = false;
-                int past = 0, pos = 0, end = 0, tile_begin = 0, tile_end = 0;
-                if (active) {
-                    past            = batch.pos[first];
-                    pos             = batch.pos[col];
-                    end             = pos + 1;
-                    const int begin = Sliding ? sycl::max(0, end - kWindow) : 0;
-                    const int tiles = (end - begin + 15) / 16;
-                    tile_begin      = begin + 16 * (tiles * part / active_parts);
-                    tile_end        = begin + 16 * (tiles * (part + 1) / active_parts);
-                    has_work        = tile_begin < tile_end;
-                    if (!has_work && active_parts > 1 && lane < 8) {
-                        const int hh    = kv_h * kGroup + mh * 8 + lane;
-                        const auto base = static_cast<std::int64_t>(col) * kQueries + hh;
-                        float* dest     = scratch + (base * parts + part) * kPartialStride;
-                        dest[kDim]      = kNegInf;
-                        dest[kDim + 1]  = 0.0f;
-                    }
-                }
-                if (mh == 0 && lane == 0) {
-                    meta_slm[0 * kBq + tok_w] = has_work ? 1 : 0;
-                    meta_slm[1 * kBq + tok_w] = pos;
-                    meta_slm[2 * kBq + tok_w] = end;
-                    meta_slm[3 * kBq + tok_w] = tile_begin;
-                    meta_slm[4 * kBq + tok_w] = tile_end;
-                }
-                sycl::group_barrier(item.get_group());
-
-                int first_w = -1, last_w = -1;
-                int min_tb = INT_MAX, max_tb = 0, max_te = 0, max_end = 0, max_span = 0;
+                if (tile_begin >= tile_end || tile_begin >= end) {
+                    if (active_parts > 1) {
 #pragma unroll
-                for (int i = 0; i < kBq; ++i) {
-                    if (meta_slm[0 * kBq + i]) {
-                        if (first_w < 0) { first_w = i; }
-                        last_w       = i;
-                        const int tb = meta_slm[3 * kBq + i];
-                        const int te = meta_slm[4 * kBq + i];
-                        min_tb       = sycl::min(min_tb, tb);
-                        max_tb       = sycl::max(max_tb, tb);
-                        max_te       = sycl::max(max_te, te);
-                        max_span     = sycl::max(max_span, te - tb);
-                        max_end      = sycl::max(max_end, meta_slm[2 * kBq + i]);
-                    }
-                }
-                if (first_w < 0) { return; }
-
-                const int pos0 = meta_slm[1 * kBq + first_w];
-                bool fast      = (max_tb - min_tb) <= (Sliding ? 23 : 16);
-                if (fast) {
-                    for (int i = first_w; i <= last_w; ++i) {
-                        if (!meta_slm[0 * kBq + i] || meta_slm[1 * kBq + i] != pos0 + (i - first_w)) {
-                            fast = false;
-                            break;
+                        for (int rr = 0; rr < 8; ++rr) {
+                            const int hh    = kv_h * kGroup + m_half * 8 + rr;
+                            const auto base = static_cast<std::int64_t>(col) * kQueries + hh;
+                            float* dest     = scratch + (base * parts + part) * kPartialStride;
+                            dest[kDim]      = kNegInf;
+                            dest[kDim + 1]  = 0.0f;
                         }
-                    }
-                }
-
-                auto k_vnni_ptr = k_vnni_slm.template get_multi_ptr<sycl::access::decorated::no>();
-                auto v_slm_fp16 = v_slm.template get_multi_ptr<sycl::access::decorated::no>();
-                auto p_slm_ptr =
-                    p_slm.template get_multi_ptr<sycl::access::decorated::no>() + sg_id * 128;
-
-                // Keep Q[8, 128] permanently resident in GRF across all KV tiles!
-                sycl_mat::joint_matrix<sycl::sub_group, Bf16, sycl_mat::use::a, 8, 16,
-                                       sycl_mat::layout::row_major>
-                    q_frag[kDTiles];
-                if (has_work) {
-                    const Bf16* q_gmem = data + static_cast<std::int64_t>(col) * kStride +
-                                         (kv_h * kGroup + mh * 8) * kDim;
-                    auto q_ptr = sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                          sycl::access::decorated::no>(q_gmem);
-#pragma unroll
-                    for (int dt = 0; dt < kDTiles; ++dt) {
-                        sycl_mat::joint_matrix_load(sg, q_frag[dt], q_ptr + dt * 16, kDim);
-                    }
-                }
-
-                sycl_mat::joint_matrix<sycl::sub_group, float, sycl_mat::use::accumulator, 8, 16,
-                                       sycl_mat::layout::dynamic>
-                    acc[kDTiles];
-#pragma unroll
-                for (int dt = 0; dt < kDTiles; ++dt) {
-                    sycl_mat::joint_matrix_fill(sg, acc[dt], 0.0f);
-                }
-                float m[8];
-                float z[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    m[i] = kNegInf;
-                    z[i] = 0.0f;
-                }
-
-                auto run_16key_vnni = [&](int tile, int srow, bool direct_v,
-                                          const Fp16* v_gmem_row) {
-                    sycl_mat::joint_matrix<sycl::sub_group, float, sycl_mat::use::accumulator, 8,
-                                           16, sycl_mat::layout::dynamic>
-                        sc;
-                    sycl_mat::joint_matrix_fill(sg, sc, 0.0f);
-#pragma unroll
-                    for (int dt = 0; dt < kDTiles; ++dt) {
-                        sycl_mat::joint_matrix<sycl::sub_group, Bf16, sycl_mat::use::b, 16, 16,
-                                               sycl_mat::layout::ext_intel_packed>
-                            k_frag;
-                        sycl_mat::joint_matrix_load(
-                            sg, k_frag, k_vnni_ptr + (dt * 8) * kKVnniStr + srow * 2, kKVnniStr);
-                        sycl_mat::joint_matrix_mad(sg, sc, q_frag[dt], k_frag, sc);
-                    }
-                    float local_max[8];
-                    float local_sum[8];
-                    float rescale[8];
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        local_max[i] = kNegInf;
-                        local_sum[i] = 0.0f;
-                    }
-                    intel_mat::joint_matrix_apply(
-                        sg, sc, [&](float& x, std::size_t ri, std::size_t ci) {
-                            const int p_idx = tile + static_cast<int>(ci);
-                            const float v   = (p_idx < end) ? (x * kScaleLog2E) : kNegInf;
-                            x               = v;
-                            local_max[ri]   = sycl::fmax(local_max[ri], v);
-                        });
-                    bool any_rescale = false;
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const float bmax =
-                            sycl::reduce_over_group(sg, local_max[i], sycl::maximum<float>());
-                        const float prev   = m[i];
-                        const float next_m = sycl::fmax(prev, bmax);
-                        float alpha        = 1.0f;
-                        if (prev == kNegInf) {
-                            alpha = 0.0f;
-                        } else if (next_m > prev) {
-                            alpha = sycl::native::exp2(prev - next_m);
-                        }
-                        m[i]        = next_m;
-                        rescale[i]  = alpha;
-                        any_rescale = any_rescale || (alpha != 1.0f);
-                    }
-                    if (any_rescale) {
-#pragma unroll
-                        for (int dt = 0; dt < kDTiles; ++dt) {
-                            intel_mat::joint_matrix_apply(
-                                sg, acc[dt], [&](float& x, std::size_t ri, std::size_t) {
-                                    x *= rescale[ri];
-                                });
-                        }
-                    }
-                    intel_mat::joint_matrix_apply(
-                        sg, sc, [&](float& x, std::size_t ri, std::size_t ci) {
-                            const float p = (x > kNegInf) ? sycl::native::exp2(x - m[ri]) : 0.0f;
-                            local_sum[ri] += p;
-                            p_slm_ptr[ri * 16 + ci] = static_cast<Fp16>(p);
-                        });
-                    sycl::group_barrier(sg);
-                    sycl_mat::joint_matrix<sycl::sub_group, Fp16, sycl_mat::use::a, 8, 16,
-                                           sycl_mat::layout::row_major>
-                        p_frag;
-                    sycl_mat::joint_matrix_load(sg, p_frag, p_slm_ptr, 16);
-
-                    if (direct_v) {
-                        auto v_gptr =
-                            sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                     sycl::access::decorated::no>(v_gmem_row);
-#pragma unroll
-                        for (int dt = 0; dt < kDTiles; ++dt) {
-                            sycl_mat::joint_matrix<sycl::sub_group, Fp16, sycl_mat::use::b, 16, 16,
-                                                   sycl_mat::layout::row_major>
-                                v_frag;
-                            sycl_mat::joint_matrix_load(sg, v_frag, v_gptr + dt * 16, kDim);
-                            sycl_mat::joint_matrix_mad(sg, acc[dt], p_frag, v_frag, acc[dt]);
-                        }
-                    } else if constexpr (!Sliding) {
-#pragma unroll
-                        for (int dt = 0; dt < kDTiles; ++dt) {
-                            sycl_mat::joint_matrix<sycl::sub_group, Fp16, sycl_mat::use::b, 16, 16,
-                                                   sycl_mat::layout::ext_intel_packed>
-                                v_frag;
-                            sycl_mat::joint_matrix_load(
-                                sg, v_frag, v_slm_fp16 + (srow >> 1) * kVVnniStr + dt * 32,
-                                kVVnniStr);
-                            sycl_mat::joint_matrix_mad(sg, acc[dt], p_frag, v_frag, acc[dt]);
-                        }
-                    } else {
-#pragma unroll
-                        for (int dt = 0; dt < kDTiles; ++dt) {
-                            sycl_mat::joint_matrix<sycl::sub_group, Fp16, sycl_mat::use::b, 16, 16,
-                                                   sycl_mat::layout::row_major>
-                                v_frag;
-                            sycl_mat::joint_matrix_load(sg, v_frag, v_slm_fp16 + srow * kDim + dt * 16,
-                                                        kDim);
-                            sycl_mat::joint_matrix_mad(sg, acc[dt], p_frag, v_frag, acc[dt]);
-                        }
-                    }
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const float bsum =
-                            sycl::reduce_over_group(sg, local_sum[i], sycl::plus<float>());
-                        z[i] = sycl::fma(z[i], rescale[i], bsum);
-                    }
-                };
-
-                if (fast) {
-                    const int past0 = batch.pos[first];
-                    const int step_k =
-                        Sliding ? ((max_tb - min_tb <= 7) ? 32 : 16) : ((max_tb == min_tb) ? 32 : 16);
-                    const int subs       = step_k >> 4;
-                    const int num_stages = (max_span + step_k - 1) / step_k;
-
-                    for (int st = 0; st < num_stages; ++st) {
-                        const int stage_base = min_tb + st * step_k;
-                        const int max_needed =
-                            sycl::min(max_te - stage_base, (max_tb - min_tb) + step_k);
-                        const int stage_rows = sycl::min(kStageKeys, max_needed);
-                        const bool direct_v =
-                            Aligned16 && (stage_base + stage_rows <= past0) &&
-                            (Sliding ? (((stage_base & (kWindow - 1)) + stage_rows) <= kWindow)
-                                     : (stage_rows <= kPage &&
-                                        ((stage_base % kPage) + stage_rows) <= kPage));
-
-                        const Fp16* v_gbase =
-                            direct_v ? (cache.v + cache.offset<Sliding>(r, kv_h, stage_base))
-                                     : nullptr;
-
-                        if (direct_v) {
-                            const Bf16* k_gbase =
-                                cache.k + cache.offset<Sliding>(r, kv_h, stage_base);
-                            for (int kr = sg_id; kr < stage_rows; kr += kSgs) {
-                                stage_k_vnni_row<Aligned16, kKVnniStr>(
-                                    k_vnni_ptr, kr, k_gbase + kr * kDim, lane);
-                            }
-                        } else {
-                            for (int kr = sg_id; kr < stage_rows; kr += kSgs) {
-                                const int p = sycl::min(max_end - 1, stage_base + kr);
-                                if (p < past0) {
-                                    const auto off = cache.offset<Sliding>(r, kv_h, p);
-                                    stage_k_vnni_row<Aligned16, kKVnniStr>(
-                                        k_vnni_ptr, kr, cache.k + off, lane);
-                                    stage_v_row_slm<Aligned16>(v_slm_fp16, kr, nullptr,
-                                                               cache.v + off, true, !Sliding, lane);
-                                } else {
-                                    const Bf16* ks =
-                                        data +
-                                        static_cast<std::int64_t>(first + p - past0) * kStride +
-                                        kQDim + kv_h * kDim;
-                                    stage_k_vnni_row<Aligned16, kKVnniStr>(k_vnni_ptr, kr, ks,
-                                                                           lane);
-                                    stage_v_row_slm<Aligned16>(v_slm_fp16, kr, ks + kKvDim, nullptr,
-                                                               false, !Sliding, lane);
-                                }
-                            }
-                        }
-                        sycl::group_barrier(item.get_group());
-
-                        if (has_work) {
-                            for (int sub = 0; sub < subs; ++sub) {
-                                const int tile = tile_begin + st * step_k + sub * 16;
-                                if (tile >= tile_end) { break; }
-                                const int srow = tile - stage_base;
-                                run_16key_vnni(tile, srow, direct_v,
-                                               direct_v ? (v_gbase + srow * kDim) : nullptr);
-                            }
-                        }
-                        if (st + 1 < num_stages) { sycl::group_barrier(item.get_group()); }
-                    }
-                } else {
-                    for (int phase = 0; phase < 4; ++phase) {
-                        const int my_slot   = tok_w - phase * 2;
-                        const bool in_phase = has_work && (my_slot == 0 || my_slot == 1);
-                        int max_tiles_phase = 0;
-                        for (int s = 0; s < 2; ++s) {
-                            const int w = phase * 2 + s;
-                            if (meta_slm[0 * kBq + w]) {
-                                const int nt =
-                                    (meta_slm[4 * kBq + w] - meta_slm[3 * kBq + w] + 15) / 16;
-                                max_tiles_phase = sycl::max(max_tiles_phase, nt);
-                            }
-                        }
-                        for (int ti = 0; ti < max_tiles_phase; ++ti) {
-                            if (in_phase) {
-                                const int tile = tile_begin + ti * 16;
-                                if (tile < tile_end) {
-                                    for (int kr = mh; kr < 16; kr += 2) {
-                                        const int p   = sycl::min(end - 1, tile + kr);
-                                        const int dst = my_slot * 16 + kr;
-                                        if (p < past) {
-                                            const auto off = cache.offset<Sliding>(r, kv_h, p);
-                                            stage_k_vnni_row<Aligned16, kKVnniStr>(
-                                                k_vnni_ptr, dst, cache.k + off, lane);
-                                            stage_v_row_slm<Aligned16>(v_slm_fp16, dst, nullptr,
-                                                                       cache.v + off, true,
-                                                                       !Sliding, lane);
-                                        } else {
-                                            const Bf16* ks =
-                                                data +
-                                                static_cast<std::int64_t>(first + p - past) *
-                                                    kStride +
-                                                kQDim + kv_h * kDim;
-                                            stage_k_vnni_row<Aligned16, kKVnniStr>(
-                                                k_vnni_ptr, dst, ks, lane);
-                                            stage_v_row_slm<Aligned16>(v_slm_fp16, dst, ks + kKvDim,
-                                                                       nullptr, false, !Sliding,
-                                                                       lane);
-                                        }
-                                    }
-                                }
-                            }
-                            sycl::group_barrier(item.get_group());
-                            if (in_phase) {
-                                const int tile = tile_begin + ti * 16;
-                                if (tile < tile_end) {
-                                    run_16key_vnni(tile, my_slot * 16, false, nullptr);
-                                }
-                            }
-                            sycl::group_barrier(item.get_group());
-                        }
-                    }
-                }
-
-                if (!has_work) { return; }
-                if (active_parts == 1) {
-                    const Bf16* cur = data + static_cast<std::int64_t>(col) * kStride;
-                    float inv_z[8];
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) { inv_z[i] = z[i] > 0.0f ? (1.0f / z[i]) : 0.0f; }
-#pragma unroll
-                    for (int dt = 0; dt < kDTiles; ++dt) {
-                        intel_mat::joint_matrix_apply(
-                            sg, acc[dt], [&](float& x, std::size_t ri, std::size_t ci) {
-                                const int hh    = kv_h * kGroup + mh * 8 + static_cast<int>(ri);
-                                const int d_idx = dt * 16 + static_cast<int>(ci);
-                                const auto base = static_cast<std::int64_t>(col) * kQueries + hh;
-                                out[base * kDim + d_idx] =
-                                    gated_bf16(x * inv_z[ri], cur[kGateOff + hh * kDim + d_idx]);
-                            });
                     }
                     return;
                 }
-                if (lane < 8) {
-                    const int hh    = kv_h * kGroup + mh * 8 + lane;
+
+                esimd::simd<std::uint32_t, 64> q_reg[8];
+                const Bf16* q_gmem = data + static_cast<std::int64_t>(col) * kStride +
+                                     (kv_h * kGroup + m_half * 8) * kDim;
+                esimd_load_q_m8<Aligned64>(q_gmem, q_reg);
+
+                esimd::simd<float, 128> o_reg[8];
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) { o_reg[dt] = 0.0f; }
+                esimd::simd<float, 8> m_vec(kNegInf);
+                esimd::simd<float, 8> z_vec(0.0f);
+
+                esimd_attend_range_m8<Sliding, Aligned64, esimd_lsc::cache_hint::cached,
+                                      esimd_lsc::cache_hint::cached>(
+                    data, cache, r, first, past, kv_h, begin, tile_begin, tile_end, end, wg_lane,
+                    q_reg, o_reg, m_vec, z_vec);
+
+                if (active_parts == 1) {
+                    esimd_write_gated_out_m8<Aligned64>(data, out, col, kv_h, m_half, o_reg, z_vec);
+                    return;
+                }
+
+#pragma unroll
+                for (int rr = 0; rr < 8; ++rr) {
+                    const int hh    = kv_h * kGroup + m_half * 8 + rr;
                     const auto base = static_cast<std::int64_t>(col) * kQueries + hh;
                     float* dest     = scratch + (base * parts + part) * kPartialStride;
-                    dest[kDim]      = m[lane];
-                    dest[kDim + 1]  = z[lane];
-                }
 #pragma unroll
-                for (int dt = 0; dt < kDTiles; ++dt) {
-                    intel_mat::joint_matrix_apply(
-                        sg, acc[dt], [&](float& x, std::size_t ri, std::size_t ci) {
-                            const int hh    = kv_h * kGroup + mh * 8 + static_cast<int>(ri);
-                            const auto base = static_cast<std::int64_t>(col) * kQueries + hh;
-                            float* dest     = scratch + (base * parts + part) * kPartialStride;
-                            dest[dt * 16 + static_cast<int>(ci)] = x;
-                        });
+                    for (int dt = 0; dt < 8; ++dt) {
+                        const auto o_row =
+                            o_reg[dt].template bit_cast_view<float, 8, 16>().row(rr).read();
+                        esimd::block_store<float, 16>(
+                            dest + dt * 16, o_row,
+                            esimd::properties{esimd::alignment<Aligned64 ? 16 : 4>});
+                    }
+                    dest[kDim]     = m_vec[rr];
+                    dest[kDim + 1] = z_vec[rr];
                 }
-            }});
+            });
     });
 }
 
 // Flash-GQA-16:1 Prefill (ragged single & multi-sequence):
-// 16 SG16s (256 threads) = Bq=8 consecutive tokens x 2 head-halves (M=8 Q heads per SG16).
-// - Q[8,128] stays permanently resident in 256-GRF registers (0 spills, 0 RetryManager!).
-// - Bank-conflict-free 32-bit VNNI K SLM + paired uint4 VNNI FP16 V SLM / direct 2D global V.
-// - Begin-aligned StepK=64 online softmax preserves 0-bit chunk invariance!
-template <bool Sliding, bool Aligned16>
+// Pure Xe2 ESIMD XMX kernel (M=8 per thread -> GRF-256, 0 spills, 0 SLM, 0 barriers):
+// - Reverse-ordered Bq=8 token workgroups (16 HW threads = 8 tokens x 2 M-halves) eliminate
+//   causal stragglers and share KV pages 16x in L1/L2.
+template <bool Sliding, bool Aligned64>
 void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, KvStore cache,
                            Bf16* out) {
-    constexpr int kBq          = 8;
-    constexpr int kSgs         = kBq * 2;   // 16 SG16s (2 head-halves per token)
-    constexpr int kThreads     = kSgs * 16; // 256
-    constexpr int kStepK       = 64;
-    constexpr int kKTiles      = kStepK / 16;                  // 4
-    constexpr int kStageKeys   = kStepK + (Sliding ? kBq : 0); // 64 (global) or 72 (sliding)
-    constexpr int kKVnniStrU32 = kStageKeys;                   // 32B/64B-aligned for LSC block load!
-    constexpr int kKVnniStr    = 2 * kKVnniStrU32;             // 128 (global) or 144 (sliding)
-    constexpr int kVVnniStr    = 2 * kDim;                     // 256
-    constexpr int kDTiles      = kDim / 16;                    // 8
-    const int num_q_blocks     = (batch.n + kBq - 1) / kBq;
+    constexpr int kBq        = 8;
+    constexpr int kWgThreads = kBq * 2;
+    const int num_q_blocks   = (batch.n + kBq - 1) / kBq;
 
     queue.submit([&](sycl::handler& h) {
-        sycl::local_accessor<Bf16, 1> k_vnni_slm(sycl::range<1>((kDim / 2) * kKVnniStr), h);
-        sycl::local_accessor<Fp16, 1> v_slm(sycl::range<1>(kStageKeys * kDim), h);
-        sycl::local_accessor<Fp16, 1> p_slm(sycl::range<1>(kSgs * 8 * 16), h);
-        sycl::local_accessor<int, 1> meta_slm(sycl::range<1>(5 * kBq), h);
-
-        h.parallel_for<AttendPrefillKernel<Sliding, Aligned16>>(
+        h.parallel_for<AttendPrefillKernel<Sliding, Aligned64>>(
             sycl::nd_range<2>(sycl::range<2>(static_cast<std::size_t>(kHeads),
-                                             static_cast<std::size_t>(num_q_blocks) * kThreads),
-                              sycl::range<2>(1, kThreads)),
-            Sg16Grf256Kernel{[=](sycl::nd_item<2> item) {
+                                             static_cast<std::size_t>(num_q_blocks) * kWgThreads),
+                              sycl::range<2>(1, kWgThreads)),
+            [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
                 const int kv_h     = static_cast<int>(item.get_group(0));
+                const int wg_lane  = static_cast<int>(item.get_local_id(1));
+                const int tok_w    = wg_lane >> 1;
+                const int m_half   = wg_lane & 1;
                 const int col_base = (num_q_blocks - 1 - static_cast<int>(item.get_group(1))) * kBq;
-                auto sg            = item.get_sub_group();
-                const int sg_id    = static_cast<int>(sg.get_group_linear_id()); // 0..15
-                const int tok_w    = sg_id >> 1;                                 // 0..7
-                const int mh       = sg_id & 1;                                  // 0..1
-                const int lane     = static_cast<int>(sg.get_local_linear_id());
                 const int col      = col_base + tok_w;
+                if (col >= batch.n) { return; }
 
-                bool active = false;
-                int r = -1, first = 0, past = 0, pos = 0, end = 0, begin = 0;
-                if (col < batch.n) {
-                    r     = batch.row(col);
-                    first = batch.start(r);
-                    if (col - first < batch.lengths[r]) {
-                        active = true;
-                        past   = batch.pos[first];
-                        pos    = batch.pos[col];
-                        end    = pos + 1;
-                        begin  = Sliding ? sycl::max(0, end - kWindow) : 0;
-                    }
-                }
-                if (mh == 0 && lane == 0) {
-                    meta_slm[0 * kBq + tok_w] = active ? 1 : 0;
-                    meta_slm[1 * kBq + tok_w] = r;
-                    meta_slm[2 * kBq + tok_w] = pos;
-                    meta_slm[3 * kBq + tok_w] = first;
-                    meta_slm[4 * kBq + tok_w] = past;
-                }
-                sycl::group_barrier(item.get_group());
+                const int r     = batch.segments ? batch.segments[col] : (col / batch.width);
+                const int first = batch.cu ? batch.cu[r] : (r * batch.width);
+                if (col - first >= batch.lengths[r]) { return; }
 
-                int first_a = -1, last_a = -1;
-#pragma unroll
-                for (int i = 0; i < kBq; ++i) {
-                    if (meta_slm[0 * kBq + i]) {
-                        if (first_a < 0) { first_a = i; }
-                        last_a = i;
-                    }
-                }
-                if (first_a < 0) { return; }
+                const int past  = batch.pos[first];
+                const int pos   = batch.pos[col];
+                const int end       = pos + 1;
+                const int begin     = Sliding ? (end > kWindow ? (end - kWindow) : 0) : 0;
+                const int align_beg = Sliding ? (begin & ~31) : 0;
 
-                const int row0     = meta_slm[1 * kBq + first_a];
-                const int pos0     = meta_slm[2 * kBq + first_a];
-                const int first0   = meta_slm[3 * kBq + first_a];
-                const int past0    = meta_slm[4 * kBq + first_a];
-                const int pos_last = meta_slm[2 * kBq + last_a];
-                bool fast          = true;
-                for (int i = first_a; i <= last_a; ++i) {
-                    if (!meta_slm[0 * kBq + i] || meta_slm[1 * kBq + i] != row0 ||
-                        meta_slm[2 * kBq + i] != pos0 + (i - first_a) ||
-                        meta_slm[3 * kBq + i] != first0 || meta_slm[4 * kBq + i] != past0) {
-                        fast = false;
-                        break;
-                    }
-                }
+                esimd::simd<std::uint32_t, 64> q_reg[8];
+                const Bf16* q_gmem = data + static_cast<std::int64_t>(col) * kStride +
+                                     (kv_h * kGroup + m_half * 8) * kDim;
+                esimd_load_q_m8<Aligned64>(q_gmem, q_reg);
 
-                auto k_vnni_ptr = k_vnni_slm.template get_multi_ptr<sycl::access::decorated::no>();
-                auto v_slm_fp16 = v_slm.template get_multi_ptr<sycl::access::decorated::no>();
-                auto p_slm_ptr =
-                    p_slm.template get_multi_ptr<sycl::access::decorated::no>() + sg_id * 128;
+                esimd::simd<float, 128> o_reg[8];
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) { o_reg[dt] = 0.0f; }
+                esimd::simd<float, 8> m_vec(kNegInf);
+                esimd::simd<float, 8> z_vec(0.0f);
 
-                const Bf16* cur = data + static_cast<std::int64_t>(col) * kStride;
+                esimd_attend_range_m8<Sliding, Aligned64, esimd_lsc::cache_hint::cached,
+                                      esimd_lsc::cache_hint::cached>(
+                    data, cache, r, first, past, kv_h, begin, align_beg, end, end, wg_lane, q_reg,
+                    o_reg, m_vec, z_vec);
 
-                // Keep Q[8, 128] permanently resident in GRF across all stages!
-                sycl_mat::joint_matrix<sycl::sub_group, Bf16, sycl_mat::use::a, 8, 16,
-                                       sycl_mat::layout::row_major>
-                    q_frag[kDTiles];
-                if (active) {
-                    const Bf16* q_gmem = cur + (kv_h * kGroup + mh * 8) * kDim;
-                    auto q_ptr = sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                          sycl::access::decorated::no>(q_gmem);
-#pragma unroll
-                    for (int dt = 0; dt < kDTiles; ++dt) {
-                        sycl_mat::joint_matrix_load(sg, q_frag[dt], q_ptr + dt * 16, kDim);
-                    }
-                }
-
-                sycl_mat::joint_matrix<sycl::sub_group, float, sycl_mat::use::accumulator, 8, 16,
-                                       sycl_mat::layout::dynamic>
-                    acc[kDTiles];
-#pragma unroll
-                for (int dt = 0; dt < kDTiles; ++dt) {
-                    sycl_mat::joint_matrix_fill(sg, acc[dt], 0.0f);
-                }
-                float m[8];
-                float z[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    m[i] = kNegInf;
-                    z[i] = 0.0f;
-                }
-
-                if (fast) {
-                    const int min_begin     = Sliding ? sycl::max(0, pos0 + 1 - kWindow) : 0;
-                    const int max_end       = pos_last + 1;
-                    const int num_stages    = (max_end - min_begin + kStepK - 1) / kStepK;
-                    const int smem_row_base = Sliding ? (begin - min_begin) : 0;
-
-                    for (int st = 0; st < num_stages; ++st) {
-                        const int stage_base = min_begin + st * kStepK;
-                        const bool direct_v =
-                            Aligned16 && (stage_base + kStageKeys <= past0) &&
-                            (Sliding ? (((stage_base & (kWindow - 1)) + kStageKeys) <= kWindow)
-                                     : (kStageKeys <= kPage &&
-                                        ((stage_base % kPage) + kStageKeys) <= kPage));
-
-                        const Fp16* v_gbase =
-                            direct_v ? (cache.v + cache.offset<Sliding>(row0, kv_h, stage_base))
-                                     : nullptr;
-
-                        if (direct_v) {
-                            const Bf16* k_gbase =
-                                cache.k + cache.offset<Sliding>(row0, kv_h, stage_base);
-                            for (int kr = sg_id; kr < kStageKeys; kr += kSgs) {
-                                stage_k_vnni_row<Aligned16, kKVnniStr>(
-                                    k_vnni_ptr, kr, k_gbase + kr * kDim, lane);
-                            }
-                        } else {
-                            for (int kr = sg_id; kr < kStageKeys; kr += kSgs) {
-                                const int p = sycl::min(max_end - 1, stage_base + kr);
-                                if (p < past0) {
-                                    const auto off = cache.offset<Sliding>(row0, kv_h, p);
-                                    stage_k_vnni_row<Aligned16, kKVnniStr>(
-                                        k_vnni_ptr, kr, cache.k + off, lane);
-                                    stage_v_row_slm<Aligned16>(v_slm_fp16, kr, nullptr,
-                                                               cache.v + off, true, !Sliding, lane);
-                                } else {
-                                    const Bf16* ks =
-                                        data +
-                                        static_cast<std::int64_t>(first0 + p - past0) * kStride +
-                                        kQDim + kv_h * kDim;
-                                    stage_k_vnni_row<Aligned16, kKVnniStr>(k_vnni_ptr, kr, ks,
-                                                                           lane);
-                                    stage_v_row_slm<Aligned16>(v_slm_fp16, kr, ks + kKvDim, nullptr,
-                                                               false, !Sliding, lane);
-                                }
-                            }
-                        }
-                        sycl::group_barrier(item.get_group());
-
-                        const int tile = begin + st * kStepK;
-                        if (active && tile < end) {
-                            const bool full_tile = (tile + kStepK <= end);
-
-                            sycl_mat::joint_matrix<sycl::sub_group, float,
-                                                   sycl_mat::use::accumulator, 8, 16,
-                                                   sycl_mat::layout::dynamic>
-                                scores[kKTiles];
-#pragma unroll
-                            for (int kt = 0; kt < kKTiles; ++kt) {
-                                sycl_mat::joint_matrix_fill(sg, scores[kt], 0.0f);
-                            }
-#pragma unroll
-                            for (int dt = 0; dt < kDTiles; ++dt) {
-#pragma unroll
-                                for (int kt = 0; kt < kKTiles; ++kt) {
-                                    sycl_mat::joint_matrix<sycl::sub_group, Bf16, sycl_mat::use::b,
-                                                           16, 16,
-                                                           sycl_mat::layout::ext_intel_packed>
-                                        k_frag;
-                                    const int srow = smem_row_base + kt * 16;
-                                    sycl_mat::joint_matrix_load(
-                                        sg, k_frag,
-                                        k_vnni_ptr + (dt * 8) * kKVnniStr + srow * 2, kKVnniStr);
-                                    sycl_mat::joint_matrix_mad(sg, scores[kt], q_frag[dt], k_frag,
-                                                               scores[kt]);
-                                }
-                            }
-
-                            // Begin-aligned StepK=64 online softmax (bit-exact chunk invariance!).
-                            float local_max[8];
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) { local_max[i] = kNegInf; }
-#pragma unroll
-                            for (int kt = 0; kt < kKTiles; ++kt) {
-                                const int k_base = tile + kt * 16;
-                                intel_mat::joint_matrix_apply(
-                                    sg, scores[kt], [&](float& x, std::size_t ri, std::size_t ci) {
-                                        float v = x;
-                                        if (!full_tile && (k_base + static_cast<int>(ci) >= end)) {
-                                            v = kNegInf;
-                                        }
-                                        x             = v;
-                                        local_max[ri] = sycl::fmax(local_max[ri], v);
-                                    });
-                            }
-
-                            float rescale[8];
-                            float m_l2[8];
-                            bool any_rescale = false;
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) {
-                                const float bmax = sycl::reduce_over_group(
-                                    sg, local_max[i], sycl::maximum<float>());
-                                const float prev    = m[i];
-                                const float next_m  = sycl::fmax(prev, bmax);
-                                const float next_l2 = next_m * kScaleLog2E;
-                                float alpha         = 1.0f;
-                                if (prev == kNegInf) {
-                                    alpha = 0.0f;
-                                } else if (next_m > prev) {
-                                    alpha =
-                                        sycl::native::exp2(sycl::fma(prev, kScaleLog2E, -next_l2));
-                                }
-                                m[i]        = next_m;
-                                m_l2[i]     = next_l2;
-                                rescale[i]  = alpha;
-                                any_rescale = any_rescale || (alpha != 1.0f);
-                            }
-                            if (any_rescale) {
-#pragma unroll
-                                for (int dt = 0; dt < kDTiles; ++dt) {
-                                    intel_mat::joint_matrix_apply(
-                                        sg, acc[dt], [&](float& x, std::size_t ri, std::size_t) {
-                                            x *= rescale[ri];
-                                        });
-                                }
-                            }
-
-                            auto v_gptr =
-                                sycl::address_space_cast<sycl::access::address_space::global_space,
-                                                         sycl::access::decorated::no>(v_gbase);
-
-                            float local_sum[8];
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) { local_sum[i] = 0.0f; }
-
-#pragma unroll
-                            for (int kt = 0; kt < kKTiles; ++kt) {
-                                intel_mat::joint_matrix_apply(
-                                    sg, scores[kt],
-                                    [&](float& x, std::size_t ri, std::size_t ci) {
-                                        const float p =
-                                            (x > kNegInf)
-                                                ? sycl::native::exp2(
-                                                      sycl::fma(x, kScaleLog2E, -m_l2[ri]))
-                                                : 0.0f;
-                                        local_sum[ri] += p;
-                                        p_slm_ptr[ri * 16 + ci] = static_cast<Fp16>(p);
-                                    });
-                                sycl::group_barrier(sg);
-
-                                sycl_mat::joint_matrix<sycl::sub_group, Fp16, sycl_mat::use::a, 8,
-                                                       16, sycl_mat::layout::row_major>
-                                    p_frag;
-                                sycl_mat::joint_matrix_load(sg, p_frag, p_slm_ptr, 16);
-
-                                const int srow = smem_row_base + kt * 16;
-                                if (direct_v) {
-#pragma unroll
-                                    for (int dt = 0; dt < kDTiles; ++dt) {
-                                        sycl_mat::joint_matrix<sycl::sub_group, Fp16,
-                                                               sycl_mat::use::b, 16, 16,
-                                                               sycl_mat::layout::row_major>
-                                            v_frag;
-                                        sycl_mat::joint_matrix_load(
-                                            sg, v_frag, v_gptr + srow * kDim + dt * 16, kDim);
-                                        sycl_mat::joint_matrix_mad(sg, acc[dt], p_frag, v_frag,
-                                                                   acc[dt]);
-                                    }
-                                } else if constexpr (!Sliding) {
-#pragma unroll
-                                    for (int dt = 0; dt < kDTiles; ++dt) {
-                                        sycl_mat::joint_matrix<sycl::sub_group, Fp16,
-                                                               sycl_mat::use::b, 16, 16,
-                                                               sycl_mat::layout::ext_intel_packed>
-                                            v_frag;
-                                        sycl_mat::joint_matrix_load(
-                                            sg, v_frag,
-                                            v_slm_fp16 + (srow >> 1) * kVVnniStr + dt * 32,
-                                            kVVnniStr);
-                                        sycl_mat::joint_matrix_mad(sg, acc[dt], p_frag, v_frag,
-                                                                   acc[dt]);
-                                    }
-                                } else {
-#pragma unroll
-                                    for (int dt = 0; dt < kDTiles; ++dt) {
-                                        sycl_mat::joint_matrix<sycl::sub_group, Fp16,
-                                                               sycl_mat::use::b, 16, 16,
-                                                               sycl_mat::layout::row_major>
-                                            v_frag;
-                                        sycl_mat::joint_matrix_load(
-                                            sg, v_frag, v_slm_fp16 + srow * kDim + dt * 16, kDim);
-                                        sycl_mat::joint_matrix_mad(sg, acc[dt], p_frag, v_frag,
-                                                                   acc[dt]);
-                                    }
-                                }
-                            }
-
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) {
-                                const float bsum = sycl::reduce_over_group(
-                                    sg, local_sum[i], sycl::plus<float>());
-                                z[i] = sycl::fma(z[i], rescale[i], bsum);
-                            }
-                        }
-
-                        if (st + 1 < num_stages) { sycl::group_barrier(item.get_group()); }
-                    }
-                } else {
-                    // Ragged multi-sequence boundary fallback: 2 phases of 4 tokens (4 x 16 = 64 rows).
-                    for (int phase = 0; phase < 2; ++phase) {
-                        const int my_slot   = tok_w - phase * 4;
-                        const bool in_phase = active && (my_slot >= 0 && my_slot < 4);
-                        int max_tiles_phase = 0;
-                        for (int s = 0; s < 4; ++s) {
-                            const int w = phase * 4 + s;
-                            if (meta_slm[0 * kBq + w]) {
-                                const int we = meta_slm[2 * kBq + w] + 1;
-                                const int wb = Sliding ? sycl::max(0, we - kWindow) : 0;
-                                max_tiles_phase = sycl::max(max_tiles_phase, (we - wb + 15) / 16);
-                            }
-                        }
-                        for (int ti = 0; ti < max_tiles_phase; ++ti) {
-                            const int tile = begin + ti * 16;
-                            if (in_phase && tile < end) {
-                                for (int kr = mh; kr < 16; kr += 2) {
-                                    const int p   = sycl::min(end - 1, tile + kr);
-                                    const int dst = my_slot * 16 + kr;
-                                    if (p < past) {
-                                        const auto off = cache.offset<Sliding>(r, kv_h, p);
-                                        stage_k_vnni_row<Aligned16, kKVnniStr>(
-                                            k_vnni_ptr, dst, cache.k + off, lane);
-                                        stage_v_row_slm<Aligned16>(v_slm_fp16, dst, nullptr,
-                                                                   cache.v + off, true, !Sliding,
-                                                                   lane);
-                                    } else {
-                                        const Bf16* ks =
-                                            data +
-                                            static_cast<std::int64_t>(first + p - past) * kStride +
-                                            kQDim + kv_h * kDim;
-                                        stage_k_vnni_row<Aligned16, kKVnniStr>(k_vnni_ptr, dst, ks,
-                                                                               lane);
-                                        stage_v_row_slm<Aligned16>(v_slm_fp16, dst, ks + kKvDim,
-                                                                   nullptr, false, !Sliding, lane);
-                                    }
-                                }
-                            }
-                            sycl::group_barrier(item.get_group());
-
-                            if (in_phase && tile < end) {
-                                const int srow = my_slot * 16;
-                                sycl_mat::joint_matrix<sycl::sub_group, float,
-                                                       sycl_mat::use::accumulator, 8, 16,
-                                                       sycl_mat::layout::dynamic>
-                                    sc;
-                                sycl_mat::joint_matrix_fill(sg, sc, 0.0f);
-#pragma unroll
-                                for (int dt = 0; dt < kDTiles; ++dt) {
-                                    sycl_mat::joint_matrix<sycl::sub_group, Bf16, sycl_mat::use::b,
-                                                           16, 16,
-                                                           sycl_mat::layout::ext_intel_packed>
-                                        k_frag;
-                                    sycl_mat::joint_matrix_load(
-                                        sg, k_frag,
-                                        k_vnni_ptr + (dt * 8) * kKVnniStr + srow * 2, kKVnniStr);
-                                    sycl_mat::joint_matrix_mad(sg, sc, q_frag[dt], k_frag, sc);
-                                }
-                                float local_max[8];
-                                float local_sum[8];
-                                float rescale[8];
-#pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    local_max[i] = kNegInf;
-                                    local_sum[i] = 0.0f;
-                                }
-                                intel_mat::joint_matrix_apply(
-                                    sg, sc, [&](float& x, std::size_t ri, std::size_t ci) {
-                                        const int p_idx = tile + static_cast<int>(ci);
-                                        const float v =
-                                            (p_idx < end) ? (x * kScaleLog2E) : kNegInf;
-                                        x             = v;
-                                        local_max[ri] = sycl::fmax(local_max[ri], v);
-                                    });
-                                bool any_rescale = false;
-#pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float bmax = sycl::reduce_over_group(
-                                        sg, local_max[i], sycl::maximum<float>());
-                                    const float prev   = m[i];
-                                    const float next_m = sycl::fmax(prev, bmax);
-                                    float alpha        = 1.0f;
-                                    if (prev == kNegInf) {
-                                        alpha = 0.0f;
-                                    } else if (next_m > prev) {
-                                        alpha = sycl::native::exp2(prev - next_m);
-                                    }
-                                    m[i]        = next_m;
-                                    rescale[i]  = alpha;
-                                    any_rescale = any_rescale || (alpha != 1.0f);
-                                }
-                                if (any_rescale) {
-#pragma unroll
-                                    for (int dt = 0; dt < kDTiles; ++dt) {
-                                        intel_mat::joint_matrix_apply(
-                                            sg, acc[dt],
-                                            [&](float& x, std::size_t ri, std::size_t) {
-                                                x *= rescale[ri];
-                                            });
-                                    }
-                                }
-                                intel_mat::joint_matrix_apply(
-                                    sg, sc, [&](float& x, std::size_t ri, std::size_t ci) {
-                                        const float p =
-                                            (x > kNegInf) ? sycl::native::exp2(x - m[ri]) : 0.0f;
-                                        local_sum[ri] += p;
-                                        p_slm_ptr[ri * 16 + ci] = static_cast<Fp16>(p);
-                                    });
-                                sycl::group_barrier(sg);
-                                sycl_mat::joint_matrix<sycl::sub_group, Fp16, sycl_mat::use::a, 8,
-                                                       16, sycl_mat::layout::row_major>
-                                    p_frag;
-                                sycl_mat::joint_matrix_load(sg, p_frag, p_slm_ptr, 16);
-                                if constexpr (!Sliding) {
-#pragma unroll
-                                    for (int dt = 0; dt < kDTiles; ++dt) {
-                                        sycl_mat::joint_matrix<sycl::sub_group, Fp16,
-                                                               sycl_mat::use::b, 16, 16,
-                                                               sycl_mat::layout::ext_intel_packed>
-                                            v_frag;
-                                        sycl_mat::joint_matrix_load(
-                                            sg, v_frag,
-                                            v_slm_fp16 + (srow >> 1) * kVVnniStr + dt * 32,
-                                            kVVnniStr);
-                                        sycl_mat::joint_matrix_mad(sg, acc[dt], p_frag, v_frag,
-                                                                   acc[dt]);
-                                    }
-                                } else {
-#pragma unroll
-                                    for (int dt = 0; dt < kDTiles; ++dt) {
-                                        sycl_mat::joint_matrix<sycl::sub_group, Fp16,
-                                                               sycl_mat::use::b, 16, 16,
-                                                               sycl_mat::layout::row_major>
-                                            v_frag;
-                                        sycl_mat::joint_matrix_load(
-                                            sg, v_frag, v_slm_fp16 + srow * kDim + dt * 16, kDim);
-                                        sycl_mat::joint_matrix_mad(sg, acc[dt], p_frag, v_frag,
-                                                                   acc[dt]);
-                                    }
-                                }
-#pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float bsum = sycl::reduce_over_group(
-                                        sg, local_sum[i], sycl::plus<float>());
-                                    z[i] = sycl::fma(z[i], rescale[i], bsum);
-                                }
-                            }
-                            sycl::group_barrier(item.get_group());
-                        }
-                    }
-                }
-
-                if (!active) { return; }
-                float inv_z[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) { inv_z[i] = z[i] > 0.0f ? (1.0f / z[i]) : 0.0f; }
-#pragma unroll
-                for (int dt = 0; dt < kDTiles; ++dt) {
-                    intel_mat::joint_matrix_apply(
-                        sg, acc[dt], [&](float& x, std::size_t ri, std::size_t ci) {
-                            const int hh    = kv_h * kGroup + mh * 8 + static_cast<int>(ri);
-                            const int d_idx = dt * 16 + static_cast<int>(ci);
-                            const auto base = static_cast<std::int64_t>(col) * kQueries + hh;
-                            out[base * kDim + d_idx] =
-                                gated_bf16(x * inv_z[ri], cur[kGateOff + hh * kDim + d_idx]);
-                        });
-                }
-            }});
+                esimd_write_gated_out_m8<Aligned64>(data, out, col, kv_h, m_half, o_reg, z_vec);
+            });
     });
 }
 
@@ -1662,7 +1542,7 @@ void launch_merge(sycl::queue& queue, const Bf16* data, Batch batch, int parts,
                 int active_parts = parts;
                 if constexpr (Grouped) {
                     active_parts =
-                        decode_grouped_row_active_parts<Sliding>(batch, r, row_len_cols, parts);
+                        decode_grouped_row_active_parts<Sliding>(batch, r, parts);
                 } else {
                     active_parts = decode_single_col_active_parts<Sliding>(batch, col, parts);
                 }
@@ -1852,10 +1732,13 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
     const auto device = execution.device();
     auto& queue       = sycl_detail::queue_from(execution);
     const int n       = x.ne[1];
-    const int parts   = b.ragged ? 1
-                                 : (Sliding ? kSlidingDecodeParts
-                                            : (b.width >= 2 ? kGlobalGroupedDecodeParts
-                                                            : kGlobalSingleDecodeParts));
+    const int parts   = b.ragged
+                            ? 1
+                            : (b.width >= 2
+                                   ? (Sliding ? kSlidingGroupedDecodeParts
+                                              : kGlobalGroupedDecodeParts)
+                                   : (Sliding ? kSlidingSingleDecodeParts
+                                              : kGlobalSingleDecodeParts));
     const auto batch  = check_batch(b, n, device);
     op::tensor(x, DType::BF16, {kStride, n}, 4, kName, "QKVG", device);
     op::tensor(y, DType::BF16, {kQDim, n}, 4, kName, "output", device);
@@ -1905,22 +1788,25 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
                                               nullptr);
     }
 
-    const bool aligned16 = (((reinterpret_cast<std::uintptr_t>(projected) |
-                              reinterpret_cast<std::uintptr_t>(output) |
-                              reinterpret_cast<std::uintptr_t>(scratch) |
-                              reinterpret_cast<std::uintptr_t>(cache.k) |
-                              reinterpret_cast<std::uintptr_t>(cache.v)) &
-                             15U) == 0);
+    const std::uintptr_t ptr_bits =
+        reinterpret_cast<std::uintptr_t>(projected) | reinterpret_cast<std::uintptr_t>(output) |
+        reinterpret_cast<std::uintptr_t>(scratch) | reinterpret_cast<std::uintptr_t>(cache.k) |
+        reinterpret_cast<std::uintptr_t>(cache.v);
+    const bool aligned16 = (ptr_bits & 15U) == 0;
+    const bool aligned64 = (ptr_bits & 63U) == 0;
 
     if (parts > 1) {
         if (b.width >= 2) {
-            if (aligned16) {
+            if (aligned64) {
                 launch_attend_decode_grouped<Sliding, true>(queue, projected, batch, cache,
                                                             batch_rows(b), parts, scratch, output);
-                launch_merge<Sliding, true, true>(queue, projected, batch, parts, scratch, output);
             } else {
                 launch_attend_decode_grouped<Sliding, false>(queue, projected, batch, cache,
                                                              batch_rows(b), parts, scratch, output);
+            }
+            if (aligned16) {
+                launch_merge<Sliding, true, true>(queue, projected, batch, parts, scratch, output);
+            } else {
                 launch_merge<Sliding, true, false>(queue, projected, batch, parts, scratch, output);
             }
         } else {
@@ -1935,7 +1821,7 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
             }
         }
     } else {
-        if (aligned16) {
+        if (aligned64) {
             launch_attend_prefill<Sliding, true>(queue, projected, batch, cache, output);
         } else {
             launch_attend_prefill<Sliding, false>(queue, projected, batch, cache, output);

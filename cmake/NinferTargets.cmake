@@ -21,3 +21,16 @@ function(ninfer_cuda_non_rdc_archive target)
     CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
   target_compile_options(${target} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>)
 endfunction()
+
+function(ninfer_sycl_library target)
+  target_compile_options(${target} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-fsycl>
+    $<$<COMPILE_LANGUAGE:CXX>:-fsycl-targets=${NINFER_SYCL_TARGET}>)
+  # Propagate AOT device-link flags (including >4 GiB stateless addressing for contiguous
+  # weight arenas) to linked consumers without leaking -fsycl compile flags to host C++ TUs.
+  target_link_options(${target} PUBLIC
+    -fsycl
+    -fsycl-targets=${NINFER_SYCL_TARGET}
+    "SHELL:-Xs \"-device bmg_g31 -options -cl-intel-greater-than-4GB-buffer-required\"")
+  target_link_libraries(${target} PRIVATE IntelSYCL::SYCL_CXX)
+endfunction()

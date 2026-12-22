@@ -27,7 +27,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     }
     const auto& local_reader = rank_reader ? *rank_reader : reader;
     StartupPhaseScope binding(options.startup_observer, StartupPhase::TargetPlan);
-    Setup setup(reader, local_reader, options, Device::cuda(options.device));
+    Setup setup(reader, local_reader, options, Device::gpu(options.device));
     auto device = [&] {
         StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaInitialize);
         auto value = std::make_unique<DeviceContext>(options.device);

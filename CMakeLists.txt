@@ -45,7 +45,11 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 if(CMAKE_GENERATOR MATCHES "Ninja")
-  set_property(GLOBAL PROPERTY JOB_POOLS ninfer_link=1)
+  set(ninfer_link_jobs 1)
+  if(NINFER_BACKEND_SYCL)
+    set(ninfer_link_jobs 4)
+  endif()
+  set_property(GLOBAL PROPERTY JOB_POOLS ninfer_link=${ninfer_link_jobs})
   set(CMAKE_JOB_POOL_LINK ninfer_link)
 endif()
 
@@ -60,6 +64,16 @@ if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
   endif()
   # windows.h defines min/max macros that break std::min/std::max.
   add_compile_definitions(NOMINMAX)
+endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
+  # Intel icx/icpx defaults to /fp:fast (-fp-model=fast), enabling MXCSR FTZ/DAZ in main()
+  # and -ffinite-math-only, which breaks std::isfinite/std::isnan and subnormal handling in
+  # serving, runtime, and host FP64 oracles. Match MSVC/GCC/Clang IEEE-precise C/C++ defaults.
+  if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/fp:precise>)
+  else()
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fp-model=precise>)
+  endif()
 endif()
 
 # Tests also exercise product input, logging and protocol adapters.

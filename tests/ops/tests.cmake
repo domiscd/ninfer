@@ -93,21 +93,10 @@ if(NOT NINFER_BACKEND_CUDA)
     ninfer_add_op_test(ninfer_dflash2_arc_b70_test
       SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash2_arc_b70.cpp"
       LIBRARIES ninfer_ops)
-
-    # Intel icx defaults to /fp:fast; ensure host FP64 oracles keep IEEE subnormals/NaNs.
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
-      set(_ninfer_oracle_precise_flag -fp-model=precise)
-      if(MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
-        set(_ninfer_oracle_precise_flag /fp:precise)
-      endif()
-      target_compile_options(ninfer_op_suite PRIVATE ${_ninfer_oracle_precise_flag})
-      target_compile_options(ninfer_elementwise_test PRIVATE ${_ninfer_oracle_precise_flag})
-      target_compile_options(ninfer_rmsnorm_test PRIVATE ${_ninfer_oracle_precise_flag})
-      target_compile_options(ninfer_gated_rmsnorm_test PRIVATE ${_ninfer_oracle_precise_flag})
-      foreach(op IN LISTS ninfer_arc_b70_elem_norm_tests)
-        target_compile_options(ninfer_${op}_test PRIVATE ${_ninfer_oracle_precise_flag})
-      endforeach()
-    endif()
+    ninfer_add_op_test(ninfer_muse_projections_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_muse_projections.cpp"
+              "${CMAKE_CURRENT_LIST_DIR}/linear/weights.cpp"
+      LIBRARIES ninfer_ops ninfer_op_suite)
   endif()
   return()
 endif()

@@ -10,7 +10,7 @@ add_library(ninfer_model_loading STATIC
   common/parallel_weights.cpp
   common/vision/resources.cpp
   common/weights.cpp)
-if(NINFER_ENABLE_QWEN3_5 OR NINFER_ENABLE_QWEN4_EXP)
+if(NINFER_ENABLE_QWEN3_5 OR NINFER_ENABLE_QWEN4_EXP OR NINFER_ENABLE_INKLING2)
   target_sources(ninfer_model_loading PRIVATE common/moe/weights.cpp)
 endif()
 if(NINFER_ENABLE_QWEN4_EXP)

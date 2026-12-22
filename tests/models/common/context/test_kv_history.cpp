@@ -1,18 +1,24 @@
 #include "core/device.h"
 #include "core/state_image.h"
+#include "core/transfer.h"
 #include "models/common/context/checkpoint_store.h"
 #include "models/common/context/directory.h"
 #include "models/common/context/physical_reclaim.h"
 #include "models/common/context/snapshot.h"
 #include "models/common/context/transfer.h"
 #include "models/common/context/recovery_store.h"
+#if NINFER_ENABLE_QWEN3_5
 #include "models/qwen3_5/session/internal.h"
+#endif
+#if NINFER_ENABLE_QWEN4_EXP
 #include "models/qwen4_exp/session/internal.h"
+#endif
 
 #include <array>
 #include <atomic>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -108,8 +114,10 @@ struct Fixture {
     std::vector<std::int64_t> table(std::int32_t row, std::size_t count,
                                     std::uint32_t pool = 0) const {
         std::vector<std::int64_t> result(count);
-        CUDA_CHECK(cudaMemcpy(result.data(), tables.at(pool)->row(row).data,
-                              result.size() * sizeof(std::int64_t), cudaMemcpyDeviceToHost));
+        const auto bytes = result.size() * sizeof(std::int64_t);
+        copy_bytes(MemorySpan{result.data(), bytes, Device::cpu()},
+                   ConstMemorySpan{tables.at(pool)->row(row).data, bytes, device.device()},
+                   device.execution_view());
         return result;
     }
 
@@ -231,8 +239,9 @@ struct Fixture {
         auto source = storage->range({binding.domain.memory, binding.offset, binding.bytes});
         std::vector<std::byte> result(binding.bytes);
         if (binding.domain.memory == context::ContextMemory::Device)
-            CUDA_CHECK(
-                cudaMemcpy(result.data(), source.data, result.size(), cudaMemcpyDeviceToHost));
+            copy_bytes(MemorySpan{result.data(), result.size(), Device::cpu()},
+                       ConstMemorySpan{source.data, result.size(), device.device()},
+                       device.execution_view());
         else
             std::memcpy(result.data(), source.data, result.size());
         return result;
@@ -247,7 +256,9 @@ struct Fixture {
                 bytes[i] = std::byte((i * 29 + p * 61 + 17) & 255);
             const auto target =
                 storage->range({context::ContextMemory::Device, binding.offset, binding.bytes});
-            CUDA_CHECK(cudaMemcpy(target.data, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
+            copy_bytes(MemorySpan{target.data, bytes.size(), device.device()},
+                       ConstMemorySpan{bytes.data(), bytes.size(), Device::cpu()},
+                       device.execution_view());
         }
         return result;
     }
@@ -597,8 +608,8 @@ void prefix_bytes(DeviceContext& device, bool compressed) {
         for (std::uint32_t head = 0; head < std::uint32_t(plane.geometry.head_extent); ++head) {
             const auto offset = destination.offset + plane.tensor.region.offset +
                                 head * plane.head_stride_bytes + first * row_bytes;
-            CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(f.backing.data()) + offset, 0,
-                                       (rows - first) * row_bytes, device.stream()));
+            fill_bytes_async(f.backing.span().subspan(offset, (rows - first) * row_bytes), 0,
+                             device.execution_view());
         }
     }
     device.synchronize();
@@ -612,6 +623,7 @@ void prefix_bytes(DeviceContext& device, bool compressed) {
     f.empty();
 }
 
+#if NINFER_BACKEND_CUDA
 // Keeps a producer in flight independently of DMA size, making lease cancellation observable.
 class ComputeGate {
 public:
@@ -686,6 +698,7 @@ void migration_reader_lifetime(DeviceContext& device) {
         f.empty();
     }
 }
+#endif
 
 void independent_host_records(DeviceContext& device) {
     Fixture f(device);
@@ -717,12 +730,16 @@ void independent_host_records(DeviceContext& device) {
         {runtime::KvPoolId{0}},
         0,
         1}}};
+#if NINFER_BACKEND_CUDA
     ComputeGate gate(device);
+#endif
     f.migration->submit(actions);
     prefix.reset();
+#if NINFER_BACKEND_CUDA
     expect(!f.migration->ready() && f.host_bytes() == f.page_layout.page_bytes,
            "unrelated Host owners failed to retire around an in-flight record reader");
     gate.release();
+#endif
     while (!f.migration->ready()) std::this_thread::yield();
     expect(f.read(destination) == bytes[1],
            "independent Host record release changed the in-flight reader bytes");
@@ -782,10 +799,12 @@ void mixed_snapshot(DeviceContext& device) {
     const std::array<float, 8> state_values{1, 2, 3, 4, 5, 6, 7, 8};
     auto raw       = f.state->tensor(f.raw, states.physical_offset(image));
     auto recurrent = f.state->tensor(f.recurrent, states.physical_offset(image));
-    CUDA_CHECK(cudaMemcpyAsync(raw.data, raw_ids.data(), sizeof(raw_ids), cudaMemcpyHostToDevice,
-                               device.stream()));
-    CUDA_CHECK(cudaMemcpyAsync(recurrent.data, state_values.data(), sizeof(state_values),
-                               cudaMemcpyHostToDevice, device.stream()));
+    copy_bytes(MemorySpan{raw.data, sizeof(raw_ids), device.device()},
+               ConstMemorySpan{raw_ids.data(), sizeof(raw_ids), Device::cpu()},
+               device.execution_view());
+    copy_bytes(MemorySpan{recurrent.data, sizeof(state_values), device.device()},
+               ConstMemorySpan{state_values.data(), sizeof(state_values), Device::cpu()},
+               device.execution_view());
     device.synchronize();
     states.complete_initialization(image);
     states.freeze(image);
@@ -847,10 +866,12 @@ void mixed_snapshot(DeviceContext& device) {
     recurrent = f.state->tensor(f.recurrent, states.physical_offset(image));
     std::array<std::int32_t, 3> observed_ids{};
     std::array<float, 8> observed_state{};
-    CUDA_CHECK(
-        cudaMemcpy(observed_ids.data(), raw.data, sizeof(observed_ids), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(observed_state.data(), recurrent.data, sizeof(observed_state),
-                          cudaMemcpyDeviceToHost));
+    copy_bytes(MemorySpan{observed_ids.data(), sizeof(observed_ids), Device::cpu()},
+               ConstMemorySpan{raw.data, sizeof(observed_ids), device.device()},
+               device.execution_view());
+    copy_bytes(MemorySpan{observed_state.data(), sizeof(observed_state), Device::cpu()},
+               ConstMemorySpan{recurrent.data, sizeof(observed_state), device.device()},
+               device.execution_view());
     expect(observed_ids == raw_ids && observed_state == state_values &&
                checkpoints.at(point).continuation().metadata.frontier == 7 &&
                identities.matches(checkpoints.at(point).input_prefix().id(),
@@ -880,6 +901,7 @@ void mixed_snapshot(DeviceContext& device) {
     f.empty();
 }
 
+#if NINFER_ENABLE_QWEN3_5 && NINFER_ENABLE_QWEN4_EXP
 template <bool four>
 void qwen_reclaim_facts(DeviceContext& device) {
     namespace q35  = models::qwen3_5;
@@ -1078,6 +1100,7 @@ void qwen_reclaim_facts(DeviceContext& device) {
     expect(states.occupied() == 0, "Qwen checkpoint fixture leaked State ownership");
     f.empty();
 }
+#endif
 
 void request_and_cache_usage(DeviceContext& device) {
     Fixture f(device);
@@ -1186,12 +1209,20 @@ void accepted_frontier_and_retirement(DeviceContext& device) {
 
 int main() {
     try {
+#if NINFER_BACKEND_CUDA
         int count        = 0;
         const auto error = cudaGetDeviceCount(&count);
         if (error == cudaErrorNoDevice || error == cudaErrorInsufficientDriver || count == 0)
             return 77;
         CUDA_CHECK(error);
         DeviceContext device(0);
+#else
+        std::optional<DeviceContext> maybe_device;
+        try {
+            maybe_device.emplace(0);
+        } catch (const std::exception&) { return 77; }
+        DeviceContext& device = *maybe_device;
+#endif
         request_and_cache_usage(device);
         accepted_frontier_and_retirement(device);
         prefix_retention_and_replicas(device);
@@ -1201,12 +1232,16 @@ int main() {
         shared_directory(device);
         prefix_bytes(device, false);
         prefix_bytes(device, true);
+#if NINFER_BACKEND_CUDA
         migration_reader_lifetime(device);
+#endif
         independent_host_records(device);
         migration_restore_chain(device);
         mixed_snapshot(device);
+#if NINFER_ENABLE_QWEN3_5 && NINFER_ENABLE_QWEN4_EXP
         qwen_reclaim_facts<false>(device);
         qwen_reclaim_facts<true>(device);
+#endif
         std::cout << "KV history and snapshot ownership passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -2,7 +2,9 @@
 #include "core/device.h"
 #include "ninfer/ops/grouped_attention.h"
 
+#if NINFER_BACKEND_CUDA
 #include <cuda_fp16.h>
+#endif
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -26,6 +28,52 @@ Word bits(float f) {
 float value(Word w) { return std::bit_cast<float>(std::uint32_t(w) << 16); }
 
 float rounded(double x) { return value(bits(static_cast<float>(x))); }
+
+Word fp16_bits_from_f32(float f) {
+#if NINFER_BACKEND_CUDA
+    return std::bit_cast<Word>(__float2half_rn(f));
+#else
+    const auto u          = std::bit_cast<std::uint32_t>(f);
+    const std::uint32_t s = (u >> 16) & 0x8000u;
+    const std::uint32_t a = u & 0x7fffffffu;
+    if (a >= 0x47800000u) {
+        if (a > 0x7f800000u) return static_cast<Word>(s | 0x7e00u);
+        return static_cast<Word>(s | 0x7c00u);
+    }
+    if (a < 0x38800000u) {
+        if (a < 0x33000000u) return static_cast<Word>(s);
+        const std::uint32_t exp   = a >> 23;
+        const std::uint32_t mant  = (a & 0x007fffffu) | 0x00800000u;
+        const std::uint32_t shift = 126u - exp;
+        const std::uint32_t half  = 1u << (shift - 1u);
+        const std::uint32_t rem   = mant & ((1u << shift) - 1u);
+        std::uint32_t r           = mant >> shift;
+        if (rem > half || (rem == half && (r & 1u))) ++r;
+        return static_cast<Word>(s | r);
+    }
+    const std::uint32_t exp  = (a >> 23) - 112u;
+    const std::uint32_t mant = a & 0x007fffffu;
+    const std::uint32_t r    = mant + 0x00000fffu + ((mant >> 13) & 1u);
+    return static_cast<Word>(s | ((exp << 10) + (r >> 13)));
+#endif
+}
+
+float fp16_bits_to_f32(Word w) {
+#if NINFER_BACKEND_CUDA
+    return __half2float(std::bit_cast<__half>(w));
+#else
+    const std::uint32_t s    = static_cast<std::uint32_t>(w & 0x8000u) << 16;
+    const std::uint32_t exp  = (w >> 10) & 0x1fu;
+    const std::uint32_t mant = w & 0x03ffu;
+    if (exp == 0u) {
+        if (mant == 0u) return std::bit_cast<float>(s);
+        const float mag = static_cast<float>(mant) * 5.9604644775390625e-8f;
+        return s ? -mag : mag;
+    }
+    if (exp == 31u) return std::bit_cast<float>(s | 0x7f800000u | (mant << 13));
+    return std::bit_cast<float>(s | ((exp + 112u) << 23) | (mant << 13));
+#endif
+}
 
 template <typename T>
 DeviceBuffer upload(Device device, const std::vector<T>& host) {
@@ -79,7 +127,7 @@ void exercise(DeviceContext& context, bool sliding, int count, int past, bool de
         normalize(x.data() + i * width, pos[i], sliding);
         for (int j = 0; j < kv; ++j) {
             auto& word = x[i * width + q + kv + j];
-            word       = bits(__half2float(__float2half_rn(value(word))));
+            word       = bits(fp16_bits_to_f32(fp16_bits_from_f32(value(word))));
         }
     }
     auto dp = upload(device, pos);
@@ -120,8 +168,8 @@ void exercise(DeviceContext& context, bool sliding, int count, int past, bool de
     auto represented = history;
     for (std::size_t i = 0; i < represented.size(); ++i)
         if (v_word(i)) {
-            represented[i] = std::bit_cast<Word>(__float2half_rn(value(history[i])));
-            history[i]     = bits(__half2float(std::bit_cast<__half>(represented[i])));
+            represented[i] = fp16_bits_from_f32(value(history[i]));
+            history[i]     = bits(fp16_bits_to_f32(represented[i]));
         }
     auto ds = upload(device, represented), mapping = upload(device, offsets);
     const Tensor ids(mapping.span(), DType::I64, {int(offsets.size())});
@@ -216,7 +264,7 @@ void exercise(DeviceContext& context, bool sliding, int count, int past, bool de
                 history[index(past + t, j / d, j % d, v)] = x[t * width + q + v * kv + j];
     for (std::size_t i = 0; i < history.size(); ++i)
         if (!(std::abs(value(history[i]) - (v_word(i)
-                                                ? __half2float(std::bit_cast<__half>(actual[i]))
+                                                ? fp16_bits_to_f32(actual[i])
                                                 : value(actual[i]))) <= .02f))
             throw std::runtime_error("key/value cache mismatch");
 }
@@ -252,7 +300,7 @@ void exercise_ragged_multi(DeviceContext& context, bool sliding) {
     for (int i = 0; i < count; ++i)
         for (int j = 0; j < kv; ++j) {
             auto& word = x[i * width + q + kv + j];
-            word       = bits(__half2float(__float2half_rn(value(word))));
+            word       = bits(fp16_bits_to_f32(fp16_bits_from_f32(value(word))));
         }
     auto dp = upload(device, pos);
     const std::vector<int> cu{0, c0, count};
@@ -298,8 +346,8 @@ void exercise_ragged_multi(DeviceContext& context, bool sliding) {
     auto represented = history;
     for (std::size_t i = 0; i < represented.size(); ++i)
         if (v_word(i)) {
-            represented[i] = std::bit_cast<Word>(__float2half_rn(value(history[i])));
-            history[i]     = bits(__half2float(std::bit_cast<__half>(represented[i])));
+            represented[i] = fp16_bits_from_f32(value(history[i]));
+            history[i]     = bits(fp16_bits_to_f32(represented[i]));
         }
     auto ds = upload(device, represented), mapping = upload(device, offsets);
     const Tensor ids = sliding ? Tensor(mapping.span(), DType::I64, {2})

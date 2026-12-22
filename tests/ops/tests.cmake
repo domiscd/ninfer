@@ -44,6 +44,18 @@ if(NOT NINFER_BACKEND_CUDA)
     include("${CMAKE_CURRENT_LIST_DIR}/elementwise/tests.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm/tests.cmake")
 
+    # Attention & Vision patch SYCL op qualification suites for arc_b70.
+    ninfer_add_op_test(ninfer_grouped_attention_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_grouped_attention.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_packed_softmax_attention_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/packed_main.cpp"
+              "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/plain_and_packed.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_vision_patch_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/test_vision_patch.cpp"
+      LIBRARIES ninfer_ops)
+
     # Phase 4 DFlash2 SYCL op qualification suites for arc_b70.
     ninfer_add_op_test(ninfer_sliding_window_attention_test
       SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"

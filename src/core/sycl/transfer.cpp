@@ -51,37 +51,50 @@ void validate_host_copy(MemorySpan destination, CudaHostView source, Device devi
     }
 }
 
+template <std::size_t ElemBytes>
+struct Copy2dD2dKernel {};
+
+template <typename Elem>
+void enqueue_copy_2d_typed(sycl::queue& q, Elem* dst, std::size_t dst_pitch_elems,
+                           const Elem* src, std::size_t src_pitch_elems, std::size_t width_elems,
+                           std::size_t rows) {
+    constexpr std::size_t kWg      = 64;
+    constexpr std::size_t kMaxRows = 65535;
+    const std::size_t col_groups   = (width_elems + kWg - 1) / kWg;
+    const std::size_t row_groups   = rows < kMaxRows ? rows : kMaxRows;
+    q.parallel_for<Copy2dD2dKernel<sizeof(Elem)>>(
+        sycl::nd_range<2>(sycl::range<2>(row_groups, col_groups * kWg), sycl::range<2>(1, kWg)),
+        [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(16)]] {
+            const std::size_t col = item.get_global_id(1);
+            if (col >= width_elems) { return; }
+            for (std::size_t row = item.get_global_id(0); row < rows; row += row_groups) {
+                dst[row * dst_pitch_elems + col] = src[row * src_pitch_elems + col];
+            }
+        });
+}
+
 void enqueue_copy_2d_d2d(sycl::queue& q, std::byte* dst, std::size_t dst_pitch,
                          const std::byte* src, std::size_t src_pitch, std::size_t width,
                          std::size_t rows) {
-    const bool aligned_u32 =
-        (reinterpret_cast<std::uintptr_t>(dst) % 4 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(src) % 4 == 0) &&
-        (dst_pitch % 4 == 0) && (src_pitch % 4 == 0) && (width % 4 == 0);
+    const std::uintptr_t align_mask = reinterpret_cast<std::uintptr_t>(dst) |
+                                      reinterpret_cast<std::uintptr_t>(src) | dst_pitch |
+                                      src_pitch | width;
 
-    if (aligned_u32) {
-        const std::size_t width_words     = width / 4;
-        const std::size_t dst_pitch_words = dst_pitch / 4;
-        const std::size_t src_pitch_words = src_pitch / 4;
-        const std::size_t total_words     = rows * width_words;
-        auto* dst_u32                     = reinterpret_cast<std::uint32_t*>(dst);
-        const auto* src_u32               = reinterpret_cast<const std::uint32_t*>(src);
-        q.parallel_for(sycl::range<1>(total_words), [=](sycl::id<1> idx) {
-            const std::size_t linear = idx[0];
-            const std::size_t row    = linear / width_words;
-            const std::size_t col    = linear % width_words;
-            dst_u32[row * dst_pitch_words + col] = src_u32[row * src_pitch_words + col];
-        });
+    if ((align_mask & 15U) == 0) {
+        enqueue_copy_2d_typed(q, reinterpret_cast<sycl::uint4*>(dst), dst_pitch / 16,
+                              reinterpret_cast<const sycl::uint4*>(src), src_pitch / 16,
+                              width / 16, rows);
         return;
     }
 
-    const std::size_t total_bytes = rows * width;
-    q.parallel_for(sycl::range<1>(total_bytes), [=](sycl::id<1> idx) {
-        const std::size_t linear = idx[0];
-        const std::size_t row    = linear / width;
-        const std::size_t col    = linear % width;
-        dst[row * dst_pitch + col] = src[row * src_pitch + col];
-    });
+    if ((align_mask & 3U) == 0) {
+        enqueue_copy_2d_typed(q, reinterpret_cast<std::uint32_t*>(dst), dst_pitch / 4,
+                              reinterpret_cast<const std::uint32_t*>(src), src_pitch / 4,
+                              width / 4, rows);
+        return;
+    }
+
+    enqueue_copy_2d_typed(q, dst, dst_pitch, src, src_pitch, width, rows);
 }
 
 } // namespace

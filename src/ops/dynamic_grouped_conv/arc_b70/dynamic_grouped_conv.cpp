@@ -6,6 +6,8 @@
 #include "ops/common/host/operands.h"
 
 #include <sycl/sycl.hpp>
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/esimd/xmx/dpas.hpp>
 #include <sycl/ext/oneapi/bfloat16.hpp>
 
 #include <algorithm>
@@ -22,6 +24,9 @@ namespace {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 namespace sycl_matrix = sycl::ext::oneapi::experimental::matrix;
+namespace esimd       = sycl::ext::intel::esimd;
+namespace esimd_xmx   = sycl::ext::intel::esimd::xmx;
+namespace esimd_lsc   = sycl::ext::intel::experimental::esimd;
 
 constexpr int kSubGroupSize = 16;
 constexpr int kGroupWidth   = 16;
@@ -119,6 +124,9 @@ struct ConvPrepareRmsNormKernel;
 
 template <int Hidden, int SgsPerWg>
 struct ConvPrepareProjXmxKernel;
+
+template <int Hidden>
+struct ConvPrepareProjEsimdKernel;
 
 template <int Hidden>
 struct ConvPrepareApplyKernel;
@@ -336,8 +344,8 @@ void launch_prepare_apply(const Tensor& residual, const Tensor& norm_weight, con
                           Tensor& finish_delta, int width, int batch, int k_splits, sycl::queue& q) {
     static constexpr int kGroups    = Hidden / kGroupWidth;
     static constexpr int kCoeffRows = 4 * kGroups;
-    static constexpr int kSgsPerWg  = 16;
-    static constexpr int kWgThreads = kSgsPerWg * kSubGroupSize; // 256
+    static constexpr int kSgsPerWg  = 8; // 52 WGs at H=6656 B=1 -> full 32-core occupancy
+    static constexpr int kWgThreads = kSgsPerWg * kSubGroupSize; // 128
     static_assert(kGroups % kSgsPerWg == 0);
 
     const int columns = width * batch;
@@ -355,10 +363,12 @@ void launch_prepare_apply(const Tensor& residual, const Tensor& norm_weight, con
     auto* fin_p         = static_cast<std::uint16_t*>(finish_delta.data);
 
     // Exact SG16 match: 1 sub-group (16 lanes) owns 1 group of 16 channels across pos = 0..W-1.
+    // Lanes 0..3 reduce d0, d1, df0, df1 across k_splits in parallel & broadcast via subgroup shuffle.
     q.submit([&](sycl::handler& cgh) {
         cgh.parallel_for<ConvPrepareApplyKernel<Hidden>>(
             sycl::nd_range<1>{total_groups * kSubGroupSize, kWgThreads},
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSubGroupSize)]] {
+                auto sg                 = it.get_sub_group();
                 const std::size_t gid   = it.get_global_linear_id();
                 const std::size_t sg_id = gid >> 4;
                 const int lane          = static_cast<int>(gid & 15u);
@@ -379,28 +389,155 @@ void launch_prepare_apply(const Tensor& residual, const Tensor& norm_weight, con
                     const float curr_n    = bf16_bits_to_f32(res_p[idx]) * inv * gain;
 
                     const std::size_t cbase = col * kCoeffRows + group;
-                    float d0                = 0.0f;
-                    float d1                = 0.0f;
-                    for (int sp = 0; sp < k_splits; ++sp) {
-                        const std::size_t off = static_cast<std::size_t>(sp) * split_stride + cbase;
-                        d0 += coeff_p[off];
-                        d1 += coeff_p[off + kGroups];
+                    float coeff_sum         = 0.0f;
+                    if (lane < 4) {
+                        const std::size_t c_lane = cbase + static_cast<std::size_t>(lane) * kGroups;
+                        for (int sp = 0; sp < k_splits; ++sp) {
+                            coeff_sum += coeff_p[static_cast<std::size_t>(sp) * split_stride + c_lane];
+                        }
+                        if (lane >= 2) {
+                            fin_p[(col * 2 + (lane - 2)) * kGroups + group] =
+                                f32_to_bf16_bits(coeff_sum);
+                        }
                     }
+                    const float d0 = sycl::select_from_group(sg, coeff_sum, 0);
+                    const float d1 = sycl::select_from_group(sg, coeff_sum, 1);
 
                     float val = (base0 + d0) * curr_n;
                     if (pos > 0) { val = sycl::fma(base1 + d1, prev_n, val); }
                     prep_p[idx] = f32_to_bf16_bits(val);
+                    prev_n      = curr_n;
+                }
+            });
+    });
+}
 
-                    if (lane < 2) {
-                        float df = 0.0f;
-                        const std::size_t f_off =
-                            cbase + static_cast<std::size_t>(2 + lane) * kGroups;
-                        for (int sp = 0; sp < k_splits; ++sp) {
-                            df += coeff_p[static_cast<std::size_t>(sp) * split_stride + f_off];
+// High-bandwidth Xe2 ESIMD 256B-burst linear block_load + dpas<8,4> BF16 XMX projection
+// (0 SLM, 0 barriers, 0 spills):
+// - 1 ESIMD HW thread computes M=4 W rows (dpas<8,4>) x 16 cols; 8 threads/WG = 32 rows/WG.
+// - Live state = acc (4 GRF) + w_a[8] (16 GRF) + x (8 GRF) -> ~36 GRFs (128-GRF mode, max occupancy!).
+// - Linear block_load<uint32_t, 64> fetches 256B contiguous (128 BF16s = 4 consecutive cache lines!)
+//   per DRAM row with HALF the concurrent DRAM row streams per thread -> maximizes GDDR6 row-buffer BW!
+template <int Hidden>
+void launch_prepare_proj_esimd(const Tensor& normalized, const Weight& weight, Tensor& coeffs,
+                               int columns, int k_splits, sycl::queue& q) {
+    static constexpr int kCoeffRows              = 4 * (Hidden / kGroupWidth);
+    static constexpr int kRowsPerThr             = 4;
+    static constexpr int kWgThreads              = 8;
+    static constexpr int kRowsPerWg              = kWgThreads * kRowsPerThr; // 32
+    static constexpr int kBk                     = 64;
+    static constexpr int kBn                     = 16;
+    static constexpr int kTotalKTiles            = Hidden / kBk;
+    static constexpr std::size_t kRowU32Stride   = static_cast<std::size_t>(Hidden >> 1);
+    static constexpr std::uint32_t kWidthBytesM1 = static_cast<std::uint32_t>(Hidden * 2 - 1);
+    static_assert(kCoeffRows % kRowsPerWg == 0);
+    static_assert(Hidden % kBk == 0);
+    static_assert(kTotalKTiles % 8 == 0);
+
+    const int row_wgs         = kCoeffRows / kRowsPerWg;
+    const int col_wgs         = (columns + kBn - 1) / kBn;
+    const int tiles_per_split = kTotalKTiles / k_splits;
+
+    const auto* w_ptr = reinterpret_cast<const std::uint32_t*>(weight.qdata);
+    const auto* x_ptr = reinterpret_cast<const std::uint32_t*>(normalized.data);
+    auto* c_ptr       = static_cast<float*>(coeffs.data);
+
+    q.submit([&](sycl::handler& cgh) {
+        cgh.parallel_for<ConvPrepareProjEsimdKernel<Hidden>>(
+            sycl::nd_range<3>{
+                sycl::range<3>{static_cast<std::size_t>(col_wgs),
+                               static_cast<std::size_t>(k_splits),
+                               static_cast<std::size_t>(row_wgs) * kWgThreads},
+                sycl::range<3>{1, 1, static_cast<std::size_t>(kWgThreads)}},
+            [=](sycl::nd_item<3> it) SYCL_ESIMD_KERNEL {
+                constexpr auto L1H = esimd_lsc::cache_hint::cached;
+                constexpr auto L2H = esimd_lsc::cache_hint::cached;
+
+                const int col_wg     = static_cast<int>(it.get_group(0));
+                const int sp         = static_cast<int>(it.get_group(1));
+                const int row_wg     = static_cast<int>(it.get_group(2));
+                const int tid        = static_cast<int>(it.get_local_id(2));
+                const int col_base   = col_wg * kBn;
+                const int thread_row = row_wg * kRowsPerWg + tid * kRowsPerThr;
+                const int k_begin    = sp * tiles_per_split * kBk;
+                const int k_end      = k_begin + tiles_per_split * kBk;
+
+                esimd::simd<float, 64> acc(0.0f);
+
+                esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_x(
+                    x_ptr, kWidthBytesM1, static_cast<std::uint32_t>(columns - 1), kWidthBytesM1,
+                    k_begin >> 1, col_base);
+
+                const std::uint32_t* w_base =
+                    w_ptr + static_cast<std::size_t>(thread_row) * kRowU32Stride;
+
+                int k0 = k_begin;
+                for (; k0 + 128 <= k_end; k0 += 128) {
+                    const int x_u32 = k0 >> 1;
+                    esimd::simd<std::uint32_t, 32> w_a[8];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        auto row64 = esimd::block_load<std::uint32_t, 64>(
+                            w_base + static_cast<std::size_t>(r) * kRowU32Stride + x_u32,
+                            esimd::properties{esimd::alignment<16>});
+#pragma unroll
+                        for (int sub = 0; sub < 8; ++sub) {
+                            w_a[sub].template select<8, 1>(r * 8) =
+                                row64.template select<8, 1>(sub * 8).read();
                         }
-                        fin_p[(col * 2 + lane) * kGroups + group] = f32_to_bf16_bits(df);
                     }
-                    prev_n = curr_n;
+#pragma unroll
+                    for (int sub = 0; sub < 8; ++sub) {
+                        cfg_x.set_x(x_u32 + sub * 8);
+                        auto x_t =
+                            esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(
+                                cfg_x);
+                        acc = esimd_xmx::dpas<8, 4, float, float, std::uint32_t, std::uint32_t,
+                                              esimd_xmx::dpas_argument_type::bf16,
+                                              esimd_xmx::dpas_argument_type::bf16>(acc, x_t,
+                                                                                   w_a[sub]);
+                    }
+                }
+                if (k0 < k_end) {
+                    const int x_u32 = k0 >> 1;
+                    esimd::simd<std::uint32_t, 32> w_a[4];
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) {
+                        auto row32 = esimd::block_load<std::uint32_t, 32>(
+                            w_base + static_cast<std::size_t>(r) * kRowU32Stride + x_u32,
+                            esimd::properties{esimd::alignment<16>});
+#pragma unroll
+                        for (int sub = 0; sub < 4; ++sub) {
+                            w_a[sub].template select<8, 1>(r * 8) =
+                                row32.template select<8, 1>(sub * 8).read();
+                        }
+                    }
+#pragma unroll
+                    for (int sub = 0; sub < 4; ++sub) {
+                        cfg_x.set_x(x_u32 + sub * 8);
+                        auto x_t =
+                            esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(
+                                cfg_x);
+                        acc = esimd_xmx::dpas<8, 4, float, float, std::uint32_t, std::uint32_t,
+                                              esimd_xmx::dpas_argument_type::bf16,
+                                              esimd_xmx::dpas_argument_type::bf16>(acc, x_t,
+                                                                                   w_a[sub]);
+                    }
+                }
+
+                const std::size_t sp_base =
+                    static_cast<std::size_t>(sp) * static_cast<std::size_t>(columns) * kCoeffRows;
+                auto a_2d = acc.template bit_cast_view<float, 4, 16>();
+#pragma unroll
+                for (int c = 0; c < 16; ++c) {
+                    const int gcol = col_base + c;
+                    if (gcol < columns) {
+                        esimd::simd<float, 4> out_col = a_2d.column(c).read();
+                        esimd::block_store<float, 4>(
+                            c_ptr + sp_base + static_cast<std::size_t>(gcol) * kCoeffRows +
+                                thread_row,
+                            out_col, esimd::properties{esimd::alignment<16>});
+                    }
                 }
             });
     });
@@ -415,7 +552,13 @@ void dispatch_prepare(const Tensor& residual, const Tensor& norm_weight, float e
     const int columns = width * batch;
     launch_prepare_rmsnorm<Hidden>(residual, norm_weight, eps, ws.normalized, ws.inverse, columns,
                                    q);
-    if constexpr (Hidden == 2048) {
+    const bool aligned64 = (((reinterpret_cast<std::uintptr_t>(projection.qdata) |
+                              reinterpret_cast<std::uintptr_t>(ws.normalized.data)) &
+                             63U) == 0);
+    if (aligned64) {
+        launch_prepare_proj_esimd<Hidden>(ws.normalized, projection, ws.coeffs, columns,
+                                          ws.k_splits, q);
+    } else if constexpr (Hidden == 2048) {
         launch_prepare_proj_xmx<Hidden, 2>(ws.normalized, projection, ws.coeffs, columns,
                                            ws.k_splits, q);
     } else {
@@ -541,8 +684,8 @@ void dynamic_grouped_conv_finish_add(const Tensor& projected, const Tensor& base
                                      CudaExecutionView execution) {
     constexpr int kHidden    = 6656;
     constexpr int kGroups    = kHidden / kGroupWidth; // 416
-    constexpr int kSgsPerWg  = 16;
-    constexpr int kWgThreads = kSgsPerWg * kSubGroupSize; // 256
+    constexpr int kSgsPerWg  = 8;                     // 52 WGs at B=1 -> full 32-core occupancy
+    constexpr int kWgThreads = kSgsPerWg * kSubGroupSize; // 128
     static_assert(kGroups % kSgsPerWg == 0);
 
     const int width = projected.ne[1];

@@ -3,7 +3,11 @@
 #include "core/sycl_interop.h"
 #include "ops/common/host/operands.h"
 
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -12,28 +16,75 @@ namespace ninfer::ops {
 namespace {
 
 using Bf16 = sycl::ext::oneapi::bfloat16;
+namespace esimd = sycl::ext::intel::esimd;
 
-inline float bf16_to_f32(std::uint16_t bits) noexcept {
-    return sycl::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<float, N> esimd_bf16_to_f32(
+    esimd::simd<std::uint16_t, N> bits) noexcept {
+    esimd::simd<std::uint32_t, N> u = esimd::convert<std::uint32_t>(bits) << 16;
+    return u.template bit_cast_view<float>().read();
 }
 
-inline std::uint16_t f32_to_bf16_bits(float value) noexcept {
-    std::uint32_t u = sycl::bit_cast<std::uint32_t>(value);
-    if ((u & 0x7fffffffu) > 0x7f800000u) {
-        return static_cast<std::uint16_t>((u >> 16) | 0x0040u);
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint16_t, N> esimd_f32_to_bf16_bits(
+    esimd::simd<float, N> v) noexcept {
+    esimd::simd<std::uint32_t, N> u       = v.template bit_cast_view<std::uint32_t>().read();
+    esimd::simd_mask<N> is_nan            = (u & 0x7fffffffu) > 0x7f800000u;
+    esimd::simd<std::uint32_t, N> rounded = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+    esimd::simd<std::uint32_t, N> qnan    = (u >> 16) | 0x0040u;
+    rounded.merge(qnan, is_nan);
+    return esimd::convert<std::uint16_t>(rounded);
+}
+
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<float, N> esimd_round_bf16(
+    esimd::simd<float, N> v) noexcept {
+    return esimd_bf16_to_f32<N>(esimd_f32_to_bf16_bits<N>(v));
+}
+
+struct VisionInvFreqTable {
+    float v[24];
+};
+
+inline VisionInvFreqTable make_vision_inv_freq() noexcept {
+    VisionInvFreqTable tbl{};
+    for (int i = 0; i < 24; ++i) {
+        tbl.v[i] = std::pow(10000.0f, -static_cast<float>(i) / 24.0f);
     }
-    u += 0x7fffu + ((u >> 16) & 1u);
-    return static_cast<std::uint16_t>(u >> 16);
+    return tbl;
 }
 
-inline float round_bf16(float value) noexcept { return bf16_to_f32(f32_to_bf16_bits(value)); }
+template <int N>
+inline SYCL_ESIMD_FUNCTION void esimd_rotate_chunk(
+    const std::uint16_t* src, const std::uint16_t* bias, std::uint16_t* dst,
+    const esimd::simd<float, N>& c, const esimd::simd<float, N>& s) noexcept {
+    const auto a_raw = esimd::block_load<std::uint16_t, N>(
+        src, esimd::properties{esimd::alignment<16>});
+    const auto b_raw = esimd::block_load<std::uint16_t, N>(
+        src + 48, esimd::properties{esimd::alignment<16>});
+    const auto ab_raw = esimd::block_load<std::uint16_t, N>(
+        bias, esimd::properties{esimd::alignment<16>});
+    const auto bb_raw = esimd::block_load<std::uint16_t, N>(
+        bias + 48, esimd::properties{esimd::alignment<16>});
+    const auto x = esimd_round_bf16<N>(esimd_bf16_to_f32<N>(a_raw) + esimd_bf16_to_f32<N>(ab_raw));
+    const auto y = esimd_round_bf16<N>(esimd_bf16_to_f32<N>(b_raw) + esimd_bf16_to_f32<N>(bb_raw));
+    esimd::block_store<std::uint16_t, N>(dst, esimd_f32_to_bf16_bits<N>(x * c - y * s),
+                                         esimd::properties{esimd::alignment<16>});
+    esimd::block_store<std::uint16_t, N>(dst + 48, esimd_f32_to_bf16_bits<N>(x * s + y * c),
+                                         esimd::properties{esimd::alignment<16>});
+}
 
-inline void rotate_pair(const std::uint16_t* packed, const std::uint16_t* bias, std::uint16_t* out,
-                        int i, float c, float s) noexcept {
-    const float x = round_bf16(bf16_to_f32(packed[i]) + bf16_to_f32(bias[i]));
-    const float y = round_bf16(bf16_to_f32(packed[i + 48]) + bf16_to_f32(bias[i + 48]));
-    out[i]        = f32_to_bf16_bits(x * c - y * s);
-    out[i + 48]   = f32_to_bf16_bits(x * s + y * c);
+template <int N>
+inline SYCL_ESIMD_FUNCTION void esimd_add_bias_chunk(const std::uint16_t* src,
+                                                     const std::uint16_t* bias,
+                                                     std::uint16_t* dst) noexcept {
+    const auto a_raw = esimd::block_load<std::uint16_t, N>(
+        src, esimd::properties{esimd::alignment<16>});
+    const auto ab_raw = esimd::block_load<std::uint16_t, N>(
+        bias, esimd::properties{esimd::alignment<16>});
+    esimd::block_store<std::uint16_t, N>(
+        dst, esimd_f32_to_bf16_bits<N>(esimd_bf16_to_f32<N>(a_raw) + esimd_bf16_to_f32<N>(ab_raw)),
+        esimd::properties{esimd::alignment<16>});
 }
 
 struct Check {
@@ -72,51 +123,60 @@ void vision_qkv_bias_rope(const Tensor& packed, const Tensor& qb, const Tensor& 
     const auto* qb_ptr       = static_cast<const std::uint16_t*>(qb.data);
     const auto* kb_ptr       = static_cast<const std::uint16_t*>(kb.data);
     const auto* vb_ptr       = static_cast<const std::uint16_t*>(vb.data);
-    const auto* pos_ptr      = static_cast<const sycl::int2*>(positions.data);
+    const auto* pos_ptr      = static_cast<const std::int32_t*>(positions.data);
     auto* q_ptr              = static_cast<std::uint16_t*>(q.data);
     auto* k_ptr              = static_cast<std::uint16_t*>(k.data);
     auto* v_ptr              = static_cast<std::uint16_t*>(v.data);
-    constexpr int kWorkGroup = 192; // 12 SG16s = 4 heads x 48 freq pairs
+    const VisionInvFreqTable inv_freq = make_vision_inv_freq();
+    constexpr int kWorkGroup = 16; // 16 ESIMD HW threads = 16 heads of 1 token (0 SLM, 0 barriers!)
 
     queue.submit([&](sycl::handler& h) {
-        sycl::local_accessor<float, 1> cos_slm(sycl::range<1>(48), h);
-        sycl::local_accessor<float, 1> sin_slm(sycl::range<1>(48), h);
-
         h.parallel_for<VisionQkvBiasRopeKernel>(
             sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(n) * kWorkGroup),
                               sycl::range<1>(kWorkGroup)),
-            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                const std::size_t t   = item.get_group(0);
-                const int tid         = static_cast<int>(item.get_local_id(0));
-                const sycl::int2 pos  = pos_ptr[t];
+            [=](sycl::nd_item<1> item) SYCL_ESIMD_KERNEL {
+                const std::size_t t = item.get_group(0);
+                const int head      = static_cast<int>(item.get_local_id(0));
+                const float px      = static_cast<float>(pos_ptr[2 * t]);
+                const float py      = static_cast<float>(pos_ptr[2 * t + 1]);
 
-                if (tid < 48) {
-                    const float coord = static_cast<float>(tid < 24 ? pos.x() : pos.y());
-                    const float angle =
-                        coord * sycl::pow(10000.0f, -static_cast<float>(tid % 24) / 24.0f);
-                    float c = 0.0f;
-                    const float s = sycl::sincos(angle, &c);
-                    sin_slm[tid]  = round_bf16(s);
-                    cos_slm[tid]  = round_bf16(c);
+                esimd::simd<float, 32> freq_lo;
+                esimd::simd<float, 16> freq_hi;
+                esimd::simd<float, 32> coord_lo;
+#pragma unroll
+                for (int i = 0; i < 24; ++i) {
+                    freq_lo[i]  = inv_freq.v[i];
+                    coord_lo[i] = px;
                 }
-                sycl::group_barrier(item.get_group());
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    freq_lo[24 + i]  = inv_freq.v[i];
+                    coord_lo[24 + i] = py;
+                }
+#pragma unroll
+                for (int i = 0; i < 16; ++i) { freq_hi[i] = inv_freq.v[8 + i]; }
 
-                const int f          = tid % 48;
-                const float c        = cos_slm[f];
-                const float s        = sin_slm[f];
-                const auto* src      = packed_ptr + t * 4608;
-                auto* q_dst          = q_ptr + t * 1536;
-                auto* k_dst          = k_ptr + t * 1536;
-                auto* v_dst          = v_ptr + t * 1536;
-                const int head_start = tid / 48;
-                for (int head = head_start; head < 16; head += 4) {
-                    const int i = head * 96 + f;
-                    rotate_pair(src, qb_ptr, q_dst, i, c, s);
-                    rotate_pair(src + 1536, kb_ptr, k_dst, i, c, s);
-                    v_dst[i] = f32_to_bf16_bits(bf16_to_f32(src[3072 + i]) + bf16_to_f32(vb_ptr[i]));
-                    v_dst[i + 48] = f32_to_bf16_bits(bf16_to_f32(src[3072 + i + 48]) +
-                                                     bf16_to_f32(vb_ptr[i + 48]));
-                }
+                const auto ang_lo = coord_lo * freq_lo;
+                const auto ang_hi = esimd::simd<float, 16>(py) * freq_hi;
+                const auto c_lo   = esimd_round_bf16<32>(esimd::cos(ang_lo));
+                const auto s_lo   = esimd_round_bf16<32>(esimd::sin(ang_lo));
+                const auto c_hi   = esimd_round_bf16<16>(esimd::cos(ang_hi));
+                const auto s_hi   = esimd_round_bf16<16>(esimd::sin(ang_hi));
+
+                const std::size_t h_off = static_cast<std::size_t>(head) * 96ULL;
+                const auto* src         = packed_ptr + t * 4608ULL + h_off;
+                auto* q_dst             = q_ptr + t * 1536ULL + h_off;
+                auto* k_dst             = k_ptr + t * 1536ULL + h_off;
+                auto* v_dst             = v_ptr + t * 1536ULL + h_off;
+
+                esimd_rotate_chunk<32>(src, qb_ptr + h_off, q_dst, c_lo, s_lo);
+                esimd_rotate_chunk<16>(src + 32, qb_ptr + h_off + 32, q_dst + 32, c_hi, s_hi);
+                esimd_rotate_chunk<32>(src + 1536, kb_ptr + h_off, k_dst, c_lo, s_lo);
+                esimd_rotate_chunk<16>(src + 1536 + 32, kb_ptr + h_off + 32, k_dst + 32, c_hi,
+                                       s_hi);
+                esimd_add_bias_chunk<32>(src + 3072, vb_ptr + h_off, v_dst);
+                esimd_add_bias_chunk<32>(src + 3072 + 32, vb_ptr + h_off + 32, v_dst + 32);
+                esimd_add_bias_chunk<32>(src + 3072 + 64, vb_ptr + h_off + 64, v_dst + 64);
             });
     });
 }

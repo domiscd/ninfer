@@ -46,11 +46,11 @@ constexpr const char* kName  = "grouped_attention";
 // Global T=1 (GRF-128, 4 WGs/core = 128 WGs/wave): max 64 parts (hides GDDR6 latency at 16K-64K).
 // Inside each kernel, active_parts adapts purely from each row's own past length so
 // DecodeGraph replays stay optimal across context lengths with 0-bit batch & chunk-prefix invariance.
-constexpr int kGlobalSingleDecodeParts  = 64;
-constexpr int kGlobalGroupedDecodeParts = 64;
-constexpr int kSlidingSingleDecodeParts = 16;
+constexpr int kGlobalSingleDecodeParts   = 64;
+constexpr int kGlobalGroupedDecodeParts  = 64;
+constexpr int kSlidingSingleDecodeParts  = 16;
 constexpr int kSlidingGroupedDecodeParts = 16;
-constexpr int kMaxDecodeParts           = 64;
+constexpr int kMaxDecodeParts            = 64;
 static_assert(kGlobalSingleDecodeParts <= kMaxDecodeParts &&
               kGlobalGroupedDecodeParts <= kMaxDecodeParts &&
               kSlidingSingleDecodeParts <= kMaxDecodeParts &&
@@ -287,15 +287,18 @@ inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint16_t, N> esimd_gated_bf16(
     return esimd_f32_to_bf16_bits<N>(esimd_round_bf16<N>(x) * sig);
 }
 
-inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint32_t, 128> esimd_vnni_bf16_to_fp16(
-    esimd::simd<std::uint16_t, 256> v_bf16_u16) noexcept {
-    esimd::simd<sycl::half, 256> v_fp16;
-#pragma unroll
-    for (int c = 0; c < 8; ++c) {
-        auto f = esimd_bf16_bits_to_f32<32>(v_bf16_u16.template select<32, 1>(c * 32).read());
-        v_fp16.template select<32, 1>(c * 32) = esimd::convert<sycl::half>(f);
+struct InvFreqTable {
+    float v[kDim / 2];
+};
+
+inline InvFreqTable make_inv_freq(float theta) noexcept {
+    InvFreqTable tbl{};
+    if (theta > 0.0f) {
+        for (int i = 0; i < kDim / 2; ++i) {
+            tbl.v[i] = 1.0f / std::pow(theta, static_cast<float>(i) / 64.0f);
+        }
     }
-    return v_fp16.template bit_cast_view<std::uint32_t>().read();
+    return tbl;
 }
 
 template <bool Sliding>
@@ -304,20 +307,22 @@ inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint32_t, 128> esimd_load_k_tile_fal
     int dt) noexcept {
     esimd::simd<std::uint32_t, 128> out(0u);
     auto out2d = out.template bit_cast_view<std::uint32_t, 8, 16>();
+#pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int p = k0 + j;
-        if (p >= end) { break; }
-        const Bf16* row_ptr = nullptr;
-        if (p < past || !Sliding) {
-            row_ptr = cache.k + esimd_kv_offset<Sliding>(cache, r, kv_h, p);
-        } else {
-            row_ptr =
-                data + static_cast<std::int64_t>(first + p - past) * kStride + kQDim + kv_h * kDim;
+        if (p < end) {
+            const Bf16* row_ptr = nullptr;
+            if (p < past || !Sliding) {
+                row_ptr = cache.k + esimd_kv_offset<Sliding>(cache, r, kv_h, p);
+            } else {
+                row_ptr = data + static_cast<std::int64_t>(first + p - past) * kStride + kQDim +
+                          kv_h * kDim;
+            }
+            esimd::simd<std::uint32_t, 8> v = esimd::block_load<std::uint32_t, 8>(
+                reinterpret_cast<const std::uint32_t*>(row_ptr + dt * 16),
+                esimd::properties{esimd::alignment<4>});
+            out2d.template select<8, 1, 1, 1>(0, j) = v;
         }
-        esimd::simd<std::uint32_t, 8> v = esimd::block_load<std::uint32_t, 8>(
-            reinterpret_cast<const std::uint32_t*>(row_ptr + dt * 16),
-            esimd::properties{esimd::alignment<4>});
-        out2d.template select<8, 1, 1, 1>(0, j) = v;
     }
     return out;
 }
@@ -412,18 +417,360 @@ inline SYCL_ESIMD_FUNCTION void esimd_write_gated_out_m8(
     }
 }
 
-// Core Xe2 ESIMD XMX FlashAttention inner engine (M=8 per HW thread -> 0 spills in GRF-256!):
-// - 1 ESIMD HW thread = 1 token x 8 Q heads (1 DPAS M=8 row tile); 2 threads/token cover all 16 Q heads.
-// - Live state = q_reg[8] (32 GRF) + o_reg[8] (64 GRF) + s0/s1 (16 GRF) + p0/p1 (8 GRF) = ~140 GRF (0 spills!).
-// - Zero SLM, zero workgroup barriers -> entire 256 KiB/Xe2-Core SRAM acts as L1 cache shared by all
-//   16 HW threads in the Bq=8 workgroup!
-// - Hardware 2D transposed K loads (d32t) + 2-block VNNI V loads (d16v2) + cooperative lsc_prefetch_2d.
-template <bool Sliding, bool Aligned64, esimd_lsc::cache_hint L1H, esimd_lsc::cache_hint L2H>
-inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
-    const Bf16* data, const KvStore& cache, int r, int first, int past, int kv_h, int begin,
-    int tile_begin, int tile_end, int end, int wg_lane,
+// Pipelined branchless full-32-key block on any 64B-aligned 2D K/V surface:
+// - VIsFp16 = true : FP16 V (paged cache, cyclic ring, or compact staged sliding K/V), FP16 P@V.
+// - VIsFp16 = false: BF16 V (unstaged live data fallback), native BF16 P@V (0 BF16->FP16 ALU!).
+// - 1-stage software pipelining on K (dt) and V (dt2) hides L1 load latency behind XMX DPAS.
+// - Stage 2 batches exp2 in simd<float, 32> (8 SFU calls instead of 16).
+template <bool VIsFp16, esimd_lsc::cache_hint L1H, esimd_lsc::cache_hint L2H>
+inline SYCL_ESIMD_FUNCTION void esimd_attend_full32_2d_m8(
+    const std::uint32_t* k_base, const std::uint16_t* v_base, std::uint32_t surf_h_m1,
+    std::uint32_t pitch_m1, int y0, int y1, int wg_lane,
+    const esimd::simd<std::uint32_t, 64> (&q_reg)[8], esimd::simd<float, 128> (&o_reg)[8],
+    esimd::simd<float, 8>& m_vec, esimd::simd<float, 8>& z_vec,
+    const std::uint32_t* next_k_base, std::uint32_t next_k_h_m1, std::uint32_t next_k_pitch_m1,
+    int next_k_y) noexcept {
+    // Cooperative L1/L2 prefetch of this 32-key block's V while Q@K^T runs.
+    // Every 4-thread group prefetches for itself since WGs have no barrier.
+    {
+        const int pf_x = (wg_lane & 3) * 32;
+        const int pf_y = ((wg_lane >> 2) & 1) ? y1 : y0;
+        esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_vpf(
+            v_base, 255u, surf_h_m1, pitch_m1, pf_x, pf_y);
+        esimd_lsc::lsc_prefetch_2d<std::uint16_t, 16, 16, 2, false, false, L1H, L2H>(cfg_vpf);
+    }
+
+    // Stage 1: Q @ K^T -> s0, s1.
+    esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_k(
+        k_base, 255u, surf_h_m1, pitch_m1, 0, y0);
+    esimd::simd<float, 128> s0;
+    esimd::simd<float, 128> s1;
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+        cfg_k.set_x(dt * 8);
+        cfg_k.set_y(y0);
+        auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(cfg_k);
+        cfg_k.set_y(y1);
+        auto k1 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(cfg_k);
+        if (dt == 0) {
+            s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+        } else {
+            s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
+            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1, q_reg[dt]);
+        }
+    }
+
+    // Stage 2: Branchless in-register Online Softmax across Bc=32 keys (simd<float, 32> exp2).
+    auto s0_2d = s0.template bit_cast_view<float, 8, 16>();
+    auto s1_2d = s1.template bit_cast_view<float, 8, 16>();
+    esimd::simd<float, 8> bmax_vec;
+#pragma unroll
+    for (int rr = 0; rr < 8; ++rr) {
+        bmax_vec[rr] = esimd::hmax<float>(esimd::max(s0_2d.row(rr).read(), s1_2d.row(rr).read()));
+    }
+
+    esimd::simd<float, 8> bmax_l2 = bmax_vec * kScaleLog2E;
+    bmax_l2.merge(kNegInf, bmax_vec <= kNegInf);
+    const esimd::simd<float, 8> prev_m = m_vec;
+    const esimd::simd<float, 8> next_m = esimd::max(prev_m, bmax_l2);
+    const esimd::simd_mask<8> is_first = (prev_m == kNegInf);
+    const esimd::simd_mask<8> grew     = (next_m > prev_m) & (~is_first);
+    esimd::simd<float, 8> alpha_vec(1.0f);
+    alpha_vec.merge(0.0f, is_first);
+    if (grew.any()) {
+        const esimd::simd<float, 8> exp_diff = esimd::exp2(prev_m - next_m);
+        alpha_vec.merge(exp_diff, grew);
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const float a = alpha_vec[rr];
+            if (a != 1.0f && prev_m[rr] != kNegInf) {
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    auto o2d    = o_reg[dt].template bit_cast_view<float, 8, 16>();
+                    o2d.row(rr) = o2d.row(rr).read() * a;
+                }
+            }
+        }
+    }
+    m_vec = next_m;
+
+    esimd::simd<std::uint32_t, 64> p0;
+    esimd::simd<std::uint32_t, 64> p1;
+    const esimd::simd<float, 32> scale_v(kScaleLog2E);
+    esimd::simd<float, 8> bsum_vec;
+    if constexpr (VIsFp16) {
+        auto p0_h = p0.template bit_cast_view<sycl::half, 8, 16>();
+        auto p1_h = p1.template bit_cast_view<sycl::half, 8, 16>();
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            esimd::simd<float, 32> sr;
+            sr.template select<16, 1>(0)  = s0_2d.row(rr).read();
+            sr.template select<16, 1>(16) = s1_2d.row(rr).read();
+            esimd::simd<float, 32> er =
+                esimd::exp2(esimd_lsc::fma(sr, scale_v, esimd::simd<float, 32>(-next_m[rr])));
+            const auto e0 = er.template select<16, 1>(0).read();
+            const auto e1 = er.template select<16, 1>(16).read();
+            p0_h.row(rr)  = esimd::convert<sycl::half>(e0);
+            p1_h.row(rr)  = esimd::convert<sycl::half>(e1);
+            bsum_vec[rr]  = esimd::reduce<float>(e0 + e1, std::plus<>{});
+        }
+    } else {
+        auto p0_b = p0.template bit_cast_view<std::uint16_t, 8, 16>();
+        auto p1_b = p1.template bit_cast_view<std::uint16_t, 8, 16>();
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            esimd::simd<float, 32> sr;
+            sr.template select<16, 1>(0)  = s0_2d.row(rr).read();
+            sr.template select<16, 1>(16) = s1_2d.row(rr).read();
+            esimd::simd<float, 32> er =
+                esimd::exp2(esimd_lsc::fma(sr, scale_v, esimd::simd<float, 32>(-next_m[rr])));
+            const auto e0 = er.template select<16, 1>(0).read();
+            const auto e1 = er.template select<16, 1>(16).read();
+            p0_b.row(rr)  = esimd_f32_to_bf16_bits<16>(e0);
+            p1_b.row(rr)  = esimd_f32_to_bf16_bits<16>(e1);
+            bsum_vec[rr]  = esimd::reduce<float>(e0 + e1, std::plus<>{});
+        }
+    }
+    z_vec = esimd_lsc::fma(z_vec, alpha_vec, bsum_vec);
+
+    // Cooperative prefetch of NEXT 32-key block's K while P@V runs.
+    if (next_k_base != nullptr) {
+        const int pf_x = (wg_lane & 3) * 16;
+        esimd_lsc::config_2d_mem_access<std::uint32_t, 16, 32, 1> cfg_kpf(
+            next_k_base, 255u, next_k_h_m1, next_k_pitch_m1, pf_x, next_k_y);
+        esimd_lsc::lsc_prefetch_2d<std::uint32_t, 16, 32, 1, false, false, L1H, L2H>(cfg_kpf);
+    }
+
+    // Stage 3: P @ V -> o_reg[8] (hardware 2-block VNNI d16v2 loads).
+    constexpr auto kPvType = VIsFp16 ? esimd_xmx::dpas_argument_type::fp16
+                                     : esimd_xmx::dpas_argument_type::bf16;
+    esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_v(
+        v_base, 255u, surf_h_m1, pitch_m1, 0, y0);
+#pragma unroll
+    for (int dt2 = 0; dt2 < 4; ++dt2) {
+        cfg_v.set_x(dt2 * 32);
+        cfg_v.set_y(y0);
+        auto v0_raw =
+            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+        auto v0_u32        = v0_raw.template bit_cast_view<std::uint32_t>();
+        auto v0_a          = v0_u32.template select<128, 1>(0).read();
+        auto v0_b          = v0_u32.template select<128, 1>(128).read();
+        o_reg[dt2 * 2 + 0] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(o_reg[dt2 * 2 + 0], v0_a, p0);
+        o_reg[dt2 * 2 + 1] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(o_reg[dt2 * 2 + 1], v0_b, p0);
+        cfg_v.set_y(y1);
+        auto v1_raw =
+            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+        auto v1_u32        = v1_raw.template bit_cast_view<std::uint32_t>();
+        auto v1_a          = v1_u32.template select<128, 1>(0).read();
+        auto v1_b          = v1_u32.template select<128, 1>(128).read();
+        o_reg[dt2 * 2 + 0] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(o_reg[dt2 * 2 + 0], v1_a, p1);
+        o_reg[dt2 * 2 + 1] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(o_reg[dt2 * 2 + 1], v1_b, p1);
+    }
+}
+
+// Masked / boundary 2D hardware block (1..32 keys) on any 64B-aligned K/V surface.
+// Used for causal tail, sliding window head, and the split halves of a past-straddling tile,
+// completely eliminating the slow scalar mode0==2 fallback for all 64B-aligned production calls!
+template <bool VIsFp16, esimd_lsc::cache_hint L1H, esimd_lsc::cache_hint L2H>
+inline SYCL_ESIMD_FUNCTION void esimd_attend_masked_2d_m8(
+    const std::uint32_t* k_base, const std::uint16_t* v_base, std::uint32_t surf_h_m1,
+    std::uint32_t pitch_m1, int y0, int y1, int block_tile, int begin, int block_end,
     const esimd::simd<std::uint32_t, 64> (&q_reg)[8], esimd::simd<float, 128> (&o_reg)[8],
     esimd::simd<float, 8>& m_vec, esimd::simd<float, 8>& z_vec) noexcept {
+    if (block_tile >= block_end) { return; }
+    const bool has_kt1 = (block_tile + 16) < block_end;
+
+    esimd::simd<float, 128> s0(0.0f);
+    esimd::simd<float, 128> s1(0.0f);
+    esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_k(
+        k_base, 255u, surf_h_m1, pitch_m1, 0, y0);
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+        cfg_k.set_x(dt * 8);
+        cfg_k.set_y(y0);
+        auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(cfg_k);
+        if (dt == 0) {
+            s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+        } else {
+            s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
+        }
+        if (has_kt1) {
+            cfg_k.set_y(y1);
+            auto k1 =
+                esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(cfg_k);
+            if (dt == 0) {
+                s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                     esimd_xmx::dpas_argument_type::bf16,
+                                     esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+            } else {
+                s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                     esimd_xmx::dpas_argument_type::bf16,
+                                     esimd_xmx::dpas_argument_type::bf16>(s1, k1, q_reg[dt]);
+            }
+        }
+    }
+
+    esimd::simd<int, 16> k_idx0(block_tile, 1);
+    const esimd::simd_mask<16> mask0 = (k_idx0 < begin) | (k_idx0 >= block_end);
+    esimd::simd_mask<16> mask1(1);
+    if (has_kt1) {
+        esimd::simd<int, 16> k_idx1(block_tile + 16, 1);
+        mask1 = (k_idx1 < begin) | (k_idx1 >= block_end);
+    }
+
+    auto s0_2d = s0.template bit_cast_view<float, 8, 16>();
+    auto s1_2d = s1.template bit_cast_view<float, 8, 16>();
+    esimd::simd<float, 8> bmax_vec;
+#pragma unroll
+    for (int rr = 0; rr < 8; ++rr) {
+        esimd::simd<float, 16> r0 = s0_2d.row(rr).read();
+        r0.merge(kNegInf, mask0);
+        s0_2d.row(rr) = r0;
+        if (has_kt1) {
+            esimd::simd<float, 16> r1 = s1_2d.row(rr).read();
+            r1.merge(kNegInf, mask1);
+            s1_2d.row(rr) = r1;
+            bmax_vec[rr]  = esimd::hmax<float>(esimd::max(r0, r1));
+        } else {
+            bmax_vec[rr] = esimd::hmax<float>(r0);
+        }
+    }
+
+    esimd::simd<float, 8> bmax_l2 = bmax_vec * kScaleLog2E;
+    bmax_l2.merge(kNegInf, bmax_vec <= kNegInf);
+    const esimd::simd<float, 8> prev_m = m_vec;
+    const esimd::simd<float, 8> next_m = esimd::max(prev_m, bmax_l2);
+    const esimd::simd_mask<8> is_first = (prev_m == kNegInf);
+    const esimd::simd_mask<8> grew     = (next_m > prev_m) & (~is_first);
+    esimd::simd<float, 8> alpha_vec(1.0f);
+    alpha_vec.merge(0.0f, is_first);
+    if (grew.any()) {
+        const esimd::simd<float, 8> exp_diff = esimd::exp2(prev_m - next_m);
+        alpha_vec.merge(exp_diff, grew);
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const float a = alpha_vec[rr];
+            if (a != 1.0f && prev_m[rr] != kNegInf) {
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    auto o2d    = o_reg[dt].template bit_cast_view<float, 8, 16>();
+                    o2d.row(rr) = o2d.row(rr).read() * a;
+                }
+            }
+        }
+    }
+    m_vec = next_m;
+
+    esimd::simd<std::uint32_t, 64> p0(0u);
+    esimd::simd<std::uint32_t, 64> p1(0u);
+    const esimd::simd<float, 16> scale_v(kScaleLog2E);
+    esimd::simd<float, 8> bsum_vec;
+    if constexpr (VIsFp16) {
+        auto p0_h = p0.template bit_cast_view<sycl::half, 8, 16>();
+        auto p1_h = p1.template bit_cast_view<sycl::half, 8, 16>();
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const esimd::simd<float, 16> neg_nm(-next_m[rr]);
+            esimd::simd<float, 16> e0 =
+                esimd::exp2(esimd_lsc::fma(s0_2d.row(rr).read(), scale_v, neg_nm));
+            e0.merge(0.0f, mask0);
+            p0_h.row(rr) = esimd::convert<sycl::half>(e0);
+            if (has_kt1) {
+                esimd::simd<float, 16> e1 =
+                    esimd::exp2(esimd_lsc::fma(s1_2d.row(rr).read(), scale_v, neg_nm));
+                e1.merge(0.0f, mask1);
+                p1_h.row(rr) = esimd::convert<sycl::half>(e1);
+                bsum_vec[rr] = esimd::reduce<float>(e0 + e1, std::plus<>{});
+            } else {
+                bsum_vec[rr] = esimd::reduce<float>(e0, std::plus<>{});
+            }
+        }
+    } else {
+        auto p0_b = p0.template bit_cast_view<std::uint16_t, 8, 16>();
+        auto p1_b = p1.template bit_cast_view<std::uint16_t, 8, 16>();
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const esimd::simd<float, 16> neg_nm(-next_m[rr]);
+            esimd::simd<float, 16> e0 =
+                esimd::exp2(esimd_lsc::fma(s0_2d.row(rr).read(), scale_v, neg_nm));
+            e0.merge(0.0f, mask0);
+            p0_b.row(rr) = esimd_f32_to_bf16_bits<16>(e0);
+            if (has_kt1) {
+                esimd::simd<float, 16> e1 =
+                    esimd::exp2(esimd_lsc::fma(s1_2d.row(rr).read(), scale_v, neg_nm));
+                e1.merge(0.0f, mask1);
+                p1_b.row(rr) = esimd_f32_to_bf16_bits<16>(e1);
+                bsum_vec[rr] = esimd::reduce<float>(e0 + e1, std::plus<>{});
+            } else {
+                bsum_vec[rr] = esimd::reduce<float>(e0, std::plus<>{});
+            }
+        }
+    }
+    z_vec = esimd_lsc::fma(z_vec, alpha_vec, bsum_vec);
+
+    constexpr auto kPvType = VIsFp16 ? esimd_xmx::dpas_argument_type::fp16
+                                     : esimd_xmx::dpas_argument_type::bf16;
+    esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_v(
+        v_base, 255u, surf_h_m1, pitch_m1, 0, y0);
+#pragma unroll
+    for (int dt2 = 0; dt2 < 4; ++dt2) {
+        cfg_v.set_x(dt2 * 32);
+        cfg_v.set_y(y0);
+        auto v0_raw =
+            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+        auto v0_u32        = v0_raw.template bit_cast_view<std::uint32_t>();
+        auto v0_a          = v0_u32.template select<128, 1>(0).read();
+        auto v0_b          = v0_u32.template select<128, 1>(128).read();
+        o_reg[dt2 * 2 + 0] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(o_reg[dt2 * 2 + 0], v0_a, p0);
+        o_reg[dt2 * 2 + 1] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(o_reg[dt2 * 2 + 1], v0_b, p0);
+        if (has_kt1) {
+            cfg_v.set_y(y1);
+            auto v1_raw =
+                esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+            auto v1_u32        = v1_raw.template bit_cast_view<std::uint32_t>();
+            auto v1_a          = v1_u32.template select<128, 1>(0).read();
+            auto v1_b          = v1_u32.template select<128, 1>(128).read();
+            o_reg[dt2 * 2 + 0] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                                 kPvType, kPvType>(o_reg[dt2 * 2 + 0], v1_a, p1);
+            o_reg[dt2 * 2 + 1] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                                 kPvType, kPvType>(o_reg[dt2 * 2 + 1], v1_b, p1);
+        }
+    }
+}
+
+// Core Xe2 ESIMD XMX FlashAttention inner engine (M=8 per HW thread -> 0 spills in GRF-256!):
+// - 1 ESIMD HW thread = 1 token x 8 Q heads (1 DPAS M=8 row tile); 2 threads/token cover all 16 Q heads.
+// - StagedLive = true: sliding prefill reads compact 256B-pitch staged K(BF16)/V(FP16) with full
+//   hardware 2D loads, V prefetch, and next-K prefetch (matching or beating paged global speed!).
+// - Straddling past tiles (tile < past < tile + 32) split cleanly at `past` into two 100% 2D
+//   hardware passes (ring history + live prefix), eliminating the slow mode0==2 fallback!
+template <bool Sliding, bool Aligned64, bool StagedLive, esimd_lsc::cache_hint L1H,
+          esimd_lsc::cache_hint L2H>
+inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
+    const Bf16* data, const KvStore& cache, const Bf16* staged_k, const Fp16* staged_v,
+    int staged_n, int r, int first, int past, int kv_h, int begin, int tile_begin, int tile_end,
+    int end, int wg_lane, const esimd::simd<std::uint32_t, 64> (&q_reg)[8],
+    esimd::simd<float, 128> (&o_reg)[8], esimd::simd<float, 8>& m_vec,
+    esimd::simd<float, 8>& z_vec) noexcept {
     const std::int64_t ring_off_bytes = Sliding ? cache.offsets[r] : 0;
     const bool ring_2d_ok             = Sliding && Aligned64 && ((ring_off_bytes & 63) == 0);
     const std::uint32_t* k_ring_base  = Sliding
@@ -436,293 +783,201 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
                                                   cache.v + (ring_off_bytes >> 1) +
                                                   static_cast<std::int64_t>(kv_h) * kWindow * kDim)
                                             : nullptr;
-    const std::uint32_t* k_live_base  = Sliding
-                                            ? reinterpret_cast<const std::uint32_t*>(
-                                                  data + static_cast<std::int64_t>(first) * kStride +
-                                                  kQDim + kv_h * kDim)
-                                            : nullptr;
-    const std::uint16_t* v_live_base  = Sliding
-                                            ? reinterpret_cast<const std::uint16_t*>(
-                                                  data + static_cast<std::int64_t>(first) * kStride +
-                                                  kQDim + kKvDim + kv_h * kDim)
-                                            : nullptr;
-    const std::uint32_t live_pitch_m1 = static_cast<std::uint32_t>(kStride * 2 - 1);
+    const std::uint32_t* k_live_base  = nullptr;
+    const std::uint16_t* v_live_base  = nullptr;
+    if constexpr (Sliding) {
+        if constexpr (StagedLive) {
+            const std::int64_t sbase =
+                (static_cast<std::int64_t>(kv_h) * staged_n + first) * kDim;
+            k_live_base = reinterpret_cast<const std::uint32_t*>(staged_k + sbase);
+            v_live_base = reinterpret_cast<const std::uint16_t*>(staged_v + sbase);
+        } else {
+            k_live_base = reinterpret_cast<const std::uint32_t*>(
+                data + static_cast<std::int64_t>(first) * kStride + kQDim + kv_h * kDim);
+            v_live_base = reinterpret_cast<const std::uint16_t*>(
+                data + static_cast<std::int64_t>(first) * kStride + kQDim + kKvDim + kv_h * kDim);
+        }
+    }
+    constexpr std::uint32_t kLivePitchM1 =
+        StagedLive ? 255u : static_cast<std::uint32_t>(kStride * 2 - 1);
     const std::uint32_t live_h_m1 =
         static_cast<std::uint32_t>((end > past ? (end - past) : 1) - 1);
 
     const std::int64_t table_base =
         Sliding ? 0 : static_cast<std::int64_t>(cache.tables[r]) * cache.pitch;
 
-    for (int tile = tile_begin; tile < tile_end; tile += 32) {
-        if (tile >= end) { break; }
-        const bool has_kt1    = (tile + 16) < end;
+    const int eff_end = tile_end < end ? tile_end : end;
+    for (int tile = tile_begin; tile < eff_end; tile += 32) {
         const bool full_block = (tile >= begin) && ((tile + 32) <= end);
-
-        esimd::simd<float, 128> s0(0.0f);
-        esimd::simd<float, 128> s1(0.0f);
-
-        int mode0 = 2, mode1 = 2;
-        const std::uint16_t* v_page_ptr = nullptr;
-        std::uint32_t page_h_m1         = 63u;
-        int row_in_page                 = 0;
+        const int block_end   = (tile + 32) < end ? (tile + 32) : end;
 
         if constexpr (!Sliding) {
             const int page_idx           = tile >> 6;
-            row_in_page                  = tile & 63;
+            const int row_in_page        = tile & 63;
             const std::int64_t off_bytes = cache.offsets[table_base + page_idx];
             const int valid_rows         = end - (page_idx << 6);
-            page_h_m1 = static_cast<std::uint32_t>((valid_rows < kPage ? valid_rows : kPage) - 1);
+            const std::uint32_t page_h_m1 =
+                static_cast<std::uint32_t>((valid_rows < kPage ? valid_rows : kPage) - 1);
             const std::uint32_t* k_page_ptr = reinterpret_cast<const std::uint32_t*>(
                 cache.k + (off_bytes >> 1) + static_cast<std::int64_t>(kv_h) * kPage * kDim);
-            v_page_ptr = reinterpret_cast<const std::uint16_t*>(
+            const std::uint16_t* v_page_ptr = reinterpret_cast<const std::uint16_t*>(
                 cache.v + (off_bytes >> 1) + static_cast<std::int64_t>(kv_h) * kPage * kDim);
 
             if (Aligned64 && ((off_bytes & 63) == 0)) {
-                mode0 = 0;
-                mode1 = has_kt1 ? 0 : 2;
-                // Cooperative L1/L2 prefetch of this 32-key block's V while QK^T runs!
-                {
-                    const int pf_x = (wg_lane & 3) * 32;
-                    const int pf_y = row_in_page + (((wg_lane >> 2) & 1) && has_kt1 ? 16 : 0);
-                    esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_vpf(
-                        v_page_ptr, 255u, page_h_m1, 255u, pf_x, pf_y);
-                    esimd_lsc::lsc_prefetch_2d<std::uint16_t, 16, 16, 2, false, false, L1H, L2H>(
-                        cfg_vpf);
-                }
-                esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_k(
-                    k_page_ptr, 255u, page_h_m1, 255u, 0, row_in_page);
-                if (has_kt1) {
-#pragma unroll
-                    for (int dt = 0; dt < 8; ++dt) {
-                        cfg_k.set_x(dt * 8);
-                        cfg_k.set_y(row_in_page);
-                        auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
-                                                         L2H>(cfg_k);
-                        cfg_k.set_y(row_in_page + 16);
-                        auto k1 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
-                                                         L2H>(cfg_k);
-                        if (dt == 0) {
-                            s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
-                            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
-                        } else {
-                            s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(s0, k0,
-                                                                                      q_reg[dt]);
-                            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1,
-                                                                                      q_reg[dt]);
+                if (full_block) {
+                    const std::uint32_t* nk_ptr = nullptr;
+                    std::uint32_t nk_h_m1       = 63u;
+                    int nk_y                    = 0;
+                    const int next_tile         = tile + 32;
+                    if (next_tile < eff_end) {
+                        const int np_idx        = next_tile >> 6;
+                        const std::int64_t noff = cache.offsets[table_base + np_idx];
+                        if ((noff & 63) == 0) {
+                            const int nvalid = end - (np_idx << 6);
+                            nk_h_m1 = static_cast<std::uint32_t>(
+                                (nvalid < kPage ? nvalid : kPage) - 1);
+                            nk_ptr = reinterpret_cast<const std::uint32_t*>(
+                                cache.k + (noff >> 1) +
+                                static_cast<std::int64_t>(kv_h) * kPage * kDim);
+                            nk_y = next_tile & 63;
                         }
                     }
+                    esimd_attend_full32_2d_m8<true, L1H, L2H>(
+                        k_page_ptr, v_page_ptr, page_h_m1, 255u, row_in_page, row_in_page + 16,
+                        wg_lane, q_reg, o_reg, m_vec, z_vec, nk_ptr, nk_h_m1, 255u, nk_y);
+                    continue;
+                }
+                esimd_attend_masked_2d_m8<true, L1H, L2H>(
+                    k_page_ptr, v_page_ptr, page_h_m1, 255u, row_in_page, row_in_page + 16, tile,
+                    begin, block_end, q_reg, o_reg, m_vec, z_vec);
+                continue;
+            }
+        } else if (ring_2d_ok) {
+            const int next_tile = tile + 32;
+            if (tile + 32 <= past) {
+                const int r0 = tile & (kWindow - 1);
+                if (full_block) {
+                    const std::uint32_t* nk_ptr = nullptr;
+                    std::uint32_t nk_h_m1       = static_cast<std::uint32_t>(kWindow - 1);
+                    std::uint32_t nk_pitch_m1   = 255u;
+                    int nk_y                    = 0;
+                    if (next_tile < eff_end) {
+                        if (next_tile + 32 <= past) {
+                            nk_ptr = k_ring_base;
+                            nk_y   = next_tile & (kWindow - 1);
+                        } else if (next_tile >= past) {
+                            nk_ptr      = k_live_base;
+                            nk_h_m1     = live_h_m1;
+                            nk_pitch_m1 = kLivePitchM1;
+                            nk_y        = next_tile - past;
+                        }
+                    }
+                    esimd_attend_full32_2d_m8<true, L1H, L2H>(
+                        k_ring_base, v_ring_base, static_cast<std::uint32_t>(kWindow - 1), 255u, r0,
+                        r0 + 16, wg_lane, q_reg, o_reg, m_vec, z_vec, nk_ptr, nk_h_m1, nk_pitch_m1,
+                        nk_y);
                 } else {
-#pragma unroll
-                    for (int dt = 0; dt < 8; ++dt) {
-                        cfg_k.set_x(dt * 8);
-                        auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
-                                                         L2H>(cfg_k);
-                        if (dt == 0) {
-                            s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
-                        } else {
-                            s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(s0, k0,
-                                                                                      q_reg[dt]);
-                        }
-                    }
+                    const int valid_rows = block_end - tile;
+                    const std::uint32_t rh_m1 =
+                        static_cast<std::uint32_t>(r0 + valid_rows - 1);
+                    esimd_attend_masked_2d_m8<true, L1H, L2H>(
+                        k_ring_base, v_ring_base, rh_m1, 255u, r0, r0 + 16, tile, begin, block_end,
+                        q_reg, o_reg, m_vec, z_vec);
                 }
-            } else {
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    auto k0 = esimd_load_k_tile_fallback<false>(data, cache, r, first, past, kv_h,
-                                                                tile, end, dt);
-                    if (dt == 0) {
-                        s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
-                    } else {
-                        s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
-                    }
-                    if (has_kt1) {
-                        auto k1 = esimd_load_k_tile_fallback<false>(data, cache, r, first, past,
-                                                                    kv_h, tile + 16, end, dt);
-                        if (dt == 0) {
-                            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
-                        } else {
-                            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1,
-                                                                                      q_reg[dt]);
-                        }
-                    }
-                }
+                continue;
             }
-        } else {
-            const int r0        = tile & (kWindow - 1);
-            const bool hist0_ok = ring_2d_ok && (tile + 16 <= past) && (r0 + 16 <= kWindow);
-            const bool live0_ok = Aligned64 && (tile >= past);
-            const int r1        = (tile + 16) & (kWindow - 1);
-            const bool hist1_ok =
-                has_kt1 && ring_2d_ok && (tile + 32 <= past) && (r1 + 16 <= kWindow);
-            const bool live1_ok = has_kt1 && Aligned64 && (tile + 16 >= past);
-            mode0               = hist0_ok ? 0 : (live0_ok ? 1 : 2);
-            mode1               = hist1_ok ? 0 : (live1_ok ? 1 : 2);
-
-            if (mode0 == 0 && mode1 == 0) {
-                {
-                    const int pf_x = (wg_lane & 3) * 32;
-                    const int pf_y = ((wg_lane >> 2) & 1) ? r1 : r0;
-                    esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_vpf(
-                        v_ring_base, 255u, static_cast<std::uint32_t>(kWindow - 1), 255u, pf_x,
-                        pf_y);
-                    esimd_lsc::lsc_prefetch_2d<std::uint16_t, 16, 16, 2, false, false, L1H, L2H>(
-                        cfg_vpf);
+            if (tile >= past) {
+                const int y0 = tile - past;
+                if (full_block) {
+                    const std::uint32_t* nk_ptr =
+                        (next_tile < eff_end) ? k_live_base : nullptr;
+                    esimd_attend_full32_2d_m8<StagedLive, L1H, L2H>(
+                        k_live_base, v_live_base, live_h_m1, kLivePitchM1, y0, y0 + 16, wg_lane,
+                        q_reg, o_reg, m_vec, z_vec, nk_ptr, live_h_m1, kLivePitchM1,
+                        next_tile - past);
+                } else {
+                    const std::uint32_t lh_m1 =
+                        static_cast<std::uint32_t>((block_end - past) - 1);
+                    esimd_attend_masked_2d_m8<StagedLive, L1H, L2H>(
+                        k_live_base, v_live_base, lh_m1, kLivePitchM1, y0, y0 + 16, tile, begin,
+                        block_end, q_reg, o_reg, m_vec, z_vec);
                 }
-                esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_k(
-                    k_ring_base, 255u, static_cast<std::uint32_t>(kWindow - 1), 255u, 0, r0);
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    cfg_k.set_x(dt * 8);
-                    cfg_k.set_y(r0);
-                    auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
-                                                     L2H>(cfg_k);
-                    cfg_k.set_y(r1);
-                    auto k1 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
-                                                     L2H>(cfg_k);
-                    if (dt == 0) {
-                        s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
-                        s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
-                    } else {
-                        s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
-                        s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(s1, k1, q_reg[dt]);
-                    }
-                }
-            } else if (mode0 == 1 && (!has_kt1 || mode1 == 1)) {
-                esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_kl(
-                    k_live_base, 255u, live_h_m1, live_pitch_m1, 0, tile - past);
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    cfg_kl.set_x(dt * 8);
-                    cfg_kl.set_y(tile - past);
-                    auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
-                                                     L2H>(cfg_kl);
-                    if (dt == 0) {
-                        s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
-                    } else {
-                        s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
-                    }
-                    if (has_kt1) {
-                        cfg_kl.set_y(tile + 16 - past);
-                        auto k1 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H,
-                                                         L2H>(cfg_kl);
-                        if (dt == 0) {
-                            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
-                        } else {
-                            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1,
-                                                                                      q_reg[dt]);
-                        }
-                    }
-                }
-            } else {
-                mode0 = 2;
-                mode1 = 2;
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    auto k0 = esimd_load_k_tile_fallback<true>(data, cache, r, first, past, kv_h,
-                                                               tile, end, dt);
-                    if (dt == 0) {
-                        s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
-                    } else {
-                        s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                             esimd_xmx::dpas_argument_type::bf16,
-                                             esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
-                    }
-                    if (has_kt1) {
-                        auto k1 = esimd_load_k_tile_fallback<true>(data, cache, r, first, past,
-                                                                   kv_h, tile + 16, end, dt);
-                        if (dt == 0) {
-                            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
-                        } else {
-                            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                                 esimd_xmx::dpas_argument_type::bf16,
-                                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1,
-                                                                                      q_reg[dt]);
-                        }
-                    }
-                }
+                continue;
             }
+            // Straddling tile (tile < past < tile + 32): split cleanly into two 2D HW passes!
+            const int hist_end = past < block_end ? past : block_end;
+            if (hist_end > begin) {
+                const int r0              = tile & (kWindow - 1);
+                const std::uint32_t rh_m1 = static_cast<std::uint32_t>(r0 + (hist_end - tile) - 1);
+                esimd_attend_masked_2d_m8<true, L1H, L2H>(
+                    k_ring_base, v_ring_base, rh_m1, 255u, r0, r0 + 16, tile, begin, hist_end,
+                    q_reg, o_reg, m_vec, z_vec);
+            }
+            if (block_end > past) {
+                const std::uint32_t lh_m1 = static_cast<std::uint32_t>((block_end - past) - 1);
+                esimd_attend_masked_2d_m8<StagedLive, L1H, L2H>(
+                    k_live_base, v_live_base, lh_m1, kLivePitchM1, 0, 16, past, begin, block_end,
+                    q_reg, o_reg, m_vec, z_vec);
+            }
+            continue;
         }
 
-        // Stage 2: Pure in-register Online Softmax across Bc=32 keys (8 Q heads).
-        esimd::simd<std::uint32_t, 64> p0(0u);
-        esimd::simd<std::uint32_t, 64> p1(0u);
-
-        esimd::simd<float, 8> bmax_vec;
-        esimd::simd_mask<16> mask0(0), mask1(0);
-        if (!full_block) {
-            esimd::simd<int, 16> k_idx0(tile, 1);
-            mask0 = (k_idx0 < begin) | (k_idx0 >= end);
+        // Unaligned pointer safety fallback (!Aligned64 or unaligned page/ring offset).
+        const bool has_kt1 = (tile + 16) < end;
+        esimd::simd<float, 128> s0(0.0f);
+        esimd::simd<float, 128> s1(0.0f);
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+            auto k0 =
+                esimd_load_k_tile_fallback<Sliding>(data, cache, r, first, past, kv_h, tile, end,
+                                                    dt);
+            if (dt == 0) {
+                s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                     esimd_xmx::dpas_argument_type::bf16,
+                                     esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+            } else {
+                s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                     esimd_xmx::dpas_argument_type::bf16,
+                                     esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
+            }
             if (has_kt1) {
-                esimd::simd<int, 16> k_idx1(tile + 16, 1);
-                mask1 = (k_idx1 < begin) | (k_idx1 >= end);
+                auto k1 = esimd_load_k_tile_fallback<Sliding>(data, cache, r, first, past, kv_h,
+                                                              tile + 16, end, dt);
+                if (dt == 0) {
+                    s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                         esimd_xmx::dpas_argument_type::bf16,
+                                         esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+                } else {
+                    s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                         esimd_xmx::dpas_argument_type::bf16,
+                                         esimd_xmx::dpas_argument_type::bf16>(s1, k1, q_reg[dt]);
+                }
             }
         }
-
+        esimd::simd<int, 16> k_idx0(tile, 1);
+        const esimd::simd_mask<16> mask0 = (k_idx0 < begin) | (k_idx0 >= end);
+        esimd::simd_mask<16> mask1(1);
+        if (has_kt1) {
+            esimd::simd<int, 16> k_idx1(tile + 16, 1);
+            mask1 = (k_idx1 < begin) | (k_idx1 >= end);
+        }
         auto s0_2d = s0.template bit_cast_view<float, 8, 16>();
         auto s1_2d = s1.template bit_cast_view<float, 8, 16>();
-        if (full_block) {
+        esimd::simd<float, 8> bmax_vec;
 #pragma unroll
-            for (int rr = 0; rr < 8; ++rr) {
-                bmax_vec[rr] =
-                    esimd::hmax<float>(esimd::max(s0_2d.row(rr).read(), s1_2d.row(rr).read()));
-            }
-        } else {
-#pragma unroll
-            for (int rr = 0; rr < 8; ++rr) {
-                esimd::simd<float, 16> r0 = s0_2d.row(rr).read();
-                r0.merge(kNegInf, mask0);
-                s0_2d.row(rr) = r0;
-                if (has_kt1) {
-                    esimd::simd<float, 16> r1 = s1_2d.row(rr).read();
-                    r1.merge(kNegInf, mask1);
-                    s1_2d.row(rr) = r1;
-                    bmax_vec[rr]  = esimd::hmax<float>(esimd::max(r0, r1));
-                } else {
-                    bmax_vec[rr] = esimd::hmax<float>(r0);
-                }
+        for (int rr = 0; rr < 8; ++rr) {
+            esimd::simd<float, 16> r0 = s0_2d.row(rr).read();
+            r0.merge(kNegInf, mask0);
+            s0_2d.row(rr) = r0;
+            if (has_kt1) {
+                esimd::simd<float, 16> r1 = s1_2d.row(rr).read();
+                r1.merge(kNegInf, mask1);
+                s1_2d.row(rr) = r1;
+                bmax_vec[rr]  = esimd::hmax<float>(esimd::max(r0, r1));
+            } else {
+                bmax_vec[rr] = esimd::hmax<float>(r0);
             }
         }
-
         esimd::simd<float, 8> bmax_l2 = bmax_vec * kScaleLog2E;
         bmax_l2.merge(kNegInf, bmax_vec <= kNegInf);
         const esimd::simd<float, 8> prev_m = m_vec;
@@ -747,196 +1002,51 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
             }
         }
         m_vec = next_m;
-
+        esimd::simd<std::uint32_t, 64> p0(0u);
+        esimd::simd<std::uint32_t, 64> p1(0u);
         const esimd::simd<float, 16> scale_v(kScaleLog2E);
         esimd::simd<float, 8> bsum_vec;
         auto p0_h = p0.template bit_cast_view<sycl::half, 8, 16>();
         auto p1_h = p1.template bit_cast_view<sycl::half, 8, 16>();
-        if (full_block) {
 #pragma unroll
-            for (int rr = 0; rr < 8; ++rr) {
-                const esimd::simd<float, 16> neg_nm(-next_m[rr]);
-                esimd::simd<float, 16> e0 =
-                    esimd::exp2(esimd_lsc::fma(s0_2d.row(rr).read(), scale_v, neg_nm));
+        for (int rr = 0; rr < 8; ++rr) {
+            const esimd::simd<float, 16> neg_nm(-next_m[rr]);
+            esimd::simd<float, 16> e0 =
+                esimd::exp2(esimd_lsc::fma(s0_2d.row(rr).read(), scale_v, neg_nm));
+            e0.merge(0.0f, mask0);
+            p0_h.row(rr) = esimd::convert<sycl::half>(e0);
+            if (has_kt1) {
                 esimd::simd<float, 16> e1 =
                     esimd::exp2(esimd_lsc::fma(s1_2d.row(rr).read(), scale_v, neg_nm));
-                p0_h.row(rr) = esimd::convert<sycl::half>(e0);
+                e1.merge(0.0f, mask1);
                 p1_h.row(rr) = esimd::convert<sycl::half>(e1);
                 bsum_vec[rr] = esimd::reduce<float>(e0 + e1, std::plus<>{});
-            }
-        } else {
-#pragma unroll
-            for (int rr = 0; rr < 8; ++rr) {
-                const esimd::simd<float, 16> neg_nm(-next_m[rr]);
-                esimd::simd<float, 16> e0 =
-                    esimd::exp2(esimd_lsc::fma(s0_2d.row(rr).read(), scale_v, neg_nm));
-                e0.merge(0.0f, mask0);
-                p0_h.row(rr) = esimd::convert<sycl::half>(e0);
-                if (has_kt1) {
-                    esimd::simd<float, 16> e1 =
-                        esimd::exp2(esimd_lsc::fma(s1_2d.row(rr).read(), scale_v, neg_nm));
-                    e1.merge(0.0f, mask1);
-                    p1_h.row(rr) = esimd::convert<sycl::half>(e1);
-                    bsum_vec[rr] = esimd::reduce<float>(e0 + e1, std::plus<>{});
-                } else {
-                    bsum_vec[rr] = esimd::reduce<float>(e0, std::plus<>{});
-                }
+            } else {
+                bsum_vec[rr] = esimd::reduce<float>(e0, std::plus<>{});
             }
         }
         z_vec = esimd_lsc::fma(z_vec, alpha_vec, bsum_vec);
-
-        // Cooperative prefetch of NEXT 32-key block's K while P@V runs!
-        const int next_tile = tile + 32;
-        if (Aligned64 && next_tile < tile_end && next_tile < end) {
-            if constexpr (!Sliding) {
-                const int np_idx        = next_tile >> 6;
-                const int nrow          = next_tile & 63;
-                const std::int64_t noff = cache.offsets[table_base + np_idx];
-                if ((noff & 63) == 0) {
-                    const int nvalid = end - (np_idx << 6);
-                    const std::uint32_t nh_m1 =
-                        static_cast<std::uint32_t>((nvalid < kPage ? nvalid : kPage) - 1);
-                    const std::uint32_t* nk_ptr = reinterpret_cast<const std::uint32_t*>(
-                        cache.k + (noff >> 1) + static_cast<std::int64_t>(kv_h) * kPage * kDim);
-                    const int pf_x = (wg_lane & 3) * 16;
-                    esimd_lsc::config_2d_mem_access<std::uint32_t, 16, 32, 1> cfg_kpf(
-                        nk_ptr, 255u, nh_m1, 255u, pf_x, nrow);
-                    esimd_lsc::lsc_prefetch_2d<std::uint32_t, 16, 32, 1, false, false, L1H, L2H>(
-                        cfg_kpf);
-                }
-            } else if (ring_2d_ok && (next_tile + 32 <= past)) {
-                const int nr0 = next_tile & (kWindow - 1);
-                if (nr0 + 32 <= kWindow) {
-                    const int pf_x = (wg_lane & 3) * 16;
-                    esimd_lsc::config_2d_mem_access<std::uint32_t, 16, 32, 1> cfg_kpf(
-                        k_ring_base, 255u, static_cast<std::uint32_t>(kWindow - 1), 255u, pf_x,
-                        nr0);
-                    esimd_lsc::lsc_prefetch_2d<std::uint32_t, 16, 32, 1, false, false, L1H, L2H>(
-                        cfg_kpf);
-                }
-            }
-        }
-
-        // Stage 3: P @ V -> o_reg[8] (hardware VNNI d16v2 2-block loads).
-        if (mode0 == 0 && (!has_kt1 || mode1 == 0)) {
-            const std::uint16_t* v_base = Sliding ? v_ring_base : v_page_ptr;
-            const std::uint32_t v_h_m1 =
-                Sliding ? static_cast<std::uint32_t>(kWindow - 1) : page_h_m1;
-            const int vy0 = Sliding ? (tile & (kWindow - 1)) : row_in_page;
-            const int vy1 = Sliding ? ((tile + 16) & (kWindow - 1)) : (row_in_page + 16);
-            esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_v(
-                v_base, 255u, v_h_m1, 255u, 0, vy0);
 #pragma unroll
-            for (int dt2 = 0; dt2 < 4; ++dt2) {
-                cfg_v.set_x(dt2 * 32);
-                cfg_v.set_y(vy0);
-                auto v0_raw =
-                    esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
-                auto v0_u32 = v0_raw.template bit_cast_view<std::uint32_t>();
-                auto v0_a   = v0_u32.template select<128, 1>(0).read();
-                auto v0_b   = v0_u32.template select<128, 1>(128).read();
-                o_reg[dt2 * 2 + 0] =
-                    esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                    esimd_xmx::dpas_argument_type::fp16,
-                                    esimd_xmx::dpas_argument_type::fp16>(o_reg[dt2 * 2 + 0], v0_a,
-                                                                         p0);
-                o_reg[dt2 * 2 + 1] =
-                    esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                    esimd_xmx::dpas_argument_type::fp16,
-                                    esimd_xmx::dpas_argument_type::fp16>(o_reg[dt2 * 2 + 1], v0_b,
-                                                                         p0);
-                if (has_kt1) {
-                    cfg_v.set_y(vy1);
-                    auto v1_raw =
-                        esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(
-                            cfg_v);
-                    auto v1_u32 = v1_raw.template bit_cast_view<std::uint32_t>();
-                    auto v1_a   = v1_u32.template select<128, 1>(0).read();
-                    auto v1_b   = v1_u32.template select<128, 1>(128).read();
-                    o_reg[dt2 * 2 + 0] =
-                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                        esimd_xmx::dpas_argument_type::fp16,
-                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt2 * 2 + 0],
-                                                                             v1_a, p1);
-                    o_reg[dt2 * 2 + 1] =
-                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                        esimd_xmx::dpas_argument_type::fp16,
-                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt2 * 2 + 1],
-                                                                             v1_b, p1);
-                }
-            }
-        } else if constexpr (Sliding) {
-            if (mode0 == 1 && (!has_kt1 || mode1 == 1)) {
-                esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 1> cfg_vl(
-                    v_live_base, 255u, live_h_m1, live_pitch_m1, 0, tile - past);
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    cfg_vl.set_x(dt * 16);
-                    cfg_vl.set_y(tile - past);
-                    auto v0_bf =
-                        esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 1, false, true, L1H, L2H>(
-                            cfg_vl);
-                    auto v0_fp = esimd_vnni_bf16_to_fp16(v0_bf);
-                    o_reg[dt] =
-                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                        esimd_xmx::dpas_argument_type::fp16,
-                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v0_fp, p0);
-                    if (has_kt1) {
-                        cfg_vl.set_y(tile + 16 - past);
-                        auto v1_bf =
-                            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 1, false, true, L1H, L2H>(
-                                cfg_vl);
-                        auto v1_fp = esimd_vnni_bf16_to_fp16(v1_bf);
-                        o_reg[dt] =
-                            esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                            esimd_xmx::dpas_argument_type::fp16,
-                                            esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v1_fp,
-                                                                                 p1);
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int dt = 0; dt < 8; ++dt) {
-                    auto v0 = esimd_load_v_tile_fallback<true>(data, cache, r, first, past, kv_h,
-                                                               tile, end, dt);
-                    o_reg[dt] =
-                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+        for (int dt = 0; dt < 8; ++dt) {
+            auto v0 = esimd_load_v_tile_fallback<Sliding>(data, cache, r, first, past, kv_h, tile,
+                                                          end, dt);
+            o_reg[dt] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
                                         esimd_xmx::dpas_argument_type::fp16,
                                         esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v0, p0);
-                    if (has_kt1) {
-                        auto v1 = esimd_load_v_tile_fallback<true>(data, cache, r, first, past,
-                                                                   kv_h, tile + 16, end, dt);
-                        o_reg[dt] =
-                            esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                            esimd_xmx::dpas_argument_type::fp16,
-                                            esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v1, p1);
-                    }
-                }
-            }
-        } else {
-#pragma unroll
-            for (int dt = 0; dt < 8; ++dt) {
-                auto v0 = esimd_load_v_tile_fallback<false>(data, cache, r, first, past, kv_h, tile,
-                                                            end, dt);
+            if (has_kt1) {
+                auto v1 = esimd_load_v_tile_fallback<Sliding>(data, cache, r, first, past, kv_h,
+                                                              tile + 16, end, dt);
                 o_reg[dt] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
                                             esimd_xmx::dpas_argument_type::fp16,
-                                            esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v0, p0);
-                if (has_kt1) {
-                    auto v1 = esimd_load_v_tile_fallback<false>(data, cache, r, first, past, kv_h,
-                                                                tile + 16, end, dt);
-                    o_reg[dt] =
-                        esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
-                                        esimd_xmx::dpas_argument_type::fp16,
-                                        esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v1, p1);
-                }
+                                            esimd_xmx::dpas_argument_type::fp16>(o_reg[dt], v1, p1);
             }
         }
     }
 }
 
-enum class NormPublish { None, Pending, CacheSliding, CachePaged };
+enum class NormPublish { None, Pending, CacheSliding, CachePaged, StagedSliding };
 
-template <bool Rotate, NormPublish Publish>
+template <bool Rotate, NormPublish Publish, bool Aligned16>
 struct NormalizeKernel {};
 
 template <bool Sliding, bool Aligned16>
@@ -945,101 +1055,178 @@ struct AttendDecodeSingleKernel {};
 template <bool Sliding, bool Aligned16>
 struct AttendDecodeGroupedKernel {};
 
-template <bool Sliding, bool Aligned16>
+template <bool Sliding, bool Aligned64, bool StagedLive, int Bq>
 struct AttendPrefillKernel {};
 
 template <bool Sliding, bool Grouped, bool Aligned16>
 struct MergeKernel {};
 
-template <bool Sliding, bool Commit, bool Aligned16>
+template <bool Sliding, bool Commit, bool Staged, bool Aligned16>
 struct PublishKernel {};
 
-template <bool Rotate, NormPublish Publish>
+// Vectorized per-token / split-token Normalize + Split-Half RoPE + KV Publish:
+// - Host-precomputed InvFreqTable eliminates all GPU sycl::pow calls.
+// - SLM cos/sin computed once per WG (34x fewer sincos in prefill, ~9x fewer in decode).
+// - Coalesced uint4 (16B = 8 BF16/lane = 256B/SG16) loads & stores with permute_group_by_xor(8).
+template <bool Rotate, NormPublish Publish, bool Aligned16>
 void launch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttentionNorm norm,
-                      KvStore cache, Bf16* pending_k, Bf16* pending_v) {
-    constexpr int kSgsPerWg = 4;
-    constexpr int kThreads  = kSgsPerWg * 16; // 64
-    const int total_heads   = batch.n * (kQueries + kHeads);
-    const int num_wgs       = (total_heads + kSgsPerWg - 1) / kSgsPerWg;
+                      InvFreqTable inv_freq, KvStore cache, Bf16* aux_k, Bf16* aux_v_bf16,
+                      Fp16* aux_v_fp16) {
+    constexpr int kTotalHeads = kQueries + kHeads; // 34
+    const int wgs_per_tok     = batch.n < 32 ? 4 : 1;
+    const int heads_per_wg    = (kTotalHeads + wgs_per_tok - 1) / wgs_per_tok; // 9 (decode) or 34
+    constexpr int kSgsPerWg   = 8;                                             // 128 threads/WG
+    constexpr int kThreads    = kSgsPerWg * 16;                                // 128
+    const int num_wgs         = batch.n * wgs_per_tok;
 
     queue.submit([&](sycl::handler& h) {
-        h.parallel_for<NormalizeKernel<Rotate, Publish>>(
+        sycl::local_accessor<float, 1> cos_slm(sycl::range<1>(Rotate ? (kDim / 2) : 1), h);
+        sycl::local_accessor<float, 1> sin_slm(sycl::range<1>(Rotate ? (kDim / 2) : 1), h);
+
+        h.parallel_for<NormalizeKernel<Rotate, Publish, Aligned16>>(
             sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(num_wgs) * kThreads),
                               sycl::range<1>(kThreads)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
-                auto sg        = item.get_sub_group();
-                const int sg_g = static_cast<int>(item.get_group(0)) * kSgsPerWg +
-                                 static_cast<int>(sg.get_group_linear_id());
-                if (sg_g >= total_heads) { return; }
-                const int col = sg_g / (kQueries + kHeads);
-                const int h_i = sg_g % (kQueries + kHeads);
-                const int r   = batch.row(col);
+                const int wg_id = static_cast<int>(item.get_group(0));
+                const int col   = wg_id / wgs_per_tok;
+                const int part  = wg_id - col * wgs_per_tok;
+                const int r     = batch.row(col);
                 if (col - batch.start(r) >= batch.lengths[r]) { return; }
 
-                const int lane = static_cast<int>(sg.get_local_linear_id());
-                Bf16* ptr      = data + static_cast<std::int64_t>(col) * kStride + h_i * kDim;
-                float x[8];
-                float sum = 0.0f;
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    x[j] = bf16_to_f32(ptr[lane + j * 16]);
-                    sum  = sycl::fma(x[j], x[j], sum);
-                }
-                sum             = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
-                const float inv = sycl::rsqrt(sum / static_cast<float>(kDim) + norm.epsilon);
-#pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    x[j] = round_bf16(x[j] * inv);
-                    if (h_i < kQueries) { x[j] = round_bf16(x[j] * norm.query_scale); }
-                }
+                const int tid = static_cast<int>(item.get_local_id(0));
                 if constexpr (Rotate) {
-                    const float pos_f = static_cast<float>(batch.pos[col]);
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int idx    = lane + j * 16;
-                        const float freq = 1.0f / sycl::pow(norm.theta, static_cast<float>(idx) / 64.0f);
-                        float c          = 0.0f;
-                        const float s    = sycl::sincos(pos_f * freq, &c);
-                        const float cb   = round_bf16(c);
-                        const float sb   = round_bf16(s);
-                        const float a    = x[j];
-                        const float b    = x[j + 4];
-                        x[j]             = round_bf16(a * cb) - round_bf16(b * sb);
-                        x[j + 4]         = round_bf16(b * cb) + round_bf16(a * sb);
+                    if (tid < kDim / 2) {
+                        const float angle = static_cast<float>(batch.pos[col]) * inv_freq.v[tid];
+                        float c           = 0.0f;
+                        const float s     = sycl::sincos(angle, &c);
+                        cos_slm[tid]      = round_bf16(c);
+                        sin_slm[tid]      = round_bf16(s);
                     }
+                    sycl::group_barrier(item.get_group());
                 }
-                if (h_i >= kQueries) {
-                    const int kv_h        = h_i - kQueries;
-                    std::int64_t dst_base = 0;
-                    if constexpr (Publish == NormPublish::Pending) {
-                        dst_base = static_cast<std::int64_t>(col) * kKvDim + kv_h * kDim;
-                    } else if constexpr (Publish == NormPublish::CacheSliding) {
-                        dst_base = cache.offset<true>(r, kv_h, batch.pos[col]);
-                    } else if constexpr (Publish == NormPublish::CachePaged) {
-                        dst_base = cache.offset<false>(r, kv_h, batch.pos[col]);
-                    }
+
+                auto sg          = item.get_sub_group();
+                const int sg_id  = static_cast<int>(sg.get_group_linear_id());
+                const int lane   = static_cast<int>(sg.get_local_linear_id());
+                const int h_beg  = part * heads_per_wg;
+                const int h_end  = sycl::min(kTotalHeads, h_beg + heads_per_wg);
+                const int elem0  = lane * 8;
+                const int half0  = (lane & 7) * 8;
+                const bool is_hi = (lane >= 8);
+
+                Bf16* tok_ptr = data + static_cast<std::int64_t>(col) * kStride;
+                for (int h_i = h_beg + sg_id; h_i < h_end; h_i += kSgsPerWg) {
+                    Bf16* ptr = tok_ptr + h_i * kDim + elem0;
+                    float x[8];
+                    float sum = 0.0f;
+                    if constexpr (Aligned16) {
+                        const auto u16 = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
+                            *reinterpret_cast<const sycl::uint4*>(ptr));
 #pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        const int idx           = lane + j * 16;
-                        const Bf16 k_out        = f32_to_bf16(x[j]);
-                        ptr[idx]                = k_out;
-                        Bf16& v_ref             = ptr[kKvDim + idx];
-                        const std::uint16_t h16 = f32_to_fp16_bits_rne(bf16_to_f32(v_ref));
-                        const Bf16 v_out        = f32_to_bf16(fp16_bits_to_f32(h16));
-                        v_ref                   = v_out;
-                        if constexpr (Publish == NormPublish::Pending) {
-                            pending_k[dst_base + idx] = k_out;
-                            pending_v[dst_base + idx] = v_out;
-                        } else if constexpr (Publish == NormPublish::CacheSliding ||
-                                             Publish == NormPublish::CachePaged) {
-                            cache.k[dst_base + idx] = k_out;
-                            cache.v[dst_base + idx] = sycl::bit_cast<Fp16>(h16);
+                        for (int j = 0; j < 8; ++j) {
+                            x[j] = bf16_bits_to_f32(u16[j]);
+                            sum  = sycl::fma(x[j], x[j], sum);
+                        }
+                    } else {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            x[j] = bf16_to_f32(ptr[j]);
+                            sum  = sycl::fma(x[j], x[j], sum);
                         }
                     }
-                } else {
+                    sum             = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                    const float inv = sycl::rsqrt(sum / static_cast<float>(kDim) + norm.epsilon);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
-                        ptr[lane + j * 16] = f32_to_bf16(x[j]);
+                        x[j] = round_bf16(x[j] * inv);
+                        if (h_i < kQueries) { x[j] = round_bf16(x[j] * norm.query_scale); }
+                    }
+                    if constexpr (Rotate) {
+#pragma unroll
+                        for (int j = 0; j < 8; ++j) {
+                            const float peer = sycl::permute_group_by_xor(sg, x[j], 8);
+                            const float cb   = cos_slm[half0 + j];
+                            const float sb   = sin_slm[half0 + j];
+                            const float a    = is_hi ? peer : x[j];
+                            const float b    = is_hi ? x[j] : peer;
+                            x[j]             = is_hi ? (round_bf16(b * cb) + round_bf16(a * sb))
+                                                     : (round_bf16(a * cb) - round_bf16(b * sb));
+                        }
+                    }
+
+                    if (h_i >= kQueries) {
+                        const int kv_h        = h_i - kQueries;
+                        std::int64_t dst_base = 0;
+                        if constexpr (Publish == NormPublish::Pending) {
+                            dst_base = static_cast<std::int64_t>(col) * kKvDim + kv_h * kDim;
+                        } else if constexpr (Publish == NormPublish::StagedSliding) {
+                            dst_base =
+                                (static_cast<std::int64_t>(kv_h) * batch.n + col) * kDim;
+                        } else if constexpr (Publish == NormPublish::CacheSliding) {
+                            dst_base = cache.offset<true>(r, kv_h, batch.pos[col]);
+                        } else if constexpr (Publish == NormPublish::CachePaged) {
+                            dst_base = cache.offset<false>(r, kv_h, batch.pos[col]);
+                        }
+                        if constexpr (Aligned16) {
+                            sycl::vec<std::uint16_t, 8> ku, vu_bf, vu_fp;
+                            const auto vin = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
+                                *reinterpret_cast<const sycl::uint4*>(ptr + kKvDim));
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                ku[j] = f32_to_bf16_bits(x[j]);
+                                const std::uint16_t h16 =
+                                    f32_to_fp16_bits_rne(bf16_bits_to_f32(vin[j]));
+                                vu_fp[j] = h16;
+                                vu_bf[j] = f32_to_bf16_bits(fp16_bits_to_f32(h16));
+                            }
+                            const auto ku4   = sycl::bit_cast<sycl::uint4>(ku);
+                            const auto vbfu4 = sycl::bit_cast<sycl::uint4>(vu_bf);
+                            const auto vfpu4 = sycl::bit_cast<sycl::uint4>(vu_fp);
+                            *reinterpret_cast<sycl::uint4*>(ptr)          = ku4;
+                            *reinterpret_cast<sycl::uint4*>(ptr + kKvDim) = vbfu4;
+                            if constexpr (Publish == NormPublish::Pending) {
+                                *reinterpret_cast<sycl::uint4*>(aux_k + dst_base + elem0)      = ku4;
+                                *reinterpret_cast<sycl::uint4*>(aux_v_bf16 + dst_base + elem0) = vbfu4;
+                            } else if constexpr (Publish == NormPublish::StagedSliding) {
+                                *reinterpret_cast<sycl::uint4*>(aux_k + dst_base + elem0)      = ku4;
+                                *reinterpret_cast<sycl::uint4*>(aux_v_fp16 + dst_base + elem0) = vfpu4;
+                            } else if constexpr (Publish == NormPublish::CacheSliding ||
+                                                 Publish == NormPublish::CachePaged) {
+                                *reinterpret_cast<sycl::uint4*>(cache.k + dst_base + elem0) = ku4;
+                                *reinterpret_cast<sycl::uint4*>(cache.v + dst_base + elem0) = vfpu4;
+                            }
+                        } else {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                const Bf16 k_out        = f32_to_bf16(x[j]);
+                                ptr[j]                  = k_out;
+                                Bf16& v_ref             = ptr[kKvDim + j];
+                                const std::uint16_t h16 = f32_to_fp16_bits_rne(bf16_to_f32(v_ref));
+                                const Bf16 v_out        = f32_to_bf16(fp16_bits_to_f32(h16));
+                                v_ref                   = v_out;
+                                if constexpr (Publish == NormPublish::Pending) {
+                                    aux_k[dst_base + elem0 + j]      = k_out;
+                                    aux_v_bf16[dst_base + elem0 + j] = v_out;
+                                } else if constexpr (Publish == NormPublish::StagedSliding) {
+                                    aux_k[dst_base + elem0 + j]      = k_out;
+                                    aux_v_fp16[dst_base + elem0 + j] = sycl::bit_cast<Fp16>(h16);
+                                } else if constexpr (Publish == NormPublish::CacheSliding ||
+                                                     Publish == NormPublish::CachePaged) {
+                                    cache.k[dst_base + elem0 + j] = k_out;
+                                    cache.v[dst_base + elem0 + j] = sycl::bit_cast<Fp16>(h16);
+                                }
+                            }
+                        }
+                    } else {
+                        if constexpr (Aligned16) {
+                            sycl::vec<std::uint16_t, 8> qu;
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) { qu[j] = f32_to_bf16_bits(x[j]); }
+                            *reinterpret_cast<sycl::uint4*>(ptr) = sycl::bit_cast<sycl::uint4>(qu);
+                        } else {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) { ptr[j] = f32_to_bf16(x[j]); }
+                        }
                     }
                 }
             });
@@ -1048,11 +1235,25 @@ void launch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttent
 
 template <NormPublish Publish>
 void dispatch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttentionNorm norm,
-                        KvStore cache, Bf16* pending_k, Bf16* pending_v) {
+                        KvStore cache, Bf16* aux_k, Bf16* aux_v_bf16, Fp16* aux_v_fp16,
+                        bool aligned16) {
+    const InvFreqTable inv_freq = make_inv_freq(norm.theta);
     if (norm.theta > 0.0f) {
-        launch_normalize<true, Publish>(queue, data, batch, norm, cache, pending_k, pending_v);
+        if (aligned16) {
+            launch_normalize<true, Publish, true>(queue, data, batch, norm, inv_freq, cache, aux_k,
+                                                  aux_v_bf16, aux_v_fp16);
+        } else {
+            launch_normalize<true, Publish, false>(queue, data, batch, norm, inv_freq, cache, aux_k,
+                                                   aux_v_bf16, aux_v_fp16);
+        }
     } else {
-        launch_normalize<false, Publish>(queue, data, batch, norm, cache, pending_k, pending_v);
+        if (aligned16) {
+            launch_normalize<false, Publish, true>(queue, data, batch, norm, inv_freq, cache, aux_k,
+                                                   aux_v_bf16, aux_v_fp16);
+        } else {
+            launch_normalize<false, Publish, false>(queue, data, batch, norm, inv_freq, cache,
+                                                    aux_k, aux_v_bf16, aux_v_fp16);
+        }
     }
 }
 
@@ -1429,10 +1630,10 @@ void launch_attend_decode_grouped(sycl::queue& queue, const Bf16* data, Batch ba
                 esimd::simd<float, 8> m_vec(kNegInf);
                 esimd::simd<float, 8> z_vec(0.0f);
 
-                esimd_attend_range_m8<Sliding, Aligned64, esimd_lsc::cache_hint::cached,
+                esimd_attend_range_m8<Sliding, Aligned64, false, esimd_lsc::cache_hint::cached,
                                       esimd_lsc::cache_hint::cached>(
-                    data, cache, r, first, past, kv_h, begin, tile_begin, tile_end, end, wg_lane,
-                    q_reg, o_reg, m_vec, z_vec);
+                    data, cache, nullptr, nullptr, 0, r, first, past, kv_h, begin, tile_begin,
+                    tile_end, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
 
                 if (active_parts == 1) {
                     esimd_write_gated_out_m8<Aligned64>(data, out, col, kv_h, m_half, o_reg, z_vec);
@@ -1459,23 +1660,255 @@ void launch_attend_decode_grouped(sycl::queue& queue, const Bf16* data, Batch ba
     });
 }
 
+// Pipelined M=8, Bc=64 branchless full-block engine on any 64B-aligned 2D K/V surface:
+// - Exact 1 full paged-KV page (64 keys) per iteration -> HALF the page-table lookups & HALF the
+//   online-softmax max/rescale events vs Bc=32!
+// - 4-way DPAS ILP reusing q_reg[dt] 4x and overlapping K/V L1 loads with XMX DPAS (~170 GRFs, 0 spills!).
+template <bool VIsFp16, esimd_lsc::cache_hint L1H, esimd_lsc::cache_hint L2H>
+inline SYCL_ESIMD_FUNCTION void esimd_attend_full64_2d_m8(
+    const std::uint32_t* k_base, const std::uint16_t* v_base, std::uint32_t surf_h_m1,
+    std::uint32_t pitch_m1, int y0, int wg_lane,
+    const esimd::simd<std::uint32_t, 64> (&q_reg)[8], esimd::simd<float, 128> (&o_reg)[8],
+    esimd::simd<float, 8>& m_vec, esimd::simd<float, 8>& z_vec,
+    const std::uint32_t* next_k_base, std::uint32_t next_k_h_m1, std::uint32_t next_k_pitch_m1,
+    int next_k_y) noexcept {
+    // Cooperative L1/L2 prefetch of this 64-key block's V while Q@K^T runs (16 threads cover 4x4 slices).
+    {
+        const int pf_x = (wg_lane & 3) * 32;
+        const int pf_y = y0 + ((wg_lane >> 2) & 3) * 16;
+        esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_vpf(
+            v_base, 255u, surf_h_m1, pitch_m1, pf_x, pf_y);
+        esimd_lsc::lsc_prefetch_2d<std::uint16_t, 16, 16, 2, false, false, L1H, L2H>(cfg_vpf);
+    }
+
+    // Stage 1: Overlapped 4-way Q @ K^T -> s0, s1, s2, s3 (reusing q_reg[dt] 4x).
+    esimd_lsc::config_2d_mem_access<std::uint32_t, 8, 16, 1> cfg_k(
+        k_base, 255u, surf_h_m1, pitch_m1, 0, y0);
+    esimd::simd<float, 128> s0, s1, s2, s3;
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+        cfg_k.set_x(dt * 8);
+        cfg_k.set_y(y0);
+        auto k0 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(cfg_k);
+        cfg_k.set_y(y0 + 16);
+        auto k1 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(cfg_k);
+        if (dt == 0) {
+            s0 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(k0, q_reg[0]);
+        } else {
+            s0 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(s0, k0, q_reg[dt]);
+        }
+        cfg_k.set_y(y0 + 32);
+        auto k2 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(cfg_k);
+        if (dt == 0) {
+            s1 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(k1, q_reg[0]);
+        } else {
+            s1 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(s1, k1, q_reg[dt]);
+        }
+        cfg_k.set_y(y0 + 48);
+        auto k3 = esimd_lsc::lsc_load_2d<std::uint32_t, 8, 16, 1, true, false, L1H, L2H>(cfg_k);
+        if (dt == 0) {
+            s2 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(k2, q_reg[0]);
+            s3 = esimd_xmx::dpas<8, 8, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(k3, q_reg[0]);
+        } else {
+            s2 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(s2, k2, q_reg[dt]);
+            s3 = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                 esimd_xmx::dpas_argument_type::bf16,
+                                 esimd_xmx::dpas_argument_type::bf16>(s3, k3, q_reg[dt]);
+        }
+    }
+
+    // Stage 2: Branchless in-register Online Softmax across Bc=64 keys (half the rescalings!).
+    auto s0_2d = s0.template bit_cast_view<float, 8, 16>();
+    auto s1_2d = s1.template bit_cast_view<float, 8, 16>();
+    auto s2_2d = s2.template bit_cast_view<float, 8, 16>();
+    auto s3_2d = s3.template bit_cast_view<float, 8, 16>();
+    esimd::simd<float, 8> bmax_vec;
+#pragma unroll
+    for (int rr = 0; rr < 8; ++rr) {
+        const auto m01 = esimd::max(s0_2d.row(rr).read(), s1_2d.row(rr).read());
+        const auto m23 = esimd::max(s2_2d.row(rr).read(), s3_2d.row(rr).read());
+        bmax_vec[rr]   = esimd::hmax<float>(esimd::max(m01, m23));
+    }
+
+    esimd::simd<float, 8> bmax_l2 = bmax_vec * kScaleLog2E;
+    bmax_l2.merge(kNegInf, bmax_vec <= kNegInf);
+    const esimd::simd<float, 8> prev_m = m_vec;
+    const esimd::simd<float, 8> next_m = esimd::max(prev_m, bmax_l2);
+    const esimd::simd_mask<8> is_first = (prev_m == kNegInf);
+    const esimd::simd_mask<8> grew     = (next_m > prev_m) & (~is_first);
+    esimd::simd<float, 8> alpha_vec(1.0f);
+    alpha_vec.merge(0.0f, is_first);
+    if (grew.any()) {
+        const esimd::simd<float, 8> exp_diff = esimd::exp2(prev_m - next_m);
+        alpha_vec.merge(exp_diff, grew);
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const float a = alpha_vec[rr];
+            if (a != 1.0f && prev_m[rr] != kNegInf) {
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    auto o2d    = o_reg[dt].template bit_cast_view<float, 8, 16>();
+                    o2d.row(rr) = o2d.row(rr).read() * a;
+                }
+            }
+        }
+    }
+    m_vec = next_m;
+
+    esimd::simd<std::uint32_t, 64> p0, p1, p2, p3;
+    const esimd::simd<float, 32> scale_v(kScaleLog2E);
+    esimd::simd<float, 8> bsum_vec;
+    if constexpr (VIsFp16) {
+        auto p0_h = p0.template bit_cast_view<sycl::half, 8, 16>();
+        auto p1_h = p1.template bit_cast_view<sycl::half, 8, 16>();
+        auto p2_h = p2.template bit_cast_view<sycl::half, 8, 16>();
+        auto p3_h = p3.template bit_cast_view<sycl::half, 8, 16>();
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const esimd::simd<float, 32> neg_nm(-next_m[rr]);
+            esimd::simd<float, 32> sr01;
+            sr01.template select<16, 1>(0)  = s0_2d.row(rr).read();
+            sr01.template select<16, 1>(16) = s1_2d.row(rr).read();
+            esimd::simd<float, 32> er01     = esimd::exp2(esimd_lsc::fma(sr01, scale_v, neg_nm));
+            const auto e0                   = er01.template select<16, 1>(0).read();
+            const auto e1                   = er01.template select<16, 1>(16).read();
+            p0_h.row(rr)                    = esimd::convert<sycl::half>(e0);
+            p1_h.row(rr)                    = esimd::convert<sycl::half>(e1);
+
+            esimd::simd<float, 32> sr23;
+            sr23.template select<16, 1>(0)  = s2_2d.row(rr).read();
+            sr23.template select<16, 1>(16) = s3_2d.row(rr).read();
+            esimd::simd<float, 32> er23     = esimd::exp2(esimd_lsc::fma(sr23, scale_v, neg_nm));
+            const auto e2                   = er23.template select<16, 1>(0).read();
+            const auto e3                   = er23.template select<16, 1>(16).read();
+            p2_h.row(rr)                    = esimd::convert<sycl::half>(e2);
+            p3_h.row(rr)                    = esimd::convert<sycl::half>(e3);
+            bsum_vec[rr] = esimd::reduce<float>((e0 + e1) + (e2 + e3), std::plus<>{});
+        }
+    } else {
+        auto p0_b = p0.template bit_cast_view<std::uint16_t, 8, 16>();
+        auto p1_b = p1.template bit_cast_view<std::uint16_t, 8, 16>();
+        auto p2_b = p2.template bit_cast_view<std::uint16_t, 8, 16>();
+        auto p3_b = p3.template bit_cast_view<std::uint16_t, 8, 16>();
+#pragma unroll
+        for (int rr = 0; rr < 8; ++rr) {
+            const esimd::simd<float, 32> neg_nm(-next_m[rr]);
+            esimd::simd<float, 32> sr01;
+            sr01.template select<16, 1>(0)  = s0_2d.row(rr).read();
+            sr01.template select<16, 1>(16) = s1_2d.row(rr).read();
+            esimd::simd<float, 32> er01     = esimd::exp2(esimd_lsc::fma(sr01, scale_v, neg_nm));
+            const auto e0                   = er01.template select<16, 1>(0).read();
+            const auto e1                   = er01.template select<16, 1>(16).read();
+            p0_b.row(rr)                    = esimd_f32_to_bf16_bits<16>(e0);
+            p1_b.row(rr)                    = esimd_f32_to_bf16_bits<16>(e1);
+
+            esimd::simd<float, 32> sr23;
+            sr23.template select<16, 1>(0)  = s2_2d.row(rr).read();
+            sr23.template select<16, 1>(16) = s3_2d.row(rr).read();
+            esimd::simd<float, 32> er23     = esimd::exp2(esimd_lsc::fma(sr23, scale_v, neg_nm));
+            const auto e2                   = er23.template select<16, 1>(0).read();
+            const auto e3                   = er23.template select<16, 1>(16).read();
+            p2_b.row(rr)                    = esimd_f32_to_bf16_bits<16>(e2);
+            p3_b.row(rr)                    = esimd_f32_to_bf16_bits<16>(e3);
+            bsum_vec[rr] = esimd::reduce<float>((e0 + e1) + (e2 + e3), std::plus<>{});
+        }
+    }
+    z_vec = esimd_lsc::fma(z_vec, alpha_vec, bsum_vec);
+
+    // Cooperative prefetch of NEXT 64-key block's K while P@V runs.
+    if (next_k_base != nullptr) {
+        const int pf_x = (wg_lane & 3) * 16;
+        const int pf_y = next_k_y + (((wg_lane >> 2) & 1) ? 32 : 0);
+        esimd_lsc::config_2d_mem_access<std::uint32_t, 16, 32, 1> cfg_kpf(
+            next_k_base, 255u, next_k_h_m1, next_k_pitch_m1, pf_x, pf_y);
+        esimd_lsc::lsc_prefetch_2d<std::uint32_t, 16, 32, 1, false, false, L1H, L2H>(cfg_kpf);
+    }
+
+    // Stage 3: Overlapped 4-way P @ V -> o_reg[8] (hardware 2-block VNNI d16v2 loads).
+    constexpr auto kPvType = VIsFp16 ? esimd_xmx::dpas_argument_type::fp16
+                                     : esimd_xmx::dpas_argument_type::bf16;
+    esimd_lsc::config_2d_mem_access<std::uint16_t, 16, 16, 2> cfg_v(
+        v_base, 255u, surf_h_m1, pitch_m1, 0, y0);
+#pragma unroll
+    for (int dt2 = 0; dt2 < 4; ++dt2) {
+        cfg_v.set_x(dt2 * 32);
+        cfg_v.set_y(y0);
+        auto v0_raw =
+            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+        cfg_v.set_y(y0 + 16);
+        auto v1_raw =
+            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+        auto v0_u32        = v0_raw.template bit_cast_view<std::uint32_t>();
+        o_reg[dt2 * 2 + 0] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(
+            o_reg[dt2 * 2 + 0], v0_u32.template select<128, 1>(0).read(), p0);
+        o_reg[dt2 * 2 + 1] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(
+            o_reg[dt2 * 2 + 1], v0_u32.template select<128, 1>(128).read(), p0);
+        cfg_v.set_y(y0 + 32);
+        auto v2_raw =
+            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+        auto v1_u32        = v1_raw.template bit_cast_view<std::uint32_t>();
+        o_reg[dt2 * 2 + 0] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(
+            o_reg[dt2 * 2 + 0], v1_u32.template select<128, 1>(0).read(), p1);
+        o_reg[dt2 * 2 + 1] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(
+            o_reg[dt2 * 2 + 1], v1_u32.template select<128, 1>(128).read(), p1);
+        cfg_v.set_y(y0 + 48);
+        auto v3_raw =
+            esimd_lsc::lsc_load_2d<std::uint16_t, 16, 16, 2, false, true, L1H, L2H>(cfg_v);
+        auto v2_u32        = v2_raw.template bit_cast_view<std::uint32_t>();
+        o_reg[dt2 * 2 + 0] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(
+            o_reg[dt2 * 2 + 0], v2_u32.template select<128, 1>(0).read(), p2);
+        o_reg[dt2 * 2 + 1] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(
+            o_reg[dt2 * 2 + 1], v2_u32.template select<128, 1>(128).read(), p2);
+        auto v3_u32        = v3_raw.template bit_cast_view<std::uint32_t>();
+        o_reg[dt2 * 2 + 0] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(
+            o_reg[dt2 * 2 + 0], v3_u32.template select<128, 1>(0).read(), p3);
+        o_reg[dt2 * 2 + 1] = esimd_xmx::dpas<8, 8, float, float, std::uint32_t, std::uint32_t,
+                                             kPvType, kPvType>(
+            o_reg[dt2 * 2 + 1], v3_u32.template select<128, 1>(128).read(), p3);
+    }
+}
+
 // Flash-GQA-16:1 Prefill (ragged single & multi-sequence):
-// Pure Xe2 ESIMD XMX kernel (M=8 per thread -> GRF-256, 0 spills, 0 SLM, 0 barriers):
-// - Reverse-ordered Bq=8 token workgroups (16 HW threads = 8 tokens x 2 M-halves) eliminate
-//   causal stragglers and share KV pages 16x in L1/L2.
-template <bool Sliding, bool Aligned64>
+// - Reverse-ordered Bq=8 token workgroups (16 HW threads = 2 WGs/Xe2-Core, low causal tail skew).
+// - Aligned64 interior uses Bc=64 (1 full KV page/iter, half the softmax rescalings, 4-way DPAS ILP);
+//   boundary/straddling/unaligned tiles delegate cleanly to esimd_attend_range_m8 (Bc=32).
+template <bool Sliding, bool Aligned64, bool StagedLive>
 void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, KvStore cache,
-                           Bf16* out) {
+                           const Bf16* staged_k, const Fp16* staged_v, Bf16* out) {
     constexpr int kBq        = 8;
     constexpr int kWgThreads = kBq * 2;
     const int num_q_blocks   = (batch.n + kBq - 1) / kBq;
 
     queue.submit([&](sycl::handler& h) {
-        h.parallel_for<AttendPrefillKernel<Sliding, Aligned64>>(
+        h.parallel_for<AttendPrefillKernel<Sliding, Aligned64, StagedLive, kBq>>(
             sycl::nd_range<2>(sycl::range<2>(static_cast<std::size_t>(kHeads),
                                              static_cast<std::size_t>(num_q_blocks) * kWgThreads),
                               sycl::range<2>(1, kWgThreads)),
             [=](sycl::nd_item<2> item) SYCL_ESIMD_KERNEL {
+                constexpr auto L1H = esimd_lsc::cache_hint::cached;
+                constexpr auto L2H = esimd_lsc::cache_hint::cached;
+
                 const int kv_h     = static_cast<int>(item.get_group(0));
                 const int wg_lane  = static_cast<int>(item.get_local_id(1));
                 const int tok_w    = wg_lane >> 1;
@@ -1488,8 +1921,8 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
                 const int first = batch.cu ? batch.cu[r] : (r * batch.width);
                 if (col - first >= batch.lengths[r]) { return; }
 
-                const int past  = batch.pos[first];
-                const int pos   = batch.pos[col];
+                const int past      = batch.pos[first];
+                const int pos       = batch.pos[col];
                 const int end       = pos + 1;
                 const int begin     = Sliding ? (end > kWindow ? (end - kWindow) : 0) : 0;
                 const int align_beg = Sliding ? (begin & ~31) : 0;
@@ -1505,10 +1938,132 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
                 esimd::simd<float, 8> m_vec(kNegInf);
                 esimd::simd<float, 8> z_vec(0.0f);
 
-                esimd_attend_range_m8<Sliding, Aligned64, esimd_lsc::cache_hint::cached,
-                                      esimd_lsc::cache_hint::cached>(
-                    data, cache, r, first, past, kv_h, begin, align_beg, end, end, wg_lane, q_reg,
-                    o_reg, m_vec, z_vec);
+                if constexpr (Aligned64) {
+                    const std::int64_t ring_off_bytes = Sliding ? cache.offsets[r] : 0;
+                    const bool ring_2d_ok             = Sliding && ((ring_off_bytes & 63) == 0);
+                    const std::uint32_t* k_ring_base =
+                        Sliding ? reinterpret_cast<const std::uint32_t*>(
+                                      cache.k + (ring_off_bytes >> 1) +
+                                      static_cast<std::int64_t>(kv_h) * kWindow * kDim)
+                                : nullptr;
+                    const std::uint16_t* v_ring_base =
+                        Sliding ? reinterpret_cast<const std::uint16_t*>(
+                                      cache.v + (ring_off_bytes >> 1) +
+                                      static_cast<std::int64_t>(kv_h) * kWindow * kDim)
+                                : nullptr;
+                    const std::uint32_t* k_live_base = nullptr;
+                    const std::uint16_t* v_live_base = nullptr;
+                    if constexpr (Sliding) {
+                        if constexpr (StagedLive) {
+                            const std::int64_t sbase =
+                                (static_cast<std::int64_t>(kv_h) * batch.n + first) * kDim;
+                            k_live_base = reinterpret_cast<const std::uint32_t*>(staged_k + sbase);
+                            v_live_base = reinterpret_cast<const std::uint16_t*>(staged_v + sbase);
+                        } else {
+                            k_live_base = reinterpret_cast<const std::uint32_t*>(
+                                data + static_cast<std::int64_t>(first) * kStride + kQDim +
+                                kv_h * kDim);
+                            v_live_base = reinterpret_cast<const std::uint16_t*>(
+                                data + static_cast<std::int64_t>(first) * kStride + kQDim +
+                                kKvDim + kv_h * kDim);
+                        }
+                    }
+                    constexpr std::uint32_t kLivePitchM1 =
+                        StagedLive ? 255u : static_cast<std::uint32_t>(kStride * 2 - 1);
+                    const std::uint32_t live_h_m1 =
+                        static_cast<std::uint32_t>((end > past ? (end - past) : 1) - 1);
+                    const std::int64_t table_base =
+                        Sliding ? 0 : static_cast<std::int64_t>(cache.tables[r]) * cache.pitch;
+
+                    int tile = align_beg;
+                    // Align up to 64-key boundary if sliding window starts at an odd 32-key tile.
+                    if (tile < end && (tile & 63) != 0) {
+                        const int next64 = tile + 32;
+                        esimd_attend_range_m8<Sliding, true, StagedLive, L1H, L2H>(
+                            data, cache, staged_k, staged_v, batch.n, r, first, past, kv_h, begin,
+                            tile, next64, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
+                        tile = next64;
+                    }
+                    // Main Bc=64 interior loop!
+                    for (; tile + 64 <= end; tile += 64) {
+                        const bool full64 = (tile >= begin);
+                        if constexpr (!Sliding) {
+                            const int page_idx           = tile >> 6;
+                            const std::int64_t off_bytes = cache.offsets[table_base + page_idx];
+                            if (full64 && ((off_bytes & 63) == 0)) {
+                                const std::uint32_t* k_page_ptr =
+                                    reinterpret_cast<const std::uint32_t*>(
+                                        cache.k + (off_bytes >> 1) +
+                                        static_cast<std::int64_t>(kv_h) * kPage * kDim);
+                                const std::uint16_t* v_page_ptr =
+                                    reinterpret_cast<const std::uint16_t*>(
+                                        cache.v + (off_bytes >> 1) +
+                                        static_cast<std::int64_t>(kv_h) * kPage * kDim);
+                                const std::uint32_t* nk_ptr = nullptr;
+                                if (tile + 128 <= end) {
+                                    const std::int64_t noff =
+                                        cache.offsets[table_base + page_idx + 1];
+                                    if ((noff & 63) == 0) {
+                                        nk_ptr = reinterpret_cast<const std::uint32_t*>(
+                                            cache.k + (noff >> 1) +
+                                            static_cast<std::int64_t>(kv_h) * kPage * kDim);
+                                    }
+                                }
+                                esimd_attend_full64_2d_m8<true, L1H, L2H>(
+                                    k_page_ptr, v_page_ptr, 63u, 255u, 0, wg_lane, q_reg, o_reg,
+                                    m_vec, z_vec, nk_ptr, 63u, 255u, 0);
+                                continue;
+                            }
+                        } else if (ring_2d_ok && full64) {
+                            if (tile + 64 <= past) {
+                                const int r0                = tile & (kWindow - 1);
+                                const std::uint32_t* nk_ptr = nullptr;
+                                std::uint32_t nk_h_m1 = static_cast<std::uint32_t>(kWindow - 1);
+                                std::uint32_t nk_pm1  = 255u;
+                                int nk_y              = 0;
+                                if (tile + 128 <= end) {
+                                    if (tile + 128 <= past) {
+                                        nk_ptr = k_ring_base;
+                                        nk_y   = (tile + 64) & (kWindow - 1);
+                                    } else if (tile + 64 >= past) {
+                                        nk_ptr  = k_live_base;
+                                        nk_h_m1 = live_h_m1;
+                                        nk_pm1  = kLivePitchM1;
+                                        nk_y    = (tile + 64) - past;
+                                    }
+                                }
+                                esimd_attend_full64_2d_m8<true, L1H, L2H>(
+                                    k_ring_base, v_ring_base,
+                                    static_cast<std::uint32_t>(kWindow - 1), 255u, r0, wg_lane,
+                                    q_reg, o_reg, m_vec, z_vec, nk_ptr, nk_h_m1, nk_pm1, nk_y);
+                                continue;
+                            }
+                            if (tile >= past) {
+                                const int y0 = tile - past;
+                                const std::uint32_t* nk_ptr =
+                                    (tile + 128 <= end) ? k_live_base : nullptr;
+                                esimd_attend_full64_2d_m8<StagedLive, L1H, L2H>(
+                                    k_live_base, v_live_base, live_h_m1, kLivePitchM1, y0, wg_lane,
+                                    q_reg, o_reg, m_vec, z_vec, nk_ptr, live_h_m1, kLivePitchM1,
+                                    y0 + 64);
+                                continue;
+                            }
+                        }
+                        esimd_attend_range_m8<Sliding, true, StagedLive, L1H, L2H>(
+                            data, cache, staged_k, staged_v, batch.n, r, first, past, kv_h, begin,
+                            tile, tile + 64, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
+                    }
+                    // Trailing <64 causal keys.
+                    if (tile < end) {
+                        esimd_attend_range_m8<Sliding, true, StagedLive, L1H, L2H>(
+                            data, cache, staged_k, staged_v, batch.n, r, first, past, kv_h, begin,
+                            tile, end, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
+                    }
+                } else {
+                    esimd_attend_range_m8<Sliding, false, StagedLive, L1H, L2H>(
+                        data, cache, staged_k, staged_v, batch.n, r, first, past, kv_h, begin,
+                        align_beg, end, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
+                }
 
                 esimd_write_gated_out_m8<Aligned64>(data, out, col, kv_h, m_half, o_reg, z_vec);
             });
@@ -1630,12 +2185,12 @@ void launch_merge(sycl::queue& queue, const Bf16* data, Batch batch, int parts,
     });
 }
 
-template <bool Sliding, bool Commit, bool Aligned16>
+template <bool Sliding, bool Commit, bool Staged, bool Aligned16>
 void launch_publish(sycl::queue& queue, const Bf16* data, Batch batch, KvStore cache,
-                    const Bf16* keys, const Bf16* values) {
+                    const Bf16* keys, const Bf16* values_bf16, const Fp16* values_fp16) {
     constexpr int kThreads = kHeads * 16; // 32 threads = 2 SG16s = 1 token (8 elems/lane)
     queue.submit([&](sycl::handler& h) {
-        h.parallel_for<PublishKernel<Sliding, Commit, Aligned16>>(
+        h.parallel_for<PublishKernel<Sliding, Commit, Staged, Aligned16>>(
             sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(batch.n) * kThreads),
                               sycl::range<1>(kThreads)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
@@ -1650,20 +2205,37 @@ void launch_publish(sycl::queue& queue, const Bf16* data, Batch batch, KvStore c
                     if (local + kWindow < batch.lengths[r]) { return; }
                 }
                 const int elem_off = lane * 8;
-                const Bf16* src_k  = nullptr;
-                const Bf16* src_v  = nullptr;
+                const auto off     = cache.offset<Sliding>(r, kv_h, batch.pos[col]) + elem_off;
+                if constexpr (Staged) {
+                    const auto base =
+                        (static_cast<std::int64_t>(kv_h) * batch.n + col) * kDim + elem_off;
+                    if constexpr (Aligned16) {
+                        *reinterpret_cast<sycl::uint4*>(cache.k + off) =
+                            *reinterpret_cast<const sycl::uint4*>(keys + base);
+                        *reinterpret_cast<sycl::uint4*>(cache.v + off) =
+                            *reinterpret_cast<const sycl::uint4*>(values_fp16 + base);
+                    } else {
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            cache.k[off + i] = keys[base + i];
+                            cache.v[off + i] = values_fp16[base + i];
+                        }
+                    }
+                    return;
+                }
+                const Bf16* src_k = nullptr;
+                const Bf16* src_v = nullptr;
                 if constexpr (Commit) {
                     const auto base =
                         static_cast<std::int64_t>(col) * kKvDim + kv_h * kDim + elem_off;
                     src_k = keys + base;
-                    src_v = values + base;
+                    src_v = values_bf16 + base;
                 } else {
                     const auto base = static_cast<std::int64_t>(col) * kStride + kQDim +
                                       kv_h * kDim + elem_off;
                     src_k = data + base;
                     src_v = data + base + kKvDim;
                 }
-                const auto off = cache.offset<Sliding>(r, kv_h, batch.pos[col]) + elem_off;
                 if constexpr (Aligned16) {
                     *reinterpret_cast<sycl::uint4*>(cache.k + off) =
                         *reinterpret_cast<const sycl::uint4*>(src_k);
@@ -1759,41 +2331,62 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
                    : static_cast<std::size_t>(n) * kQueries * parts * kPartialStride * sizeof(float);
     auto* scratch =
         parts == 1 ? nullptr : static_cast<float*>(workspace.alloc_bytes(scratch_bytes).data);
+
+    // For sliding prefill, stage compact 256B-pitch [kDim, n, kHeads] K(BF16) & V(FP16) whenever
+    // the caller's arena has spare capacity (always true in model prefill; gracefully skipped for
+    // minimal 256B unit-test arenas). Eliminates 17.4 KB-strided live K/V reads & L2/TLB thrashing!
+    const std::size_t stage_plane_bytes =
+        static_cast<std::size_t>(kHeads) * n * kDim * sizeof(std::uint16_t);
+    const bool use_staged_kv =
+        Sliding && b.ragged &&
+        (workspace.capacity() >= workspace.used() + 2 * stage_plane_bytes + 512);
+    Bf16* staged_k = nullptr;
+    Fp16* staged_v = nullptr;
+    if (use_staged_kv) {
+        staged_k = static_cast<Bf16*>(workspace.alloc_bytes(stage_plane_bytes, 256).data);
+        staged_v = static_cast<Fp16*>(workspace.alloc_bytes(stage_plane_bytes, 256).data);
+    }
+
     auto* projected = static_cast<Bf16*>(x.data);
     auto* output    = static_cast<Bf16*>(y.data);
+
+    const std::uintptr_t ptr_bits =
+        reinterpret_cast<std::uintptr_t>(projected) | reinterpret_cast<std::uintptr_t>(output) |
+        reinterpret_cast<std::uintptr_t>(scratch) | reinterpret_cast<std::uintptr_t>(cache.k) |
+        reinterpret_cast<std::uintptr_t>(cache.v) | reinterpret_cast<std::uintptr_t>(pk.data) |
+        reinterpret_cast<std::uintptr_t>(pv.data) | reinterpret_cast<std::uintptr_t>(staged_k) |
+        reinterpret_cast<std::uintptr_t>(staged_v);
+    const bool aligned16 = (ptr_bits & 15U) == 0;
+    const bool aligned64 = (ptr_bits & 63U) == 0;
 
     // Fuse KV publish into normalize whenever hazard-free:
     // - Global paged: live positions are strictly >= past, while attend reads cache only for < past.
     // - Sliding deferred (DFlash2 verify): writes only disjoint pending_k/pending_v buffers.
     // - Sliding single-token decode (width == 1): live slot (past & 2047) never aliases history
     //   [max(0, past - 2047), past - 1].
-    // Non-deferred multi-token sliding (prefill / width > 1) keeps post-attend publish to preserve
-    // ring-read-before-overwrite semantics.
+    // - Sliding prefill with arena headroom: stages compact K(BF16) & V(FP16) during normalize,
+    //   then copies the trailing window straight from staged buffers in post-attend publish.
     bool published_in_norm = false;
     if constexpr (!Sliding) {
         dispatch_normalize<NormPublish::CachePaged>(queue, projected, batch, norm, cache, nullptr,
-                                                    nullptr);
+                                                    nullptr, nullptr, aligned16);
         published_in_norm = true;
     } else if (pk.data) {
         dispatch_normalize<NormPublish::Pending>(queue, projected, batch, norm, cache,
                                                  static_cast<Bf16*>(pk.data),
-                                                 static_cast<Bf16*>(pv.data));
+                                                 static_cast<Bf16*>(pv.data), nullptr, aligned16);
         published_in_norm = true;
     } else if (!b.ragged && b.width == 1) {
         dispatch_normalize<NormPublish::CacheSliding>(queue, projected, batch, norm, cache, nullptr,
-                                                      nullptr);
+                                                      nullptr, nullptr, aligned16);
         published_in_norm = true;
+    } else if (use_staged_kv) {
+        dispatch_normalize<NormPublish::StagedSliding>(queue, projected, batch, norm, cache,
+                                                       staged_k, nullptr, staged_v, aligned16);
     } else {
         dispatch_normalize<NormPublish::None>(queue, projected, batch, norm, cache, nullptr,
-                                              nullptr);
+                                              nullptr, nullptr, aligned16);
     }
-
-    const std::uintptr_t ptr_bits =
-        reinterpret_cast<std::uintptr_t>(projected) | reinterpret_cast<std::uintptr_t>(output) |
-        reinterpret_cast<std::uintptr_t>(scratch) | reinterpret_cast<std::uintptr_t>(cache.k) |
-        reinterpret_cast<std::uintptr_t>(cache.v);
-    const bool aligned16 = (ptr_bits & 15U) == 0;
-    const bool aligned64 = (ptr_bits & 63U) == 0;
 
     if (parts > 1) {
         if (b.width >= 2) {
@@ -1821,18 +2414,42 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
             }
         }
     } else {
-        if (aligned64) {
-            launch_attend_prefill<Sliding, true>(queue, projected, batch, cache, output);
+        if (use_staged_kv) {
+            if (aligned64) {
+                launch_attend_prefill<Sliding, true, true>(queue, projected, batch, cache, staged_k,
+                                                           staged_v, output);
+            } else {
+                launch_attend_prefill<Sliding, false, true>(queue, projected, batch, cache,
+                                                            staged_k, staged_v, output);
+            }
         } else {
-            launch_attend_prefill<Sliding, false>(queue, projected, batch, cache, output);
+            if (aligned64) {
+                launch_attend_prefill<Sliding, true, false>(queue, projected, batch, cache, nullptr,
+                                                            nullptr, output);
+            } else {
+                launch_attend_prefill<Sliding, false, false>(queue, projected, batch, cache,
+                                                             nullptr, nullptr, output);
+            }
         }
     }
 
     if (!published_in_norm) {
-        if (aligned16) {
-            launch_publish<Sliding, false, true>(queue, projected, batch, cache, nullptr, nullptr);
+        if (use_staged_kv) {
+            if (aligned16) {
+                launch_publish<Sliding, false, true, true>(queue, projected, batch, cache, staged_k,
+                                                           nullptr, staged_v);
+            } else {
+                launch_publish<Sliding, false, true, false>(queue, projected, batch, cache,
+                                                            staged_k, nullptr, staged_v);
+            }
         } else {
-            launch_publish<Sliding, false, false>(queue, projected, batch, cache, nullptr, nullptr);
+            if (aligned16) {
+                launch_publish<Sliding, false, false, true>(queue, projected, batch, cache, nullptr,
+                                                            nullptr, nullptr);
+            } else {
+                launch_publish<Sliding, false, false, false>(queue, projected, batch, cache,
+                                                             nullptr, nullptr, nullptr);
+            }
         }
     }
 }
@@ -1897,11 +2514,11 @@ void commit_sliding_kv(const Tensor& k, const Tensor& v, const Tensor& positions
            reinterpret_cast<std::uintptr_t>(dest.k) | reinterpret_cast<std::uintptr_t>(dest.v)) &
           15U) == 0);
     if (aligned16) {
-        launch_publish<true, true, true>(sycl_detail::queue_from(execution), nullptr, batch, dest,
-                                         k_p, v_p);
+        launch_publish<true, true, false, true>(sycl_detail::queue_from(execution), nullptr, batch,
+                                                dest, k_p, v_p, nullptr);
     } else {
-        launch_publish<true, true, false>(sycl_detail::queue_from(execution), nullptr, batch, dest,
-                                          k_p, v_p);
+        launch_publish<true, true, false, false>(sycl_detail::queue_from(execution), nullptr, batch,
+                                                 dest, k_p, v_p, nullptr);
     }
 }
 

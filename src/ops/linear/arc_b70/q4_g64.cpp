@@ -1,5 +1,6 @@
 #include "ops/linear/arc_b70/common.h"
 
+#include "ninfer/ops/packed_swiglu.h"
 #include "ops/common/host/operands.h"
 
 #include <algorithm>
@@ -621,6 +622,130 @@ std::size_t q4_g64_workspace_bytes(int n, int k, LinearPolicy policy, int min_to
     return align_up_size(
                static_cast<std::size_t>(k_pad64) * static_cast<std::size_t>(ts) * sizeof(bf16), 256) +
            256;
+}
+
+bool q4_g64_supports_esimd_prequantized(const Weight& w, int t) noexcept {
+    return w.qtype == QType::Q4_G64_FP16 && w.layout == QuantLayout::RowSplit &&
+           w.scale_dtype == DType::FP16 && w.group == 64 && w.group_size == 64 && w.ndim == 2 &&
+           w.n > 0 && w.k > 0 && w.shape[0] == w.n && w.shape[1] == w.k &&
+           w.padded_shape[0] == w.n && w.padded_shape[1] >= w.k &&
+           (w.padded_shape[1] % 128) == 0 && w.payload != nullptr && w.qdata != nullptr &&
+           w.scales != nullptr && ((reinterpret_cast<std::uintptr_t>(w.qdata) & 63u) == 0u) &&
+           ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) == 0u) && t >= 5 &&
+           t <= kMaxScratchTokens;
+}
+
+void q4_g64_dispatch_prequantized(sycl::queue& q, const Weight& w, const std::int8_t* x_i8,
+                                  const float* x_scale, std::uint16_t* out, int k_stride, int t,
+                                  int t_scale_stride, MemoryArena& /*workspace*/) {
+    if (!q4_g64_supports_esimd_prequantized(w, t) || x_i8 == nullptr || x_scale == nullptr ||
+        out == nullptr) {
+        throw std::invalid_argument("Q4_G64_FP16 prequantized linear: unsupported operands");
+    }
+    const auto* w_codes  = static_cast<const std::uint8_t*>(w.qdata);
+    const auto* w_scales = static_cast<const sycl::half*>(w.scales);
+    const int n          = w.n;
+    const int k          = w.k;
+    const int padded_k   = w.padded_shape[1];
+    if (t <= 16) {
+        launch_q4_g64_w4a8_esimd_small_t(q, w_codes, w_scales, x_i8, x_scale, nullptr, out, n,
+                                         align_up_int(n, 16), k, padded_k, k_stride, t,
+                                         t_scale_stride, 1);
+    } else {
+        launch_q4_g64_w4a8_esimd_dispatch(q, w_codes, w_scales, x_i8, x_scale, out, n, k, padded_k,
+                                          k_stride, t, t_scale_stride, 1);
+    }
+}
+
+void q4_g64_dispatch_gate_up_swiglu_down_prequantized(sycl::queue& q, const Weight& w_gate_up,
+                                                      const Weight& w_down, const std::int8_t* x_i8,
+                                                      const float* x_scale, std::uint16_t* out,
+                                                      int k_stride, int t, int t_scale_stride,
+                                                      MemoryArena& workspace) {
+    if (w_gate_up.n != 2 * w_down.k || !q4_g64_supports_esimd_prequantized(w_gate_up, t) ||
+        !q4_g64_supports_esimd_prequantized(w_down, t) || x_i8 == nullptr || x_scale == nullptr ||
+        out == nullptr) {
+        throw std::invalid_argument(
+            "Q4_G64_FP16 gate_up_swiglu_down_prequantized: unsupported operands");
+    }
+    auto scope                 = workspace.scope();
+    const int down_k           = w_down.k;
+    const int down_groups      = (down_k + 63) / 64;
+    const int down_k_stride    = small_t_k_stride(down_k);
+    const int down_t_sc        = (t <= 16) ? small_t_scale_stride(t) : padded_t_stride(t);
+    const std::size_t gu_bytes = align_up_size(
+        static_cast<std::size_t>(w_gate_up.n) * static_cast<std::size_t>(t) * sizeof(std::uint16_t),
+        256);
+    const std::size_t i8_bytes =
+        align_up_size(static_cast<std::size_t>(t) * static_cast<std::size_t>(down_k_stride), 256);
+    const std::size_t sc_bytes = align_up_size(
+        static_cast<std::size_t>(down_groups) * static_cast<std::size_t>(down_t_sc) * sizeof(float),
+        256);
+    auto* gu_buf   = static_cast<std::uint16_t*>(workspace.alloc_bytes(gu_bytes, 256).data);
+    auto* act_i8   = static_cast<std::int8_t*>(workspace.alloc_bytes(i8_bytes, 256).data);
+    auto* act_sc   = static_cast<float*>(workspace.alloc_bytes(sc_bytes, 256).data);
+    q4_g64_dispatch_prequantized(q, w_gate_up, x_i8, x_scale, gu_buf, k_stride, t, t_scale_stride,
+                                 workspace);
+    launch_fused_swiglu_quant_x_to_i8_tokmajor<64>(q, gu_buf, act_i8, act_sc, down_k, down_k_stride,
+                                                   t, down_t_sc);
+    q4_g64_dispatch_prequantized(q, w_down, act_i8, act_sc, out, down_k_stride, t, down_t_sc,
+                                 workspace);
+}
+
+void q4_g64_dispatch_gate_up_swiglu_down(const Tensor& x, const Weight& w_gate_up,
+                                         const Weight& w_down, Tensor& out, MemoryArena& workspace,
+                                         CudaExecutionView execution) {
+    if (w_gate_up.n != 2 * w_down.k) {
+        throw std::invalid_argument("Q4_G64_FP16 gate_up_swiglu_down: mismatched MLP dimensions");
+    }
+    validate_q4_g64_weight_core(w_down, out, "Q4_G64_FP16 gate_up_swiglu_down");
+    sycl::queue& q              = sycl_detail::queue_from(execution);
+    const auto* x_base          = static_cast<const std::uint16_t*>(x.data);
+    auto* out_base              = static_cast<std::uint16_t*>(out.data);
+    const int total_t           = x.ne[1];
+    const int k_in              = w_gate_up.k;
+    const int n_out             = w_down.n;
+    const int in_groups         = (k_in + 63) / 64;
+    const int in_k_stride       = small_t_k_stride(k_in);
+    constexpr int kMaxMlpChunk  = 256;
+
+    for (int col = 0; col < total_t;) {
+        const int chunk     = next_token_chunk(total_t - col, kMaxMlpChunk);
+        const auto* x_chunk = x_base + static_cast<std::size_t>(col) * static_cast<std::size_t>(k_in);
+        auto* out_chunk = out_base + static_cast<std::size_t>(col) * static_cast<std::size_t>(n_out);
+        if (q4_g64_supports_esimd_prequantized(w_gate_up, chunk) &&
+            q4_g64_supports_esimd_prequantized(w_down, chunk)) {
+            auto scope           = workspace.scope();
+            const int in_t_sc    = (chunk <= 16) ? small_t_scale_stride(chunk) : padded_t_stride(chunk);
+            const std::size_t i8_bytes = align_up_size(
+                static_cast<std::size_t>(chunk) * static_cast<std::size_t>(in_k_stride), 256);
+            const std::size_t sc_bytes = align_up_size(
+                static_cast<std::size_t>(in_groups) * static_cast<std::size_t>(in_t_sc) *
+                    sizeof(float),
+                256);
+            auto* x_i8 = static_cast<std::int8_t*>(workspace.alloc_bytes(i8_bytes, 256).data);
+            auto* x_sc = static_cast<float*>(workspace.alloc_bytes(sc_bytes, 256).data);
+            launch_quant_x_bf16_to_i8_tokmajor<64>(q, x_chunk, x_i8, x_sc, k_in, in_k_stride, chunk,
+                                                   in_t_sc);
+            q4_g64_dispatch_gate_up_swiglu_down_prequantized(q, w_gate_up, w_down, x_i8, x_sc,
+                                                             out_chunk, in_k_stride, chunk, in_t_sc,
+                                                             workspace);
+        } else {
+            auto scope = workspace.scope();
+            const std::size_t gu_bytes = align_up_size(
+                static_cast<std::size_t>(w_gate_up.n) * static_cast<std::size_t>(chunk) * 2ULL, 256);
+            const std::size_t act_bytes = align_up_size(
+                static_cast<std::size_t>(w_down.k) * static_cast<std::size_t>(chunk) * 2ULL, 256);
+            Tensor gu_t(workspace.alloc_bytes(gu_bytes, 256), DType::BF16, {w_gate_up.n, chunk});
+            Tensor act_t(workspace.alloc_bytes(act_bytes, 256), DType::BF16, {w_down.k, chunk});
+            Tensor x_t(const_cast<std::uint16_t*>(x_chunk), x.device, DType::BF16, {k_in, chunk});
+            Tensor out_t(out_chunk, out.device, DType::BF16, {n_out, chunk});
+            q4_g64_dispatch(x_t, w_gate_up, gu_t, LinearPolicy::AllowA8, &workspace, execution);
+            ops::packed_swiglu_linear(gu_t, act_t, w_down, out_t, LinearPolicy::AllowA8, workspace,
+                                      execution);
+        }
+        col += chunk;
+    }
 }
 
 void q4_g64_dispatch_fused_swiglu(const Tensor& gate_up, const Weight& w, Tensor& out,

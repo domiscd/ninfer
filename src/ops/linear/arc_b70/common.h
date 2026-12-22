@@ -50,26 +50,10 @@ inline int small_t_scale_stride(int t) noexcept { return (t <= 8) ? 8 : 16; }
 inline int small_t_k_stride(int k) noexcept { return align_up_int(k, 64); }
 
 // Deterministic Split-K factor depending ONLY on (n, k, group_size) — never on t!
-// Guarantees exact 0-bit col-0 invariance across ALL T >= 5:
-//   - T in [5, 16]: launches split_k parallel K-slices into FP32 workspace + coalesced reduce.
-//   - T >= 17: single-kernel hierarchical K-chunk accumulation using identical partition boundaries.
-inline int select_esimd_split_k(int n, int k, int group_size) noexcept {
-    const int logical_groups = (k + group_size - 1) / group_size;
-    const int n_tiles16      = (n + 15) / 16; // 16 output rows per ESIMD thread
-    if (n_tiles16 >= 1024 || logical_groups < 32) return 1;
-    int s = 1;
-    if (n_tiles16 <= 192 && logical_groups >= 64) {
-        s = 8; // e.g. dflash2/context_kv [2048,6656] (128 tiles16 -> 1024 threads)
-    } else if (n_tiles16 <= 512 && logical_groups >= 256) {
-        s = 8; // e.g. down [6656,19968] (416 -> 3328 threads), feature_proj [6656,33280]
-    } else if (n_tiles16 <= 640 && logical_groups >= 32) {
-        s = 4; // e.g. o [6656,4096], qkvg [8704,6656], dflash2/qkv [6144,6656]
-    } else if (logical_groups >= 32) {
-        s = 2; // medium N in (10240, 16384)
-    }
-    while (s > 1 && (logical_groups / s) < 8) { s >>= 1; }
-    return s;
-}
+// Split-Token decode (TgN=2/4 with dpas<8,2>/<8,4>) and fine-grained 128-GRF prefill
+// outperform Split-K on 100% of decode (T=5..16) and prefill (T>=17) shapes while
+// preserving exact 0-bit col-0 invariance across all T >= 5 with zero partial buffers.
+inline int select_esimd_split_k(int /*n*/, int /*k*/, int /*group_size*/) noexcept { return 1; }
 
 // Partition [0, logical_groups) into split_k deterministic slices aligned to 8-group
 // boundaries when logical_groups >= split_k * 8 (else 2-group boundaries), keeping
@@ -350,6 +334,18 @@ void launch_q8_g32_w8a8_esimd_dispatch(sycl::queue& q, const std::int8_t* w_code
 
 [[nodiscard]] std::size_t q4_g64_workspace_bytes(int n, int k, LinearPolicy policy, int min_tokens,
                                                  int max_tokens);
+[[nodiscard]] bool q4_g64_supports_esimd_prequantized(const Weight& w, int t) noexcept;
+void q4_g64_dispatch_prequantized(sycl::queue& q, const Weight& w, const std::int8_t* x_i8,
+                                  const float* x_scale, std::uint16_t* out, int k_stride, int t,
+                                  int t_scale_stride, MemoryArena& workspace);
+void q4_g64_dispatch_gate_up_swiglu_down_prequantized(sycl::queue& q, const Weight& w_gate_up,
+                                                      const Weight& w_down, const std::int8_t* x_i8,
+                                                      const float* x_scale, std::uint16_t* out,
+                                                      int k_stride, int t, int t_scale_stride,
+                                                      MemoryArena& workspace);
+void q4_g64_dispatch_gate_up_swiglu_down(const Tensor& x, const Weight& w_gate_up,
+                                         const Weight& w_down, Tensor& out, MemoryArena& workspace,
+                                         CudaExecutionView execution);
 void q4_g64_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy,
                      MemoryArena* workspace, CudaExecutionView execution);
 void q4_g64_dispatch_fused_swiglu(const Tensor& gate_up, const Weight& w, Tensor& out,

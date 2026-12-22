@@ -72,7 +72,8 @@ int run_case(std::int32_t width, std::int32_t batch, std::uint32_t seed, bool gr
     Tensor input_tensor(device_input.memory, DType::BF16, {kRows, width, batch});
     Tensor weight_tensor(device_weight.memory, DType::BF16, {kRows});
     Tensor output_tensor(output.span(), DType::BF16, {kRows, (width - 1) * batch});
-    if (graph) {
+#if NINFER_BACKEND_CUDA
+    if (graph && decode_graphs_supported()) {
         cuda_check(cudaStreamSynchronize(nullptr), "finish fixture initialization");
         cudaStream_t stream = nullptr;
         cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
@@ -92,7 +93,9 @@ int run_case(std::int32_t width, std::int32_t batch, std::uint32_t seed, bool gr
             }
         }
         cuda_check(cudaStreamDestroy(stream), "destroy stream");
-    } else {
+    } else
+#endif
+    {
         ops::rmsnorm_pack_tail(input_tensor, weight_tensor, kEps, output_tensor,
                                ninfer::test::cuda_environment().default_execution);
         cuda_synchronize();

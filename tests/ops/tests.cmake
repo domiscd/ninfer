@@ -44,6 +44,39 @@ if(NOT NINFER_BACKEND_CUDA)
     include("${CMAKE_CURRENT_LIST_DIR}/elementwise/tests.cmake")
     include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm/tests.cmake")
 
+    # Phase 4 DFlash2 SYCL op qualification suites for arc_b70.
+    ninfer_add_op_test(ninfer_sliding_window_attention_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sliding_window_attention.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_draft_sliding_attention_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/sliding_window_attention.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_muse_grouped_conv_prepare_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_grouped_conv_prepare.cpp"
+      LIBRARIES ninfer_ops)
+    target_compile_definitions(ninfer_muse_grouped_conv_prepare_test PRIVATE NINFER_TEST_MUSE_GLIMMER=1)
+    ninfer_add_op_test(ninfer_dynamic_grouped_conv_prepare_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_grouped_conv_prepare.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_kv_cache_append_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/kv_cache/append_main.cpp"
+              "${CMAKE_CURRENT_LIST_DIR}/kv_cache/append_full.cpp"
+              "${CMAKE_CURRENT_LIST_DIR}/kv_cache/append_prefix.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_rmsnorm_rope_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rmsnorm_rope.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_draft_rope_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/draft_helpers/draft_rope.cpp"
+              "${CMAKE_CURRENT_LIST_DIR}/rope/rmsnorm_rope.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_rmsnorm_pack_tail_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rmsnorm_pack_tail.cpp"
+      LIBRARIES ninfer_ops)
+    ninfer_add_op_test(ninfer_dflash2_arc_b70_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash2_arc_b70.cpp"
+      LIBRARIES ninfer_ops)
+
     # Intel icx defaults to /fp:fast; ensure host FP64 oracles keep IEEE subnormals/NaNs.
     if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
       set(_ninfer_oracle_precise_flag -fp-model=precise)

@@ -64,7 +64,13 @@ elseif(NINFER_TARGET STREQUAL "arc_b70")
   # Phase 1 base ops host utilities; Phase 2-4 SYCL op families register explicitly here.
   target_sources(ninfer_ops PRIVATE
     weight_input.cpp
-    common/host/operands.cpp)
+    common/host/operands.cpp
+    dynamic_grouped_conv/arc_b70/dynamic_grouped_conv.cpp
+    kv_cache/arc_b70/kv_cache_append.cpp
+    linear/topk/arc_b70/vocabulary_top16.cpp
+    normalization/rmsnorm_pack_tail/arc_b70/rmsnorm_pack_tail.cpp
+    rope/arc_b70/rmsnorm_rope.cpp
+    softmax_attention/sliding_window/arc_b70/sliding_window_attention.cpp)
   include("${CMAKE_CURRENT_LIST_DIR}/elementwise/arc_b70/sources.cmake")
   include("${CMAKE_CURRENT_LIST_DIR}/embedding/arc_b70/sources.cmake")
   include("${CMAKE_CURRENT_LIST_DIR}/indexing/arc_b70/sources.cmake")

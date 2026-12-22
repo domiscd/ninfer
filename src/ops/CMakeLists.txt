@@ -65,4 +65,7 @@ elseif(NINFER_TARGET STREQUAL "arc_b70")
   target_sources(ninfer_ops PRIVATE
     weight_input.cpp
     common/host/operands.cpp)
+  include("${CMAKE_CURRENT_LIST_DIR}/sampling/arc_b70/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/overlay/arc_b70/sources.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/sequence/arc_b70/sources.cmake")
 endif()

@@ -2,15 +2,27 @@ ninfer_add_test(ninfer_context_bucket_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/co
 target_include_directories(ninfer_context_bucket_test PRIVATE ${PROJECT_SOURCE_DIR}/bench/ops)
 set_tests_properties(ninfer_context_bucket_test PROPERTIES LABELS "ops")
 
-if(NOT NINFER_BACKEND_CUDA)
-  # Phase 2-4 SYCL op families register their qualification suites explicitly here as they land.
-  return()
-endif()
-
 add_library(ninfer_op_suite STATIC "${CMAKE_CURRENT_LIST_DIR}/suite.cpp")
 ninfer_test_includes(ninfer_op_suite)
 ninfer_op_oracle_options(ninfer_op_suite)
 target_link_libraries(ninfer_op_suite PUBLIC ninfer_core)
+
+if(NOT NINFER_BACKEND_CUDA)
+  # Phase 2-4 SYCL op families register their qualification suites explicitly here as they land.
+  set(ninfer_arc_b70_sampling_overlay_tests
+    candidate_logprobs
+    target_logprobs
+    prepare_verify
+    prepare_masked_block)
+  foreach(op IN LISTS ninfer_arc_b70_sampling_overlay_tests)
+    ninfer_add_op_test(ninfer_${op}_test
+      SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_${op}.cpp"
+      LIBRARIES ninfer_ops ninfer_op_suite)
+  endforeach()
+  include("${CMAKE_CURRENT_LIST_DIR}/sampling/tests.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/overlay/tests.cmake")
+  return()
+endif()
 
 set(ninfer_op_tests
   add_bias

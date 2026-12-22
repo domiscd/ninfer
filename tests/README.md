@@ -508,6 +508,8 @@ sliding window, video reuse, prompt taps, and an independent CausalScoring insta
 The invariance cases compare greedy IDs and raw token logprobs across solo and paired
 decode, graph and eager execution, and 256- and 3,072-position prefill chunks. They test
 target-only and seven-token speculation separately.
+They first compare one system-plus-question prompt prefilled whole, cut after the system
+block by a publishing request, and resumed from the state that request published.
 The last two force preemption with two private histories in small device pools and verify
 that replay preserves output and prompt readout counts. See [qualification](../docs/performance.md#muse-glimmer-15-30b)
 for the reference comparison and hardware actually tested.

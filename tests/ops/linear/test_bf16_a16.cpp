@@ -116,6 +116,16 @@ struct Geometry {
 };
 
 constexpr std::array kNewGeometries{
+#if NINFER_TARGET_RTX5090
+    Geometry{768, 1536, {1, 8, 256}},
+    Geometry{2304, 768, {1, 8, 256}},
+    Geometry{768, 768, {1, 8, 256}},
+    Geometry{3072, 768, {1, 8, 256}},
+    Geometry{768, 3072, {1, 8, 256}},
+    Geometry{3072, 3072, {1, 8, 256}},
+    Geometry{1024, 3072, {1, 8, 256}},
+    Geometry{248320, 1024, {1, 16}},
+#endif
     Geometry{48, 2560, {1, 8, 12, 16, 128}},
     Geometry{96, 2560, {1, 4, 16, 128, 512}},
     Geometry{1664, 2560, {1, 16, 48, 64, 96, 128, 512}},
@@ -317,6 +327,11 @@ constexpr std::array kInklingGeometries{
                                  1344, 1600, 3920}},
     InklingGeometry{2304, 4096,
                     {1, 24, 48, 64, 128, 192, 256, 320, 448, 576, 896, 1152, 2632}},
+    InklingGeometry{10240, 2048,
+                    {1, 3, 4, 7, 8, 16, 17, 24, 32, 33, 48, 49, 64, 65, 96, 97, 128, 129, 192, 193}},
+    InklingGeometry{2048, 4096, {1, 32, 33, 128, 129}},
+    InklingGeometry{2048, 4608, {1, 2, 3, 8, 9, 24, 25, 64, 65, 96, 97, 128, 129, 256, 257, 512, 513}},
+    InklingGeometry{2048, 2048, {1, 32, 33, 128, 129}},
 };
 
 int inkling_bf16_operands(int n, int k, std::uint32_t seed) {
@@ -473,16 +488,17 @@ int run_bf16(int selected_n = 0, int selected_k = 0) {
     for (const ProjectionFixture shape :
          {ProjectionFixture{640, 2560, 433U}, ProjectionFixture{2560, 2560, 439U},
           ProjectionFixture{10240, 2560, 443U}, ProjectionFixture{13312, 2560, 449U},
-          ProjectionFixture{248320, 2560, 457U}, ProjectionFixture{2560, 6144, 461U}}) {
+          ProjectionFixture{248320, 2560, 457U}, ProjectionFixture{248320, 2048, 463U},
+          ProjectionFixture{2560, 6144, 461U}}) {
         if (selected_n && (shape.n != selected_n || shape.k != selected_k)) continue;
         found = true;
         using namespace ninfer::test::linear;
         std::vector<Invocation> calls;
-        for (int tokens : {1, 2, 3, 4, 5, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49,
+        for (int tokens : {1, 2, 3, 4, 5, 8, 15, 16, 17, 24, 31, 32, 33, 47, 48, 49,
                            63, 64, 65, 95, 96, 97, 127, 128, 129, 191, 192, 193,
                            511, 512, 513, 640, 641, 1024, 1536, 2048, 2049})
             calls.push_back({tokens});
-        for (int tokens : {1, 4, 5, 17, 33, 48, 49, 65, 129, 513})
+        for (int tokens : {1, 3, 4, 8, 16, 17, 24, 33, 48, 49, 64, 65, 129, 513})
             calls.push_back({tokens, CallForm::Policy, ops::LinearPolicy::A16Only, true});
         failures += run_shape("BF16 Flash-Next Linear", ActivationCompute::A16, make_bf16_weight,
                               bf16_fixture(shape.n, shape.k, shape.seed, Comparison::Sampled, calls));

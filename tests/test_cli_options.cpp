@@ -69,6 +69,7 @@ void test_arguments() {
     const auto& engine  = defaults.launch.engine;
     require(engine.max_context == 8192 &&
                 engine.linear_state_dtype == ninfer::LinearStateDType::Float32 &&
+                engine.ple_placement == ninfer::PlePlacement::Auto &&
                 engine.context_capacity.mode == ninfer::ContextCapacityMode::Automatic &&
                 engine.memory_headroom_bytes == (1ULL << 30),
             "shared context defaults differ");
@@ -107,6 +108,8 @@ void test_arguments() {
                                                {"--seed", "18446744073709551616"},
                                                {"--temperature", "nan"},
                                                {"--linear-state-dtype", "fp16"},
+                                               {"--ple-placement", "nvme"},
+                                               {"--spec", "mtp", "--draft-tokens", "8"},
                                                {"--spec", "dflash2", "--draft-tokens", "16"}}) {
         std::vector<std::string> args{"ninfer", "model.ninfer", "--prompt", "hello"};
         args.insert(args.end(), suffix.begin(), suffix.end());
@@ -120,6 +123,12 @@ void test_arguments() {
     require(parse({"ninfer", "model.ninfer", "--prompt", "x", "--regex", ""}).constraint.kind ==
                 ConstraintKind::Regex,
             "empty regex was treated as absent");
+    for (const auto* depth : {"6", "7"}) {
+        const auto config = parse(
+            {"ninfer", "model.ninfer", "--prompt", "x", "--spec", "mtp", "--draft-tokens", depth});
+        require(config.launch.engine.speculative.draft_tokens == std::stoul(depth),
+                "Qwen4Exp draft depth rejected before model selection");
+    }
     for (const auto* backend : {"mtp", "dflash", "dflash2"}) {
         const auto configured = parse({"ninfer", "model.ninfer", "--prompt", "x", "--spec", backend,
                                        "--draft-tokens", "3", "--vision"});
@@ -127,6 +136,15 @@ void test_arguments() {
                     configured.launch.engine.enable_vision,
                 "speculative and Vision controls were not retained");
     }
+    require(parse({"ninfer", "model.ninfer", "--prompt", "x", "--ple-placement", "host"})
+                    .launch.engine.ple_placement == ninfer::PlePlacement::Host &&
+                parse({"ninfer", "model.ninfer", "--prompt", "x", "--ple-placement", "device"})
+                        .launch.engine.ple_placement == ninfer::PlePlacement::Device &&
+                parse({"ninfer", "model.ninfer", "--prompt", "x", "--ple-placement", "disk"})
+                        .launch.engine.ple_placement == ninfer::PlePlacement::Disk &&
+                serve({"ninfer-serve", "model.ninfer", "--ple-placement", "host"})
+                        .launch.engine.ple_placement == ninfer::PlePlacement::Host,
+            "PLE placement CLI values did not parse");
 }
 
 void test_speculative_length_policy(const Files& files) {

@@ -89,7 +89,9 @@ struct ContextReleaseSet {
     std::vector<HistoryId> histories;
     std::vector<MetadataRelease> catalog;
     [[nodiscard]] ContextReleaseSet replicas(ContextMemory) const;
+    void clear() noexcept;
     void normalize();
+    void append(const ContextReleaseSet&);
     void merge(const ContextReleaseSet&);
     void subtract(const ContextReleaseSet&);
     bool operator==(const ContextReleaseSet&) const;
@@ -186,6 +188,34 @@ struct ContextUsage {
     std::vector<std::uint64_t> kv_page_groups;
 };
 
+struct HostReleaseMeasureTable {
+    struct DomainEntry {
+        ContextDomainId domain;
+        std::uint64_t raw_bytes   = 0;
+        std::uint32_t class_begin = 0;
+        std::uint32_t class_end   = 0;
+    };
+
+    struct ClassCount {
+        std::uint32_t record_class = 0;
+        std::uint32_t count        = 0;
+    };
+
+    struct ObjectEntry {
+        std::uint32_t domain_begin     = 0;
+        std::uint32_t domain_end       = 0;
+        std::uint64_t metadata_objects = 0;
+
+        [[nodiscard]] bool has_host_records() const noexcept {
+            return domain_begin < domain_end;
+        }
+    };
+
+    std::vector<ObjectEntry> objects;
+    std::vector<DomainEntry> domains;
+    std::vector<ClassCount> classes;
+};
+
 class ContextDirectory {
 public:
     explicit ContextDirectory(ContextDirectorySpec);
@@ -210,6 +240,19 @@ public:
 
     [[nodiscard]] std::size_t pool_count() const noexcept { return pools_.size(); }
 
+    [[nodiscard]] std::uint64_t residency_revision() const noexcept {
+        std::uint64_t rev = states_.residency_revision();
+        for (const auto& entry : pools_) rev += entry->pages().residency_revision();
+        return rev;
+    }
+
+    [[nodiscard]] bool has_host_context() const noexcept {
+        for (const auto& rank : spec_.ranks)
+            if (rank.host_bytes != 0) return true;
+        return false;
+    }
+
+    [[nodiscard]] bool device_needs_proactive_demote() const noexcept;
     [[nodiscard]] ContextAssessment assess(const ContextDemand&,
                                            const ContextReleaseSet& = {}) const;
     [[nodiscard]] ContextReserveResult reserve(const ContextDemand&);
@@ -219,6 +262,9 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> release_limits(const ContextAssessment&) const;
     [[nodiscard]] runtime::ContextReleaseMeasure release_measure(const ContextReleaseSet&,
                                                                  const ContextAssessment&) const;
+    void append_host_release_measure(HostReleaseMeasureTable&, const ContextReleaseSet&) const;
+    [[nodiscard]] std::vector<runtime::ContextReleaseMeasure>
+    release_measures(const HostReleaseMeasureTable&, const ContextAssessment&) const;
     [[nodiscard]] std::size_t useful_release_bytes(const ContextReleaseSet&,
                                                    const ContextAssessment&) const;
     [[nodiscard]] ContextReleaseSet state_release(StateId) const;

@@ -22,6 +22,7 @@ struct ProposalStepCapture {
 
 struct ProposalCapture {
     GraphBody prefix;
+    GraphBody lookup;
     std::vector<ProposalStepCapture> steps;
     cudaStream_t handoff_stream = nullptr;
     GraphBody before_readback, readback, drafts_ready, verify_ids;
@@ -31,6 +32,7 @@ struct ProposalReplay {
     std::span<const ops::ContextBucket> buckets;
     std::optional<std::uint32_t> slot;
     bool readback = false;
+    bool lookup   = false;
 };
 
 // The same proposal sequence can be recorded alone or before the resident target.
@@ -38,12 +40,16 @@ class ProposalBody {
 public:
     ProposalBody(DeviceContext&, const ProposalCapture&);
 
-    void record(CudaExecutionView, ParallelExecution*, const ProposalCapture&, bool gate_steps);
+    // An independent target prefix and the verify-ID epilogue can run on the main stream
+    // while the final draft copies are in flight. Both streams rejoin inside the capture.
+    void record(CudaExecutionView, ParallelExecution*, const ProposalCapture&, bool gate_steps,
+                const GraphBody& independent_prefix = {});
     void finish(const CommunicationGraphWork&);
     void add_calibration(DecodeGraphExecutable&, GraphPatchCalibration&);
 
     [[nodiscard]] const CommunicationGraphWork*
     select(DecodeGraphExecutable&, const ProposalReplay&, std::uint32_t active_steps);
+    void reset_installed_cache() noexcept;
 
 private:
     struct Step {
@@ -54,11 +60,21 @@ private:
 
     std::vector<Step> steps_;
     std::optional<CudaCompletionEvent> fork_, join_;
-    DecodeGraphSection draft_readback_;
+    DecodeGraphSection draft_readback_, first_neural_step_, lookup_;
+    bool has_lookup_ = false;
     MtpGraphSteps gates_;
 };
 
+// A separately launchable prefix ends immediately before the body's slot handoff.
+struct ResidentPrefixCapture {
+    std::size_t layers;
+    ReadoutCapture forward;
+    // Exact MTP depths in ascending order, each followed by the same target prefix.
+    std::vector<ProposalCapture> proposals;
+};
+
 struct ResidentTargetCapture {
+    std::optional<ResidentPrefixCapture> prefix;
     std::vector<ContextBucketBinding> readouts;
     SlotPatchSite::Capture handoff;
     // The readback stream must already participate in this capture.
@@ -68,6 +84,10 @@ struct ResidentTargetCapture {
     GraphBody head;
     // Optional device-only decision after the body and its head section.
     GraphBody decision;
+    // Optional device-driven optimistic commit after decision (may append cudaGraphCondTypeIf nodes).
+    GraphBody optimistic_commit;
+    // Optional callback sink receiving the kernel recorder for L2 accessPolicyWindow during prepare.
+    std::function<void(const GraphBody&)>* access_policy_recorder = nullptr;
 };
 
 struct OffloadedLayerCapture {
@@ -103,6 +123,7 @@ struct TargetReplay {
     std::int32_t active_tokens = 0;
     ProposalReplay proposal;
     bool decision = false;
+    std::optional<cudaAccessPolicyWindow> access_policy_window;
 };
 
 enum class TargetProgress { Complete, WaitingLayer, AwaitingHook };
@@ -111,13 +132,41 @@ class ResidentBody {
 public:
     void prepare(DeviceContext&, ParallelExecution*, GraphPreparation&,
                  const ResidentTargetCapture&, const ProposalCapture*, bool gate_steps);
-    void start(CudaExecutionView, const TargetReplay&, std::uint32_t active_steps);
+    [[nodiscard]] TargetProgress start(CudaExecutionView, const TargetReplay&,
+                                       std::uint32_t active_steps);
+    void begin_prefix(CudaExecutionView, const TargetReplay&, std::uint32_t active_steps = 0);
+    [[nodiscard]] TargetProgress advance_until(std::size_t) const;
+    void launch_hook(std::uint32_t);
+    [[nodiscard]] TargetProgress poll() const noexcept;
+    void cancel() noexcept;
+    [[nodiscard]] std::optional<std::size_t> hook_layer() const noexcept;
+
+    [[nodiscard]] bool supports_decision() const noexcept { return decision_.has_value(); }
+
+    [[nodiscard]] std::size_t prefix_proposal_depths() const noexcept;
 
 private:
+    struct PrefixSegment {
+        GraphSegment graph;
+        std::vector<ContextBucketSite> sites;
+        std::optional<ProposalBody> proposal;
+    };
+
+    struct Prefix {
+        std::vector<PrefixSegment> segments;
+        std::size_t layers;
+        std::optional<CudaExecutionView> active;
+    };
+
+    void apply_access_policy(const TargetReplay&);
+    void select_body(const TargetReplay&);
+    std::unique_ptr<Prefix> prefix_;
     std::optional<ProposalBody> proposal_;
     std::vector<ContextBucketSite> main_sites_;
     std::optional<SlotPatchSite> handoff_;
-    DecodeGraphSection head_, readback_, decision_;
+    DecodeGraphSection head_, readback_;
+    std::optional<DecodeGraphSection> decision_;
+    DecodeGraphAccessPolicyGroup access_policy_;
     GraphSegment graph_;
     ParallelExecution* parallel_ = nullptr;
 };
@@ -180,6 +229,9 @@ public:
     void cancel();
 
     [[nodiscard]] std::optional<std::size_t> hook_layer() const noexcept;
+
+    [[nodiscard]] bool supports_decision() const noexcept;
+    [[nodiscard]] std::size_t prefix_proposal_depths() const noexcept;
 
     std::size_t workspace_bytes = 0;
 

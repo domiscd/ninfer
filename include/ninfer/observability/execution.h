@@ -360,13 +360,21 @@ struct SpeculativeStats {
     std::vector<std::uint64_t> accepted_per_position;
 };
 
+enum class ThinkingControlReason : std::uint8_t {
+    None,
+    Budget,
+    LoopGuard,
+};
+
 struct ThinkingBudgetStats {
     std::optional<std::uint32_t> configured_budget;
+    bool loop_guard_enabled = false;
     // Model-origin tokens accepted while thinking remained open, with or without a budget.
     std::uint32_t model_thinking_tokens = 0;
     // Complete tokenizer-derived target-control suffix committed by Engine.
     std::uint32_t injected_tokens = 0;
     bool applied                  = false;
+    ThinkingControlReason reason  = ThinkingControlReason::None;
 };
 
 enum class ConstraintCacheAccess : std::uint8_t { Hit, Built, Waited };

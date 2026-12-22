@@ -113,8 +113,9 @@ stage_nvfp4_a4_weight(const std::uint8_t* __restrict__ codes,
     }
 
     if constexpr (RowPolicy::kContiguous &&
-                  (Schedule::kBlockRows == 64 || Schedule::kBlockRows % 128 == 0)) {
-        static_assert((Schedule::kBlockRows % 64) == 0);
+                  (Schedule::kBlockRows == 32 || Schedule::kBlockRows == 64 ||
+                   Schedule::kBlockRows % 128 == 0)) {
+        static_assert((Schedule::kBlockRows % 32) == 0);
         constexpr int kScaleRowTiles = Schedule::kBlockRows >= 128 ? Schedule::kBlockRows / 128 : 1;
         constexpr int kQuartilesPerTile =
             Schedule::kBlockRows >= 128 ? 4 : Schedule::kBlockRows / 32;
@@ -251,7 +252,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
                 const int scale_row = warp_n * Schedule::kWarpRows + mma_n * 8 + sfb_row;
                 const std::uint8_t* scale_address;
                 if constexpr (RowPolicy::kContiguous &&
-                              (Schedule::kBlockRows == 64 || Schedule::kBlockRows % 128 == 0)) {
+                              (Schedule::kBlockRows == 32 || Schedule::kBlockRows == 64 ||
+                               Schedule::kBlockRows % 128 == 0)) {
                     constexpr int kQuartilesPerTile =
                         Schedule::kBlockRows >= 128 ? 4 : Schedule::kBlockRows / 32;
                     constexpr int kScaleBytesPerTask = kQuartilesPerTile * 4;

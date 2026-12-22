@@ -475,6 +475,60 @@ StateImage/KV snapshot at frontier 7, where `tokens_per_row=4` leaves one valid 
 three-entry raw tail. Native transaction tests exercise the corresponding model-owned source,
 capture, retirement, recovery and consecutive decode/terminal paths.
 
+## Muse Glimmer 1.5
+
+The host-only `ninfer_muse_glimmer_frontend_test` checks message routing, transactional
+decoding, typed ATEM arguments, disabled reasoning with and without tools,
+prompt cache boundaries, visual layout and timestamp expansion. The HTTP check
+also compares the tool prompt with the official tokenizer IDs for an empty private
+block and verifies a required call with no generated reasoning.
+`ninfer_grouped_attention_test`, `ninfer_muse_projections_test` and
+`ninfer_muse_grouped_conv_prepare_test` exercise the production CUDA routes against
+independent numerical oracles. The sliding-cache append suite covers multiple wraps.
+
+The optional real-model test uses the [full NVFP4 artifact](../docs/weight-conversion.md#muse-glimmer-15-30b).
+It skips without `NINFER_TEST_MUSE_GLIMMER_ARTIFACT`. Run one GPU test at a time.
+
+```bash
+export NINFER_TEST_MUSE_GLIMMER_ARTIFACT=/models/muse-full.ninfer
+build/tests/ninfer_muse_glimmer_real_test
+build/tests/ninfer_muse_glimmer_real_test 0 15
+build/tests/ninfer_muse_glimmer_real_test invariance
+build/tests/ninfer_muse_glimmer_real_test invariance 7
+build/tests/ninfer_muse_glimmer_real_test pressure
+build/tests/ninfer_muse_glimmer_real_test pressure dflash2
+```
+
+The first two invocations select graph with seven draft tokens and eager with fifteen.
+They compare all 794 prompt IDs in a typed tool history against the official NVFP4
+chat template and tokenizer (Transformers 5.19, revision
+`10be8b0abc62ea899ac715f7d9ad29517b203604`). They also cover reasoning budgets,
+seeded sampling, mixed requests, a prefill longer than the
+sliding window, video reuse, prompt taps, and an independent CausalScoring instance.
+The invariance cases compare greedy IDs and raw token logprobs across solo and paired
+decode, graph and eager execution, and 256- and 3,072-position prefill chunks. They test
+target-only and seven-token speculation separately.
+The last two force preemption with two private histories in small device pools and verify
+that replay preserves output and prompt readout counts. See [qualification](../docs/performance.md#muse-glimmer-15-30b)
+for the reference comparison and hardware actually tested.
+
+To check every quantized binding and activation multiplier against the original local
+safetensors, keep the full artifact variable set and provide both source directories.
+
+```bash
+export NINFER_TEST_MUSE_GLIMMER_NVFP4=/models/Muse-Glimmer-1.5-30B-NVFP4
+export NINFER_TEST_MUSE_GLIMMER_ASSISTANT=/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+python -m pytest tests/convert/test_muse_glimmer_real.py
+```
+
+To verify the same token IDs and request validation over HTTP, start the
+[example server](../docs/maintainer/muse-glimmer.md#serving) and run the test with
+Python 3.11. It uses the standard library.
+
+```bash
+NINFER_TEST_MUSE_GLIMMER_URL=http://127.0.0.1:18015 python tests/models/muse_glimmer/test_http_real.py
+```
+
 ## DFlash2 Engine integration
 
 The DFlash prefill regression checks actual KV contents after a StateImage fork and a conflicting
@@ -528,6 +582,36 @@ checks are `ninfer_cli_options_test`, `ninfer_serve_options_test` and
 file/argv provenance, fork controls and literal/inline child arguments. The Windows
 `ninfer_supervisor_test` also checks child edits and resolved memory-plan controls.
 
+### Supervisor browser smoke test
+
+With a managed local Supervisor and a ready engine, run the optional workstation check with
+Node, an existing `playwright-core` module on the Node search path, and its Chromium browser.
+
+```bash
+node tests/test_supervisor_workstation.cjs http://127.0.0.1:8099/
+```
+
+Append `apps/ninfer-supervisor/dashboard.html` to preview a local dashboard against the same
+service before rebuilding. The check uses isolated browser contexts at desktop, tablet and
+phone sizes. It checks every page and section, chart layout, keyboard navigation, draft
+handoff, model discovery, filtering and Settings discard. It compares page edges and title
+positions across all 56 directed page transitions, including scroll reset and browser history.
+It blocks requests outside the specified origin and all methods except GET. For OCR inference
+use the built-in sample separately on a healthy LightOnOCR sidecar. Run
+`python tests/test_supervisor_ocr.py --url http://127.0.0.1:8099` with Python 3.11
+to check local upload validation, PDF rendering and recognition of a synthetic page.
+
+For the Embeddings playground, point the separate check at the Supervisor and its local
+EmbeddingGemma-2 sidecar. This check sends synthetic text to both endpoints and requires
+a sidecar that accepts a direct local request without credentials. It compares displayed
+scores with independently normalized vectors at native, 512, 256 and 128 dimensions on
+desktop and phone. It also simulates unordered responses, malformed vectors, errors and
+cancellation inside the browser.
+
+```bash
+node tests/test_supervisor_embeddings.cjs http://127.0.0.1:8099/ http://127.0.0.1:8011/
+```
+
 ## Expert sources and replicas
 
 `ninfer_weight_bank_test` checks local matrix/plane addressing for INT, NVFP4 and block-FP8.
@@ -546,6 +630,13 @@ fixed tensors on GPU. This checks storage and binding, not mixed MoE execution:
 build/tests/ninfer_qwen3_5_loading_real_test --artifact out/qwen3_6_35b_a3b.ninfer \
   --vision --speculative mtp --host-experts
 ```
+
+For the Qwen4-35B-A3B runtime shortlist, `ninfer_qwen4_exp_shortlist_test` checks fixed
+token bounds, framing IDs, duplicate suppression and incremental request history.
+`ninfer_linear_indexed_gather_test` checks gathered logits and masked per-lane proposal
+confidence against independent numerical references, including CUDA graph replay.
+`ninfer_qwen4_exp_reclaim_real_test` checks physical release quotes for shared checkpoint
+subsets and aliases with an actual artifact.
 
 Qwen4Exp loading/resources can be checked independently of the public Engine route:
 

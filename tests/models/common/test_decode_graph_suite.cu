@@ -25,6 +25,10 @@ __global__ void add(unsigned* values, unsigned amount) { *values += amount; }
 
 __global__ void add_from(unsigned* output, const unsigned* input) { *output += *input; }
 
+__global__ void set_cond_from(cudaGraphConditionalHandle handle, const unsigned* flag) {
+    cudaGraphSetConditional(handle, *flag);
+}
+
 struct Fixture {
     DeviceContext& device;
     DeviceBuffer storage{device.device(), 16 * sizeof(unsigned)};
@@ -163,6 +167,7 @@ void check_suite(Fixture& f, SpeculativeBackend backend, ProposalTopology topolo
         out.readback     = f.increment(5);
         out.drafts_ready = [&] { drafts_ready.record_external(f.device.stream()); };
         out.verify_ids   = f.increment(6);
+        if (topology == ProposalTopology::FusedGatedMtp) out.lookup = f.increment(12);
         const auto steps = route.mtp_steps ? route.mtp_steps : 1;
         for (std::size_t i = 0; i < steps; ++i) {
             auto& step    = out.steps.emplace_back();
@@ -298,6 +303,20 @@ void check_suite(Fixture& f, SpeculativeBackend backend, ProposalTopology topolo
                         copied[2] == ((target_readback || proposal_readback) ? 1U : 42U),
                     "fused stage, readback, head, decision or commit changed");
         }
+        if (gated) {
+            const auto route = routes.select_route({1, 1}, backend, 3);
+            for (bool lookup : {true, false, true}) {
+                f.clear();
+                const ProposalReplay source{.buckets = initial, .lookup = lookup};
+                require(suite.start_target(route, {.proposal = source}) == TargetProgress::Complete,
+                        "alternate MTP source did not submit");
+                for (unsigned step = 0; step < 3; ++step)
+                    require(f.read(step) == (lookup ? 0U : 1U),
+                            "alternate MTP source leaked a neural draft step");
+                require(f.read(12) == unsigned(lookup) && f.read(6) == 1 && f.read(7) == 1,
+                        "switching proposal source changed target or verification");
+            }
+        }
         if (mixed_dflash) {
             const auto route = routes.select_route({1, 1}, backend, 3);
             const std::array incomplete{ContextBucket::K64};
@@ -352,49 +371,58 @@ void check_physical_sharing(Fixture& f) {
 }
 
 void check_narrow_block_sharing(Fixture& f) {
-    const auto backend = SpeculativeBackend::DFlash2;
     const BatchExecutionPlan batches({1, 1, {1}});
     const std::array widths{2U, 4U, 8U};
-    const DecodeGraphRoutes routes(batches, backend, 7, widths);
-    DecodeGraphSuite suite(f.device, f.workspace, backend, true);
-    unsigned proposals = 0, warm_proposals = 0;
     const std::array buckets{ContextBucket::K2};
-    DecodeGraphBindings bindings;
-    bindings.stage = [&](const RoundRoute&) {
-        return TargetReplay{.proposal = {.buckets = buckets}};
-    };
-    bindings.warmup_proposal = [&](const RoundRoute&) { ++warm_proposals; };
-    bindings.warmup_target   = [](const RoundRoute&) {};
-    bindings.proposal        = [&](const RoundRoute& route) {
-        ++proposals;
-        require(route.head_columns == 7, "narrow target changed the block proposal");
-        ProposalCapture capture;
-        capture.steps.emplace_back().forward.body = [&](const auto&) { f.increment(0)(); };
-        return capture;
-    };
-    bindings.target = [&](const RoundRoute& route) -> TargetCapture {
-        return ResidentTargetCapture{
-            .body = [run = f.increment(1, route.width)](const auto&, const auto&, const auto&,
-                                                        const auto&) { run(); }};
-    };
-    bindings.decision = [&](const RoundRoute& route) { f.increment(2, route.width)(); };
-    bindings.commit   = [&](const RoundRoute& route, const SectionRecorder&,
-                          const SectionRecorder& counts) { counts(f.increment(3, route.width)); };
-    GraphPreparation warmup(f.device, GraphPreparationMode::Warmup);
-    suite.prepare(batches, routes, warmup, bindings);
-    GraphPreparation capture(f.device, GraphPreparationMode::Capture);
-    suite.prepare(batches, routes, capture, bindings);
-    require(proposals == 1 && warm_proposals == 1, "split block proposal was prepared per width");
-    for (const auto& route : routes.at({1, 1})) {
-        f.clear();
-        if (route.width > 1) suite.launch_proposal(route, {.buckets = buckets});
-        require(suite.start_target(route, {}) == TargetProgress::Complete,
-                "narrow target replay did not submit");
-        suite.decide(route);
-        suite.commit(route, false, true);
-        require(f.read(0) == (route.width > 1) && f.read(1) == route.width &&
-                    f.read(2) == route.width && f.read(3) == route.width,
-                "a target width resolved another decision or commit graph");
+    for (const auto backend : {SpeculativeBackend::DFlash, SpeculativeBackend::DFlash2}) {
+        const bool fixed_proposal = backend == SpeculativeBackend::DFlash;
+        const DecodeGraphRoutes routes(batches, backend, 7, widths);
+        DecodeGraphSuite suite(f.device, f.workspace, backend, true);
+        unsigned proposals = 0, warm_proposals = 0;
+        DecodeGraphBindings bindings;
+        bindings.stage = [&](const RoundRoute&) {
+            return TargetReplay{.proposal = {.buckets = buckets}};
+        };
+        bindings.warmup_proposal = [&](const RoundRoute&) { ++warm_proposals; };
+        bindings.warmup_target   = [](const RoundRoute&) {};
+        bindings.proposal        = [&](const RoundRoute& route) {
+            ++proposals;
+            const std::uint32_t expected_columns = fixed_proposal ? 7U : route.width - 1;
+            require(route.head_columns == expected_columns,
+                    "narrow target changed the block proposal");
+            ProposalCapture capture;
+            capture.steps.emplace_back().forward.body =
+                [run = f.increment(0, route.head_columns)](const auto&) { run(); };
+            return capture;
+        };
+        bindings.target = [&](const RoundRoute& route) -> TargetCapture {
+            return ResidentTargetCapture{
+                .body = [run = f.increment(1, route.width)](const auto&, const auto&, const auto&,
+                                                            const auto&) { run(); }};
+        };
+        bindings.decision = [&](const RoundRoute& route) { f.increment(2, route.width)(); };
+        bindings.commit   = [&](const RoundRoute& route, const SectionRecorder&,
+                              const SectionRecorder& counts) { counts(f.increment(3, route.width)); };
+        GraphPreparation warmup(f.device, GraphPreparationMode::Warmup);
+        suite.prepare(batches, routes, warmup, bindings);
+        GraphPreparation capture(f.device, GraphPreparationMode::Capture);
+        suite.prepare(batches, routes, capture, bindings);
+        const unsigned expected_proposals = fixed_proposal ? 1U : static_cast<unsigned>(widths.size());
+        require(proposals == expected_proposals && warm_proposals == expected_proposals,
+                "split block proposal count disagreed with backend sharing policy");
+        for (const auto& route : routes.at({1, 1})) {
+            f.clear();
+            if (route.width > 1) suite.launch_proposal(route, {.buckets = buckets});
+            require(suite.start_target(route, {}) == TargetProgress::Complete,
+                    "narrow target replay did not submit");
+            suite.decide(route);
+            suite.commit(route, false, true);
+            const unsigned expected_proposal =
+                route.width > 1 ? (fixed_proposal ? 7U : route.width - 1) : 0U;
+            require(f.read(0) == expected_proposal && f.read(1) == route.width &&
+                        f.read(2) == route.width && f.read(3) == route.width,
+                    "a target width resolved another proposal, decision or commit graph");
+        }
     }
 }
 
@@ -640,6 +668,74 @@ void check_section_rejects_memset(Fixture& f) {
     }
     require(rejected, "DecodeGraphSection accepted a captured memset node");
 }
+
+void check_conditional_and_access_policy(Fixture& f) {
+    const BatchExecutionPlan batches({1, 1, {1}});
+    const DecodeGraphRoutes routes(batches, SpeculativeBackend::None, 0);
+    DecodeGraphSuite suite(f.device, f.workspace, SpeculativeBackend::None, false);
+    const auto route = routes.select_route({1, 1}, SpeculativeBackend::None, 0);
+    auto recorder    = std::make_shared<SectionRecorder>();
+    DecodeGraphBindings bindings;
+    bindings.stage  = [](const RoundRoute&) { return TargetReplay{}; };
+    bindings.target = [&](const RoundRoute&) -> TargetCapture {
+        auto binding = readout(f, 0);
+        ResidentTargetCapture capture{
+            .readouts = {binding},
+            .body =
+                [&, recorder, cap = binding.capture](const ReadoutRecorder& record, const GraphBody&,
+                                                     const GraphBody&,
+                                                     const StreamSectionRecorder&) {
+                    record(cap);
+                    (*recorder)(f.increment(1, 7));
+                },
+            .optimistic_commit =
+                [&] {
+                    const auto stream = f.device.stream();
+                    const auto handle = create_graph_conditional_handle(stream, 0);
+                    set_cond_from<<<1, 1, 0, stream>>>(handle, f.values + 2);
+                    append_graph_conditional_if(stream, handle, f.increment(3, 11));
+                },
+            .access_policy_recorder = recorder.get()};
+        return capture;
+    };
+    bindings.decision = [&](const RoundRoute&) { f.increment(4)(); };
+
+    GraphPreparation preparation(f.device, GraphPreparationMode::Capture);
+    suite.prepare(batches, routes, preparation, bindings);
+
+    // Exercise conditional branch false then true, plus L2 accessPolicyWindow update & reset.
+    const auto max_l2 = f.device.max_persisting_l2_cache_size();
+    const auto max_w  = f.device.max_access_policy_window_size();
+    const auto budget = std::min(max_l2, max_w);
+    const std::size_t win_bytes = std::min<std::size_t>(f.storage.size(), budget);
+    if (win_bytes > 0) {
+        f.device.set_persisting_l2_cache_size(win_bytes);
+        cudaAccessPolicyWindow win{f.storage.data(), win_bytes, 1.0F, cudaAccessPropertyPersisting,
+                                   cudaAccessPropertyStreaming};
+        f.device.set_stream_access_policy_window(win);
+    }
+
+    for (unsigned cond : {0u, 1u, 0u, 1u}) {
+        f.clear();
+        CUDA_CHECK(cudaMemcpyAsync(f.values + 2, &cond, sizeof(cond), cudaMemcpyHostToDevice,
+                                   f.device.stream()));
+        TargetReplay replay{.bucket = cond ? ContextBucket::K64 : ContextBucket::K2};
+        if (win_bytes > 0) {
+            replay.access_policy_window =
+                cond ? cudaAccessPolicyWindow{f.storage.data(), win_bytes, 1.0F,
+                                              cudaAccessPropertyPersisting,
+                                              cudaAccessPropertyStreaming}
+                     : cudaAccessPolicyWindow{nullptr, 0, 0.0F, cudaAccessPropertyNormal,
+                                              cudaAccessPropertyNormal};
+        }
+        require(suite.start_target(route, replay) == TargetProgress::Complete,
+                "conditional/policy target failed to launch");
+        require(f.read(0) == 1 + variant(replay.bucket) && f.read(1) == 7 &&
+                    f.read(3) == (cond ? 11u : 0u),
+                "conditional optimistic commit or accessPolicyWindow update broke bucket/body");
+    }
+    f.device.reset_stream_access_policy_window();
+}
 } // namespace
 
 int main() {
@@ -662,6 +758,7 @@ int main() {
         check_resident_decision(fixture);
         check_layered(fixture);
         check_section_rejects_memset(fixture);
+        check_conditional_and_access_policy(fixture);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "decode graph suite test failed: " << error.what() << '\n';

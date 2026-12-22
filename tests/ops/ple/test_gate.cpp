@@ -8,8 +8,8 @@ using namespace ninfer::test::ple;
 namespace {
 
 int run(DeviceContext& device, int t, int b, GateLayout layout = GateLayout::Packed,
-        GateSignal signal = GateSignal::Random, bool graph = false) {
-    GateFixture f(t, b, layout);
+        GateSignal signal = GateSignal::Random, bool graph = false, int features = H) {
+    GateFixture f(t, b, layout, features);
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     int failures = 0;
@@ -24,9 +24,9 @@ int run(DeviceContext& device, int t, int b, GateLayout layout = GateLayout::Pac
         else
             f.launch(device.execution_view());
         device.synchronize();
-        failures += f.verify("ple_gate T=" + std::to_string(t) + " B=" + std::to_string(b) +
-                             " layout=" + name(layout) + " signal=" + name(signal) +
-                             " phase=" + std::to_string(phase));
+        failures += f.verify("ple_gate H=" + std::to_string(features) + " T=" + std::to_string(t) +
+                             " B=" + std::to_string(b) + " layout=" + name(layout) +
+                             " signal=" + name(signal) + " phase=" + std::to_string(phase));
     }
     return failures;
 }
@@ -53,6 +53,13 @@ int validation(DeviceContext& device) {
     parameters                = f.parameters();
     parameters.norm_key.dtype = DType::FP32;
     failures += rejects("gate weight dtype", [&] { invoke(f.gated.tensor); });
+    parameters = f.parameters();
+    Tensor bad_residual = f.residual.tensor;
+    bad_residual.ne[0]  = 1024;
+    failures += rejects("gate unsupported feature width", [&] {
+        ops::ple_gate(projected, bad_residual, parameters, f.batch_view(), f.record_view(),
+                      f.gated.tensor, device.execution_view());
+    });
     return failures;
 }
 
@@ -226,6 +233,15 @@ int main() {
             failures += run(device, 3, 2, GateLayout::Packed, signal);
         for (int t : {2, 3, 8, 16, 33, 127, 128, 129, 256, 1024, 4097})
             failures += run(device, t, 1);
+        // Qwen4-35B-A3B H=2048 coverage across layouts, signals, decode/verify, and Graph replay.
+        for (auto layout : {GateLayout::Packed, GateLayout::Separate, GateLayout::OddStride,
+                            GateLayout::Interleaved, GateLayout::PairAligned})
+            failures += run(device, 9, 3, layout, GateSignal::Random, true, 2048);
+        for (auto signal : {GateSignal::ZeroKey, GateSignal::Correlated, GateSignal::Opposed,
+                            GateSignal::Balanced, GateSignal::Tiny})
+            failures += run(device, 3, 2, GateLayout::Packed, signal, false, 2048);
+        for (auto [t, b] : {std::pair{1, 1}, {1, 8}, {6, 4}, {33, 1}, {128, 1}})
+            failures += run(device, t, b, GateLayout::Packed, GateSignal::Random, t == 1, 2048);
         if (failures) return 1;
         std::cout
             << "OK PLE gate, actual-U norm, records, layouts, Graph and convolution handoff\n";

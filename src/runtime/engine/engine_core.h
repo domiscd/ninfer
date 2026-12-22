@@ -82,6 +82,9 @@ public:
           speculative_positions_(options.speculative.backend == SpeculativeBackend::None
                                      ? 0
                                      : options.speculative.draft_tokens),
+          use_cuda_graph_(options.use_cuda_graph),
+          desktop_reserve_bytes_(options.desktop_reserve_bytes),
+          memory_headroom_bytes_(options.memory_headroom_bytes),
           pending_timeout_(std::chrono::milliseconds(options.pending_timeout_ms)),
           resources_(options.context_cache.enabled, std::move(context_cost)),
           slots_(max_concurrency_), capture_decisions_(max_concurrency_),
@@ -154,6 +157,14 @@ public:
 
     [[nodiscard]] std::optional<SpeculativeStartupSummary> take_speculative_startup() noexcept {
         return std::exchange(speculative_startup_, std::nullopt);
+    }
+
+    // Configures per-cycle wall-clock budgets for synchronous fresh-admission reclaim
+    // slices (negative disables the deadline). Exposed for deterministic scheduling tests.
+    void set_admission_reclaim_budgets(std::chrono::nanoseconds active_budget,
+                                       std::chrono::nanoseconds idle_budget) noexcept {
+        active_admission_reclaim_budget_ns_.store(active_budget.count(), std::memory_order_relaxed);
+        idle_admission_reclaim_budget_ns_.store(idle_budget.count(), std::memory_order_relaxed);
     }
 
     ~EngineCore() noexcept {
@@ -401,6 +412,97 @@ public:
         return done;
     }
 
+    [[nodiscard]] PlePatchResult patch_ple_rows(std::string_view overlay_id,
+                                                std::span<const PleRowPatch> rows,
+                                                bool invalidate_prefix_cache) {
+        PlePatchResult result{};
+        auto pending =
+            run_at_quiescence([this, overlay_id, rows, invalidate_prefix_cache, &result] {
+                const auto started  = Clock::now();
+                result.rows_patched = instance_.executor->patch_ple_rows(overlay_id, rows);
+                if (invalidate_prefix_cache) {
+                    resources_.release_all(*instance_.session);
+                    publish_runtime_stats();
+                }
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started);
+                result.elapsed_us =
+                    static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed.count()));
+            });
+        (void)pending.get();
+        return result;
+    }
+
+    [[nodiscard]] PlePatchResult revert_ple_rows(std::string_view overlay_id,
+                                                 bool invalidate_prefix_cache) {
+        PlePatchResult result{};
+        auto pending = run_at_quiescence([this, overlay_id, invalidate_prefix_cache, &result] {
+            const auto started  = Clock::now();
+            result.rows_patched = instance_.executor->revert_ple_rows(overlay_id);
+            if (invalidate_prefix_cache) {
+                resources_.release_all(*instance_.session);
+                publish_runtime_stats();
+            }
+            const auto elapsed =
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - started);
+            result.elapsed_us =
+                static_cast<std::uint64_t>(std::max<std::int64_t>(0, elapsed.count()));
+        });
+        (void)pending.get();
+        return result;
+    }
+
+    [[nodiscard]] OverlaySlotInfo load_overlay(std::string_view id, const std::string& path) {
+        OverlaySlotInfo result{};
+        auto pending = run_at_quiescence([this, id, &path, &result] {
+            result = instance_.executor->load_overlay(id, path);
+            if (instance_.executor->needs_overlay_graph_refresh()) {
+                resources_.release_all(*instance_.session);
+                publish_runtime_stats();
+                try {
+                    instance_.executor->prepare_overlay_graphs();
+                } catch (...) {
+                    try {
+                        instance_.executor->unload_overlay(id);
+                    } catch (...) {}
+                    throw;
+                }
+            }
+        });
+        (void)pending.get();
+        return result;
+    }
+
+    void unload_overlay(std::string_view id) {
+        auto pending = run_at_quiescence([this, id] {
+            instance_.executor->unload_overlay(id);
+            instance_.executor->release_overlay_graphs_if_unused();
+        });
+        (void)pending.get();
+    }
+
+    [[nodiscard]] PleResidencyStatus ple_residency_status() const {
+        return instance_.executor->ple_residency_status();
+    }
+
+    [[nodiscard]] PleResidencyTransition set_ple_residency(PlePlacement target) {
+        PleResidencyTransition result{};
+        auto pending = run_at_quiescence([this, target, &result] {
+            if (use_cuda_graph_) {
+                const auto before = instance_.executor->ple_residency_status();
+                if (before.supported && before.current != target) {
+                    resources_.release_all(*instance_.session);
+                    publish_runtime_stats();
+                }
+            }
+            result = instance_.executor->set_ple_residency(target, desktop_reserve_bytes_,
+                                                           memory_headroom_bytes_);
+            publish_runtime_stats();
+        });
+        (void)pending.get();
+        return result;
+    }
+
 private:
     struct MeasurementRequest {
         MeasurementCommand command{};
@@ -549,6 +651,18 @@ private:
     void record_detail(std::uint64_t RuntimeHostWorkStats::* elapsed_member,
                        std::uint64_t RuntimeHostWorkStats::* invocation_member,
                        Clock::time_point started) noexcept;
+
+    struct HostDetailScope {
+        RuntimeHostWorkStats& stats;
+        std::uint64_t RuntimeHostWorkStats::* elapsed;
+        std::uint64_t RuntimeHostWorkStats::* invocations;
+        Clock::time_point started = Clock::now();
+
+        ~HostDetailScope() {
+            stats.*elapsed += elapsed_ns(started, Clock::now());
+            ++(stats.*invocations);
+        }
+    };
 
     class EnginePhaseScope {
     public:
@@ -732,6 +846,8 @@ private:
             // lanes finish and this converges instead of being refilled.
             return false;
         }
+        admission_decision_.reset();
+        admission_reclaim_yielded_ = false;
         QuiescenceRequest request;
         {
             std::lock_guard lock(quiescence_mutex_);
@@ -798,12 +914,30 @@ private:
         return true;
     }
 
+    static constexpr std::chrono::milliseconds kDefaultActiveAdmissionReclaimBudget{12};
+    static constexpr std::chrono::milliseconds kDefaultIdleAdmissionReclaimBudget{50};
+    static constexpr std::uint32_t kTinySuffixCaptureThreshold = 100;
+
+    enum class CaptureReclaimMode : std::uint8_t { All, EssentialOnly, None };
+
+    struct AdmissionAttemptResult {
+        bool progressed       = false;
+        bool reclaimed        = false;
+        bool budget_exhausted = false;
+    };
+
     void commit_pending(PendingBatch&& pending, ComputeFlight flight);
 
     void reserve_active_capture(const std::shared_ptr<Request>& request, EngineRequestState next);
 
+    [[nodiscard]] bool is_awaited_shared_frontier(std::uint64_t leader_id,
+                                                  std::uint32_t frontier) const noexcept;
+    void prune_awaited_shared_frontiers() noexcept;
+    [[nodiscard]] bool is_explicit_packed_scoring_branch(const Request& request) const noexcept;
+    void abort_explicit_single_token_terminals();
+
     bool prepare_semantic_capture(const std::shared_ptr<Request>& request,
-                                  bool allow_reclaim = true);
+                                  CaptureReclaimMode reclaim_mode = CaptureReclaimMode::All);
 
     void resolve_prefill_progress(typename ModelContract::PrefillProgress&& progress,
                                   ComputeFlight flight);
@@ -863,6 +997,9 @@ private:
     void order_binding_sources(const std::shared_ptr<Request>&, LaneId,
                                std::vector<typename ResourceManagement::SourceChoice>&);
 
+    [[nodiscard]] bool single_flight_wait(const std::shared_ptr<Request>& request,
+                                          std::uint32_t best_reused);
+
     void finish_source_wait(const std::shared_ptr<Request>& request,
                             Clock::time_point now) noexcept;
 
@@ -870,7 +1007,8 @@ private:
                                  const typename ResourceManagement::SourceChoice& choice,
                                  bool restoring);
 
-    bool try_admit_one(bool restoring);
+    AdmissionAttemptResult try_admit_one(bool restoring,
+                                         Clock::time_point reclaim_deadline = Clock::time_point::max());
 
     void observe_scheduling(const std::shared_ptr<Request>& request,
                             GenerationSchedulingTransition transition, Clock::time_point now = {});
@@ -1014,6 +1152,9 @@ private:
     const std::uint32_t max_concurrency_;
     const std::size_t max_outstanding_;
     const std::uint32_t speculative_positions_;
+    const bool use_cuda_graph_;
+    const std::size_t desktop_reserve_bytes_;
+    const std::size_t memory_headroom_bytes_;
     std::optional<SpeculativeStartupSummary> speculative_startup_;
     const std::chrono::milliseconds pending_timeout_;
     ResourceManagement resources_;
@@ -1047,6 +1188,14 @@ private:
     std::vector<std::shared_ptr<Request>> slots_;
     std::optional<MaterializingRequest> materializing_;
     std::optional<AdmissionDecision> admission_decision_;
+    bool admission_reclaim_yielded_ = false;
+    std::atomic<std::int64_t> active_admission_reclaim_budget_ns_{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kDefaultActiveAdmissionReclaimBudget)
+            .count()};
+    std::atomic<std::int64_t> idle_admission_reclaim_budget_ns_{
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kDefaultIdleAdmissionReclaimBudget)
+            .count()};
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> awaited_shared_frontiers_;
     std::map<std::uint32_t, PlacementLoad> placement_loads_;
     std::uint64_t admission_generation_ = 1;
     std::vector<std::optional<CaptureDecision>> capture_decisions_;

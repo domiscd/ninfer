@@ -17,16 +17,19 @@ struct UpOutput {
 };
 
 // All four streams for a feature tile belong to the same CTA, without repacking weights.
-template <int Features>
+template <int Width, int Features>
 struct StreamRows {
     static constexpr bool kPaired = false, kContiguousPairs = true;
 
     __device__ int weight_row(int begin, int row, int) const {
-        return (row / Features) * kWidth + begin / 4 + row % Features;
+        return (row / Features) * Width + begin / 4 + row % Features;
     }
 };
 
+template <int Width>
 struct A16UpEpilogue {
+    static constexpr int kTotal = Width * kStreams;
+
     template <class S>
     static constexpr int kSharedBytes = S::kBlockRows * S::kBlockTokens * 4;
 
@@ -41,7 +44,7 @@ struct A16UpEpilogue {
                 const int s = r / F, d = first / 4 + r % F;
                 c[t * Rows + r] =
                     common::sigmoid(v) *
-                    __bfloat162float(output.z[std::int64_t(token0 + t) * kTotal + s * kWidth + d]);
+                    __bfloat162float(output.z[std::int64_t(token0 + t) * kTotal + s * Width + d]);
             }
         };
         const int wr = warp / S::kWarpsTokens, wt = warp % S::kWarpsTokens;
@@ -64,7 +67,7 @@ struct A16UpEpilogue {
                 float sum = 0;
 #pragma unroll
                 for (int stream = 0; stream < 4; ++stream) sum += c[t * Rows + stream * F + d];
-                output.x[std::int64_t(token0 + t) * kWidth + first / 4 + d] =
+                output.x[std::int64_t(token0 + t) * Width + first / 4 + d] =
                     __float2bfloat16_rn(sum * .25F);
             }
         }
@@ -72,13 +75,14 @@ struct A16UpEpilogue {
 };
 
 // Injection consumes original BF16 z even when the down projection uses A8.
+template <int Total>
 __global__ __launch_bounds__(256) void injection(const __nv_bfloat16* z, const __nv_bfloat16* w,
                                                  float* out, int m) {
     const auto col = std::int64_t(blockIdx.x);
     const int s    = blockIdx.y;
     float dot      = 0;
-    for (int k = threadIdx.x; k < kTotal; k += 256)
-        dot = fmaf(__bfloat162float(z[col * kTotal + k]), __bfloat162float(w[s * kTotal + k]), dot);
+    for (int k = threadIdx.x; k < Total; k += 256)
+        dot = fmaf(__bfloat162float(z[col * Total + k]), __bfloat162float(w[s * Total + k]), dot);
     __shared__ float sums[8];
     dot = common::block_reduce_sum<256>(dot, sums);
     if (threadIdx.x == 0) out[col * 4 + s] = 2.F * common::sigmoid(dot * 0.25F);
@@ -86,7 +90,10 @@ __global__ __launch_bounds__(256) void injection(const __nv_bfloat16* z, const _
 
 // Pairwise, 8x8 microtiles match A8 MMA lanes. A 64-bit shared transaction
 // touches each bank once per half warp; adjacent normalized BF16 values share a load.
+template <int Width>
 struct A8UpEpilogue {
+    static constexpr int kTotal = Width * kStreams;
+
     struct GateInput {
         float2 normalized;
         float2 weight_scale;
@@ -139,7 +146,7 @@ struct A8UpEpilogue {
                     sum.x += x.x;
                     sum.y += x.y;
                 }
-                *reinterpret_cast<__nv_bfloat162*>(o.x + std::int64_t(token0 + t) * kWidth +
+                *reinterpret_cast<__nv_bfloat162*>(o.x + std::int64_t(token0 + t) * Width +
                                                    first / 4 + d) =
                     __floats2bfloat162_rn(sum.x * .25F, sum.y * .25F);
             }
@@ -153,7 +160,7 @@ struct A8UpEpilogue {
             constexpr int Features = S::kBlockRows / 4;
             const int stream = row / Features, d = first / 4 + row % Features;
             return GateInput{__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
-                                 o.z + std::int64_t(token) * kTotal + stream * kWidth + d)),
+                                 o.z + std::int64_t(token) * kTotal + stream * Width + d)),
                              make_float2(1.F, 1.F)};
         };
         // Full describes the private encoded tile; public output columns may be fewer.

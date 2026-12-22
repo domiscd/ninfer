@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 namespace ninfer::runtime {
@@ -99,6 +100,30 @@ struct PricedRecoveryPoint {
     std::optional<Handle> parent;
 };
 
+template <class Handle>
+struct PricedProjectionPoint {
+    Handle handle;
+    std::vector<RecoveryRestoreCost> restores;
+};
+
+template <class Handle>
+inline std::vector<PricedProjectionPoint<Handle>>
+price_recovery_points(const ContextMachineCostModel& costs,
+                      std::span<const RecoveryPoint<Handle>> points) {
+    std::vector<PricedProjectionPoint<Handle>> result;
+    result.reserve(points.size());
+    for (const auto& point : points) {
+        PricedProjectionPoint<Handle> priced{point.handle, {}};
+        priced.restores.reserve(point.description->restores.size());
+        for (const auto& restore : point.description->restores) {
+            priced.restores.push_back({restore.placement, recovery_restore_cost(costs, restore),
+                                       recovery_restore_cost(costs, restore, true)});
+        }
+        result.push_back(std::move(priced));
+    }
+    return result;
+}
+
 template <class Session, class Handle>
 struct RecoveryLedger {
     using Point = PricedRecoveryPoint<Session, Handle>;
@@ -116,8 +141,15 @@ struct RecoveryLedger {
     bool bounded_actions = false;
     std::optional<std::uint64_t> target_before, initial_gain;
 
+    struct CachedRelations {
+        std::vector<PrefixId> prefixes;
+        std::vector<PrefixRelation> relations;
+    };
+
     RecoveryLedger(Session& session, std::span<const Handle> visible,
-                   const ContextMachineCostModel& costs)
+                   const ContextMachineCostModel& costs,
+                   const CachedRelations* cached_relations = nullptr,
+                   CachedRelations* export_relations       = nullptr)
         : memory(session.recovery_budget()) {
         const auto native = session.recovery_points();
         memory.acquire(native.capacity() * sizeof(RecoveryPoint<Handle>));
@@ -132,27 +164,141 @@ struct RecoveryLedger {
                   [](const auto& a, const auto& b) { return a.handle.index < b.handle.index; });
         memory.reserve(advertised, visible.size());
         advertised.assign(visible.begin(), visible.end());
-        project_relations(session);
+        project_relations(session, cached_relations, export_relations);
         memory.reserve(effects, basis.size());
         memory.release(native.capacity() * sizeof(RecoveryPoint<Handle>));
     }
 
-    void project_relations(Session& session) {
+    void project_relations(Session& session, const CachedRelations* cached_relations = nullptr,
+                           CachedRelations* export_relations = nullptr) {
+        constexpr auto none = UINT32_MAX;
+        const bool frozen   = std::any_of(basis.begin(), basis.end(), [](const auto& point) {
+            return point.parent || point.equivalent != point.handle;
+        });
+        if (!frozen && cached_relations && !cached_relations->prefixes.empty() &&
+            cached_relations->prefixes.size() == cached_relations->relations.size()) {
+            const auto& old_prefixes = cached_relations->prefixes;
+            const auto& old_links    = cached_relations->relations;
+            if (old_prefixes.size() == basis.size() &&
+                std::equal(basis.begin(), basis.end(), old_prefixes.begin(),
+                           [](const Point& p, PrefixId id) { return p.description->prefix == id; })) {
+                for (std::size_t i = 0; i < basis.size(); ++i) {
+                    if (old_links[i].representative != none)
+                        basis[i].equivalent = basis[old_links[i].representative].handle;
+                    if (old_links[i].parent != none)
+                        basis[i].parent = basis[old_links[i].parent].handle;
+                }
+                if (export_relations) {
+                    export_relations->prefixes  = old_prefixes;
+                    export_relations->relations = old_links;
+                }
+                return;
+            }
+            if (!basis.empty()) {
+                struct PrefixIdHash {
+                    std::size_t operator()(PrefixId id) const noexcept {
+                        std::size_t h = reinterpret_cast<std::uintptr_t>(id.owner);
+                        h ^= static_cast<std::size_t>(id.index) + 0x9e3779b97f4a7c15ULL +
+                             (h << 6) + (h >> 2);
+                        h ^= static_cast<std::size_t>(id.generation) + 0x9e3779b97f4a7c15ULL +
+                             (h << 6) + (h >> 2);
+                        return h;
+                    }
+                };
+                std::unordered_map<PrefixId, std::uint32_t, PrefixIdHash> old_map;
+                old_map.reserve(old_prefixes.size() * 2);
+                for (std::uint32_t j = 0; j < old_prefixes.size(); ++j)
+                    old_map.try_emplace(old_prefixes[j], j);
+                std::vector<std::uint32_t> old_idx(basis.size());
+                bool all_found = true;
+                for (std::size_t i = 0; i < basis.size(); ++i) {
+                    const auto it = old_map.find(basis[i].description->prefix);
+                    if (it == old_map.end()) {
+                        all_found = false;
+                        break;
+                    }
+                    old_idx[i] = it->second;
+                }
+                if (all_found) {
+                    const auto canonical_old = [&](std::uint32_t u) {
+                        while (old_links[u].representative != none &&
+                               old_links[u].representative != u)
+                            u = old_links[u].representative;
+                        return u;
+                    };
+                    std::vector<std::uint32_t> first_new_in_class(old_prefixes.size(), none);
+                    for (std::uint32_t i = 0; i < basis.size(); ++i) {
+                        const auto c = canonical_old(old_idx[i]);
+                        if (first_new_in_class[c] == none) first_new_in_class[c] = i;
+                    }
+                    std::vector<std::uint32_t> surviving_parent(old_prefixes.size(), none);
+                    std::vector<std::uint8_t> parent_state(old_prefixes.size(), 0);
+                    std::vector<std::uint32_t> path;
+                    const auto find_surviving_parent = [&](std::uint32_t c) -> std::uint32_t {
+                        if (parent_state[c]) return surviving_parent[c];
+                        path.clear();
+                        std::uint32_t cur = old_links[c].parent;
+                        std::uint32_t ans = none;
+                        while (cur != none) {
+                            cur = canonical_old(cur);
+                            if (first_new_in_class[cur] != none) {
+                                ans = first_new_in_class[cur];
+                                break;
+                            }
+                            if (parent_state[cur]) {
+                                ans = surviving_parent[cur];
+                                break;
+                            }
+                            path.push_back(cur);
+                            cur = old_links[cur].parent;
+                        }
+                        for (const auto node : path) {
+                            surviving_parent[node] = ans;
+                            parent_state[node]     = 1;
+                        }
+                        surviving_parent[c] = ans;
+                        parent_state[c]     = 1;
+                        return ans;
+                    };
+                    if (export_relations) {
+                        export_relations->prefixes.clear();
+                        export_relations->prefixes.reserve(basis.size());
+                        export_relations->relations.clear();
+                        export_relations->relations.reserve(basis.size());
+                    }
+                    for (std::size_t i = 0; i < basis.size(); ++i) {
+                        const auto c   = canonical_old(old_idx[i]);
+                        const auto rep = first_new_in_class[c];
+                        const auto par = find_surviving_parent(c);
+                        basis[i].equivalent = basis[rep].handle;
+                        if (par != none) basis[i].parent = basis[par].handle;
+                        if (export_relations) {
+                            export_relations->prefixes.push_back(basis[i].description->prefix);
+                            export_relations->relations.push_back({rep, par});
+                        }
+                    }
+                    return;
+                }
+            }
+        }
         typename Session::RecoveryAccount scratch(session.recovery_budget());
         std::vector<PrefixId> ids;
         scratch.reserve(ids, basis.size());
         for (const auto& point : basis) ids.push_back(point.description->prefix);
         const auto links = session.recovery_relations(ids);
         scratch.acquire(links.capacity() * sizeof(PrefixRelation));
-        constexpr auto none = UINT32_MAX;
-        const bool frozen   = std::any_of(basis.begin(), basis.end(), [](const auto& point) {
-            return point.parent || point.equivalent != point.handle;
-        });
         if (!frozen) {
             for (std::size_t i = 0; i < basis.size(); ++i) {
                 if (links[i].representative != none)
                     basis[i].equivalent = basis[links[i].representative].handle;
                 if (links[i].parent != none) basis[i].parent = basis[links[i].parent].handle;
+            }
+            if (export_relations) {
+                export_relations->prefixes.clear();
+                export_relations->prefixes.reserve(basis.size());
+                for (const auto& point : basis)
+                    export_relations->prefixes.push_back(point.description->prefix);
+                export_relations->relations = links;
             }
             return;
         }
@@ -337,6 +483,8 @@ class RecoveryCostEvaluation {
         bool reference_visible = false, current_visible = false, target = false;
         bool restored_reference = false, externally_removed = false;
         std::uint32_t next_slot = UINT32_MAX;
+        std::uint32_t preorder_begin = 0, preorder_end = 0;
+        std::uint32_t removed_stamp = 0, unavailable_stamp = 0;
         std::optional<std::uint64_t> reference_cost, current_cost;
     };
 
@@ -344,9 +492,10 @@ class RecoveryCostEvaluation {
 
     struct Component {
         std::vector<RecoveryHandle> targets;
-        std::uint64_t baseline = 0;
-        bool changed           = false;
-        std::size_t projected  = 0;
+        std::uint64_t baseline      = 0;
+        bool changed                = false;
+        std::size_t projected       = 0;
+        std::uint32_t changed_begin = 0, changed_end = 0;
     };
 
     static_assert(sizeof(Entry) + sizeof(Component) + sizeof(NativeSlot) + 2 * sizeof(std::size_t) +
@@ -371,48 +520,58 @@ class RecoveryCostEvaluation {
 public:
     RecoveryCostEvaluation(Session& session, std::span<const Handle> advertised, Ledger* ledger,
                            const ContextMachineCostModel& costs,
-                           std::span<const Point> projected = {})
+                           std::span<const Point> projected = {}, bool reuse_ledger_basis = false)
         : memory_(session.recovery_budget()), session_(session), ledger_(ledger), costs_(costs),
           view_{*this}, topology_(session.recovery_budget()) {
-        auto current = session.recovery_points();
-        memory_.acquire(current.capacity() * sizeof(Point));
-        const auto by_slot = [](const auto& a, const auto& b) {
-            return a.handle.index < b.handle.index;
-        };
-        std::sort(current.begin(), current.end(), by_slot);
-        memory_.reserve(entries_, current.size() + (ledger ? ledger->basis.size() : 0));
-        for (auto& point : current) {
-            if (ledger && !ledger->contains(point.handle)) continue;
-            auto value = std::make_shared<Value>(session, *point.description, costs);
-            Entry entry{point.handle, value, value, value, false, false, !ledger};
-            if (ledger) {
-                auto old =
-                    std::lower_bound(ledger->basis.begin(), ledger->basis.end(), point, by_slot);
-                while (old != ledger->basis.end() && old->handle.index == point.handle.index &&
-                       old->handle != point.handle)
-                    ++old;
-                entry.target = old != ledger->basis.end() && old->handle == point.handle;
-                if (entry.target && ledger->affected(point.handle)) {
-                    entry.reference          = old->description;
-                    entry.restored_reference = true;
-                }
-            }
-            entries_.push_back(std::move(entry));
-        }
-        if (ledger)
+        if (ledger && reuse_ledger_basis) {
+            memory_.reserve(entries_, ledger->basis.size());
             for (const auto& old : ledger->basis) {
-                const auto live = std::lower_bound(current.begin(), current.end(), old, by_slot);
-                if (live != current.end() && live->handle == old.handle) continue;
-                // External deletion is absent from both source views. Its identity remains
-                // a scoring target; only our own deletion restores a reference source.
-                const bool ours = ledger->retired(old.handle);
-                entries_.push_back(
-                    {old.handle, old.description, {}, {}, false, false, true, ours, !ours});
+                entries_.push_back({old.handle, old.description, old.description, old.description,
+                                    false, false, true});
             }
+        } else {
+            auto current = session.recovery_points();
+            memory_.acquire(current.capacity() * sizeof(Point));
+            const auto by_slot = [](const auto& a, const auto& b) {
+                return a.handle.index < b.handle.index;
+            };
+            std::sort(current.begin(), current.end(), by_slot);
+            memory_.reserve(entries_, current.size() + (ledger ? ledger->basis.size() : 0));
+            for (auto& point : current) {
+                if (ledger && !ledger->contains(point.handle)) continue;
+                auto value = std::make_shared<Value>(session, *point.description, costs);
+                Entry entry{point.handle, value, value, value, false, false, !ledger};
+                if (ledger) {
+                    auto old =
+                        std::lower_bound(ledger->basis.begin(), ledger->basis.end(), point, by_slot);
+                    while (old != ledger->basis.end() && old->handle.index == point.handle.index &&
+                           old->handle != point.handle)
+                        ++old;
+                    entry.target = old != ledger->basis.end() && old->handle == point.handle;
+                    if (entry.target && ledger->affected(point.handle)) {
+                        entry.reference          = old->description;
+                        entry.restored_reference = true;
+                    }
+                }
+                entries_.push_back(std::move(entry));
+            }
+            if (ledger)
+                for (const auto& old : ledger->basis) {
+                    const auto live = std::lower_bound(current.begin(), current.end(), old, by_slot);
+                    if (live != current.end() && live->handle == old.handle) continue;
+                    // External deletion is absent from both source views. Its identity remains
+                    // a scoring target; only our own deletion restores a reference source.
+                    const bool ours = ledger->retired(old.handle);
+                    entries_.push_back(
+                        {old.handle, old.description, {}, {}, false, false, true, ours, !ours});
+                }
+            memory_.release(current.capacity() * sizeof(Point));
+        }
         for (const auto& entry : entries_)
             native_capacity_ = std::max<std::size_t>(native_capacity_, entry.handle.index + 1);
         memory_.reserve(native_slots_, native_capacity_);
         native_slots_.resize(native_capacity_, UINT32_MAX);
+        projected_slot_.assign(entries_.size(), UINT32_MAX);
         for (std::uint32_t i = 0; i < entries_.size(); ++i) {
             auto& slot            = native_slots_[entries_[i].handle.index];
             entries_[i].next_slot = slot;
@@ -453,13 +612,85 @@ public:
         }
         topology_.synchronize(view_);
         core_.emplace(topology_.evaluate({}));
+        {
+            // Preorder [begin, end) over the representative forest lets component_loss()
+            // visit only targets in the subtrees of changed/removed/projected handles.
+            const auto n = entries_.size();
+            std::vector<std::uint32_t> first_child(n + 1, UINT32_MAX);
+            std::vector<std::uint32_t> next_sibling(n + 1, UINT32_MAX);
+            std::vector<std::uint32_t> parent_node(n + 1, 0);
+            for (std::uint32_t i = 0; i < n; ++i) {
+                if (relations_[i].representative != i) continue;
+                const auto parent = relations_[i].parent == UINT32_MAX
+                                        ? 0U
+                                        : relations_[relations_[i].parent].representative + 1U;
+                const auto node    = i + 1U;
+                parent_node[node]  = parent;
+                next_sibling[node] = first_child[parent];
+                first_child[parent] = node;
+            }
+            std::vector<std::uint32_t> node_begin(n + 1, 0), node_end(n + 1, 0);
+            std::uint32_t clock = 0, id = 0;
+            for (;;) {
+                node_begin[id] = clock++;
+                if (first_child[id] != UINT32_MAX) {
+                    id = first_child[id];
+                    continue;
+                }
+                for (;;) {
+                    node_end[id] = clock;
+                    if (!id) break;
+                    if (next_sibling[id] != UINT32_MAX) {
+                        id = next_sibling[id];
+                        break;
+                    }
+                    id = parent_node[id];
+                }
+                if (!id) break;
+            }
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto node            = relations_[i].representative + 1U;
+                entries_[i].preorder_begin = node_begin[node];
+                entries_[i].preorder_end   = node_end[node];
+            }
+        }
         memory_.reserve(components_, core_->component_capacity());
         components_.resize(core_->component_capacity());
+        std::vector<std::uint32_t> changed_counts(components_.size());
+        const auto is_entry_changed = [](const Entry& entry) {
+            return !entry.externally_removed &&
+                   (entry.current != entry.reference || entry.restored_reference ||
+                    entry.reference_visible != entry.current_visible);
+        };
         for (std::uint32_t i = 0; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
-            auto& group       = components_[core_->component({i})];
-            group.changed |= entry.current != entry.reference && !entry.externally_removed;
-            group.projected += entry.current != entry.projected;
+            const auto c      = core_->component({i});
+            auto& group       = components_[c];
+            if (is_entry_changed(entry)) {
+                group.changed = true;
+                ++changed_counts[c];
+            }
+            if (entry.current != entry.projected) {
+                ++group.projected;
+                projected_entries_.push_back({i});
+            }
+        }
+        std::uint32_t total_changed = 0;
+        for (std::size_t c = 0; c < components_.size(); ++c) {
+            components_[c].changed_begin = total_changed;
+            total_changed += changed_counts[c];
+            components_[c].changed_end = total_changed;
+        }
+        if (total_changed) {
+            memory_.reserve(changed_entries_, total_changed);
+            changed_entries_.resize(total_changed);
+            std::vector<std::uint32_t> write_pos(components_.size());
+            for (std::size_t c = 0; c < components_.size(); ++c)
+                write_pos[c] = components_[c].changed_begin;
+            for (std::uint32_t i = 0; i < entries_.size(); ++i) {
+                if (is_entry_changed(entries_[i]))
+                    changed_entries_[write_pos[core_->component({i})]++] = {i};
+            }
         }
         std::vector<std::size_t> target_counts(components_.size());
         memory_.acquire(target_counts.capacity() * sizeof(std::size_t));
@@ -475,6 +706,13 @@ public:
             const auto placement = description({i}).placement;
             if (!contains(placements_, placement)) placements_.push_back(placement);
         }
+        for (auto& component : components_) {
+            std::sort(component.targets.begin(), component.targets.end(),
+                      [&](RecoveryHandle a, RecoveryHandle b) {
+                          return entries_[a.index].preorder_begin <
+                                 entries_[b.index].preorder_begin;
+                      });
+        }
         memory_.acquire(placements_.capacity() * sizeof(PlacementId));
         memory_.reserve(component_stamps_, components_.size());
         component_stamps_.resize(components_.size());
@@ -488,8 +726,7 @@ public:
         }
         baseline_ = baseline_sum_.value();
         if (ledger_) ledger_->loss_after = baseline_;
-        memory_.release(current.capacity() * sizeof(Point) +
-                        target_counts.capacity() * sizeof(std::size_t));
+        memory_.release(target_counts.capacity() * sizeof(std::size_t));
     }
 
     bool contains(Handle h) const { return find(h).has_value(); }
@@ -506,18 +743,42 @@ public:
 
     class Projection {
     public:
-        Projection(RecoveryCostEvaluation& owner, std::span<const Point> points) : owner_(&owner) {
+        Projection(RecoveryCostEvaluation& owner, std::span<const Point> points)
+            : owner_(&owner), prior_projected_(owner.projected_entries_.size()) {
             if (owner.has_projection_) throw std::logic_error("nested recovery projection");
-            owner.memory_.reserve(prior_, points.size());
+            owner.projected_indices_.clear();
+            owner.projected_ranges_.clear();
+            owner.projected_restores_.clear();
             for (const auto& point : points) {
                 const auto id = owner.find(point.handle);
                 if (!id) continue;
-                auto& entry = owner.entries_[id->index];
-                prior_.emplace_back(id->index, entry.projected);
-                entry.projected =
-                    std::make_shared<Value>(owner.session_, *point.description, owner.costs_);
-                const auto c = owner.core_->component(*id);
-                if (!owner.components_[c].projected++) owner.projected_components_.push_back(c);
+                const auto begin = static_cast<std::uint32_t>(owner.projected_restores_.size());
+                for (const auto& restore : point.description->restores) {
+                    owner.projected_restores_.push_back(
+                        {restore.placement, recovery_restore_cost(owner.costs_, restore),
+                         recovery_restore_cost(owner.costs_, restore, true)});
+                }
+                const auto end = static_cast<std::uint32_t>(owner.projected_restores_.size());
+                attach(id->index, begin, end);
+            }
+            owner.has_projection_ = true;
+        }
+
+        Projection(RecoveryCostEvaluation& owner,
+                   std::span<const PricedProjectionPoint<Handle>> points)
+            : owner_(&owner), prior_projected_(owner.projected_entries_.size()) {
+            if (owner.has_projection_) throw std::logic_error("nested recovery projection");
+            owner.projected_indices_.clear();
+            owner.projected_ranges_.clear();
+            owner.projected_restores_.clear();
+            for (const auto& point : points) {
+                const auto id = owner.find(point.handle);
+                if (!id) continue;
+                const auto begin = static_cast<std::uint32_t>(owner.projected_restores_.size());
+                owner.projected_restores_.insert(owner.projected_restores_.end(),
+                                                 point.restores.begin(), point.restores.end());
+                const auto end = static_cast<std::uint32_t>(owner.projected_restores_.size());
+                attach(id->index, begin, end);
             }
             owner.has_projection_ = true;
         }
@@ -525,21 +786,41 @@ public:
         Projection(const Projection&) = delete;
 
         ~Projection() {
-            for (auto& [i, value] : prior_) {
-                owner_->entries_[i].projected = std::move(value);
+            for (const auto i : owner_->projected_indices_) {
+                owner_->projected_slot_[i] = UINT32_MAX;
                 --owner_->components_[owner_->core_->component({i})].projected;
             }
+            owner_->projected_indices_.clear();
+            owner_->projected_ranges_.clear();
+            owner_->projected_restores_.clear();
+            owner_->projected_entries_.resize(prior_projected_);
             owner_->has_projection_ = false;
             owner_->projected_components_.clear();
-            owner_->memory_.release(prior_.capacity() *
-                                    sizeof(typename decltype(prior_)::value_type));
         }
     private:
+        void attach(std::uint32_t idx, std::uint32_t begin, std::uint32_t end) {
+            if (owner_->projected_slot_[idx] == UINT32_MAX) {
+                const auto slot = static_cast<std::uint32_t>(owner_->projected_ranges_.size());
+                owner_->projected_ranges_.emplace_back(begin, end);
+                owner_->projected_slot_[idx] = slot;
+                owner_->projected_indices_.push_back(idx);
+                owner_->projected_entries_.push_back({idx});
+                const auto c = owner_->core_->component({idx});
+                if (!owner_->components_[c].projected++) owner_->projected_components_.push_back(c);
+            } else {
+                owner_->projected_ranges_[owner_->projected_slot_[idx]] = {begin, end};
+            }
+        }
+
         RecoveryCostEvaluation* owner_;
-        std::vector<std::pair<std::uint32_t, std::shared_ptr<const Value>>> prior_;
+        std::size_t prior_projected_ = 0;
     };
 
     Projection project(std::span<const Point> points) { return Projection(*this, points); }
+
+    Projection project(std::span<const PricedProjectionPoint<Handle>> points) {
+        return Projection(*this, points);
+    }
 
     class OverlapSet {
     public:
@@ -591,11 +872,13 @@ public:
     }
 
     std::uint64_t recovery_cost(const RecoveryDescription& target,
-                                std::span<const Handle> removed = {}) const {
+                                std::span<const Handle> removed  = {},
+                                std::span<const Handle> excluded = {}) const {
         auto before = costs_.prefill_ns(target.work->rebuild(0));
         for (const auto& entry : entries_) {
             const auto& source = entry.current;
             if (!source || !entry.current_visible || contains(removed, entry.handle) ||
+                contains(excluded, entry.handle) ||
                 !session_.recovery_precedes(source->prefix, source->frontier, target.prefix,
                                             target.frontier))
                 continue;
@@ -611,8 +894,51 @@ public:
     }
 
     std::uint64_t gain(const RecoveryDescription& target,
-                       std::span<const Handle> removed = {}) const {
-        return gain_from(recovery_cost(target, removed), target);
+                       std::span<const Handle> removed  = {},
+                       std::span<const Handle> excluded = {}) const {
+        return gain_from(recovery_cost(target, removed, excluded), target);
+    }
+
+    // Precomputed prefix sources for a fixed recovery target, sorted by ascending cost so
+    // repeated candidate trials evaluate gain(target, removed) in O(1) amortized time.
+    struct PreparedTarget {
+        std::uint64_t root_cost   = 0;
+        std::uint64_t target_cost = UINT64_MAX;
+        std::vector<std::pair<Handle, std::uint64_t>> sources;
+    };
+
+    [[nodiscard]] PreparedTarget
+    prepare_target(const RecoveryDescription& target,
+                   std::span<const Handle> excluded = {}) const {
+        PreparedTarget result;
+        result.root_cost   = costs_.prefill_ns(target.work->rebuild(0));
+        result.target_cost = restore_cost(target, target.placement);
+        for (const auto& entry : entries_) {
+            const auto& source = entry.current;
+            if (!source || !entry.current_visible || contains(excluded, entry.handle) ||
+                !session_.recovery_precedes(source->prefix, source->frontier, target.prefix,
+                                            target.frontier))
+                continue;
+            const auto cost = source_cost(*source, target);
+            if (cost < result.root_cost) result.sources.emplace_back(entry.handle, cost);
+        }
+        std::sort(result.sources.begin(), result.sources.end(),
+                  [](const auto& a, const auto& b) { return a.second < b.second; });
+        return result;
+    }
+
+    template <class IsRemoved>
+    [[nodiscard]] std::uint64_t gain(const PreparedTarget& target, IsRemoved&& is_removed) const {
+        if (target.target_cost == UINT64_MAX) return 0;
+        auto before = target.root_cost;
+        for (const auto& [h, cost] : target.sources) {
+            if (!is_removed(h)) {
+                before = cost;
+                break;
+            }
+        }
+        if (before == UINT64_MAX) return 0;
+        return before > target.target_cost ? before - target.target_cost : 0;
     }
 
 private:
@@ -684,22 +1010,68 @@ private:
             costs_.prefill_ns(target.work->rebuild(source.frontier)));
     }
 
-    std::uint64_t cost_to(RecoveryHandle target, std::span<const Handle> removed,
-                          std::span<const Handle> unavailable, Mode mode) const {
+    void mark_removed(std::span<const Handle> removed) {
+        if (removed.empty()) return;
+        if (!++removed_epoch_) {
+            for (auto& entry : entries_) entry.removed_stamp = 0;
+            ++removed_epoch_;
+        }
+        for (auto h : removed)
+            if (const auto id = find(h)) entries_[id->index].removed_stamp = removed_epoch_;
+    }
+
+    void mark_unavailable(std::span<const Handle> unavailable) {
+        if (unavailable.empty()) return;
+        if (!++unavailable_epoch_) {
+            for (auto& entry : entries_) entry.unavailable_stamp = 0;
+            ++unavailable_epoch_;
+        }
+        for (auto h : unavailable)
+            if (const auto id = find(h)) entries_[id->index].unavailable_stamp = unavailable_epoch_;
+    }
+
+    bool has_source(std::uint32_t idx, Mode mode) const {
+        if (mode == Mode::Reference) return static_cast<bool>(entries_[idx].reference);
+        if (mode == Mode::Current) return static_cast<bool>(entries_[idx].current);
+        return projected_slot_[idx] != UINT32_MAX || static_cast<bool>(entries_[idx].projected);
+    }
+
+    std::uint64_t entry_restore_cost(std::uint32_t idx, Mode mode, PlacementId target,
+                                     bool replay = false) const {
+        if (mode == Mode::Projected && projected_slot_[idx] != UINT32_MAX) {
+            const auto [begin, end] = projected_ranges_[projected_slot_[idx]];
+            for (auto k = begin; k < end; ++k) {
+                const auto& r = projected_restores_[k];
+                if (r.placement == target) return replay ? r.replay_nanoseconds : r.nanoseconds;
+            }
+            return UINT64_MAX;
+        }
+        const auto& src = mode == Mode::Reference ? entries_[idx].reference
+                          : mode == Mode::Current ? entries_[idx].current
+                                                  : entries_[idx].projected;
+        return restore_cost(*src, target, replay);
+    }
+
+    std::uint64_t cost_to(RecoveryHandle target, bool has_removed, bool has_unavailable,
+                          Mode mode) const {
         const auto& goal     = description(target);
         const auto& own      = entries_[target.index];
         const bool reference = mode == Mode::Reference;
-        const auto& local    = reference               ? own.reference
-                               : mode == Mode::Current ? own.current
-                                                       : own.projected;
-        if (local && !contains(unavailable, own.handle) && !(reference && own.externally_removed) &&
-            !(!reference && contains(removed, own.handle)) &&
-            restore_cost(*local, goal.placement) == 0)
+        const bool has_local = has_source(target.index, mode);
+        const auto is_removed = [&](std::uint32_t i) {
+            return has_removed && entries_[i].removed_stamp == removed_epoch_;
+        };
+        const auto is_unavailable = [&](std::uint32_t i) {
+            return has_unavailable && entries_[i].unavailable_stamp == unavailable_epoch_;
+        };
+        if (has_local && !is_unavailable(target.index) && !(reference && own.externally_removed) &&
+            !(!reference && is_removed(target.index)) &&
+            entry_restore_cost(target.index, mode, goal.placement) == 0)
             return 0;
         auto result = costs_.prefill_ns(goal.work->rebuild(0));
-        if (local && !contains(unavailable, own.handle) && !(reference && own.externally_removed) &&
-            !(!reference && contains(removed, own.handle)))
-            result = std::min(result, restore_cost(*local, goal.placement));
+        if (has_local && !is_unavailable(target.index) && !(reference && own.externally_removed) &&
+            !(!reference && is_removed(target.index)))
+            result = std::min(result, entry_restore_cost(target.index, mode, goal.placement));
         core_->visit_prefixes(target, [&](RecoveryHandle id) {
             const auto& entry = entries_[id.index];
             const auto begin  = description(id).frontier;
@@ -707,16 +1079,15 @@ private:
             // lower bound even when media windows alter the exact chunk segmentation.
             auto minimum = make_prefill_work(begin, goal.frontier - begin, 0, 0, 0);
             if (costs_.prefill_ns(minimum) >= result) return false;
-            const auto& source = reference               ? entry.reference
-                                 : mode == Mode::Current ? entry.current
-                                                         : entry.projected;
-            if (!source || contains(unavailable, entry.handle) ||
-                (reference && entry.externally_removed) ||
-                (!reference && contains(removed, entry.handle)))
+            if (!has_source(id.index, mode) || is_unavailable(id.index) ||
+                (reference && entry.externally_removed) || (!reference && is_removed(id.index)))
                 return true;
             const bool visible = reference ? entry.reference_visible : entry.current_visible;
             if (!visible && entry.handle != own.handle) return true;
-            result = std::min(result, source_cost(*source, goal));
+            const auto restore =
+                entry_restore_cost(id.index, mode, goal.placement, begin < goal.frontier);
+            result = std::min(
+                result, add_recovery_cost(restore, costs_.prefill_ns(goal.work->rebuild(begin))));
             return true;
         });
         return result;
@@ -726,26 +1097,79 @@ private:
                                  std::span<const Handle> unavailable, Mode mode) {
         const auto id = static_cast<std::uint32_t>(&group - components_.data());
         // Identical source sets prove zero degradation even if their absolute price is
-        // unavailable. This proof is different from subtracting two saturated estimates.
-        if (!group.changed && (mode != Mode::Projected || !group.projected) &&
-            std::none_of(removed.begin(), removed.end(),
-                         [&](auto h) { return component(h) == id; }))
-            return 0;
+        // unavailable. Only targets in the subtree of a removed/changed/projected entry
+        // can have non-zero degradation; all other targets in the component have delta == 0.
+        affected_intervals_.clear();
+        const auto include_entry = [&](std::uint32_t entry_index) {
+            const auto& e = entries_[entry_index];
+            affected_intervals_.emplace_back(e.preorder_begin, e.preorder_end);
+        };
+        for (auto h : removed) {
+            if (const auto r = find(h); r && core_->component(*r) == id) include_entry(r->index);
+        }
+        for (std::uint32_t k = group.changed_begin; k < group.changed_end; ++k)
+            include_entry(changed_entries_[k].index);
+        if (mode == Mode::Projected && group.projected) {
+            for (const auto r : projected_entries_)
+                if (core_->component(r) == id) include_entry(r.index);
+        }
+        if (affected_intervals_.empty() || group.targets.empty()) return 0;
+        if (affected_intervals_.size() > 1) {
+            std::sort(affected_intervals_.begin(), affected_intervals_.end());
+            std::size_t out = 0;
+            for (std::size_t i = 1; i < affected_intervals_.size(); ++i) {
+                if (affected_intervals_[i].first <= affected_intervals_[out].second) {
+                    affected_intervals_[out].second =
+                        std::max(affected_intervals_[out].second, affected_intervals_[i].second);
+                } else {
+                    affected_intervals_[++out] = affected_intervals_[i];
+                }
+            }
+            affected_intervals_.resize(out + 1);
+        }
+        std::span<const RecoveryHandle> targets_span = group.targets;
+        const auto first_b = entries_[group.targets.front().index].preorder_begin;
+        const auto last_b  = entries_[group.targets.back().index].preorder_begin;
+        const bool covers_all = affected_intervals_.size() == 1 &&
+                                affected_intervals_[0].first <= first_b &&
+                                affected_intervals_[0].second > last_b;
+        if (!covers_all) {
+            affected_targets_.clear();
+            auto search_begin = group.targets.begin();
+            for (const auto& [b, e] : affected_intervals_) {
+                auto it = std::lower_bound(
+                    search_begin, group.targets.end(), b,
+                    [&](RecoveryHandle h, std::uint32_t value) {
+                        return entries_[h.index].preorder_begin < value;
+                    });
+                while (it != group.targets.end() && entries_[it->index].preorder_begin < e) {
+                    affected_targets_.push_back(*it);
+                    ++it;
+                }
+                search_begin = it;
+            }
+            targets_span = affected_targets_;
+        }
+        if (targets_span.empty()) return 0;
+        const bool has_removed     = !removed.empty();
+        const bool has_unavailable = !unavailable.empty();
+        mark_removed(removed);
+        mark_unavailable(unavailable);
         std::uint64_t total = 0;
         for (auto placement : placements_)
-            total = add_recovery_cost(total, core_->aggregate(group.targets, [&](RecoveryHandle h) {
+            total = add_recovery_cost(total, core_->aggregate(targets_span, [&](RecoveryHandle h) {
                 if (description(h).placement != placement) return std::uint64_t{0};
                 auto& entry       = entries_[h.index];
                 const auto cached = [&](std::optional<std::uint64_t>& value, Mode requested) {
-                    if (!value) value = cost_to(h, {}, {}, requested);
+                    if (!value) value = cost_to(h, false, false, requested);
                     return *value;
                 };
-                const auto before = unavailable.empty()
+                const auto before = !has_unavailable
                                         ? cached(entry.reference_cost, Mode::Reference)
-                                        : cost_to(h, {}, unavailable, Mode::Reference);
-                const auto after  = mode == Mode::Current && removed.empty() && unavailable.empty()
+                                        : cost_to(h, false, true, Mode::Reference);
+                const auto after  = mode == Mode::Current && !has_removed && !has_unavailable
                                         ? cached(entry.current_cost, Mode::Current)
-                                        : cost_to(h, removed, unavailable, mode);
+                                        : cost_to(h, has_removed, has_unavailable, mode);
                 return recovery_cost_increase(before, after);
             }));
         return total;
@@ -759,10 +1183,16 @@ private:
     std::vector<PrefixRelation> relations_;
     std::vector<NativeSlot> native_slots_;
     std::vector<Component> components_;
+    std::vector<RecoveryHandle> changed_entries_, projected_entries_, affected_targets_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> affected_intervals_;
+    std::vector<std::uint32_t> projected_slot_, projected_indices_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> projected_ranges_;
+    std::vector<RecoveryRestoreCost> projected_restores_;
     std::vector<PlacementId> placements_;
     std::vector<std::uint64_t> component_stamps_;
     std::vector<std::uint32_t> dirty_components_, projected_components_;
     std::uint64_t component_epoch_ = 0;
+    std::uint32_t removed_epoch_ = 0, unavailable_epoch_ = 0;
     RecoveryCostSum baseline_sum_;
     std::uint64_t revision_ = 1, baseline_ = 0;
     std::size_t native_capacity_ = 0;

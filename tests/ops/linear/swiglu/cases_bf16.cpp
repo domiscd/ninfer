@@ -64,6 +64,9 @@ quantized_weight::PackedWeight clamp_weight(int recipe) {
 void add_bf16_cases(Suite& suite) {
 #if NINFER_TARGET_RTX5090
     constexpr auto a16 = ops::LinearPolicy::A16Only;
+    add_profile(suite, {QType::BF16, 7168, 1024, 3584, 2411U, a16},
+                std::array{1, 2, 4, 7, 8, 9, 10, 11, 12, 32, 255, 256, 257, 1024, 4096},
+                std::array{1, 8, 9, 257});
     std::set<int> points{1, 4, 8, 2048, 4096, 4097};
     for (int end : {1, 16, 32, 64, 96, 128, 144, 192, 256, 384, 640, 768, 960, 1024, 1056, 1152}) {
         for (int t : {end - 1, end, end + 1})

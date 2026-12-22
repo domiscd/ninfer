@@ -110,27 +110,62 @@ installed app if needed, or starts its engine. Dashboard controls provide the sa
 
 ## Dashboard
 
-The dashboard is built to stay open in a narrow window beside other work. Every page shares one
-look: a neutral scale in Day and Night, sentence-case lettering, a single violet accent for focus,
-unsaved changes and the button that commits them, and red only for something that fails. Under the
-page tabs, an engine line on every page shows the engine state with its Start, Restart and Stop
-buttons, the model, the running plan when the launch arguments are known (context pool, max context,
-requests at once, KV format and speculation) and the API address (select it to copy). **Monitor** holds the live readings without
-scrolling: GPU memory as a scale and history with the desktop reserve drawn as a hatched band above a
-dashed line (red while the engine is inside it), generation and prompt-reading rates on separate
-scales, the calling apps, and the alerts from the findings. Pointing at either history, or using the arrow keys on it, reads both at the
-same moment. In a wide window the gaps between the Monitor displays can be dragged, or moved with
-the arrow keys, to give memory, rates or the calling apps more room; double-click or Enter restores
-the default split, and the split is kept in the browser. Readings travel briefly to each new value
-instead of jumping; with Windows animation effects turned off they change at once. Chat, Connect,
-API and Diagnose keep a one-line memory and rate band in view.
+Use the navigation rail to switch between the eight pages. In a narrow or short window the same
+links move to the top. The engine strip shows the engine state, model, running plan, copyable API
+address and available lifecycle controls. At 980 pixels or narrower, select **Engine** to expand
+the details and controls. Escape collapses them.
 
-**Chat**, **Connect**, **API** and **Diagnose** (findings, engine log, engine data, acceleration,
-expert use) each fill the page below the engine line. **Settings** is one page holding every setting, in
-sections for Model, Memory, Requests, Access, Web frontends, and Logs and launch. The index beside it
-shows each section's current values and how many changes are unsaved. The search field finds a
-setting by any word of its name or help, by its `--flag`, or by its current value; `/` jumps to it.
-Changes stay on the page, marked in violet, until **Save** writes them or **Discard** drops them;
+Every page fills the same width. The title and live readings stay above the workspace while you
+switch tools. Narrow windows put the readings below the title. Short windows hide the readings.
+
+**Monitor** shows GPU memory with the desktop reserve hatched above a dashed line, separate
+scales for generation and prompt reading, calling apps, sidecars and alerts. Select **Rates** on a
+sidecar to inspect its activity. Select **Main** to return to the engine. **Test OCR** opens the
+[document reader](#document-reader). Point at either history or use the arrow keys on it
+to inspect the same moment in both charts. In wide windows, drag the gaps between panels or focus
+them and press the arrow keys to adjust the split. Double-click or press Enter to restore the
+default. The browser remembers your layout. Readings travel briefly to each new value
+instead of jumping. Turning off Windows animation effects makes changes immediate.
+Header rates cover all running requests over the engine's latest reporting interval
+(5 s by default). Chat's **Reply inspector** shows an individual reply's average since its
+first token, so the two rates can differ.
+
+The supervisor reads its sidecar list at startup. For each active service it samples
+`/metrics`. The top chart combines input and output tokens per second. Hover for the
+split. The lower chart shows requests completed per second. Missing samples break the
+trace. History covers up to 11 minutes and resets when the service restarts.
+
+Open **Embeddings** or select **Test embeddings** on the EmbeddingGemma sidecar in Monitor.
+**Try an example** runs a multilingual comparison when the sidecar is ready. For your own test,
+enter a query and one passage per line (or attach/drop images, videos, or audio clips onto the
+query or passages when the sidecar's `/props` advertises vision or audio), then select **Compare**
+or press Ctrl+Enter. The page trims surrounding whitespace, skips blank lines, and sends up to 32
+text and/or media passages with the query in one cross-modal batch (up to 48 MiB). Include any task
+prefixes in your text.
+
+Results are sorted by cosine similarity from highest to lowest, showing image thumbnails or
+modality badges alongside scores. Passage numbers refer to input order. The summary shows the
+returned vector size, total input tokens and local round-trip time. Choose **Native** for the
+model's full vector or select 512, 256 or 128 dimensions to compare shorter vectors. **Copy scores**
+copies the ranked results as JSON. **Copy vectors** copies an array in input order, starting with
+the query. Editing clears the previous results. Drafts stay in the current page session until you
+clear or reload it.
+
+The playground uses the enabled local `embeddinggemma-2` sidecar and its configured API key
+file. Its loopback-only `POST /api/embeddings` and `GET /api/embeddings/props` routes require the
+supervisor control header and accept only inline `data:` media URIs (no remote or `file://` URLs).
+It sends float requests to the sidecar's `/v1/embeddings` endpoint independently of Chat.
+
+**Connect** lets you copy the configured base URL and the model ID reported by the running
+engine. Use **Refresh** after switching models. In **API**, the **Endpoints** button opens the
+request list on smaller screens. **Diagnose** groups findings, the engine log, engine data,
+acceleration and expert use. Select **Needs review** to show only problems and review items.
+
+**Settings** includes Model, Overlays, Memory, Requests, Access, Web frontends, and Logs and
+launch. The section index shows current values and unsaved changes. On small screens use the
+section picker beside search. Search matches a setting's name, help, `--flag` or current value.
+Press `/` to jump to search.
+For staged settings, violet indicates a draft. **Save** writes it and **Discard** drops it.
 **Save and restart** also restarts the engine, and unsaved changes also show in the engine line.
 **Explain** shows plain-language notes on every page. The alerts button counts findings that have not
 been acknowledged in this browser and shows **No alerts** otherwise; pressing it acknowledges the
@@ -138,10 +173,11 @@ current findings and opens Diagnose.
 The display-mode button switches between **Auto**, which follows the Windows app theme, **Day** and
 **Night**; the choice is kept in the browser.
 
-**Chat** talks to the served model across a full-width two-pane workspace: the conversation on the
+In **Chat**, selecting a starter adds text to the draft. You can edit it before sending.
+Chat talks to the served model across a full-width workspace with the conversation on the
 left and a permanent **Reply inspector** + **Parameters** sidebar on the right (which collapses behind
-the **Parameters** button in narrow windows). Each reply shows a compact vitals strip with its generation
-rate, first-token or whole-response time, output token count, prompt-cache reuse, speculative-draft
+the **Parameters** button in narrow windows). Each reply shows a compact vitals strip with its average
+generation rate since its first token, first-token or whole-response time, output token count, prompt-cache reuse, speculative-draft
 acceptance, token confidence and any non-normal finish status, alongside **Inspect** (which selects
 that turn in the **Reply inspector** to show its full telemetry breakdown and the **Sent** line with
 the exact parameters the request set) and the reply's actions (**Copy**, **Token view**,
@@ -153,7 +189,22 @@ lists, task lists, tables, quotes, code blocks with their language, monochrome h
 `$$…$$` or `\[…\]` (and a bare `\begin{align}` block) is drawn as MathML by the browser; a dollar
 amount such as `$5 and $10` stays text, and a formula the page cannot read is shown as its source.
 Only http, https and mailto addresses become links (opened in a new tab); images are never fetched,
-and HTML in a reply is shown as text. Tool calls the model makes are shown as the function's name over
+and HTML in a reply is shown as text. A code block that holds a page (`html` or `svg`, or one that
+starts with a doctype) has **Preview** once the reply is complete, on the block and again in the
+reply's footer for its last page; a long block keeps its keys in view while it scrolls. It runs the
+page inside the reply, as tall as the conversation pane,
+in a frame with its own opaque origin, scripts allowed, and a policy that loads nothing from the
+network, so the page cannot reach the dashboard, its storage, the Supervisor or the engine, and
+cannot submit forms, open windows or navigate the dashboard. Style sheets and scripts the page links
+by a relative name come from the reply's other code blocks (matched by the file name in the block's
+first-line comment or the text just before it, otherwise in order); the line under the preview names
+them and the hosts the page could not load from: the ones its tags, style sheets, import maps and
+module imports name, and any other the policy refuses while the page runs. A page whose library
+comes from the network still does not run; that line names the host it needed. A page that keeps values in `localStorage` or
+`sessionStorage` gets a store of its own that lasts until the preview closes or reloads. The same
+line shows the first error that stopped the page's script and the text of its last `alert()`.
+**Reload** runs the page again, **Expand** fills the window (**Esc** or **Collapse** returns, also
+while the page has the keyboard, unless the page uses Esc itself), and **Code** closes it. Tool calls the model makes are shown as the function's name over
 its arguments and go back into the conversation with the reply. While a reply has not started, it
 shows how long it has waited, and while the model thinks, its time, token count and the line it is
 on; a finished reply's reasoning lists its tokens and time. **Esc** stops an answer. The log follows
@@ -208,6 +259,35 @@ Supervisor every two seconds while it is open and visible, and stops otherwise. 
 option it explains how to turn it on. The Supervisor has no setting for it, so the flag goes in the
 engine arguments of its configuration file, where flags it does not describe are passed through
 unchanged; Settings › Logs and launch shows the arguments the engine runs with.
+
+### Document reader
+
+Open **OCR** or select **Test OCR** in Monitor. Recognition requires a separately
+configured local sidecar with the ID `lighton-ocr` and a compatible streaming chat
+endpoint serving `lighton-ocr-3-0.8b`. You can preview a file while the service is
+offline. Follow the [native LightOnOCR guide](serving.md#lightonocr) to convert the
+checkpoint and configure the sidecar.
+
+Select **Try a sample**, paste an image, or drop a PNG, JPEG (up to 16 MiB) or unlocked
+PDF (up to 32 MiB). The first page runs automatically when the service is ready.
+Windows renders each requested PDF page in memory. The browser sends the PDF to the
+local supervisor again for each page. The long edge defaults to 2,200 pixels. Selecting
+1,540 pixels can lose fine print and clears previous results. Zoom affects only the preview.
+
+**Run remaining pages** processes unread pages in sequence. **Stop** interrupts the
+current request. First text measures time from sending a prepared page until content
+arrives. Total request time excludes PDF rendering and image preparation. Check blank
+output, repetitions and length warnings against the original. You can retry a page with
+a 6,144-token limit after reaching 3,072 tokens. **Formatted** renders Markdown and
+tables. **Raw text** and **Copy** preserve markup. Export the current result with
+**Save .txt** or use **Save all pages** once all pages finish.
+
+The local-only POST routes require the supervisor control header.
+`/api/ocr/pdf?page=1&max_edge=2200` returns a PNG and an `X-OCR-Pages` count.
+`/api/ocr/recognize` accepts PNG or JPEG data, sends the image with an empty prompt,
+thinking off and temperature zero, and streams chat events with usage. Its optional
+`max_tokens` accepts 3072 or 6144. The view holds pages and results in memory until
+cleared, replaced or reloaded. Normal engine media caching and request metrics apply.
 
 ## Web frontends
 
@@ -273,9 +353,16 @@ what the choice buys:
   DFlash2 beyond the draft's own 256K positions and offers no YaRN for Flash-Next. The running plan
   shows the Engine-reported position limit.
 - **Concurrent requests** (`--max-concurrency`) is how many requests run at once, sharing the pool.
-  Its maximum of 8 is the Engine compile-time lane cap (`kMaximumConcurrency`): CUDA Graphs and
-  kernels are built for exact batch `1..8`, so it is not a memory estimate. The panel shows how long
-  each request can be when all of them run.
+  The standard lane limit is 8 (`kStandardMaximumConcurrency`), with up to 12 for compact BF16
+  Qwen3.5 generation (`kCompactQwen3_5MaximumConcurrency`) and up to 32 for Qwen4
+  (`kMaximumConcurrency`). The panel shows how long each request can be when all of them run.
+- **Lookup drafts** (`--lookup-draft`) sets the number of matching tokens needed to copy a continuation
+  from the conversation. Qwen3.8-27B uses DFlash2 for lookup. Qwen4 uses native MTP with CUDA graphs,
+  device-resident PLE and resident experts. Zero disables lookup.
+- **Requests** includes System One's default readout, reasoning budget and escalation threshold,
+  and the reranker's model ID, document limit and four relevance weights. Select a model preset,
+  edit these values and choose **Save and restart** to apply them to the managed server. Qwen4
+  uses its native context length and offers ordinary decoding and native MTP.
 - **Desktop reserve** (`--desktop-reserve`) is the GPU memory kept free at startup for Windows and
   other apps. Its limit follows the context capacity saved with it, so a smaller pool and a larger
   reserve can be saved together.

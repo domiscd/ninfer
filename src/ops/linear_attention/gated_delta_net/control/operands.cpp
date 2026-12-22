@@ -60,6 +60,9 @@ Geometry describe_profile(const ProjectionProfile& weights) {
 #if NINFER_TARGET_SPARK
         supported = supported || (a.n == 48 && a.k == 2560);
 #endif
+#if NINFER_TARGET_RTX5090
+        supported = supported || (a.n == 32 && a.k == 1024);
+#endif
         require(a.qtype == QType::BF16 && supported, "unsupported parent geometry");
         return {a.n / 2, a.k};
     }
@@ -125,6 +128,13 @@ void validate_control(const Tensor& a, const Tensor& b, const Tensor& a_log, con
     matrix(out.beta, DType::FP32, 48, a.ne[1], true, 2);
     vector(a_log, DType::FP32, 48, a.ne[1] != 0);
     vector(dt_bias, DType::FP32, 48, a.ne[1] != 0);
+}
+
+common::operand::Range weight_storage(const Weight& weight) {
+    return common::operand::range(
+        weight.qdata,
+        common::operand::bytes(std::uint64_t(weight.n) * weight.k, dtype_size(DType::BF16), kOp),
+        kOp);
 }
 
 void validate_storage(const Weights* weights, std::span<const Tensor* const> tensors,

@@ -252,11 +252,14 @@ std::vector<SystemOneImage> parse_assets(const Json* assets, const SystemOneTran
                 systemone_too_large("The request's images are larger than 32 MiB together.");
             }
             (void)ninfer::media::decode::clear_exif_orientation(bytes);
+            std::string media_type = image_media_type(bytes, format);
+            const std::size_t size = bytes.size();
+            auto shared_bytes      = std::make_shared<std::vector<std::uint8_t>>(std::move(bytes));
             images.push_back(SystemOneImage{
-                .reference = reference,
-                .data_uri  = "data:" + image_media_type(bytes, format) + ";base64," +
-                            base64_encode(bytes),
-                .bytes     = bytes.size(),
+                .reference  = reference,
+                .media_type = std::move(media_type),
+                .raw_bytes  = std::move(shared_bytes),
+                .bytes      = size,
             });
         }
     }
@@ -864,6 +867,21 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
                 request.policy.escalate_entropy = unit(value, "policy.escalate_entropy");
             } else if (key == "answer_weight") {
                 request.policy.answer_weight = unit(value, "policy.answer_weight");
+            } else if (key == "box_confidence") {
+                const std::string text = value.is_string() ? value.get<std::string>() : "";
+                if (text == "tree") {
+                    request.policy.box_confidence =
+                        ninfer::product::SystemOnePolicy::BoxConfidence::Tree;
+                } else if (text == "greedy_path") {
+                    request.policy.box_confidence =
+                        ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath;
+                } else if (text == "none") {
+                    request.policy.box_confidence =
+                        ninfer::product::SystemOnePolicy::BoxConfidence::None;
+                } else {
+                    systemone_usage_error(
+                        "policy.box_confidence must be \"tree\", \"greedy_path\" or \"none\"");
+                }
             } else {
                 systemone_usage_error("Invalid request.");
             }
@@ -897,7 +915,38 @@ SystemOneRequest parse_systemone_request(const SystemOneJson& body,
                                   shown(question.id));
         }
     }
+    if (!transport.prompt_cache_key.empty()) {
+        request.prompt_cache_key = transport.prompt_cache_key;
+    }
     return request;
+}
+
+namespace {
+
+bool is_unkeyed_single_fast_box(const SystemOneRequest& request) noexcept {
+    return request.questions.size() == 1 && request.prompt_cache_key.empty() &&
+           request.questions[0].type == SystemOneQuestionType::Box &&
+           request.policy.box_confidence != ninfer::product::SystemOnePolicy::BoxConfidence::Tree;
+}
+
+} // namespace
+
+bool should_publish_systemone_state(const SystemOneRequest& request, bool read_only) noexcept {
+    if (read_only || is_unkeyed_single_fast_box(request)) { return false; }
+    return request.questions.size() > 1 || !request.images.empty() ||
+           !request.prompt_cache_key.empty();
+}
+
+bool should_split_systemone_state_prefix(const SystemOneRequest& request,
+                                         bool read_only) noexcept {
+    if (read_only || is_unkeyed_single_fast_box(request)) { return false; }
+    return request.questions.size() > 1 || !request.images.empty() ||
+           !request.prompt_cache_key.empty();
+}
+
+bool should_publish_systemone_box_head(const SystemOneRequest& request, bool read_only) noexcept {
+    if (read_only) { return false; }
+    return request.policy.box_confidence == ninfer::product::SystemOnePolicy::BoxConfidence::Tree;
 }
 
 namespace {
@@ -975,7 +1024,7 @@ Json chat_content(const SystemOneContent& content, const std::vector<SystemOneIm
     for (const SystemOneContent::Part& part : content.parts()) {
         if (part.image) {
             parts.push_back(Json{{"type", "image_url"},
-                                 {"image_url", Json{{"url", images.at(*part.image).data_uri}}}});
+                                 {"image_url", Json{{"url", images.at(*part.image).data_uri()}}}});
         } else {
             parts.push_back(Json{{"type", "text"}, {"text", part.text}});
         }
@@ -987,6 +1036,11 @@ Json chat_content(const SystemOneContent& content, const std::vector<SystemOneIm
 
 } // namespace
 
+std::string SystemOneImage::data_uri() const {
+    if (!raw_bytes) { return {}; }
+    return "data:" + media_type + ";base64," + base64_encode(*raw_bytes);
+}
+
 Json systemone_chat_messages(const SystemOneMessages& messages,
                              const std::vector<SystemOneImage>& images) {
     Json out = Json::array();
@@ -995,6 +1049,109 @@ Json systemone_chat_messages(const SystemOneMessages& messages,
                            {"content", chat_content(turn.content, images, turn.cache_breakpoint)}});
     }
     return out;
+}
+
+GenerationRequest build_systemone_generation_request(const SystemOneMessages& messages,
+                                                     const std::vector<SystemOneImage>& images,
+                                                     const SystemOneBranchOptions& options) {
+    GenerationRequest req;
+    req.max_tokens                             = options.max_tokens;
+    req.sampling.temperature                   = 0.0;
+    req.sampling.presence_penalty              = 0.0;
+    req.sampling.frequency_penalty             = 0.0;
+    req.sampling.repetition_penalty            = 1.0;
+    req.enable_thinking                        = options.enable_thinking;
+    req.thinking_budget                        = options.thinking_budget;
+    req.continuation                           = options.continuation;
+    req.allow_packed_prefill                   = options.allow_packed_prefill;
+    req.prompt_cache_read_only                 = !options.publish;
+    req.allow_engine_automatic_shared_prefixes = !options.publish;
+    req.logprobs                               = options.logprobs;
+    if (options.logprobs) {
+        req.logprob_candidates.reserve(options.candidates.size());
+        for (const ninfer::TokenId id : options.candidates) {
+            req.logprob_candidates.push_back(
+                LogprobCandidate{.token_id = static_cast<std::int64_t>(id)});
+        }
+    }
+    if (options.constraint) {
+        req.constraint       = *options.constraint;
+        req.constraint_param = options.constraint_param;
+    }
+
+    const CacheBoundary cache_boundary{
+        .kind     = ninfer::PromptCacheMarkerKind::SharedStablePrefix,
+        .evidence = options.explicit_cache_hint
+                        ? ninfer::SharedCandidateEvidence::ExplicitBoundary
+                        : ninfer::SharedCandidateEvidence::RequestedAutomatic};
+
+    req.messages.reserve(messages.size());
+    for (const SystemOneTurn& turn : messages) {
+        ChatTurn chat_turn;
+        switch (turn.role) {
+        case SystemOneTurn::Role::System:
+            chat_turn.role = ChatRole::System;
+            break;
+        case SystemOneTurn::Role::User:
+            chat_turn.role = ChatRole::User;
+            break;
+        case SystemOneTurn::Role::Assistant:
+            chat_turn.role = ChatRole::Assistant;
+            break;
+        }
+        const auto& src_parts = turn.content.parts();
+        chat_turn.content.reserve(src_parts.size() +
+                                  (options.publish && turn.prefix_breakpoint ? 1U : 0U));
+        for (std::size_t p = 0; p < src_parts.size(); ++p) {
+            const SystemOneContent::Part& part = src_parts[p];
+            const bool split_here =
+                options.publish && turn.prefix_breakpoint && turn.prefix_breakpoint->part == p;
+            if (part.image) {
+                const SystemOneImage& img = images.at(*part.image);
+                ContentPart cp;
+                cp.kind              = ContentKind::Image;
+                cp.type_raw          = "image_url";
+                cp.source.kind       = ninfer::product::media_acquire::SourceKind::Bytes;
+                cp.source.media_type = img.media_type;
+                if (img.raw_bytes) { cp.source.bytes = *img.raw_bytes; }
+                if (split_here) { cp.cache_boundary_after = cache_boundary; }
+                chat_turn.content.push_back(std::move(cp));
+            } else if (split_here && turn.prefix_breakpoint->text_bytes > 0 &&
+                       turn.prefix_breakpoint->text_bytes < part.text.size()) {
+                const std::size_t cut = turn.prefix_breakpoint->text_bytes;
+                ContentPart prefix_part;
+                prefix_part.kind                 = ContentKind::Text;
+                prefix_part.type_raw             = "text";
+                prefix_part.text                 = part.text.substr(0, cut);
+                prefix_part.cache_boundary_after = cache_boundary;
+                chat_turn.content.push_back(std::move(prefix_part));
+
+                ContentPart suffix_part;
+                suffix_part.kind     = ContentKind::Text;
+                suffix_part.type_raw = "text";
+                suffix_part.text     = part.text.substr(cut);
+                chat_turn.content.push_back(std::move(suffix_part));
+            } else {
+                ContentPart cp;
+                cp.kind     = ContentKind::Text;
+                cp.type_raw = "text";
+                cp.text     = part.text;
+                if (split_here) { cp.cache_boundary_after = cache_boundary; }
+                chat_turn.content.push_back(std::move(cp));
+            }
+        }
+        if (chat_turn.content.empty()) {
+            ContentPart empty;
+            empty.kind     = ContentKind::Text;
+            empty.type_raw = "text";
+            chat_turn.content.push_back(std::move(empty));
+        }
+        if (options.publish && turn.cache_breakpoint) {
+            chat_turn.content.back().cache_boundary_after = cache_boundary;
+        }
+        req.messages.push_back(std::move(chat_turn));
+    }
+    return req;
 }
 
 std::size_t policy_option_count(const SystemOneQuestion& question) {
@@ -1038,23 +1195,185 @@ SystemOneBox box_from_coordinates(const std::array<std::uint32_t, 4>& xyxy) {
     return SystemOneBox{.top = top, .bottom = bottom, .left = left, .right = right};
 }
 
+namespace {
+
+constexpr double kBoxUniformSpread =
+    static_cast<double>(((kBoxCoordinateScale + 1ULL) * (kBoxCoordinateScale + 1ULL)) / 4ULL) /
+    static_cast<double>(kBoxCoordinateScale + 1ULL);
+
+std::optional<std::uint32_t> parse_box_coordinate(std::string_view text) noexcept {
+    if (text.empty() || text.size() > 4U) { return std::nullopt; }
+    if (text.size() > 1U && text.front() == '0') { return std::nullopt; }
+    std::uint32_t value = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') { return std::nullopt; }
+        value = value * 10U + static_cast<std::uint32_t>(ch - '0');
+    }
+    if (value > kBoxCoordinateScale) { return std::nullopt; }
+    return value;
+}
+
+} // namespace
+
 std::optional<SystemOneBoxPath> read_box_path(const std::vector<std::optional<int>>& digits,
                                               const std::vector<SystemOneDigits>& distributions) {
     if (digits.size() != distributions.size()) { return std::nullopt; }
     SystemOneBoxPath path;
     std::size_t edge = 0;
-    for (std::size_t i = 0; i < digits.size() && edge < path.edges.size(); ++i) {
+    for (std::size_t i = 0; i < digits.size(); ++i) {
         if (digits[i]) {
-            if (*digits[i] < 0 || *digits[i] > 9) { return std::nullopt; }
+            if (edge >= path.edges.size() || *digits[i] < 0 || *digits[i] > 9) {
+                return std::nullopt;
+            }
+            if (path.edges[edge].size() >= 4U) { return std::nullopt; }
             path.path[edge].push_back(distributions[i]);
             path.edges[edge] += static_cast<char>('0' + *digits[i]);
-        } else if (!path.edges[edge].empty()) {
+        } else if (edge < path.edges.size() && !path.edges[edge].empty()) {
+            if (!parse_box_coordinate(path.edges[edge])) { return std::nullopt; }
             path.path[edge].push_back(distributions[i]); // whether the number goes on
             ++edge;
         }
     }
     if (edge != path.edges.size()) { return std::nullopt; }
     return path;
+}
+
+std::optional<std::array<std::string, 4>>
+read_box_coordinates(const std::vector<std::optional<int>>& digits) {
+    std::array<std::string, 4> edges;
+    std::size_t edge = 0;
+    for (std::size_t i = 0; i < digits.size(); ++i) {
+        if (digits[i]) {
+            if (edge >= edges.size() || *digits[i] < 0 || *digits[i] > 9) { return std::nullopt; }
+            if (edges[edge].size() >= 4U) { return std::nullopt; }
+            edges[edge] += static_cast<char>('0' + *digits[i]);
+        } else if (edge < edges.size() && !edges[edge].empty()) {
+            if (!parse_box_coordinate(edges[edge])) { return std::nullopt; }
+            ++edge;
+        }
+    }
+    if (edge != edges.size()) { return std::nullopt; }
+    return edges;
+}
+
+std::optional<std::array<std::string, 4>>
+read_multidigit_box_coordinates(std::span<const std::optional<std::string_view>> token_digits) {
+    std::array<std::string, 4> edges;
+    std::size_t edge = 0;
+    for (const std::optional<std::string_view>& piece : token_digits) {
+        if (piece && !piece->empty()) {
+            if (edge >= edges.size()) { return std::nullopt; }
+            for (const char ch : *piece) {
+                if (ch < '0' || ch > '9') { return std::nullopt; }
+            }
+            if (edges[edge].size() + piece->size() > 4U) { return std::nullopt; }
+            edges[edge].append(*piece);
+        } else if (edge < edges.size() && !edges[edge].empty()) {
+            if (!parse_box_coordinate(edges[edge])) { return std::nullopt; }
+            ++edge;
+        }
+    }
+    if (edge < edges.size() && !edges[edge].empty()) {
+        if (!parse_box_coordinate(edges[edge])) { return std::nullopt; }
+        ++edge;
+    }
+    if (edge != edges.size()) { return std::nullopt; }
+    return edges;
+}
+
+std::optional<SystemOneMultiDigitBoxReadout>
+read_multidigit_box_path(std::span<const std::optional<std::string_view>> token_digits,
+                         std::span<const TokenLogprobPosition> positions,
+                         std::size_t candidate_count, std::size_t hundred_index,
+                         std::size_t zero_index) {
+    if (token_digits.size() != positions.size()) { return std::nullopt; }
+    if (candidate_count < kBoxCoordinateScale || candidate_count > kBoxCoordinateScale + 1) {
+        return std::nullopt;
+    }
+    if (hundred_index >= candidate_count || zero_index >= candidate_count) { return std::nullopt; }
+    SystemOneMultiDigitBoxReadout readout;
+    std::size_t edge = 0;
+    for (std::size_t i = 0; i < token_digits.size(); ++i) {
+        const auto& piece = token_digits[i];
+        if (piece && !piece->empty()) {
+            if (edge >= readout.edges.size()) { return std::nullopt; }
+            for (const char ch : *piece) {
+                if (ch < '0' || ch > '9') { return std::nullopt; }
+            }
+            const bool is_first = readout.edges[edge].empty();
+            if (readout.edges[edge].size() + piece->size() > 4U) { return std::nullopt; }
+            if (is_first) {
+                const auto& cands = positions[i].candidates;
+                if (cands.size() != candidate_count) { return std::nullopt; }
+                for (std::size_t v = 0; v < candidate_count; ++v) {
+                    const double raw = cands[v].raw_logprob;
+                    const double p   = std::isfinite(raw) ? std::exp(raw) : 0.0;
+                    readout.masses[edge][v] = (std::isfinite(p) && p > 0.0) ? p : 0.0;
+                }
+                readout.hundred_mass[edge] = readout.masses[edge][hundred_index];
+                if (*piece == "100" && candidate_count == kBoxCoordinateScale &&
+                    i + 1 < positions.size()) {
+                    const auto& next_cands = positions[i + 1].candidates;
+                    if (next_cands.size() != candidate_count) { return std::nullopt; }
+                    const double raw_zero = next_cands[zero_index].raw_logprob;
+                    const double p_zero =
+                        std::isfinite(raw_zero) ? std::clamp(std::exp(raw_zero), 0.0, 1.0) : 0.0;
+                    const double p100               = readout.masses[edge][hundred_index];
+                    readout.masses[edge][kBoxCoordinateScale] = p100 * p_zero;
+                    readout.masses[edge][hundred_index]       = p100 * (1.0 - p_zero);
+                    readout.hundred_resolved[edge]            = true;
+                }
+            }
+            readout.edges[edge].append(*piece);
+        } else if (edge < readout.edges.size() && !readout.edges[edge].empty()) {
+            if (!parse_box_coordinate(readout.edges[edge])) { return std::nullopt; }
+            ++edge;
+        }
+    }
+    if (edge < readout.edges.size() && !readout.edges[edge].empty()) {
+        if (!parse_box_coordinate(readout.edges[edge])) { return std::nullopt; }
+        ++edge;
+    }
+    if (edge != readout.edges.size()) { return std::nullopt; }
+    return readout;
+}
+
+double calculate_multidigit_edge_confidence(std::span<const double> masses) {
+    if (masses.empty()) { return 0.0; }
+    double total       = 0.0;
+    std::size_t mode   = 0;
+    double best        = -1.0;
+    for (std::size_t v = 0; v < masses.size(); ++v) {
+        const double m = masses[v];
+        if (!std::isfinite(m)) { return 0.0; }
+        if (!(m > 0.0)) { continue; }
+        total += m;
+        if (m > best || (m == best && v < mode)) {
+            best = m;
+            mode = v;
+        }
+    }
+    if (!std::isfinite(total) || !(total > 0.0)) { return 0.0; }
+    double spread = 0.0;
+    for (std::size_t v = 0; v < masses.size(); ++v) {
+        const double m = masses[v];
+        if (!(m > 0.0)) { continue; }
+        spread += m * static_cast<double>(v > mode ? v - mode : mode - v);
+    }
+    if (!std::isfinite(spread)) { return 0.0; }
+    const double score = 1.0 - spread / total / kBoxUniformSpread;
+    return std::isfinite(score) ? std::clamp(score, 0.0, 1.0) : 0.0;
+}
+
+double calculate_multidigit_box_confidence(
+    const std::array<std::array<double, kBoxCoordinateScale + 1>, 4>& masses) {
+    double result = 1.0;
+    for (const auto& edge_masses : masses) {
+        const double edge_conf = calculate_multidigit_edge_confidence(edge_masses);
+        if (!std::isfinite(edge_conf)) { return 0.0; }
+        result = std::min(result, edge_conf);
+    }
+    return std::clamp(result, 0.0, 1.0);
 }
 
 SystemOneEdgeTree::SystemOneEdgeTree(double prune) : prune_(prune) { pending_.emplace_back("", 1.0); }
@@ -1065,30 +1384,35 @@ std::optional<std::string> SystemOneEdgeTree::next() const {
 }
 
 void SystemOneEdgeTree::add_value(std::uint32_t value, double mass) {
+    if (!std::isfinite(mass)) {
+        overflowed_ = true;
+        return;
+    }
     if (!(mass > 0.0)) { return; }
     for (auto& [known, total] : values_) {
         if (known == value) {
             total += mass;
+            if (!std::isfinite(total)) { overflowed_ = true; }
             return;
         }
     }
     values_.emplace_back(value, mass);
 }
 
-void SystemOneEdgeTree::supply(const std::string& node, const SystemOneDigits& digits) {
-    if (front_ == pending_.size() || pending_[front_].first != node) {
-        throw std::logic_error("box tree supplied out of order");
-    }
-    const double mass = pending_[front_].second;
-    ++front_;
+void SystemOneEdgeTree::expand(const std::string& node, double mass, const SystemOneDigits& digits) {
     ++supplied_;
+    if (!std::isfinite(mass)) {
+        overflowed_ = true;
+        return;
+    }
+    if (!(mass > 0.0)) { return; }
     SystemOneDigits p{};
     for (std::size_t d = 0; d < p.size(); ++d) {
         p[d] = std::isfinite(digits[d]) && digits[d] > 0.0 ? digits[d] : 0.0;
     }
     if (!node.empty()) {
-        add_value(static_cast<std::uint32_t>(std::stoul(node)),
-                  mass * std::max(0.0, 1.0 - digit_mass(p)));
+        const double stop_mass = mass * std::max(0.0, 1.0 - digit_mass(p));
+        add_value(static_cast<std::uint32_t>(std::stoul(node)), stop_mass);
     }
     if (node == "100") { // only 1000 lies beyond
         add_value(kBoxCoordinateScale, mass * p[0]);
@@ -1096,6 +1420,10 @@ void SystemOneEdgeTree::supply(const std::string& node, const SystemOneDigits& d
     }
     for (std::size_t d = 0; d < p.size(); ++d) {
         const double child_mass = mass * p[d];
+        if (!std::isfinite(child_mass)) {
+            overflowed_ = true;
+            continue;
+        }
         if (!(child_mass > 0.0)) { continue; }
         const std::string child = node + static_cast<char>('0' + d);
         if (child == "0") { // no leading zeros
@@ -1108,25 +1436,212 @@ void SystemOneEdgeTree::supply(const std::string& node, const SystemOneDigits& d
     }
 }
 
+void SystemOneEdgeTree::supply(const std::string& node, const SystemOneDigits& digits) {
+    if (!active_wave_.empty()) {
+        throw std::logic_error("box tree cannot supply a single node during an active wave");
+    }
+    if (front_ == pending_.size() || pending_[front_].first != node) {
+        throw std::logic_error("box tree supplied out of order");
+    }
+    const double mass = pending_[front_].second;
+    ++front_;
+    expand(node, mass, digits);
+}
+
+void SystemOneEdgeTree::seed_greedy_path(std::string_view greedy,
+                                         std::span<const SystemOneDigits> greedy_path) {
+    if (!active_wave_.empty()) {
+        throw std::logic_error("box tree cannot seed greedy path during an active wave");
+    }
+    for (std::size_t k = 0; k <= greedy.size() && k < greedy_path.size(); ++k) {
+        const std::string_view target = greedy.substr(0, k);
+        std::size_t found             = pending_.size();
+        for (std::size_t i = front_; i < pending_.size(); ++i) {
+            if (pending_[i].first == target) {
+                found = i;
+                break;
+            }
+        }
+        if (found == pending_.size()) { break; }
+        const std::string node = std::move(pending_[found].first);
+        const double mass      = pending_[found].second;
+        pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(found));
+        expand(node, mass, greedy_path[k]);
+    }
+}
+
+std::vector<std::string> SystemOneEdgeTree::take_wave() {
+    if (!active_wave_.empty()) {
+        throw std::logic_error("box tree already has an active wave");
+    }
+    std::vector<std::string> nodes;
+    if (front_ >= pending_.size()) { return nodes; }
+    const std::size_t count = pending_.size() - front_;
+    active_wave_.reserve(count);
+    nodes.reserve(count);
+    for (std::size_t i = front_; i < pending_.size(); ++i) {
+        nodes.push_back(pending_[i].first);
+        active_wave_.push_back(std::move(pending_[i]));
+    }
+    pending_.clear();
+    front_ = 0;
+    return nodes;
+}
+
+void SystemOneEdgeTree::supply_wave(const std::vector<std::string>& nodes,
+                                    std::span<const SystemOneDigits> distributions) {
+    if (nodes.size() != active_wave_.size() || distributions.size() != active_wave_.size()) {
+        throw std::logic_error("box tree wave size mismatch");
+    }
+    auto wave = std::move(active_wave_);
+    active_wave_.clear();
+    for (std::size_t i = 0; i < wave.size(); ++i) {
+        if (wave[i].first != nodes[i]) {
+            throw std::logic_error("box tree wave supplied out of order");
+        }
+        expand(wave[i].first, wave[i].second, distributions[i]);
+    }
+}
+
 double SystemOneEdgeTree::confidence() const {
+    if (overflowed_) { return 0.0; }
     double total = 0.0;
     std::uint32_t mode = 0;
     double best        = -1.0;
     for (const auto& [value, mass] : values_) {
+        if (!std::isfinite(mass)) { return 0.0; }
         total += mass;
         if (mass > best || (mass == best && value < mode)) {
             best = mass;
             mode = value;
         }
     }
-    if (!(total > 0.0)) { return 0.0; }
+    if (!std::isfinite(total) || !(total > 0.0)) { return 0.0; }
     double spread = 0.0;
     for (const auto& [value, mass] : values_) {
         spread += mass * (value > mode ? value - mode : mode - value);
     }
-    constexpr std::uint64_t levels = kBoxCoordinateScale + 1;
-    const double uniform = static_cast<double>((levels * levels) / 4) / static_cast<double>(levels);
-    return std::clamp(1.0 - spread / total / uniform, 0.0, 1.0);
+    if (!std::isfinite(spread)) { return 0.0; }
+    const double score   = 1.0 - spread / total / kBoxUniformSpread;
+    return std::isfinite(score) ? std::clamp(score, 0.0, 1.0) : 0.0;
+}
+
+double SystemOneEdgeTree::greedy_confidence(std::string_view greedy) const {
+    if (overflowed_) { return 0.0; }
+    const std::optional<std::uint32_t> parsed_greedy = parse_box_coordinate(greedy);
+    if (!parsed_greedy) { return 0.0; }
+    const double anchor         = static_cast<double>(*parsed_greedy);
+    const std::size_t scale_len = std::min<std::size_t>(greedy.size(), 3U);
+
+    double total  = 0.0;
+    double spread = 0.0;
+    for (const auto& [value, mass] : values_) {
+        if (!std::isfinite(mass)) { return 0.0; }
+        if (!(mass > 0.0)) { continue; }
+        total += mass;
+        spread += mass * std::abs(static_cast<double>(value) - anchor);
+    }
+    for (std::size_t i = front_; i < pending_.size(); ++i) {
+        const auto& [node, mass] = pending_[i];
+        if (!std::isfinite(mass)) { return 0.0; }
+        if (!(mass > 0.0) || node.empty()) { continue; }
+        const std::optional<std::uint32_t> prefix_val = parse_box_coordinate(node);
+        if (!prefix_val) { return 0.0; }
+        double representative = static_cast<double>(*prefix_val);
+        if (node.size() < scale_len) {
+            double p10 = 1.0;
+            for (std::size_t k = node.size(); k < scale_len; ++k) { p10 *= 10.0; }
+            representative = representative * p10 + 0.5 * (p10 - 1.0);
+        }
+        total += mass;
+        spread += mass * std::abs(representative - anchor);
+    }
+    if (!std::isfinite(total) || !(total > 0.0) || !std::isfinite(spread)) { return 0.0; }
+    const double score   = 1.0 - spread / total / kBoxUniformSpread;
+    return std::isfinite(score) ? std::clamp(score, 0.0, 1.0) : 0.0;
+}
+
+double calculate_greedy_box_confidence(const SystemOneBoxPath& path) {
+    double result = 1.0;
+    for (std::size_t e = 0; e < path.edges.size(); ++e) {
+        if (!parse_box_coordinate(path.edges[e])) { return 0.0; }
+        SystemOneEdgeTree tree(0.0);
+        tree.seed_greedy_path(path.edges[e], path.path[e]);
+        const double edge_conf = tree.greedy_confidence(path.edges[e]);
+        if (!std::isfinite(edge_conf)) { return 0.0; }
+        result = std::min(result, edge_conf);
+    }
+    return std::clamp(result, 0.0, 1.0);
+}
+
+SystemOneBoxConfidencePlanner::SystemOneBoxConfidencePlanner(std::string_view head,
+                                                             const SystemOneBoxPath& path,
+                                                             double prune)
+    : trees_{SystemOneEdgeTree(prune), SystemOneEdgeTree(prune), SystemOneEdgeTree(prune),
+             SystemOneEdgeTree(prune)} {
+    std::string prefix(head);
+    for (std::size_t e = 0; e < trees_.size(); ++e) {
+        prefixes_[e] = prefix;
+        trees_[e].seed_greedy_path(path.edges[e], path.path[e]);
+        prefix += path.edges[e] + ", ";
+    }
+}
+
+std::vector<SystemOneBoxRead> SystemOneBoxConfidencePlanner::next_wave(std::size_t& reads_left) {
+    if (active_total_ != 0) {
+        throw std::logic_error("box confidence planner already has an active wave");
+    }
+    if (done_ || exhausted_) { return {}; }
+    std::size_t total = 0;
+    for (std::size_t e = 0; e < trees_.size(); ++e) {
+        active_nodes_[e] = trees_[e].take_wave();
+        total += active_nodes_[e].size();
+    }
+    if (total == 0) {
+        done_ = true;
+        return {};
+    }
+    if (total > reads_left) {
+        for (auto& nodes : active_nodes_) { nodes.clear(); }
+        reads_left = 0;
+        exhausted_ = true;
+        return {};
+    }
+    reads_left -= total;
+    active_total_ = total;
+    std::vector<SystemOneBoxRead> wave;
+    wave.reserve(total);
+    for (std::size_t e = 0; e < trees_.size(); ++e) {
+        for (const std::string& node : active_nodes_[e]) {
+            wave.push_back(SystemOneBoxRead{.edge = e, .prefix = prefixes_[e], .node = node});
+        }
+    }
+    return wave;
+}
+
+void SystemOneBoxConfidencePlanner::supply_wave(std::span<const SystemOneDigits> distributions) {
+    if (distributions.size() != active_total_) {
+        throw std::logic_error("box confidence wave distribution count mismatch");
+    }
+    std::size_t offset = 0;
+    for (std::size_t e = 0; e < trees_.size(); ++e) {
+        const std::size_t n = active_nodes_[e].size();
+        if (n > 0) {
+            trees_[e].supply_wave(active_nodes_[e], distributions.subspan(offset, n));
+            active_nodes_[e].clear();
+            offset += n;
+        }
+    }
+    active_total_ = 0;
+}
+
+std::optional<double> SystemOneBoxConfidencePlanner::confidence() const {
+    if (!done_ || exhausted_) { return std::nullopt; }
+    double result = 1.0;
+    for (const SystemOneEdgeTree& tree : trees_) {
+        result = std::min(result, tree.confidence());
+    }
+    return result;
 }
 
 SystemOneLetterPrompt build_letter_prompt(const SystemOneRequest& request,
@@ -1153,22 +1668,38 @@ SystemOneLetterPrompt build_letter_prompt(const SystemOneRequest& request,
     }
     std::string system;
     SystemOneContent user;
+    const auto record_prefix_breakpoint = [](const SystemOneContent& prefix)
+        -> std::optional<SystemOneTurn::PrefixBreakpoint> {
+        if (prefix.parts().empty()) { return std::nullopt; }
+        const std::size_t part = prefix.parts().size() - 1;
+        const auto& last       = prefix.parts().back();
+        return SystemOneTurn::PrefixBreakpoint{
+            .part       = part,
+            .text_bytes = last.image ? 0 : last.text.size(),
+        };
+    };
+    std::optional<SystemOneTurn::PrefixBreakpoint> prefix_breakpoint;
     if (framed) {
         system = "Evaluate the evidence against the criterion. Reply with only the selected "
                  "option token.";
-        user = "Evidence:\n" + request.state + "\n\nCriterion:\n" + question_or_default(question) +
-               "\n\nOptions" +
-               (score ? std::string(" (levels ordered lowest to highest)") : std::string()) +
-               ":\n" + lines + "\n\nSelected option token:";
+        user              = "Evidence:\n" + request.state + "\n\n";
+        prefix_breakpoint = record_prefix_breakpoint(user);
+        user += "Criterion:\n" + question_or_default(question) + "\n\nOptions" +
+                (score ? std::string(" (levels ordered lowest to highest)") : std::string()) +
+                ":\n" + lines + "\n\nSelected option token:";
     } else {
         system = "You are a decision engine. You read a state and answer one bounded question by "
                  "choosing exactly one of the given options. Reply with the option letter only.";
-        user = "State:\n" + request.state + "\n\n" + question_or_default(question) +
-               (score ? "\n\nLevels, lowest to highest:" : "\n\nOptions:") + "\n" + lines +
-               "\n\nAnswer with the letter of the best option.";
+        user              = "State:\n" + request.state + "\n\n";
+        prefix_breakpoint = record_prefix_breakpoint(user);
+        user += question_or_default(question) +
+                (score ? "\n\nLevels, lowest to highest:" : "\n\nOptions:") + "\n" + lines +
+                "\n\nAnswer with the letter of the best option.";
     }
     prompt.messages = {SystemOneTurn{.role = SystemOneTurn::Role::System, .content = system},
-                       SystemOneTurn{.role = SystemOneTurn::Role::User, .content = std::move(user)}};
+                       SystemOneTurn{.role              = SystemOneTurn::Role::User,
+                                     .content           = std::move(user),
+                                     .prefix_breakpoint = prefix_breakpoint}};
     return prompt;
 }
 
@@ -1484,6 +2015,284 @@ nlohmann::ordered_json systemone_model_entries(std::string_view served_model_id,
                               {"release_date", date}});
     }
     return models;
+}
+
+namespace {
+
+double nonneg_finite(double value) noexcept {
+    return (std::isfinite(value) && value > 0.0) ? value : 0.0;
+}
+
+double merge_interval_seconds(std::vector<std::pair<double, double>> intervals) {
+    std::erase_if(intervals, [](const auto& span) {
+        return !std::isfinite(span.first) || !std::isfinite(span.second) ||
+               span.second <= span.first;
+    });
+    if (intervals.empty()) { return 0.0; }
+    std::sort(intervals.begin(), intervals.end(), [](const auto& a, const auto& b) {
+        if (a.first != b.first) { return a.first < b.first; }
+        return a.second < b.second;
+    });
+    double total    = 0.0;
+    double cur_low  = intervals.front().first;
+    double cur_high = intervals.front().second;
+    for (std::size_t i = 1; i < intervals.size(); ++i) {
+        if (intervals[i].first <= cur_high) {
+            cur_high = std::max(cur_high, intervals[i].second);
+        } else {
+            total += cur_high - cur_low;
+            cur_low  = intervals[i].first;
+            cur_high = intervals[i].second;
+        }
+    }
+    total += cur_high - cur_low;
+    return total;
+}
+
+} // namespace
+
+void SystemOneOutcomeAccumulator::record(const GenerationOutcome& outcome, bool is_primary,
+                                         std::optional<BranchWindow> window,
+                                         bool is_independent_root) {
+    const bool first_recorded = (branch_count_ == 0);
+    const bool primary        = is_primary && !have_primary_;
+    ++branch_count_;
+
+    if (outcome.finish_reason == ninfer::FinishReason::Cancelled) { any_cancelled_ = true; }
+    const auto prompt = static_cast<std::uint32_t>(std::max(0, outcome.prompt_tokens));
+    const std::uint32_t clamped_reused = std::min(outcome.stats.reused_prompt_tokens, prompt);
+    raw_prompt_tokens_ += prompt;
+    if (first_recorded) {
+        outcome_.finish_reason           = outcome.finish_reason;
+        outcome_.stats.engine_request_id = outcome.stats.engine_request_id;
+        outcome_.service_prepare_seconds = outcome.service_prepare_seconds;
+        first_reused_tokens_             = clamped_reused;
+        first_was_independent_root_      = !primary && is_independent_root;
+    }
+    if (primary) {
+        have_primary_                    = true;
+        outcome_.stats.engine_request_id = outcome.stats.engine_request_id;
+        outcome_.service_prepare_seconds = outcome.service_prepare_seconds;
+        if (!any_cancelled_) { outcome_.finish_reason = outcome.finish_reason; }
+        primary_reused_tokens_ = clamped_reused;
+    }
+    if (any_cancelled_) { outcome_.finish_reason = ninfer::FinishReason::Cancelled; }
+
+    if (outcome.stats.timings.first_token_seconds) {
+        if (!outcome_.stats.timings.first_token_seconds ||
+            *outcome.stats.timings.first_token_seconds <
+                *outcome_.stats.timings.first_token_seconds) {
+            outcome_.stats.timings.first_token_seconds = outcome.stats.timings.first_token_seconds;
+        }
+    }
+
+    if (primary) {
+        deduplicated_prompt_tokens_ += systemone_billed_input_tokens(
+            outcome.prompt_tokens, outcome.stats.reused_prompt_tokens, true);
+    } else if (is_independent_root) {
+        independent_nonprimary_reused_tokens_ += clamped_reused;
+        deduplicated_prompt_tokens_ += prompt;
+    } else {
+        intra_request_reused_tokens_ += clamped_reused;
+        deduplicated_prompt_tokens_ += systemone_billed_input_tokens(
+            outcome.prompt_tokens, outcome.stats.reused_prompt_tokens, false);
+    }
+    total_completion_tokens_ += std::max(0, outcome.completion_tokens);
+    total_reasoning_tokens_ += std::max(0, outcome.reasoning_tokens);
+    total_computed_prefill_ += outcome.stats.computed_prefill_tokens;
+    outcome_.stats.timings.prepare_seconds = std::max(
+        outcome_.stats.timings.prepare_seconds, nonneg_finite(outcome.stats.timings.prepare_seconds));
+
+    const double prefill_s = nonneg_finite(outcome.stats.timings.prefill_seconds);
+    const double decode_s  = nonneg_finite(outcome.stats.timings.decode_seconds);
+    const double vision_s  = nonneg_finite(outcome.stats.timings.vision_seconds);
+    sum_prefill_seconds_ += prefill_s;
+    sum_decode_seconds_ += decode_s;
+    sum_vision_seconds_ += vision_s;
+    if (window.has_value()) {
+        const double w_start = nonneg_finite(window->start_seconds);
+        const double w_end   = std::max(w_start, nonneg_finite(window->end_seconds));
+        const double span    = w_end - w_start;
+        const double q_raw   = nonneg_finite(outcome.stats.engine_timing.queue_wait_seconds);
+        if (prefill_s > 0.0) {
+            if (span > 0.0) {
+                const double dur = std::min(prefill_s, span);
+                const double q   = std::min(q_raw, std::max(0.0, span - dur));
+                prefill_intervals_.emplace_back(w_start + q, w_start + q + dur);
+            } else {
+                prefill_intervals_.emplace_back(w_start, w_start + prefill_s);
+            }
+        }
+        if (vision_s > 0.0) {
+            if (span > 0.0) {
+                const double dur = std::min(vision_s, span);
+                const double q   = std::min(q_raw, std::max(0.0, span - dur));
+                vision_intervals_.emplace_back(w_start + q, w_start + q + dur);
+            } else {
+                vision_intervals_.emplace_back(w_start, w_start + vision_s);
+            }
+        }
+        if (decode_s > 0.0) {
+            if (span > 0.0) {
+                const double dur = std::min(decode_s, span);
+                decode_intervals_.emplace_back(w_end - dur, w_end);
+            } else {
+                decode_intervals_.emplace_back(w_start, w_start + decode_s);
+            }
+        }
+    } else {
+        all_have_windows_ = false;
+    }
+
+    auto& dst_eng       = outcome_.stats.engine_timing;
+    const auto& src_eng = outcome.stats.engine_timing;
+    dst_eng.queue_wait_seconds =
+        std::max(dst_eng.queue_wait_seconds, nonneg_finite(src_eng.queue_wait_seconds));
+    dst_eng.engine_boundary_exposed_seconds = std::max(
+        dst_eng.engine_boundary_exposed_seconds, nonneg_finite(src_eng.engine_boundary_exposed_seconds));
+    dst_eng.session_call_exposed_seconds = std::max(
+        dst_eng.session_call_exposed_seconds, nonneg_finite(src_eng.session_call_exposed_seconds));
+    dst_eng.executor_poll_exposed_seconds = std::max(
+        dst_eng.executor_poll_exposed_seconds, nonneg_finite(src_eng.executor_poll_exposed_seconds));
+    dst_eng.engine_commit_output_exposed_seconds =
+        std::max(dst_eng.engine_commit_output_exposed_seconds,
+                 nonneg_finite(src_eng.engine_commit_output_exposed_seconds));
+    dst_eng.engine_maintenance_exposed_seconds =
+        std::max(dst_eng.engine_maintenance_exposed_seconds,
+                 nonneg_finite(src_eng.engine_maintenance_exposed_seconds));
+    dst_eng.scheduler_yield_exposed_seconds = std::max(
+        dst_eng.scheduler_yield_exposed_seconds, nonneg_finite(src_eng.scheduler_yield_exposed_seconds));
+    dst_eng.executor_flush_exposed_seconds = std::max(
+        dst_eng.executor_flush_exposed_seconds, nonneg_finite(src_eng.executor_flush_exposed_seconds));
+    dst_eng.decode_host_exposed_seconds = std::max(
+        dst_eng.decode_host_exposed_seconds, nonneg_finite(src_eng.decode_host_exposed_seconds));
+    dst_eng.decode_scheduler_yield_exposed_seconds =
+        std::max(dst_eng.decode_scheduler_yield_exposed_seconds,
+                 nonneg_finite(src_eng.decode_scheduler_yield_exposed_seconds));
+    dst_eng.prefill_units += src_eng.prefill_units;
+    dst_eng.decode_rounds += src_eng.decode_rounds;
+    dst_eng.control_units += src_eng.control_units;
+
+    auto& dst_sched       = outcome_.stats.scheduling;
+    const auto& src_sched = outcome.stats.scheduling;
+    dst_sched.preemptions += src_sched.preemptions;
+    dst_sched.snapshot_restores += src_sched.snapshot_restores;
+    dst_sched.direct_restores += src_sched.direct_restores;
+    dst_sched.replay_restores += src_sched.replay_restores;
+    dst_sched.replayed_tokens += src_sched.replayed_tokens;
+    dst_sched.paused_ns = std::max(dst_sched.paused_ns, src_sched.paused_ns);
+    dst_sched.device_to_host_bytes += src_sched.device_to_host_bytes;
+    dst_sched.host_to_device_bytes += src_sched.host_to_device_bytes;
+
+    outcome_.stats.thinking.model_thinking_tokens += outcome.stats.thinking.model_thinking_tokens;
+    outcome_.stats.thinking.injected_tokens += outcome.stats.thinking.injected_tokens;
+    outcome_.stats.thinking.applied =
+        outcome_.stats.thinking.applied || outcome.stats.thinking.applied;
+}
+
+GenerationOutcome SystemOneOutcomeAccumulator::finalize(double wall_seconds,
+                                                        bool force_cancelled) const {
+    GenerationOutcome final_outcome = outcome_;
+    if (any_cancelled_ || force_cancelled) {
+        final_outcome.finish_reason = ninfer::FinishReason::Cancelled;
+    }
+
+    std::int64_t total_prompt = deduplicated_prompt_tokens_;
+    std::uint64_t reused_raw  = static_cast<std::uint64_t>(primary_reused_tokens_) +
+                               independent_nonprimary_reused_tokens_;
+    if (!have_primary_ && branch_count_ > 0 && !first_was_independent_root_) {
+        total_prompt += static_cast<std::int64_t>(first_reused_tokens_);
+        reused_raw = static_cast<std::uint64_t>(first_reused_tokens_) +
+                     independent_nonprimary_reused_tokens_;
+    }
+
+    const std::int64_t prompt_clamped = std::clamp<std::int64_t>(
+        total_prompt, 0, static_cast<std::int64_t>(std::numeric_limits<int>::max()));
+    final_outcome.prompt_tokens = static_cast<int>(prompt_clamped);
+    final_outcome.completion_tokens = static_cast<int>(std::clamp<std::int64_t>(
+        total_completion_tokens_, 0, static_cast<std::int64_t>(std::numeric_limits<int>::max())));
+    final_outcome.reasoning_tokens = static_cast<int>(std::clamp<std::int64_t>(
+        total_reasoning_tokens_, 0, static_cast<std::int64_t>(std::numeric_limits<int>::max())));
+
+    final_outcome.stats.computed_prefill_tokens = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+        total_computed_prefill_,
+        static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())));
+    const std::uint32_t reused = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(reused_raw, static_cast<std::uint64_t>(prompt_clamped)));
+    final_outcome.stats.reused_prompt_tokens = reused;
+    final_outcome.stats.prefix_reuse_path =
+        reused > 0 ? ninfer::PrefixReusePath::Checkpoint : ninfer::PrefixReusePath::Root;
+
+    const double safe_wall =
+        (std::isfinite(wall_seconds) && wall_seconds > 0.0) ? wall_seconds : 0.0;
+    const double prepare_seconds =
+        std::min(std::max(0.0, final_outcome.service_prepare_seconds), safe_wall);
+    const double engine_wall = std::max(0.0, safe_wall - prepare_seconds);
+    final_outcome.service_prepare_seconds      = prepare_seconds;
+    final_outcome.stats.timings.total_seconds  = engine_wall;
+    const auto resolve_phase_seconds = [&](const std::vector<std::pair<double, double>>& intervals,
+                                           double sum_seconds) {
+        if (all_have_windows_ && !intervals.empty()) {
+            const double merged = merge_interval_seconds(intervals);
+            return safe_wall > 0.0 ? std::min(merged, safe_wall) : merged;
+        }
+        if (safe_wall > 0.0) {
+            const double cap = engine_wall > 0.0 ? engine_wall : safe_wall;
+            return std::min(sum_seconds, cap);
+        }
+        return sum_seconds;
+    };
+    final_outcome.stats.timings.prefill_seconds =
+        resolve_phase_seconds(prefill_intervals_, sum_prefill_seconds_);
+    final_outcome.stats.timings.decode_seconds =
+        resolve_phase_seconds(decode_intervals_, sum_decode_seconds_);
+    final_outcome.stats.timings.vision_seconds =
+        resolve_phase_seconds(vision_intervals_, sum_vision_seconds_);
+    return final_outcome;
+}
+
+std::optional<std::vector<double>>
+extract_systemone_candidate_logprobs(const GenerationOutcome& outcome, std::size_t expected,
+                                     bool client_cancelled) {
+    if (outcome.finish_reason == ninfer::FinishReason::Cancelled) { return std::nullopt; }
+    if (outcome.token_logprobs.empty() ||
+        outcome.token_logprobs.front().candidates.size() != expected) {
+        if (client_cancelled) { return std::nullopt; }
+        throw std::runtime_error("System One branch returned no candidate distribution");
+    }
+    std::vector<double> logprobs;
+    logprobs.reserve(expected);
+    for (const auto& candidate : outcome.token_logprobs.front().candidates) {
+        logprobs.push_back(static_cast<double>(
+            std::isfinite(candidate.raw_logprob) ? candidate.raw_logprob : candidate.logprob));
+    }
+    return logprobs;
+}
+
+SystemOneDigits extract_systemone_box_digits(const TokenLogprobPosition& position) {
+    if (position.candidates.size() != 10) {
+        throw std::runtime_error("System One box read returned no digit distribution");
+    }
+    SystemOneDigits digits{};
+    for (std::size_t d = 0; d < digits.size(); ++d) {
+        const double raw = position.candidates[d].raw_logprob;
+        digits[d]        = std::isfinite(raw) ? std::exp(raw) : 0.0;
+    }
+    return digits;
+}
+
+std::optional<SystemOneDigits> extract_systemone_box_read_digits(const GenerationOutcome& outcome,
+                                                                 bool client_cancelled) {
+    if (outcome.finish_reason == ninfer::FinishReason::Cancelled) { return std::nullopt; }
+    if (outcome.token_logprobs.empty()) {
+        if (client_cancelled) { return std::nullopt; }
+        throw std::runtime_error("System One box read returned no distribution");
+    }
+    if (outcome.token_logprobs.front().candidates.size() != 10) {
+        if (client_cancelled) { return std::nullopt; }
+        throw std::runtime_error("System One box read returned no digit distribution");
+    }
+    return extract_systemone_box_digits(outcome.token_logprobs.front());
 }
 
 } // namespace ninfer::serve

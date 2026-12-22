@@ -250,6 +250,7 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
         if (decisions[row].terminal) {
             request->model_state     = EngineRequestState::ModelFinished;
             request->terminal_reason = preview[row].reason;
+            if (!decode_round) request_admission_check();
         } else if (committed.rows[row].capture_ready) {
             if (!request->is_prefilling()) {
                 throw std::logic_error("prompt-frontier capture lost its prefill owner");
@@ -265,12 +266,14 @@ void EngineCore<Instance>::commit_pending(PendingBatch&& pending, ComputeFlight 
                     preview[row].continuation == ContinuationAction::ApplyTargetControl
                         ? EngineRequestState::ControlReady
                         : EngineRequestState::DecodeReady;
+                request_admission_check();
             }
         } else {
             request->model_state =
                 preview[row].continuation == ContinuationAction::ApplyTargetControl
                     ? EngineRequestState::ControlReady
                     : EngineRequestState::DecodeReady;
+            if (!decode_round) request_admission_check();
         }
     }
     phase.finish();
@@ -512,7 +515,6 @@ void EngineCore<Instance>::supply_decision(ExecutionTicket ticket,
     input.rows.reserve(decision.rows.size());
     auto seen = std::span(row_flags_).first(compute_->requests.size());
     std::fill(seen.begin(), seen.end(), 0);
-    const std::size_t words_per_position = (std::size_t(decision.vocabulary) + 31) / 32;
     for (const auto& row : decision.rows) {
         if (row.member >= compute_->requests.size() || seen[row.member]) {
             throw std::logic_error("decision request has invalid compact membership");
@@ -525,8 +527,7 @@ void EngineCore<Instance>::supply_decision(ExecutionTicket ticket,
         auto& result     = input.rows.emplace_back();
         result.member    = row.member;
         result.positions = static_cast<std::uint32_t>(row.drafts.size() + 1);
-        result.words.resize(words_per_position * result.positions);
-        result.dead_positions = request->output.grammar_masks(row.drafts, result.words);
+        request->output.grammar_masks(row.drafts, result);
     }
     ExecutionCallScope call(*this);
     instance_.session->supply(ticket, std::move(input));

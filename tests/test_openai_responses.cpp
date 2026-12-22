@@ -648,8 +648,30 @@ int test_tools_and_effective_subset() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
-        "OpenAI Responses changed tool-schema member order before PromptInput");
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
+        "OpenAI Responses changed tool-schema member order or synthesized strict before PromptInput");
+
+    const Json preserved = Json::parse(
+        R"({"model":"m","input":"run","tools":[)"
+        R"({"type":"function","name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}},)"
+        R"({"type":"function","parameters":{"type":"object"},"strict":false,"description":"Reversed","name":"rev"},)"
+        R"({"type":"function","name":"bare","description":null,"parameters":null,"strict":null})"
+        R"(]})");
+    const OpenAIResponsesCreateRequest preserved_request =
+        parse_openai_responses_create_request(preserved, limits());
+    const ninfer::PromptInput preserved_prompt =
+        to_prompt_input(preserved_request.prompt.generation, PromptOptionInputs{}, {});
+    failures += check(
+        preserved_prompt.options.tool_jsons.size() == 3 &&
+            preserved_prompt.options.tool_jsons[0] ==
+                R"({"type":"function","function":{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}})" &&
+            preserved_prompt.options.tool_jsons[1] ==
+                R"({"type":"function","function":{"parameters":{"type":"object"},"strict":false,"description":"Reversed","name":"rev"}})" &&
+            preserved_prompt.options.tool_jsons[2] ==
+                R"({"type":"function","function":{"name":"bare"}})" &&
+            preserved_request.tools[0].at("strict") == false &&
+            preserved_request.tools[2].at("parameters").is_object(),
+        "OpenAI Responses prompt did not preserve received member order without altering canonical response echo");
     Json forced                   = body;
     forced["tool_choice"]["mode"] = "required";
     forced["parallel_tool_calls"] = false;
@@ -711,6 +733,15 @@ int test_namespace_tools() {
                           request.prompt.generation.tools[0].description ==
                               "Clock service\n\nRead the current time",
                       "namespace selection keeps all Engine declarations and shared context");
+    const ninfer::PromptInput ns_prompt =
+        to_prompt_input(request.prompt.generation, PromptOptionInputs{}, {});
+    failures += check(
+        ns_prompt.options.tool_jsons.size() == 2 &&
+            ns_prompt.options.tool_jsons[0] ==
+                R"({"type":"function","function":{"name":"mcp__clock__now","description":"Clock service\n\nRead the current time","parameters":{"type":"object"},"strict":false}})" &&
+            ns_prompt.options.tool_jsons[1] ==
+                R"({"type":"function","function":{"name":"mcp__weather__now","description":"Weather service"}})",
+        "namespace tools did not preserve prompt member order and namespace-only description");
     failures +=
         check(request.tool_identities.at("mcp__clock__now").name == "now" &&
                   request.tool_identities.at("mcp__clock__now").wire_namespace == "mcp__clock",
@@ -1189,11 +1220,69 @@ int test_constrained_decoding() {
     return failures;
 }
 
+int test_template_kwargs_and_reasoning_stream_suffix() {
+    int failures = 0;
+    {
+        const Json body = {{"model", "qwen4-35b-a3b"},
+                           {"input", "hello"},
+                           {"chat_template_kwargs",
+                            Json{{"reasoning_effort", "low"}, {"enable_thinking", true}}}};
+        const auto req = parse_openai_responses_create_request(body, limits());
+        failures += check(req.prompt.generation.reasoning_effort == RequestedReasoningEffort::Low &&
+                              req.prompt.generation.enable_thinking == true,
+                          "Responses did not normalize chat_template_kwargs effort/thinking");
+        const auto resp = make_openai_response_object("resp_kw", 1, req, {}, sample_outcome());
+        failures += check(resp.body.at("reasoning").at("effort") == "low",
+                          "Responses echoed null effort when set via chat_template_kwargs");
+    }
+    {
+        const Json body = {{"model", "qwen4-35b-a3b"},
+                           {"input", "hello"},
+                           {"reasoning", Json{{"effort", "off"}}}};
+        const auto req  = parse_openai_responses_create_request(body, limits());
+        failures += check(req.prompt.generation.reasoning_effort == RequestedReasoningEffort::None,
+                          "Responses reasoning.effort:off did not normalize to None");
+    }
+    {
+        const Json conflict = {{"model", "qwen4-35b-a3b"},
+                               {"input", "hello"},
+                               {"reasoning", Json{{"effort", "high"}}},
+                               {"chat_template_kwargs", Json{{"reasoning_effort", "low"}}}};
+        const ApiError err =
+            api_error([&] { (void)parse_openai_responses_create_request(conflict, limits()); });
+        failures += check(err.status == 400 && err.code == "conflicting_template_option" &&
+                              err.param == "reasoning_effort",
+                          "Responses did not reject conflicting reasoning.effort and kwargs");
+    }
+    {
+        // Trailing unstreamed reasoning suffix must still emit a reasoning_text.delta before done.
+        const Json body = {{"model", "qwen4-35b-a3b"}, {"input", "hello"}, {"stream", true}};
+        const auto req  = parse_openai_responses_create_request(body, limits());
+        OpenAIResponsesEventStream stream("resp_rsuf", 1, req, {});
+        (void)stream.start();
+        (void)stream.reasoning_delta("part1");
+        GenerationOutcome outcome = sample_outcome();
+        outcome.reasoning         = "part1_suffix";
+        const auto finished       = stream.finish(outcome);
+        bool saw_suffix_delta     = false;
+        for (const std::string& raw : finished.events_before_terminal) {
+            if (raw.find("response.reasoning_text.delta") != std::string::npos &&
+                raw.find("\"_suffix\"") != std::string::npos) {
+                saw_suffix_delta = true;
+            }
+        }
+        failures += check(saw_suffix_delta,
+                          "Responses stream finish dropped trailing reasoning suffix delta");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
     failures += test_constrained_decoding();
+    failures += test_template_kwargs_and_reasoning_stream_suffix();
     failures += test_basic_request_and_resolution();
     failures += test_budgets_and_nonsemantic_hints();
     failures += test_typed_items_and_cache_markers();

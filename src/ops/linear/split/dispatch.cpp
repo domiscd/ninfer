@@ -7,13 +7,23 @@
 
 namespace ninfer::ops::detail::linear_split {
 namespace {
+bool matches_segments(const SplitShape& shape, auto rows) {
+    if (!shape.segments.empty()) return std::ranges::equal(shape.segments, rows);
+    int remaining = shape.first_rows;
+    for (int count : rows) {
+        if (count <= 0 || count > remaining) return false;
+        remaining -= count;
+    }
+    return remaining == 0;
+}
+
 const SplitShape& match(std::span<const SplitShape* const> shapes, ProjectionProfile weights,
                         const auto& rows) {
     for (const auto* shape : shapes)
         if (shape->first_rows == weights.first.n && shape->input_rows == weights.first.k &&
             shape->second_rows == (weights.second ? weights.second->n : 0) &&
             (!weights.second || weights.second->k == shape->input_rows) &&
-            std::ranges::equal(shape->segments, rows))
+            matches_segments(*shape, rows))
             return *shape;
     throw std::invalid_argument("linear_split: unsupported parent geometry or output segmentation");
 }
@@ -46,9 +56,12 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
     case QType::BF16: {
         const std::array shapes{
 #if NINFER_TARGET_RTX5090
-            &kBf16SplitN640K2560, &kBf16SplitN13312K2560,
+            &kBf16SplitN640K2560, &kBf16SplitN640K2048, &kBf16SplitN9216K2048Qgkv,
+            &kBf16SplitN9856K2048, &kBf16SplitN1152K2048ThreeOutput,
+            &kBf16SplitN13312K2560,
 #endif
 #if NINFER_TARGET_RTX5090
+            &kBf16SplitN5120K1024, &kBf16SplitN8192K1024,
             &kBf16SplitN8576K2304,
             &kBf16SplitN6528K2304,
             &kBf16SplitN5120K2304,
@@ -74,6 +87,7 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
             &kQ8SplitN8192K2560,  &kQ8SplitN6144K2560,  &kQ8SplitN12288K4096,
 #endif
             &kQ8SplitN12288K2560, &kQ8SplitN16384K2560, &kQ8SplitN9216K2048,
+            &kQ8SplitN9216K2048Qgkv, &kQ8SplitN2560K2048,
             &kQ8SplitN6144K2048,  &kQ8SplitN6144K5120,  &kQ8SplitN12288K2048};
         return match(shapes, weights, rows);
     }
@@ -81,12 +95,15 @@ const SplitShape& select(ProjectionProfile weights, const auto& rows) {
         const std::array shapes{
 #if NINFER_TARGET_RTX5090
             &kFp8SplitN14976K5120, &kFp8SplitN2176K5120,
+            &kFp8SplitN9856K2048,  &kFp8SplitN1152K2048, &kFp8SplitN12288K2048,
 #endif
             &kFp8SplitN14336K5120, &kFp8SplitN16384K5120};
         return match(shapes, weights, rows);
     }
     case QType::FP8_E4M3FN_ROW_FP32: {
-        const std::array shapes{&kFp8F32SplitN16384K2560, &kFp8F32SplitN13312K2560};
+        const std::array shapes{&kFp8F32SplitN16384K2560, &kFp8F32SplitN13312K2560,
+                                &kFp8F32SplitN640K2048,   &kFp8F32SplitN9216K2048Qgkv,
+                                &kFp8F32SplitN12288K2048};
         return match(shapes, weights, rows);
     }
 #if NINFER_TARGET_SPARK

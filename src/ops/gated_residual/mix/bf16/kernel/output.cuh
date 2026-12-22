@@ -1,27 +1,31 @@
 #pragma once
 
+#include "core/pdl.cuh"
 #include "ops/gated_residual/mix/bf16/operands.h"
 #include "ops/common/numeric/math.cuh"
 
 #include <cuda_bf16.h>
 
 namespace ninfer::ops::detail::hc::mix::bf16 {
-template <Kind Form>
+template <int Rank, Kind Form, bool TriggerPdl = false>
 struct DownOutput {
     __nv_bfloat16* activation;
     float* injection;
 
     // Public FP32 injection uses expf common::sigmoid; BF16 mixing uses the tanh approximation.
     __device__ __forceinline__ void store(int row, int token, float dot) const {
+        if constexpr (TriggerPdl) {
+            if (threadIdx.x == 0) pdl::trigger_dependents();
+        }
         if constexpr (Form == Kind::Block) {
-            if (row >= kRank) {
-                injection[std::int64_t(token) * kStreams + row - kRank] =
+            if (row >= Rank) {
+                injection[std::int64_t(token) * kStreams + row - Rank] =
                     2.F * common::sigmoid(dot * 0.25F);
                 return;
             }
         }
         const float a = dot * 0.25F;
-        activation[std::int64_t(token) * kRank + row] =
+        activation[std::int64_t(token) * Rank + row] =
             __float2bfloat16_rn(a * common::sigmoid_approx(a));
     }
 };

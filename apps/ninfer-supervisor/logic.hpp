@@ -118,6 +118,7 @@ struct NvidiaMemory {
     std::uint64_t used_mib  = 0;
     std::uint64_t total_mib = 0;
     std::string error;
+    std::string name;
 };
 
 // Parses `nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits`.
@@ -174,8 +175,8 @@ inline bool jsonl_event_is(std::string_view line, std::string_view event) {
 
 struct VramSample {
     std::int64_t t_ms                = 0;
-    std::uint64_t budget_bytes       = 0;
-    std::uint64_t nvidia_used_bytes  = 0;
+    std::optional<std::uint64_t> budget_bytes;
+    std::optional<std::uint64_t> nvidia_used_bytes;
 };
 
 struct VramSeriesEvent {
@@ -197,6 +198,8 @@ struct ThroughputSample {
     std::int64_t t_ms     = 0;
     double decode_tok_s   = 0;
     double prefill_tok_s  = 0;
+    // The engine's report interval: the window both rates above are averaged over.
+    double interval_s     = 0;
     int running           = 0;
 };
 
@@ -371,18 +374,17 @@ inline bool parse_series_sample_line(std::string_view line, VramSample& s) {
     if (line.find("\"kind\"") != std::string_view::npos) { return false; }
     std::int64_t t = 0, b = 0, n = 0;
     if (!extract_json_i64(line, "t_ms", t)) { return false; }
-    extract_json_i64(line, "budget_bytes", b);
-    extract_json_i64(line, "nvidia_used_bytes", n);
-    s.t_ms               = t;
-    s.budget_bytes       = static_cast<std::uint64_t>(b);
-    s.nvidia_used_bytes  = static_cast<std::uint64_t>(n);
+    s = {};
+    s.t_ms = t;
+    if (extract_json_i64(line, "budget_bytes", b) && b >= 0) s.budget_bytes = b;
+    if (extract_json_i64(line, "nvidia_used_bytes", n) && n >= 0) s.nvidia_used_bytes = n;
     return true;
 }
 
 inline std::string format_series_sample_line(const VramSample& s) {
     return std::string("{\"t_ms\":") + std::to_string(s.t_ms) +
-           ",\"budget_bytes\":" + std::to_string(s.budget_bytes) +
-           ",\"nvidia_used_bytes\":" + std::to_string(s.nvidia_used_bytes) + "}";
+           ",\"budget_bytes\":" + (s.budget_bytes ? std::to_string(*s.budget_bytes) : "null") +
+           ",\"nvidia_used_bytes\":" + (s.nvidia_used_bytes ? std::to_string(*s.nvidia_used_bytes) : "null") + "}";
 }
 
 inline std::string format_series_event_line(const VramSeriesEvent& e) {
@@ -616,6 +618,7 @@ enum class ParamKind : std::uint8_t {
     Capacity,  // exact bytes or B/KiB/MiB/GiB quantity
     Duration,  // exact milliseconds or ms/s quantity
     IntOrNone, // positive integer or none
+    Decimal,   // a numeric serve option validated by its product parser
 };
 
 struct EngineParamSpec {
@@ -630,9 +633,8 @@ struct EngineParamSpec {
     std::array<std::string_view, 6> choices{};
 };
 
-// Ranges are the engine's own limits where one exists (max_concurrency throws
-// above 8 in the engine, so the form must not offer 16), and otherwise a bound
-// wide enough not to be a policy while still catching a typo'd extra digit.
+// Use the engine's absolute limits here. Model-specific limits are checked after
+// combining the edited fields with the rest of the launch parameters.
 inline const std::vector<EngineParamSpec>& engine_param_specs() {
     static const std::vector<EngineParamSpec> specs = {
         // The bound here is the Engine's own ceiling (4x YaRN over 262,144 positions). The
@@ -650,7 +652,7 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
         {"--context-capacity", "context_capacity", ParamKind::CapacityOrAuto, "memory", "Context capacity",
          "GPU memory every request shares for its KV cache and state.", 1, 262144LL << 20, {}},
         {"--max-concurrency", "max_concurrency", ParamKind::Int, "memory", "Concurrent requests",
-         "Requests that run at once, sharing the pool; 8 is the Engine's fixed limit.", 1, 8, {}},
+         "Resident requests sharing the pool. Up to 8 in general, 12 for compact BF16 Qwen3.5 (speculation off), and 32 for Qwen4.", 1, kMaximumConcurrency, {}},
         {"--max-pending-requests", "max_pending_requests", ParamKind::Int, "requests",
          "Max pending requests", "Queue depth before new requests are rejected.", 1, 4096, {}},
         {"--pending-timeout", "pending_timeout", ParamKind::Duration, "requests",
@@ -667,7 +669,7 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
          "Smaller formats hold more tokens but can change what the model writes.", 0, 0,
          {"bf16", "int8", "fp8", "nvfp4", "k8v4"}},
         {"--swa-kv-dtype", "swa_kv_dtype", ParamKind::Enum, "memory", "Sliding-window KV format",
-         "Inkling-2-Mini only: the format of its sliding-window layers' KV. fp8 halves that memory for more concurrent requests.",
+         "Sliding KV for Inkling-2-Mini and Muse Glimmer. Muse Glimmer requires bf16 in both caches.",
          0, 0, {"bf16", "fp8"}},
         {"--checkpoint-interval", "checkpoint_interval", ParamKind::Int, "memory",
          "Checkpoint interval", "Target spacing in tokens for reusable intermediate checkpoints.", 1, 262144, {}},
@@ -675,10 +677,12 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
          "Shared RAM budget for checkpoints, KV and paused requests. Use units such as 8GiB.", 0, 262144LL << 20, {}},
 
         {"--vision", "vision", ParamKind::Flag, "model", "Vision",
-         "Loads the vision encoder. Costs about 1.1 GiB.", 0, 0, {}},
+         "Load the vision encoder from the selected artifact. Its size depends on the model.", 0, 0, {}},
         {"--spec", "spec", ParamKind::Enum, "model", "Speculative backend",
-         "Drafts several tokens ahead and checks them in one step, which speeds up replies. MTP drafts with the model's own extra head and suits many requests at once; DFlash2 drafts with a separate small model (a companion artifact) and is fastest for one conversation with the 27B.", 0, 0,
+         "Verify several proposed tokens together. MTP uses a model head. DFlash2 uses an assistant, bundled in the same artifact on Muse Glimmer.", 0, 0,
          {"none", "mtp", "dflash", "dflash2", "dspark"}},
+        {"--draft-model", "draft_model", ParamKind::Text, "model", "Draft model artifact",
+         "Path to a companion draft model (.ninfer) for external speculative drafters such as Qwen4 DFlash2.", 0, 0, {}},
         {"--draft-tokens", "draft_tokens", ParamKind::Int, "model", "Draft tokens",
          "Tokens drafted ahead per step. Start with 5 for 27B MTP, 7 for DFlash2, or 7 for Inkling-2-Mini's DSpark (its maximum); 0 with speculation off.", 0, 15, {}},
         {"--spec-length-policy", "spec_length_policy", ParamKind::Enum, "model",
@@ -688,7 +692,7 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
         {"--proposal-head", "proposal_head", ParamKind::Enum, "model", "Proposal head",
          "Which output layer scores the drafts: optimized is a smaller, faster one, full is the model's own. Optimized is recommended for the 27B presets.", 0, 0, {"full", "optimized"}},
         {"--lookup-draft", "lookup_draft", ParamKind::Int, "model", "Lookup drafts",
-         "Also drafts from text already in the conversation: when the latest tokens repeat an earlier place in the prompt or reply, what followed there is offered as drafts. Speeds up copy-like output such as code edits and rewrites; the model still checks every token. The value is how many tokens must match: start with 3, and 0 or empty is off. DFlash2 only.", 0, 16, {}},
+         "Copies draft tokens from a matching passage in the conversation. The value sets the minimum match length. Zero or empty turns lookup off. Qwen3.8-27B supports lookup with DFlash2. Qwen4 supports it with MTP or DFlash2, CUDA graphs, and a fully GPU-resident model.", 0, 16, {}},
         {"--no-prefix-reuse", "no_prefix_reuse", ParamKind::Flag, "requests", "Disable prefix reuse",
          "Turns off cross-request prefix caching. Multi-turn TTFT gets much worse.", 0, 0, {}},
         {"--no-cuda-graph", "no_cuda_graph", ParamKind::Flag, "logs", "Disable CUDA graphs",
@@ -705,6 +709,24 @@ inline const std::vector<EngineParamSpec>& engine_param_specs() {
         {"--thinking-budget", "thinking_budget", ParamKind::IntOrNone, "requests",
          "Default thinking budget", "Caps model-origin reasoning tokens per request; none disables it.", 1, 262144,
          {}},
+        {"--systemone-readout", "systemone_readout", ParamKind::Enum, "requests", "System One readout",
+         "Default probability readout for System One questions.", 0, 0, {"single", "averaged"}},
+        {"--systemone-reasoning-budget", "systemone_reasoning_budget", ParamKind::Int, "requests", "System One reasoning budget",
+         "Maximum tokens for reasoning escalation. Zero disables escalation.", 0, UINT32_MAX, {}},
+        {"--systemone-escalate-entropy", "systemone_escalate_entropy", ParamKind::Decimal, "requests", "System One escalation entropy",
+         "Normalized uncertainty threshold for escalation, from 0 to 1."},
+        {"--rerank-model-id", "rerank_model_id", ParamKind::Text, "requests", "Reranker model ID",
+         "Model ID advertised for document reranking."},
+        {"--rerank-max-documents", "rerank_max_documents", ParamKind::Int, "requests", "Documents per rerank request",
+         "Maximum number of documents accepted in one request.", 1, 8192, {}},
+        {"--rerank-weight-exact", "rerank_weight_exact", ParamKind::Decimal, "requests", "Exact match weight",
+         "Coefficient for exact matches in the relevance score. The default is 1."},
+        {"--rerank-weight-substitute", "rerank_weight_substitute", ParamKind::Decimal, "requests", "Substitute weight",
+         "Coefficient for substitutes in the relevance score. The default is 0.6."},
+        {"--rerank-weight-complement", "rerank_weight_complement", ParamKind::Decimal, "requests", "Complement weight",
+         "Coefficient for complementary results in the relevance score. The default is 0.25."},
+        {"--rerank-weight-irrelevant", "rerank_weight_irrelevant", ParamKind::Decimal, "requests", "Irrelevant result weight",
+         "Coefficient for irrelevant results in the relevance score. The default is 0."},
         {"--stats-interval", "stats_interval", ParamKind::Duration, "logs",
          "Throughput log interval (ms)", "0 disables the periodic throughput lines.", 0, 3600000,
          {}},
@@ -900,6 +922,13 @@ inline std::vector<std::string> validate_engine_params(const std::vector<EngineP
             if (!ok) { errors.push_back(std::string(spec->label) + " has an unsupported value"); }
             break;
         }
+        case ParamKind::Decimal:
+            try {
+                (void)child_startup_options({std::string(spec->flag), p.value});
+            } catch (const std::exception& error) {
+                errors.push_back(std::string(spec->label) + ": " + error.what());
+            }
+            break;
         case ParamKind::Text:
             // A value is passed to CreateProcess as one argv element and is quoted
             // there, so spaces are safe; control characters are not, and a newline
@@ -917,13 +946,15 @@ inline std::vector<std::string> validate_engine_params(const std::vector<EngineP
     return errors;
 }
 
-// Position capacities the artifact's own configs declare; zero when unknown.
+// Position capacities and maximum lane count from the artifact's component configs.
 struct ArtifactPositionLimits {
     std::uint32_t text  = 0; // the model's native Text positions
     std::uint32_t draft = 0; // a DFlash/DFlash2 draft component's positions, when present
     // The Text config's architecture (`Inkling2ForCausalLM`, ...); empty when unknown. Artifacts
     // without a public metadata name are still recognised by it.
     std::string architecture;
+    std::uint32_t max_concurrency = kStandardMaximumConcurrency;
+    bool has_vision = false;
 };
 
 // The longest --max-context the model admits under the configured YaRN factor (the Engine's
@@ -941,18 +972,67 @@ inline std::uint64_t model_context_limit(std::uint32_t native,
     return native;
 }
 
+inline bool is_qwen4_architecture(std::string_view architecture) noexcept {
+    return architecture == "Qwen4ExpForCausalLM" || architecture == "Qwen4MoeForCausalLM";
+}
+
+inline bool is_muse_glimmer_architecture(std::string_view architecture) noexcept {
+    return architecture == "MuseGlimmerForConditionalGeneration";
+}
+
+inline bool model_accepts_spec_backend(std::string_view backend, std::string_view identity,
+                                       std::string_view architecture) {
+    if (backend == "none") return true;
+    if (is_qwen4_architecture(architecture)) return backend == "mtp" || backend == "dflash2";
+    if (is_muse_glimmer_architecture(architecture)) return backend == "dflash2";
+    if (architecture == "Inkling2ForCausalLM") return backend == "dspark";
+    if (backend == "dspark") return architecture.empty();
+    if (identity.empty()) return true;
+    if (backend == "dflash2") return identity == "qwen3.8-27b" || identity == "qwen3.8-27b-orcarouter";
+    if (backend == "dflash") return identity == "qwen3.6-35b-a3b";
+    return true;
+}
+
+inline std::string_view lookup_draft_backend(std::string_view identity, std::string_view architecture) {
+    if (is_muse_glimmer_architecture(architecture)) return {};
+    if (is_qwen4_architecture(architecture)) return "mtp";
+    if (model_accepts_spec_backend("dflash2", identity, architecture)) return "dflash2";
+    return {};
+}
+
+inline bool model_accepts_lookup_draft(std::string_view backend, std::string_view identity,
+                                       std::string_view architecture) {
+    if (is_qwen4_architecture(architecture)) return backend == "mtp" || backend == "dflash2";
+    if (is_muse_glimmer_architecture(architecture)) return false;
+    return backend == "dflash2" && model_accepts_spec_backend("dflash2", identity, architecture);
+}
+
+inline bool model_accepts_yarn(std::string_view identity, std::string_view architecture) {
+    return identity != "qwen3.8-flash-next" && !is_qwen4_architecture(architecture) &&
+           !is_muse_glimmer_architecture(architecture) && architecture != "Inkling2ForCausalLM";
+}
+
 // Cross-field rules the per-field pass cannot see.
 inline std::vector<std::string> validate_engine_param_combination(
     const std::vector<EngineParam>& params, std::string_view model_identity = {},
     ArtifactPositionLimits limits = {}) {
     std::vector<std::string> errors;
     const std::string* yarn = find_param_value(params, "yarn_factor");
-    if (yarn != nullptr && model_identity == "qwen3.8-flash-next") {
-        errors.emplace_back("Flash-Next has no YaRN scaling");
+    if (yarn != nullptr && !model_accepts_yarn(model_identity, limits.architecture)) {
+        errors.emplace_back("This model has no YaRN scaling");
     }
     const bool inkling = limits.architecture == "Inkling2ForCausalLM";
-    if (inkling) {
-        if (yarn != nullptr) errors.emplace_back("Inkling-2-Mini has no YaRN scaling");
+    const bool muse = is_muse_glimmer_architecture(limits.architecture);
+    if (muse) {
+        for (const auto* key : {"kv_dtype", "swa_kv_dtype"}) {
+            if (const auto* format = find_param_value(params, key); format && *format != "bf16")
+                errors.emplace_back("Muse Glimmer requires bf16 for both global and sliding KV");
+        }
+        if (const auto* vision = find_param_value(params, "vision");
+            vision && *vision == "true" && !limits.has_vision)
+            errors.emplace_back("Select a Muse Glimmer artifact with Vision to enable media");
+    }
+    if (inkling || muse) {
         const std::string* host = find_param_value(params, "host_cache_capacity");
         bool host_nonzero       = false;
         if (host != nullptr) {
@@ -962,10 +1042,11 @@ inline std::vector<std::string> validate_engine_param_combination(
         }
         if (host_nonzero)
             errors.emplace_back(
-                "Inkling-2-Mini keeps its context on the GPU; Host context capacity must be 0");
+                muse ? "Muse Glimmer keeps its context on the GPU. Host context capacity must be 0"
+                     : "Inkling-2-Mini keeps its context on the GPU; Host context capacity must be 0");
     } else if (const std::string* swa = find_param_value(params, "swa_kv_dtype");
                swa != nullptr && !limits.architecture.empty()) {
-        errors.emplace_back("Sliding-window KV format applies only to Inkling-2-Mini");
+        errors.emplace_back("Sliding-window KV format applies only to Inkling-2-Mini and Muse Glimmer");
     }
     long long context = 8192;
     if (const std::string* value = find_param_value(params, "max_context")) {
@@ -975,10 +1056,23 @@ inline std::vector<std::string> validate_engine_param_combination(
         limit != 0 && static_cast<std::uint64_t>(context) > limit) {
         errors.push_back("Max context is above this model's " + std::to_string(limit) +
                          "-token limit" +
-                         (yarn == nullptr ? "; Long context (YaRN) can extend it" : ""));
+                         (yarn == nullptr && model_accepts_yarn(model_identity, limits.architecture)
+                              ? "; Long context (YaRN) can extend it" : ""));
     }
     const std::string* draft_tokens = find_param_value(params, "draft_tokens");
     const std::string* spec_backend = find_param_value(params, "spec");
+    long long lanes = 1;
+    if (const auto* value = find_param_value(params, "max_concurrency");
+        value && parse_long_long(*value, lanes) && lanes > kStandardMaximumConcurrency) {
+        const auto* kv = find_param_value(params, "kv_dtype");
+        if (lanes > limits.max_concurrency) {
+            errors.emplace_back("This model supports at most " +
+                                std::to_string(limits.max_concurrency) + " concurrent requests");
+        } else if (!is_qwen4_architecture(limits.architecture) &&
+                   ((kv && *kv != "bf16") || (spec_backend && *spec_backend != "none"))) {
+            errors.emplace_back("More than 8 concurrent requests requires BF16 KV and speculation off");
+        }
+    }
     if (draft_tokens != nullptr && *draft_tokens != "0" && spec_backend == nullptr) {
         errors.emplace_back("Draft tokens has no effect without a speculative backend");
     }
@@ -989,38 +1083,52 @@ inline std::vector<std::string> validate_engine_param_combination(
     if (model_identity == "qwen3.8-flash-next" && head != nullptr && *head == "optimized") {
         errors.emplace_back("Flash-Next MTP requires the full output head");
     }
-    // The Engine accepts lookup drafts only beside the DFlash2 drafter.
+    const std::string* draft_model  = find_param_value(params, "draft_model");
+    if (muse && draft_model && !draft_model->empty())
+        errors.emplace_back("Muse Glimmer loads its assistant from the target artifact");
+    if (draft_model != nullptr && !draft_model->empty() &&
+        (spec_backend == nullptr || (*spec_backend != "dflash" && *spec_backend != "dflash2"))) {
+        errors.emplace_back("Draft model artifact requires the DFlash or DFlash2 speculative backend");
+    }
     if (const std::string* lookup = find_param_value(params, "lookup_draft");
-        lookup != nullptr && !lookup->empty() && *lookup != "0" &&
-        (spec_backend == nullptr || *spec_backend != "dflash2")) {
-        errors.emplace_back("Lookup drafts work only with the DFlash2 backend");
+        lookup != nullptr && !lookup->empty() && *lookup != "0") {
+        if (spec_backend == nullptr ||
+            !model_accepts_lookup_draft(*spec_backend, model_identity, limits.architecture)) {
+            errors.emplace_back("Lookup drafts require Qwen3.8-27B DFlash2 or Qwen4 MTP/DFlash2");
+        } else if (is_qwen4_architecture(limits.architecture)) {
+            const auto* eager = find_param_value(params, "no_cuda_graph");
+            if (eager && *eager == "true") errors.emplace_back("Qwen4 lookup drafts require CUDA graphs");
+        }
     }
     if (spec_backend != nullptr && *spec_backend == "none") {
         if ((draft_tokens && *draft_tokens != "0") || (head && *head == "optimized"))
             errors.emplace_back("Disabled speculation requires zero drafts and the full head");
     } else if (spec_backend != nullptr) {
-        const int limit = *spec_backend == "mtp" ? 5 : *spec_backend == "dspark" ? 7 : 15;
+        const int limit = *spec_backend == "mtp" ? (is_qwen4_architecture(limits.architecture) ? 7 : 5) : *spec_backend == "dspark" ? 7 : 15;
         long long count = 0;
         if (draft_tokens && parse_long_long(*draft_tokens, count) && (count < 1 || count > limit)) {
             errors.emplace_back("Draft tokens must be between 1 and " + std::to_string(limit) +
                                 " for this model and backend");
         }
-        if (!model_identity.empty() &&
-            ((*spec_backend == "dflash2" && model_identity != "qwen3.8-27b" &&
-              model_identity != "qwen3.8-27b-orcarouter") ||
-             (*spec_backend == "dflash" && model_identity != "qwen3.6-35b-a3b"))) {
-            errors.emplace_back("Selected speculative backend is not supported by this model");
+        if (!model_accepts_spec_backend(*spec_backend, model_identity, limits.architecture)) {
+            if (inkling) errors.emplace_back("Inkling-2-Mini drafts only with DSpark");
+            else if (*spec_backend == "dspark") errors.emplace_back("DSpark drafts only for Inkling-2-Mini");
+            else errors.emplace_back("Selected speculative backend is not supported by this model");
         }
-        if (!limits.architecture.empty() && (*spec_backend == "dspark") != inkling)
-            errors.emplace_back(inkling ? "Inkling-2-Mini drafts only with DSpark"
-                                        : "DSpark drafts only for Inkling-2-Mini");
+        if (muse && *spec_backend == "dflash2") {
+            if (!limits.draft)
+                errors.emplace_back("Select a Muse Glimmer artifact with the DFlash2 assistant");
+            if (head && *head != "full")
+                errors.emplace_back("Muse Glimmer DFlash2 requires the full output head");
+        }
         if (*spec_backend == "dspark" && head != nullptr && *head == "optimized")
             errors.emplace_back("DSpark requires the full output head");
         // The draft keeps its own RoPE, which YaRN does not stretch.
         if ((*spec_backend == "dflash" || *spec_backend == "dflash2") && limits.draft != 0 &&
             static_cast<std::uint64_t>(context) > limits.draft) {
             errors.push_back("DFlash drafts reach only " + std::to_string(limits.draft) +
-                             " tokens; use MTP or no speculation for a longer max context");
+                             (muse ? " tokens. Disable speculation for a longer max context"
+                                   : " tokens; use MTP or no speculation for a longer max context"));
         }
     }
     return errors;
@@ -1118,6 +1226,9 @@ enum class TrayAction : std::uint8_t {
     OpenLogs,
     CopyUrl,
     OpenFrontend,
+    SidecarStart,
+    SidecarStop,
+    SidecarRestart,
 };
 
 struct TrayCommand {
@@ -1136,6 +1247,11 @@ inline constexpr unsigned kCmdEnd         = 300;
 inline constexpr std::size_t kMaxFrontends   = 16;
 inline constexpr unsigned kCmdFrontendBase   = 300;
 inline constexpr unsigned kCmdFrontendEnd    = kCmdFrontendBase + kMaxFrontends;
+inline constexpr std::size_t kMaxSidecars          = 8;
+inline constexpr unsigned kCmdSidecarStartBase     = 320;
+inline constexpr unsigned kCmdSidecarStopBase      = kCmdSidecarStartBase + kMaxSidecars;
+inline constexpr unsigned kCmdSidecarRestartBase   = kCmdSidecarStopBase + kMaxSidecars;
+inline constexpr unsigned kCmdSidecarEnd           = kCmdSidecarRestartBase + kMaxSidecars;
 
 inline constexpr unsigned kCmdOpenDashboard = kCmdFixedBase + 0;
 inline constexpr unsigned kCmdStart         = kCmdFixedBase + 1;
@@ -1152,6 +1268,8 @@ static_assert(kCmdReserveBase + kReserveChoicesGib.size() <= kCmdIdleBase,
 static_assert(kCmdIdleBase + kIdleChoicesMinutes.size() <= kCmdEnd,
               "idle ids must not leave the dispatch range");
 static_assert(kCmdEnd <= kCmdFrontendBase, "frontend ids must not overlap the idle range");
+static_assert(kCmdFrontendEnd <= kCmdSidecarStartBase,
+              "sidecar ids must not overlap the frontend range");
 
 inline unsigned tray_cmd_reserve(std::size_t index) {
     return kCmdReserveBase + static_cast<unsigned>(index);
@@ -1161,6 +1279,15 @@ inline unsigned tray_cmd_idle(std::size_t index) {
 }
 inline unsigned tray_cmd_frontend(std::size_t index) {
     return kCmdFrontendBase + static_cast<unsigned>(index);
+}
+inline unsigned tray_cmd_sidecar_start(std::size_t index) {
+    return kCmdSidecarStartBase + static_cast<unsigned>(index);
+}
+inline unsigned tray_cmd_sidecar_stop(std::size_t index) {
+    return kCmdSidecarStopBase + static_cast<unsigned>(index);
+}
+inline unsigned tray_cmd_sidecar_restart(std::size_t index) {
+    return kCmdSidecarRestartBase + static_cast<unsigned>(index);
 }
 
 inline TrayCommand decode_tray_command(unsigned cmd) {
@@ -1176,6 +1303,15 @@ inline TrayCommand decode_tray_command(unsigned cmd) {
     }
     if (cmd >= kCmdFrontendBase && cmd < kCmdFrontendEnd) {
         return {TrayAction::OpenFrontend, static_cast<int>(cmd - kCmdFrontendBase)};
+    }
+    if (cmd >= kCmdSidecarStartBase && cmd < kCmdSidecarStopBase) {
+        return {TrayAction::SidecarStart, static_cast<int>(cmd - kCmdSidecarStartBase)};
+    }
+    if (cmd >= kCmdSidecarStopBase && cmd < kCmdSidecarRestartBase) {
+        return {TrayAction::SidecarStop, static_cast<int>(cmd - kCmdSidecarStopBase)};
+    }
+    if (cmd >= kCmdSidecarRestartBase && cmd < kCmdSidecarEnd) {
+        return {TrayAction::SidecarRestart, static_cast<int>(cmd - kCmdSidecarRestartBase)};
     }
     switch (cmd) {
     case kCmdOpenDashboard: return {TrayAction::OpenDashboard, 0};
@@ -1302,8 +1438,10 @@ inline std::string single_instance_name(std::string_view canonical_config_path) 
     std::uint64_t h = 1469598103934665603ull; // FNV-1a 64 offset basis
     for (const char c : canonical_config_path) {
         auto u = static_cast<unsigned char>(c);
+#ifdef _WIN32
         if (u == '\\') { u = '/'; }
         if (u >= 'A' && u <= 'Z') { u = static_cast<unsigned char>(u - 'A' + 'a'); }
+#endif
         h ^= u;
         h *= 1099511628211ull;
     }
@@ -1342,5 +1480,133 @@ inline bool run_at_login_command_matches(std::string_view stored, std::string_vi
     const std::string want = fold(expected);
     return !want.empty() && fold(stored) == want;
 }
+
+// Optional automatic VRAM-pressure step-down policy: evicts the engine's PLE table to Host RAM
+// when free VRAM stays below the configured desktop reserve for `release_debounce_s`, and reclaims
+// it back to Device VRAM once enough headroom returns for `reclaim_cooldown_s`. Never overrides a
+// manual user release.
+struct VramAutoPlePolicy {
+    bool enabled              = false;
+    int release_debounce_s    = 5;
+    int reclaim_cooldown_s    = 60;
+    double reclaim_margin_gib = 2.0;
+    int failure_backoff_s     = 30;
+};
+
+struct AutoPleObservation {
+    bool engine_ready            = false;
+    bool supported               = false;
+    bool ple_released            = false;
+    std::uint64_t ple_held_bytes = 0;
+    std::uint64_t ple_max_bytes  = 0;
+    std::uint64_t reserve_bytes  = 0;
+    std::uint64_t free_bytes     = 0;
+    std::string last_reason;
+};
+
+enum class AutoPleAction {
+    None,
+    Release,
+    Reclaim,
+};
+
+struct AutoPleEvictionController {
+    VramAutoPlePolicy policy;
+    int pressure_seconds        = 0;
+    int clear_seconds           = 0;
+    std::int64_t retry_after_ms = 0;
+    std::string last_error;
+    std::string state = "disabled";
+
+    void set_policy(VramAutoPlePolicy next) {
+        policy = next;
+        if (!policy.enabled) {
+            pressure_seconds = 0;
+            clear_seconds    = 0;
+            retry_after_ms   = 0;
+            last_error.clear();
+            state = "disabled";
+        } else {
+            retry_after_ms = 0;
+            if (state == "disabled") { state = "idle"; }
+        }
+    }
+
+    AutoPleAction tick(const AutoPleObservation& obs, std::int64_t now_ms) {
+        if (!policy.enabled) {
+            pressure_seconds = 0;
+            clear_seconds    = 0;
+            retry_after_ms   = 0;
+            state            = "disabled";
+            return AutoPleAction::None;
+        }
+        if (!obs.engine_ready || !obs.supported) {
+            pressure_seconds = 0;
+            clear_seconds    = 0;
+            state            = "unavailable";
+            return AutoPleAction::None;
+        }
+        if (retry_after_ms > 0 && now_ms < retry_after_ms) {
+            state = "backoff";
+            return AutoPleAction::None;
+        }
+        if (!obs.ple_released && obs.ple_held_bytes > 0) {
+            clear_seconds = 0;
+            if (obs.reserve_bytes > 0 && obs.free_bytes < obs.reserve_bytes) {
+                ++pressure_seconds;
+                state = "pressure";
+                if (pressure_seconds >= std::max(1, policy.release_debounce_s)) {
+                    pressure_seconds = 0;
+                    return AutoPleAction::Release;
+                }
+            } else {
+                pressure_seconds = 0;
+                state            = "idle";
+            }
+            return AutoPleAction::None;
+        }
+        if (obs.ple_released) {
+            pressure_seconds = 0;
+            if (obs.last_reason != "auto_pressure") {
+                clear_seconds = 0;
+                state         = "released_manual";
+                return AutoPleAction::None;
+            }
+            const std::uint64_t margin_bytes =
+                policy.reclaim_margin_gib > 0.0
+                    ? static_cast<std::uint64_t>(policy.reclaim_margin_gib * 1024.0 * 1024.0 * 1024.0)
+                    : 0;
+            const std::uint64_t need_free = obs.ple_max_bytes + obs.reserve_bytes + margin_bytes;
+            if (obs.ple_max_bytes > 0 && obs.free_bytes >= need_free) {
+                ++clear_seconds;
+                state = "reclaiming_wait";
+                if (clear_seconds >= std::max(1, policy.reclaim_cooldown_s)) {
+                    clear_seconds = 0;
+                    return AutoPleAction::Reclaim;
+                }
+            } else {
+                clear_seconds = 0;
+                state         = "released_auto";
+            }
+            return AutoPleAction::None;
+        }
+        pressure_seconds = 0;
+        clear_seconds    = 0;
+        state            = "idle";
+        return AutoPleAction::None;
+    }
+
+    void record_result(bool ok, const std::string& error, std::int64_t now_ms) {
+        if (ok) {
+            last_error.clear();
+            retry_after_ms = 0;
+        } else {
+            last_error = error;
+            retry_after_ms =
+                now_ms + static_cast<std::int64_t>(std::max(1, policy.failure_backoff_s)) * 1000;
+            state = "backoff";
+        }
+    }
+};
 
 } // namespace ninfer::supervisor

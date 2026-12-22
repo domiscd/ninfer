@@ -53,6 +53,12 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.client                             = std::move(client);
     context.tools_digest                       = tools_digest_of(request.tools);
     context.model                              = metadata.model;
+    context.requested_model =
+        metadata.requested_model.empty() ? metadata.model : metadata.requested_model;
+    context.overlays =
+        !request.logged_overlays.empty() ? request.logged_overlays : request.overlays;
+    context.overlays_explicit                  = request.overlays_explicit;
+    context.kb_cartridge                       = request.kb_cartridge;
     context.stream                             = metadata.stream;
     context.message_count                      = request.messages.size();
     context.media_item_count                   = request.media_item_count();
@@ -63,6 +69,7 @@ RequestLogContext make_request_log_context(std::uint64_t id, std::string protoco
     context.has_tool_history                   = request.has_tool_history();
     context.enable_thinking                    = prepared.enable_thinking;
     context.thinking_budget                    = prepared.thinking_budget;
+    context.thinking_loop_guard                = prepared.thinking_loop_guard;
     context.requested_reasoning_effort =
         prepared.reasoning_effort ? parse_requested_reasoning_effort(
                                         ninfer::reasoning_effort_name(*prepared.reasoning_effort))
@@ -87,6 +94,12 @@ RequestRejectionLogContext make_request_rejection_log_context(std::uint64_t id,
     context.protocol                           = std::move(protocol);
     context.client                             = std::move(client);
     context.model                              = metadata.model;
+    context.requested_model =
+        metadata.requested_model.empty() ? metadata.model : metadata.requested_model;
+    context.overlays =
+        !request.logged_overlays.empty() ? request.logged_overlays : request.overlays;
+    context.overlays_explicit                  = request.overlays_explicit;
+    context.kb_cartridge                       = request.kb_cartridge;
     context.stream                             = metadata.stream;
     context.message_count                      = request.messages.size();
     context.media_item_count                   = request.media_item_count();

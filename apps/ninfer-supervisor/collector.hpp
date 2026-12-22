@@ -2,7 +2,9 @@
 
 #include "config.hpp"
 #include "client_activity.hpp"
+#ifdef _WIN32
 #include "dxgi_query.hpp"
+#endif
 #include "insights.hpp"
 #include "nvml_memory.hpp"
 #include "request_log_tail.hpp"
@@ -32,6 +34,8 @@ struct RequestMix {
     // requests add up here and do not in the mean above.
     double decode_tok_s_total          = 0;
     double prefill_tok_s_total         = 0;
+    // The interval the two totals above cover: the engine's last throughput report.
+    double throughput_window_s         = 0;
     int running_requests               = 0;
     std::uint64_t reuse_full_reset     = 0;
     std::uint64_t reuse_append         = 0;
@@ -60,7 +64,10 @@ struct RequestMix {
 };
 
 struct Collected {
+#ifdef _WIN32
     DxgiSnapshot dxgi;
+#endif
+    nlohmann::json host_memory;
     NvidiaMemory nvidia;
     nlohmann::json gpu_processes = {{"ok", false}, {"apps", nlohmann::json::array()}};
     nlohmann::json admin_vram = nullptr;
@@ -86,6 +93,10 @@ public:
     nlohmann::json series_json();
     nlohmann::json throughput_series_json();
     nlohmann::json vram_control_json();
+    nlohmann::json auto_ple_status_json();
+    void set_auto_ple_policy(VramAutoPlePolicy policy);
+    [[nodiscard]] VramAutoPlePolicy auto_ple_policy();
+    void refresh_admin_vram_now();
     nlohmann::json insights_report();
     void note_engine_state(const std::string& state, const std::string& last_event);
 
@@ -129,6 +140,7 @@ private:
     // Caller holds mu_.
     void reset_live_request_log_locked();
     void observe_loop();
+    void maybe_step_auto_ple(const Collected& snap);
     void record_transitions(const Collected& snap);
     void persist_sample(const VramSample& s);
     void persist_event(const VramSeriesEvent& e);
@@ -153,7 +165,7 @@ private:
 
     // Request log. The file reaches gigabytes, so it is read once, incrementally, by
     // request_log_thread_; nothing on a request path touches it.
-    std::wstring request_log_path_w_;
+    std::filesystem::path request_log_path_;
     std::thread request_log_thread_;
     // Set once the thread has been started; snapshot() reads the log itself only before that.
     std::atomic<bool> request_log_threaded_{false};
@@ -189,12 +201,16 @@ private:
     std::string last_engine_state_;
     nlohmann::json last_admin_vram_  = nullptr;
     std::string last_admin_note_;
+#ifdef _WIN32
     DxgiSnapshot last_dxgi_;
+#endif
+    nlohmann::json last_host_memory_;
     NvidiaMemory last_nvidia_;
     NvmlMemory nvml_;
     nlohmann::json last_gpu_processes_ = {{"ok", false}, {"apps", nlohmann::json::array()}};
     HealthObserver health_observer_;
     EngineStateProvider engine_state_provider_;
+    AutoPleEvictionController auto_ple_;
 };
 
 } // namespace ninfer::supervisor

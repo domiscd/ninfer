@@ -1,0 +1,266 @@
+#pragma once
+
+#include "ninfer/ops/moe.h"
+#include "ops/linear/kernels/fp8/fp8_a8_plan.h"
+#include "ops/moe/kernels/cuda/block_scaled/launch.h"
+#include "ops/moe/kernels/cuda/launch.h"
+#include "ops/moe/kernels/cuda/routing/launch.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cuda_bf16.h>
+
+namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
+
+using Shape = SwiGLUH2048I512E256K8;
+
+inline constexpr int kDecode                  = 1;
+inline constexpr int kSmallBatch              = 16;
+inline constexpr int kUncalibratedA16MaxTokens = 48;
+inline constexpr int kSingleBlock             = 64;
+inline constexpr int kMediumSmall             = 128;
+inline constexpr int kSingleBlockGroup        = 256;
+inline constexpr int kMedium                  = 512;
+inline constexpr int kLarge                   = 3840;
+
+inline constexpr std::array kAllocationBoundaries{
+    kDecode + 1,      kSmallBatch + 1,       kUncalibratedA16MaxTokens + 1,
+    kSingleBlock + 1, kMediumSmall - 1,      kMediumSmall,
+    kSingleBlockGroup + 1, kMedium,          kLarge};
+
+inline constexpr int kHistogramAssignments = 1024;
+
+inline int histogram_tiles(int assignments) {
+    return (assignments + kHistogramAssignments - 1) / kHistogramAssignments;
+}
+
+inline int job_columns(int tokens) { return tokens <= kSingleBlock ? 32 : 64; }
+
+inline int tma_columns(int tokens) {
+    if (tokens < kMediumSmall) return 32;
+    if (tokens < kMedium) return 64;
+    return 128;
+}
+
+inline bool allow_a4(const SwiGLUProfile& profile) {
+    return allows_a4(profile.gate_up_policy) && allows_a4(profile.down_policy);
+}
+
+inline bool is_fp8_row(QType qtype) {
+    return qtype == QType::FP8_E4M3FN_ROW_BF16 || qtype == QType::FP8_E4M3FN_ROW_FP32;
+}
+
+inline bool use_shared_a8(int tokens, const SwiGLUProfile* shared) {
+    return shared && tokens > kSmallBatch && is_fp8_row(shared->gate_up_type) &&
+           is_fp8_row(shared->down_type) && allows_a8(shared->gate_up_policy) &&
+           allows_a8(shared->down_policy);
+}
+
+inline bool use_shared_a8(int tokens, const SwiGLUWeights& weights) {
+    return tokens > kSmallBatch && is_fp8_row(weights.gate_up.weight.qtype) &&
+           is_fp8_row(weights.down.weight.qtype) && allows_a8(weights.gate_up.policy) &&
+           allows_a8(weights.down.policy);
+}
+
+// Offline-calibrated W4A4 profiles store non-unit activation divisors; uncalibrated standard
+// NVFP4 artifacts store unit 1.0 divisors and stay on exact A16 through T<=48 (matching pre-#60
+// BlockScaled's vector limit) while still using TMA W4A4 for wide prefill (T>=49).
+inline bool is_calibrated_a4(const ExpertActivationCalibration& calibration) {
+    return calibration.gate_up.scalar_divisor() != 1.0F ||
+           calibration.down.scalar_divisor() != 1.0F;
+}
+
+inline bool use_a4(const SwiGLUProfile& profile,
+                   const ExpertActivationCalibration& calibration, int tokens) {
+    return allow_a4(profile) &&
+           (tokens > kUncalibratedA16MaxTokens || is_calibrated_a4(calibration));
+}
+
+// Compact representation of one unique active expert in Regime 2 (T = 2..16).
+// tokens is a 16-bit bitmask of active tokens; slots packs 16 three-bit route ranks.
+struct alignas(16) SmallExpert {
+    int expert;
+    unsigned tokens;
+    unsigned slots[2];
+};
+
+struct SmallGroups {
+    SmallExpert* list = nullptr;
+    int* count        = nullptr;
+};
+
+struct PackedRows {
+    std::uint8_t* codes  = nullptr;
+    std::uint8_t* scales = nullptr;
+};
+
+struct Storage {
+    SmallGroups small_groups{};
+    PackedRows small_input{};
+    PackedRows small_product{};
+
+    // Regime 1 (T=1) stores BF16 SwiGLU intermediates for native dot_group_bf16 vector_down<8>;
+    // Regime 2 & Regime 3 A16 paths store exact FP32 SwiGLU intermediates.
+    __nv_bfloat16* decode_product = nullptr;
+    float* vector_product         = nullptr;
+
+    // Regime 3 (T>=17) grouping, dynamic TMA work cursors, deterministic contributions, and A4 buffers.
+    // On AllowA4 routes above kUncalibratedA16MaxTokens, contributions_bf16 is allocated directly
+    // as DType::BF16 (halving workspace from 256 MiB -> 128 MiB at M=4096 while keeping FP32
+    // register accumulation in Down and reduction and bit-exact wide-row parity from M=24..4096).
+    // A16Only and uncalibrated T<=48 paths allocate FP32 contributions.
+    block_scaled::Groups groups{};
+    int* gate_work_cursor             = nullptr;
+    int* down_work_cursor             = nullptr;
+    int* histograms                   = nullptr;
+    float* contributions              = nullptr;
+    __nv_bfloat16* contributions_bf16 = nullptr;
+    std::uint8_t* input_codes         = nullptr;
+    std::uint8_t* input_scales        = nullptr;
+    std::uint8_t* product_codes       = nullptr;
+    std::uint8_t* product_scales      = nullptr;
+
+    // Shared-expert intermediates:
+    // - Regime 1 (T=1), Regime 2 (T=2..16), and Regime 3 FP8 A8 TMA: BF16 [I, tokens] in shared_product.
+    // - Regime 3 BF16 / FP8 A16Only: 2-plane split BF16 [I, tokens, 2] in shared_activation_bf16.
+    Tensor shared_product;
+    Fp8A8Workspace shared_quantized;
+    __nv_bfloat16* shared_activation_bf16 = nullptr;
+};
+
+template <class Arena>
+Storage allocate(Arena& arena, const SwiGLUProfile& profile, const SwiGLUProfile* shared,
+                 int tokens, ExpertSubsetKind subset) {
+    Storage s{};
+    constexpr int H = Shape::hidden;
+    constexpr int I = Shape::intermediate;
+    constexpr int E = Shape::experts;
+    constexpr int K = Shape::top_k;
+    const int assignments = K * tokens;
+
+    if (shared) {
+        if (tokens <= kSmallBatch) {
+            s.shared_product = arena.alloc(DType::BF16, {I, tokens});
+        } else if (use_shared_a8(tokens, shared)) {
+            s.shared_product   = arena.alloc(DType::BF16, {I, tokens});
+            s.shared_quantized = allocate_fp8_a8_workspace(arena, tokens, H);
+        } else {
+            s.shared_activation_bf16 =
+                static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {I, tokens, 2}).data);
+        }
+    }
+    if (subset == ExpertSubsetKind::None) return s;
+
+    const auto bytes = [&](std::size_t count) {
+        return static_cast<std::uint8_t*>(arena.alloc_bytes(count).data);
+    };
+    const auto ints = [&](int count) {
+        return static_cast<int*>(arena.alloc(DType::I32, {count}).data);
+    };
+
+    if (tokens <= kDecode) {
+        s.decode_product =
+            static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {I, assignments}).data);
+        return s;
+    }
+
+    if (tokens <= kSmallBatch) {
+        s.small_groups.list = static_cast<SmallExpert*>(
+            arena.alloc_bytes(sizeof(SmallExpert) * assignments).data);
+        s.small_groups.count = ints(1);
+        s.decode_product =
+            static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {I, assignments}).data);
+        if (allow_a4(profile)) {
+            // Both precision paths share the BF16 product allocation (K*(I/2 + I/16) + H/2 + H/16
+            // <= K*I*sizeof(BF16)).
+            static_assert(K * (I / 2 + I / 16) + H / 2 + H / 16 <= K * I * sizeof(__nv_bfloat16));
+            auto* data       = reinterpret_cast<std::uint8_t*>(s.decode_product);
+            s.small_product  = {data, data + std::size_t(assignments) * (I / 2)};
+            auto* input_data = s.small_product.scales + std::size_t(assignments) * (I / 16);
+            s.small_input    = {input_data, input_data + std::size_t(tokens) * (H / 2)};
+        }
+        return s;
+    }
+
+    // Regime 3 (T >= 17).
+    const int min_cols =
+        allow_a4(profile) ? std::min(job_columns(tokens), tma_columns(tokens))
+                          : job_columns(tokens);
+    const int max_jobs = assignments / min_cols + E;
+    s.groups.counts      = ints(E);
+    s.groups.offsets     = ints(E + 1);
+    s.groups.cursors     = tokens > kSingleBlockGroup ? ints(E) : nullptr;
+    s.groups.job_experts = ints(max_jobs);
+    s.groups.job_columns = ints(max_jobs);
+    s.groups.jobs        = ints(1);
+    s.groups.assignments = ints(assignments);
+    s.groups.inverse     = ints(assignments);
+    s.groups.load_range  = ints(3);
+    s.gate_work_cursor   = ints(1);
+    s.down_work_cursor   = ints(1);
+    if (tokens > kSingleBlockGroup) {
+        s.histograms = ints(histogram_tiles(assignments) * E);
+    }
+    const bool bf16_contrib_only = allow_a4(profile) && tokens > kUncalibratedA16MaxTokens;
+    if (bf16_contrib_only) {
+        s.contributions_bf16 =
+            static_cast<__nv_bfloat16*>(arena.alloc(DType::BF16, {H, assignments}).data);
+    } else {
+        s.contributions = static_cast<float*>(arena.alloc(DType::FP32, {H, assignments}).data);
+        if (allow_a4(profile)) {
+            s.contributions_bf16 = reinterpret_cast<__nv_bfloat16*>(s.contributions);
+        }
+    }
+    if (allow_a4(profile)) {
+        s.input_codes    = bytes(std::size_t(assignments) * (H / 2));
+        s.input_scales   = bytes(std::size_t(assignments) * (H / 16));
+        s.product_codes  = bytes(std::size_t(assignments) * (I / 2));
+        s.product_scales = bytes(std::size_t(assignments) * (I / 16));
+        if (tokens <= kUncalibratedA16MaxTokens) {
+            s.vector_product =
+                static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
+        }
+    } else {
+        s.vector_product = static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}).data);
+    }
+    return s;
+}
+
+// Regime 3 FP8 A8 TMA shared expert + BF16 TMA router (implemented in h2048_shared_a8.cu).
+void launch_wide_router_tma(const Tensor& x, const Weight& control, float* scores,
+                            cudaStream_t stream);
+void launch_shared_a8_gate(const Tensor& x, const ScaledSwiGLUTerm& term, const Storage& s,
+                           CudaExecutionView execution);
+void launch_shared_a8_down(const Tensor& x, const ScaledSwiGLUTerm& term,
+                           const ExpertRoutes& routes, MoeEpilogue mode, Tensor& destination,
+                           const Storage& s, TokenValidity validity, bool bf16_contributions,
+                           bool has_routed, CudaExecutionView execution);
+
+// Complete MoE front-end: fuses router + shared gate/up (+ A4 quant in Regime 2) + top-8
+// selection (+ expert compaction in Regime 2).
+void launch_control_shared(const Tensor& x, const SwiGLUProfile& routed_profile,
+                           const MoeWeights& weights, const ExpertRoutes& routes,
+                           ExpertSubset subset, const Tensor& shared_gate, float* scores,
+                           const Storage& storage, TokenValidity validity,
+                           CudaExecutionView execution);
+
+// Routed (+ optional fused/separate shared) execution across all three regimes.
+void launch(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExperts& experts,
+            const ExpertRoutes& routes, ExpertSubset subset, const ScaledSwiGLUTerm* shared,
+            MoeEpilogue mode, Tensor& destination, const Storage& storage, TokenValidity validity,
+            CudaExecutionView execution, bool programmatic_input = false,
+            bool shared_prepared = false, bool small_groups_prepared = false,
+            bool small_input_prepared = false);
+
+// Single-weight-read split-3 execution across all three regimes: computes all K=8 routed experts
+// plus the shared expert in one fused pass and splits the final output into BF16 (shared,
+// routed_ones, routed_zeros) according to `expert_mask` (I32 [E], 0 -> zeros, nonzero -> ones).
+void launch_split3(const Tensor& x, const SwiGLUProfile& profile, const CudaSwiGLUExperts& experts,
+                   const ExpertRoutes& routes, const Tensor& expert_mask,
+                   const ScaledSwiGLUTerm& shared, MoeSplit3Outputs outputs,
+                   const Storage& storage, TokenValidity validity, CudaExecutionView execution,
+                   bool programmatic_input = false, bool shared_prepared = false,
+                   bool small_groups_prepared = false, bool small_input_prepared = false);
+
+} // namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048

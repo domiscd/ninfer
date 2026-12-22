@@ -17,6 +17,12 @@ colors:
   s-ring: "rgba(155,145,255,.35)"
   s-bad: "#ff8378"
   s-wash: "rgba(242,242,242,.035)"
+  s-gen: "#4fd1a5"
+  s-gen-fill: "rgba(79,209,165,.14)"
+  s-gen-bar: "rgba(79,209,165,.30)"
+  s-read: "#6ea8fe"
+  s-read-fill: "rgba(110,168,254,.36)"
+  s-read-soft: "rgba(110,168,254,.14)"
   backdrop: "rgba(0,0,0,.6)"
   day-s-bg: "#fafafa"
   day-s-surface: "#ffffff"
@@ -25,7 +31,7 @@ colors:
   day-s-line-strong: "#c9c9ce"
   day-s-ink: "#111111"
   day-s-ink-2: "#3a3a3c"
-  day-s-gray: "#6e6e73"
+  day-s-gray: "#616166"
   day-s-gray-2: "#8e8e93"
   day-s-gray-3: "#d2d2d6"
   day-s-accent: "#5b4cdb"
@@ -33,20 +39,26 @@ colors:
   day-s-ring: "rgba(91,76,219,.25)"
   day-s-bad: "#c4322b"
   day-s-wash: "rgba(17,17,17,.03)"
+  day-s-gen: "#0f7b5b"
+  day-s-gen-fill: "rgba(15,123,91,.11)"
+  day-s-gen-bar: "rgba(15,123,91,.24)"
+  day-s-read: "#2563c9"
+  day-s-read-fill: "rgba(37,99,201,.30)"
+  day-s-read-soft: "rgba(37,99,201,.12)"
   day-backdrop: "rgba(40,40,40,.35)"
 typography:
   s-page-title:
     fontFamily: "'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif"
-    fontSize: "28px"
+    fontSize: "24px"
     fontWeight: 600
-    lineHeight: 1.15
+    lineHeight: 1.25
     letterSpacing: "-0.02em"
-  s-sheet-title:
+  s-section-title:
     fontFamily: "'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif"
-    fontSize: "22px"
+    fontSize: "18px"
     fontWeight: 600
-    lineHeight: 1.2
-    letterSpacing: "-0.015em"
+    lineHeight: 1.35
+    letterSpacing: "-0.01em"
   s-major-reading:
     fontFamily: "'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif"
     fontSize: "25px"
@@ -55,14 +67,14 @@ typography:
     letterSpacing: "-0.02em"
     fontFeature: "'tnum' 1"
   s-brand-mark:
-    fontFamily: "'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif"
-    fontSize: "24px"
+    fontFamily: "'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif"
+    fontSize: "27px"
     fontWeight: 700
     lineHeight: 1
     letterSpacing: "-0.04em"
   s-brand:
     fontFamily: "'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif"
-    fontSize: "18px"
+    fontSize: "17px"
     fontWeight: 600
     letterSpacing: "-0.01em"
   s-figure-input:
@@ -148,14 +160,14 @@ spacing:
   s-hair: "2px"
   s-inline: "8px"
   s-gap: "12px"
-  s-index-pad: "14px"
+  s-index-pad: "16px"
   s-workspace-y: "16px"
   s-proof-pad-x: "18px"
   s-chrome-x: "20px"
-  s-sheet-pad-x: "22px"
+  s-sheet-pad-x: "16px"
   s-column-gap: "28px"
-  s-page-x: "40px"
-  s-page-x-narrow: "16px"
+  s-page-x: "10px"
+  s-page-x-narrow: "6px"
 components:
   s-button:
     backgroundColor: "{colors.s-surface}"
@@ -274,22 +286,21 @@ components:
   s-switch-on-unsaved:
     backgroundColor: "{colors.s-accent}"
   s-page-tab:
-    textColor: "{colors.s-gray}"
+    textColor: "{colors.s-ink-2}"
     typography: "{typography.s-control}"
-    padding: "0 12px"
-    height: "52px"
+    padding: "5px 0"
+    borderRadius: "10px"
   s-page-tab-current:
     textColor: "{colors.s-ink}"
   s-engine-line:
     backgroundColor: "{colors.s-surface}"
     textColor: "{colors.s-ink}"
-    padding: "5px 20px"
-    height: "44px"
+    padding: "11px 20px"
   s-live-band:
     backgroundColor: "{colors.s-bg}"
     textColor: "{colors.s-gray}"
     typography: "{typography.s-caption}"
-    padding: "8px 20px"
+    padding: "0"
   s-pad-line:
     backgroundColor: "{colors.s-surface}"
     textColor: "{colors.s-ink}"
@@ -306,12 +317,12 @@ components:
     backgroundColor: "{colors.s-surface}"
     textColor: "{colors.s-ink}"
     rounded: "{rounded.s-panel}"
-    padding: "12px 16px 14px"
+    padding: "16px"
   s-sheet:
     backgroundColor: "{colors.s-surface}"
     textColor: "{colors.s-ink}"
     rounded: "{rounded.s-panel}"
-    padding: "16px 22px 22px"
+    padding: "16px"
   s-reading-label:
     backgroundColor: "{colors.s-surface}"
     textColor: "{colors.s-ink}"
@@ -345,7 +356,7 @@ components:
     backgroundColor: "{colors.s-surface}"
     textColor: "{colors.s-gray}"
     typography: "{typography.s-help}"
-    padding: "12px 40px"
+    padding: "12px 16px"
   s-alert:
     backgroundColor: "{colors.s-surface}"
     textColor: "{colors.s-ink}"
@@ -381,14 +392,14 @@ components:
 
 **Creative North Star: "Claim and Proof"**
 
-The Supervisor is one quiet monochrome world on every page: Monitor, Chat, Connect, API, Diagnose, Settings and the chrome above them. A page is a neutral sheet of hairlines and sentences; every control that costs something sits beside a live proof of what it buys, so the cost of a choice is read before saving, never learned by restarting. Colour is almost absent: one neutral scale carries all structure, one violet accent marks the user's hand (what they changed, what they are about to commit, where focus is, and their own configured limits), and red appears only when something would fail or is failing.
+The Supervisor is one quiet monochrome world on every page: Monitor, Chat, OCR, Embeddings, Connect, API, Diagnose, Settings and the chrome above them. A page is a neutral sheet of hairlines and sentences; every control that costs something sits beside a live proof of what it buys, so the cost of a choice is read before saving, never learned by restarting. Colour is almost absent: one neutral scale carries all structure, one violet accent marks the user's hand (what they changed, what they are about to commit, where focus is, and their own configured limits), and red appears only when something would fail or is failing.
 
 Readings are drawn the same way: charts are ink and gray on a hairline scale, the current value sits in a small rounded label at the scale, and the desktop reserve is always the same diagonal hatch, on the memory bar, in a proof chart or across the memory history. Display modes are Auto (follows the OS, resolved before first paint), Day and Night; every token has both values.
 
 It is calm on purpose. Lettering is Segoe UI Variable in sentence case, never condensed and never in capitals; numbers are tabular; approximate figures carry a `~`. Density comes from short rows, one-line bands and index lines that already show the current values, not from small type.
 
 **Key Characteristics:**
-- One neutral scale, near-white to near-black, mirrored between Day and Night; one violet accent; red only for failure. No amber, green or blue anywhere.
+- A neutral scale mirrored between Day and Night. Violet signals interaction, red marks failures and stop actions, emerald marks readiness and generation, and blue marks reading.
 - Segoe UI Variable in sentence case at 400 and 600 (500 for unselected segments, tabs and page tabs); Cascadia Mono only for flags, paths, addresses, logs and request bodies.
 - Hairline borders, 8px control radii, 12px cards, sheets and proof panels, 3px bar segments; flat except focus rings, the switch knob and the one floating dialog.
 - Claim and proof: a control on the left, a soft panel on the right with one sentence and one small bar chart that redraws as the control moves.
@@ -399,12 +410,12 @@ It is calm on purpose. Lettering is Segoe UI Variable in sentence case, never co
 A neutral scale in two mirrored modes with one violet accent and one red. Every value is a `--s-*` custom property on the root; Day overrides the same names, so a mode change repaints everything, including canvases, which read the same properties.
 
 ### Primary
-- **Violet** (s-accent; day-s-accent): the user's hand, and nothing else. It may mean: keyboard focus (2px outline, or the accent border plus the Violet Ring on fields; a focused or dragged Monitor seam); a value the user changed but has not saved (the field's 1px inner accent border, the 7px dot after a row's label, the selected segment or switch turning violet, the context pool segment of the memory bar, `N unsaved` on an index line, `Unsaved` beside the Settings page tab, the 2px line along the top of the save bar, the `Unsaved settings` line beside the engine state, the next-start reserve marker on the Monitor memory scale); the filled part of a slider track; the commit action (Save, Load and restart, Send, Confirm); a model preset selected but not yet loaded; the user's own budget cuts on the Experts map; a token's hover outline; and the dot of the `n.` brand mark. Violet Ink (s-accent-ink) is the text on a violet fill.
+- **Violet** (s-accent; day-s-accent): interaction and selection. Uses include the active navigation icon, selected sidecar, document scanner and keyboard focus (2px outline, or the accent border plus the Violet Ring on fields; a focused or dragged Monitor seam); a value the user changed but has not saved (the field's 1px inner accent border, the 7px dot after a row's label, the selected segment or switch turning violet, the context pool segment of the memory bar, `N unsaved` on an index line, the dot beside Settings, the 2px line along the top of the save bar, the `Unsaved settings` line beside the engine state, the next-start reserve marker on the Monitor memory scale); the filled part of a slider track; the commit action (Save, Load and restart, Send, Confirm); a model preset selected but not yet loaded; the user's own budget cuts on the Experts map; a token's hover outline; and the dot of the `n.` brand mark. Violet Ink (s-accent-ink) is the text on a violet fill.
 - **Violet Ring** (s-ring; day-s-ring): the translucent violet around a focused field (3px), behind a focused slider thumb (4px), around the chat composer while a file is dragged over it, behind search hits, and as the text-selection colour.
 
 ### Neutral
-- **Ground** (s-bg): the page, the top bar, the live band and the scratchpad area.
-- **Surface** (s-surface): Monitor cards, page sheets, fields, buttons, segmented groups and tabs, the engine line, scratchpad lines, the save bar, alerts and the dialog.
+- **Ground** (s-bg): the page, the live band and the scratchpad area.
+- **Surface** (s-surface): Monitor cards, page sheets, fields, buttons, segmented groups and tabs, the navigation rail, the engine line, scratchpad lines, the save bar, alerts and the dialog.
 - **Soft** (s-soft): proof panels, the current index line and hovered list rows, read-only and disabled fields, wells (code, logs, responses, launch commands), user chat messages, notice scratchpad lines, highlighted traffic rows, and the low end of the Experts ramp.
 - **Line** (s-line) and **Line Strong** (s-line-strong): hairlines between rows, sections, cards and panes; the stroke of fields, buttons, tabs and segments; the chart value axis (Line Strong) and dotted grid.
 - **Ink** (s-ink): text; the selected segment, tab or toggle fill; a switch that is on; the slider thumb ring; the context pool on the memory bar; the reserve hatch; the live dot; generation and memory lines on charts; the band and chat meters; the high end of the Experts ramp.
@@ -416,14 +427,18 @@ A neutral scale in two mirrored modes with one violet accent and one red. Every 
 ### Failure
 - **Red** (s-bad; day-s-bad): something will fail or is wrong. A plan that would not start (the memory bar status, a proof claim, the red reserve hatch and the free-memory outline); the engine inside the desktop reserve (the scale hatch, dashed line, band label and reading label on Monitor turn red); an invalid field or request body; the error list above the save bar; a red alert or scratchpad line; the alerts button when a finding is a problem; an offline live dot; a Problem finding; error log lines; the Stop button. Never decoration and never a warning-in-advance tint.
 
+### Telemetry and readiness
+- **Generating** (s-gen / s-gen-fill / s-gen-bar) uses emerald for the top lane, swatch, readout and hover marker. Small readiness indicators, the live dot and completed OCR also use emerald.
+- **Reading** (s-read / s-read-fill / s-read-soft; day-s-read / day-s-read-fill / day-s-read-soft): muted steel-sky blue (`#6ea8fe` Night, `#2563c9` Day, ≥5.6:1 on Surface) reserved strictly for the bottom lane burst bars of the Monitor Rates chart, its bar swatch, its active left-scale reading pill, and its hover marker/readout.
+
 ### Named Rules
-**The One Hand Rule.** Violet marks only what the user is doing or has set: focus, an unsaved change, the chosen slider value, the commit action, the user's own budget cut. A resting reading is ink and gray. If an element is not focusable, not changed, not a commit and not the user's own setting, it is not violet.
+**Selection and action.** Use a violet icon and a subtle selected surface (12% accent mixed into Surface) to anchor navigation. Keep the strongest fill for actions. Use violet in Rates when a sidecar is selected.
 
-**The Ink Is Chosen Rule.** A saved choice is solid ink (the selected segment, tab or toggle, the switch that is on); the same choice turns violet only while it is unsaved. The two never mean the same thing.
+**Saved choices.** A selected segment or switch uses solid Ink. A draft change uses violet until saved or discarded.
 
-**The Red Means It Fails Rule.** Red is spent only on a state that would fail, is failing or has failed. There is no amber and no caution tint; severity below a problem is a word in ink or gray.
+**Red.** Reserve red for failures, stop and disruptive actions. Spell out each diagnostic severity.
 
-**The No Signal Hues Rule.** There is no amber, green or blue in the system. Script state classes still carry historical names (green, amber, cyan, magenta, ice); they resolve to Ink, Ink, Violet, Violet and Gray, and red to Red. A new state uses those four values, never a new hue.
+**Telemetry.** Keep emerald and blue tied to their series. Use small dots and short words for health. Keep entire cards and panels neutral.
 
 **The Mirror Rule.** Day and Night are the same scale reversed, not two palettes; every `--s-*` token has both values, and nothing exists in only one mode.
 
@@ -436,10 +451,10 @@ A neutral scale in two mirrored modes with one violet accent and one red. Every 
 **Character:** One family speaking in sentences. The Display optical size takes only titles, the brand name, the major Monitor readings and the large figure inputs; everything else is Text. Numbers use tabular figures across the whole page.
 
 ### Hierarchy
-- **Page title** (600, 28px, 1.15, -0.02em, Display): Settings section headings (Model, Memory, Requests); 26px when the content column is 760px or narrower.
-- **Sheet title** (600, 22px, 1.2, -0.015em, Display): the title of the Chat, Connect, API and Diagnose sheets; 20px at 560px and narrower. The empty chat greeting uses 20px Display.
+- **Page title** (600, 24px, 1.25, -0.02em, Display) is shared by all eight pages. At 760px and narrower use 20px.
+- **Section title** (600, 18px, 1.35, -0.01em, Display) heads a Monitor panel, Connect column or Settings section.
 - **Major reading** (600, 25px, 1.1, -0.02em, Display): Used memory and the two rates on Monitor; 22px at 560px wide, 20px or 17px when the card is short.
-- **Brand mark** (700, 24px, -0.04em) `n.` with its violet dot, beside **Brand** (600, 18px, Display) `NInfer`; the name hides at 820px and narrower.
+- **Brand mark** (700, 27px, -0.04em) `n.` with its violet dot above **NInfer** on the rail. Below 441px the 22px mark stands alone.
 - **Figure input** (600, 17px, Display, tabular): the context capacity field and number fields in a Settings control row.
 - **Claim** (400, 16px, 1.45): the sentence in a proof panel; its figures 600 at 18px, its connecting words in Gray.
 - **Label** (600, 15px): a setting's name, an index section name, a preset name, a Monitor card heading, a subhead on a sheet, the engine model name. **Lede** (400, 15px, Gray, 72ch): one line under a page title.
@@ -457,15 +472,17 @@ A neutral scale in two mirrored modes with one violet accent and one red. Every 
 
 ## Layout
 
-- **Chrome.** A 52px top bar on Ground with 20px sides: the brand, text page tabs (Monitor, Chat, Connect, API, Diagnose, Settings), then at the right the alerts button (`No alerts`, `N alerts`, or `N problems` in red), the display-mode button, the Explain button and the live dot with its word. Under it the **engine line** on Surface with a hairline below, split into columns by hairlines: engine state with Up time and its buttons (Start or Restart and Stop), the model with Presets, the running plan in plain words (`Running: pool 12.00 GiB · 256K context · 4 at once · KV fp8 · dflash2, 7 drafts`, hidden while the launch arguments are unknown), and the API address with a copy icon pushed right. Scratchpad messages follow as bordered lines.
-- **Live band.** On Chat, Connect, API and Diagnose a one-line band on Ground with a hairline below shows Memory (used of total, an 84 by 6px ink meter, free), Generating, Reading and Running, with a `Monitor` link at the right. It is hidden on Monitor and Settings.
-- **Workspace.** The area under the chrome scrolls on its own with 16px by 20px padding (none on Settings). Monitor and the one-screen sheets (Chat, API, Diagnose log and Experts) do not page-scroll at desktop sizes; their logs, lists and maps scroll inside.
-- **Monitor.** Four Surface cards with a 12px gap: GPU memory, Rates, Calling apps and Alerts. Below 1180px they stack. From 1180px memory and rates fill a left column (1.55fr) beside a right column of calling apps over alerts (at least 380px); the gaps between cards are draggable seams that show a short gray grip on hover and a 2px violet line while focused or dragged, and the split is remembered. A memory or rates card is a three-column body: a 66px value scale, the history, and a 172px readout column behind a hairline. Explain mode lets the cards grow and drops the seams. At 820px and narrower the readouts move above the chart in four columns, two at 560px.
-- **Sheets.** Chat, Connect, API and Diagnose are a single Surface sheet, up to 1040px wide (1240px for wide sheets; full width for Chat), centered, with a title line over a hairline. Chat is the message log beside a 350-430px Reply and Parameters column behind a hairline (one pane with a Parameters toggle at 980px and narrower, where the sheet is nearly a window tall so the log keeps room under the wrapped title line). API is an endpoint index (220-280px) beside the request and response (stacked at 880px). Diagnose findings run in two columns from 1280px.
-- **Settings.** Two columns: the section index (232-288px, a hairline to its right) and the work column, a scrolling body with 40px sides over a fixed save bar. The index has a search field, then one link per section (Model, Memory, Requests, Access, Web frontends, Logs and launch), each a name over a one-line summary of the current draft values, and the config file name at the foot in mono. Sections stack on hairlines: title and lede, then rows. A **row** is a two-column grid (control up to 520px, proof the rest) with 12px row gap, 28px column gap and a hairline above; at a 760px work column (container query) the proof drops under its control. At 880px the page stacks, the body flows with 16px sides and the save bar sticks to the bottom of the window.
+- **Chrome.** Use a 94px rail on Surface with the mark, eight labeled page icons and the alerts, display, Explain and connection controls at its foot. The engine strip spans the workspace with readiness, uptime, model and plan, preset and overlay links, the copyable API address and lifecycle controls. At 620px and narrower use two rows of four links.
+- **Page header.** The page title and live Memory, Generating, Reading and Running values stay above the scrolling workspace. At 760px and narrower the readings move below the title. At 500px height or less the title stays and the readings hide. Live rates use the last reporting interval across all running requests. Chat shows each reply's own average.
+- **Workspace.** Fill the available width on every route. The engine strip, status messages, page heading and content use the same horizontal padding and reserve a scrollbar gutter on both edges. Keep the heading and surface edges stationary across navigation, even as scrolling changes. Use local line-length limits for prose.
+- **Monitor.** Surface cards with a 12px gap: GPU memory, Rates, Calling apps, configured Sidecars and Alerts. Below 1180px they stack. From 1180px memory and rates fill a left column (1.55fr) beside a right column of calling apps, sidecars and alerts (at least 380px); the gaps between cards are draggable seams that show a short gray grip on hover and a 2px violet line while focused or dragged, and the split is remembered. A memory or rates card is a three-column body: a 66px value scale, the history, and a 172px readout column behind a hairline. Explain mode lets the cards grow and drops the seams. At 820px and narrower the readouts move above the chart in four columns, two at 560px.
+- **Sheets.** Chat, Connect, API and Diagnose use a full-width Surface sheet with task-specific tools inside it. Below 981px Chat moves its inspector and parameters behind a toggle. Connect places test links beside provider fields, then stacks them at 830px. API keeps the editor in view with a collapsible endpoint list at 880px and narrower. Findings use paired rows at 1280px and above.
+- **OCR.** The drop target fills the workspace until a document opens. Pair the page preview with extracted text and timings. Stack these panes at 880px and narrower.
+- **Embeddings.** Share the OCR service strip. Keep the query and passages together and rank matches alongside them, stacking at 880px. Label passages by input order and show signed cosine bars centered on zero. Pair the returned size with token count and round-trip time.
+- **Settings.** Beside the 232–288px section index, the work column scrolls between search feedback and a fixed save bar. Place each control beside its proof and stack them at a work width of 760px. At 880px and narrower, use a section picker next to search and keep the save bar in reach.
 - **Search** filters Settings rows by label, flag, help, keywords and current value; a status line counts matches, index summaries become match counts, unmatched index lines fade to 45%, and matched words are marked with the Violet Ring. `/` focuses search; Escape clears it.
-- **Responsive chrome.** At 1240px and narrower the running plan takes its own row of the engine line under a hairline. At 820px the top bar wraps: page tabs take a full-width row at 40px and 13px, engine-line columns shrink to 40px, and the engine column takes the full width.
-- **Rhythm.** 2px between bar segments and index links, 8px inline, 12px between rows, cards and blocks, 20px chrome sides, 22px sheet sides, 28px between control and proof, 40px Settings sides (16px narrow).
+- **Responsive chrome.** Below 1080px wide or 650px high the rail becomes a horizontal header. At 980px and narrower, show status, model and an Engine disclosure for details and actions. Keep labels visible when hiding icons in short windows.
+- **Rhythm.** Allow 10px on each side plus the scrollbar gutters, 6px at 760px and narrower. Use 16px above and below the heading and 16px inside panels, reduced to 10px and 12px in compact windows. Use 12px between panels and 28px between a control and its proof.
 
 ## Elevation & Depth
 
@@ -481,7 +498,7 @@ Flat. Depth is a fill step, not a shadow: Ground, then Surface for cards, sheets
 - **Dialog** (`box-shadow: 0 0 0 1px var(--s-line-strong), 0 18px 50px var(--dialog-shadow)`, with `--dialog-shadow` at 50% black by Night and 18% by Day) over the Backdrop.
 
 ### Named Rules
-**The Fill Step Rule.** Depth is Ground, Surface, Soft. A new layer gets a fill step and a hairline, never a drop shadow; the confirmation dialog is the single exception.
+**The Fill Step Rule.** Depth is Ground, Surface, Soft. A new layer gets a fill step and a hairline, never a drop shadow; the confirmation dialog, and an expanded page preview that borrows its Backdrop and shadow, are the exceptions.
 
 ## Shapes
 
@@ -499,7 +516,7 @@ Quiet outlined buttons; one filled violet button per action group.
 - **Text links** (Presets, Evidence, Set, Monitor): Ink at 600 with a Line Strong underline that darkens to Ink on hover.
 
 ### Tabs, choices and segments
-Sheet tabs and choices (Diagnose sections, Thinking, API examples and response views, log filters) are outlined 8px buttons, 30-32px tall, Gray at 500; the chosen one is solid Ink with Ground text at 600, with any count in the same colour at 72%. Settings' segmented control is one 8px outlined group, 34px tall; its selected option is solid Ink, Violet while the row holds an unsaved change. Concurrent requests is a fixed 1-8 strip of 40px cells.
+Diagnose uses an underline for its active section. Sheet tabs and choices (Thinking, API examples and response views, log filters) are outlined 8px buttons, 30-32px tall, Gray at 500; the chosen one is solid Ink with Ground text at 600, with any count in the same colour at 72%. Settings' segmented control is one 8px outlined group, 34px tall; its selected option is solid Ink, Violet while the row holds an unsaved change. Concurrent requests is a fixed 1-8 strip of 40px cells.
 
 ### Inputs / Fields
 - **Style:** Surface fill, 1px Line Strong stroke, 8px corners, 36px tall, 14px Ink text with tabular figures; selects carry a drawn chevron in Gray. Every page uses this field.
@@ -510,22 +527,22 @@ Sheet tabs and choices (Diagnose sections, Thinking, API examples and response v
 - **Jump to latest:** a 28px Surface pill with a Line Strong stroke and a soft shadow, centred 10px above the bottom of the chat log, shown only while the reader is scrolled away from the end (`New text below` while a reply arrives).
 
 ### Navigation
-- **Page tabs:** text tabs 52px tall, Gray at 500, Ink on hover; the current page is Ink at 600 over a 2px Ink underline. The Diagnose count is an Ink pill with Ground text; `Unsaved` beside Settings is plain Violet text.
-- **Live dot:** a 9px Ink dot beside `Live`; Red while offline; a hollow Gray ring while paused.
-- **Section index and endpoint index:** a name over a summary; hover and current on Soft, current with an inner hairline.
+- **Page links.** Each 21px stroke icon sits above its label on the rail. The selected page uses a tinted surface and heavier label. Keep the Diagnose count and Settings draft indicator next to their links.
+- **Live dot.** Emerald while live, red when offline and a hollow ring while paused.
+- **Section and endpoint indexes.** Set the summary below the name. Hover uses Soft and selection uses the same tint as navigation.
 
 ### Cards and sheets
-- **Monitor card:** Surface, 1px Line, 12px corners, 12px 16px 14px padding; a heading line of a 15px title, a Gray source and a Gray range at the right.
-- **Sheet:** Surface, 1px Line, 12px corners, 16px 22px 22px padding; a 22px Display title over a hairline with the page name in Gray at the right.
+- **Panels and sheets.** Use Surface, a 1px Line border, 12px corners and the same inset on every page. Monitor uses multiple panels within that frame. The other workspaces use a single sheet, with internal divisions for editors, tools and indexes.
 - **Wells:** Soft, 1px Line, 8px corners, Ink 2 mono text; logs, launch commands, responses, code blocks and message details.
 - **Code highlighting:** in chat code blocks keywords are Ink at 650, strings Gray, comments Gray italic, numbers Ink; no hue.
+- **Page preview:** a code block holding a page carries `Preview` before `Copy`, in the same Gray 600 10.5px key; while it previews, the key reads `Code` in Ink with `Reload` and `Expand` beside it. A reply's footer repeats `Preview` before `Copy` for its last page, and a code block's head stays at the top of the log while the block scrolls under it. The page replaces the code inside the well on a white frame as tall as the log less 90px (240px to 760px), moved to the top of the log and resizable from its corner, with a Gray 11.5px note under it naming the files it used and the addresses it did not load. A script error leads that note in Ink; the page's last `alert()` text ends it. Expanded, the head grows to 34px with 12.5px keys. `Expand` lifts the well to 14px from the window edges over the Backdrop with the dialog's shadow; Esc or `Collapse` returns it.
 - **Math:** chat formulas are MathML in the browser's math font, in Ink at 108% of the text; display formulas are centred and scroll sideways when wider than the message.
 
 ### Scratchpad
 One bordered line per message under the engine line: Surface, 1px Line, 8px corners, 13px Ink text, an optional small clear button. A notice (disconnected, memory guidance) takes Soft; an error takes a red stroke and red text.
 
-### Signature: the monochrome chart
-Memory and rates draw on one grammar. A hairline value axis stands at the right of a 66px scale column with Gray figures; the current reading sits in a small rounded label (Surface, 1px stroke, 5px corners, 600 12.5px) joined to the axis. The history runs on a dotted Line Strong grid over a relative time axis (`−10m 0s` to `now`). Memory is a 1.5px Ink line over the Wash, with Gray 2 ticks for the range inside each pixel and an Ink trend stroke on the scale when it is moving. Generation is the heavier Ink line (1.75px) over the Wash, read off the left scale; prompt reading is a thin Gray line (1.25px) read off Gray figures at the right; the legend names each scale (`left scale`, `right scale`) beside a matching swatch. Engine events are dashed Ink verticals with a small triangle. The desktop reserve is an Ink hatch on the scale and a faint hatched band above a dashed Gray line labelled `Desktop reserve` across the memory history; all of it, and the reading label, turns red only while the engine is inside the reserve. The next start's reserve is a small Ink 2 marker on the scale, Violet while Settings holds an unsaved value. Figures and bars travel 380ms on an ease-out cubic.
+### Signature: memory and twin-track rates charts
+Memory and rates draw on one time grammar over a relative time axis (`−10m 0s` to `now`) with a shared 8px right margin so both traces, their event verticals and their hover crosshairs stay vertically locked. Memory stays monochrome: a 1.5px Ink line over the Wash on a single 66px left scale, with Gray 2 range ticks, an Ink trend stroke and the desktop reserve hatch (turning red only while the engine is inside it). Rates splits vertically into two stacked lanes, each with its own independent left axis in the 66px scale column and compact `k` tick labels: **Generating** occupies the upper lane (~57%) as gap-aware emerald stepped burst plateaus (`--s-gen` / `--s-gen-fill`, isolated bursts as rounded columns) resting on a hairline zero baseline so idle silence never draws false diagonal ramps; **Reading** occupies the lower lane (~43%) as crisp steel-sky blue vertical burst bars (`--s-read` / `--s-read-fill`) with bright top caps and peak-preserving column binning under high density. The legend names each lane (`top lane`, `bottom lane`) beside a matching line/bar swatch, and hovering over an idle gap leaves the crosshair smoothly in place and reads `Idle` rather than snapping minutes sideways. Figures and scales travel 380ms on an ease-out cubic.
 
 ### Signature: claim and proof row
 Each memory control (Context capacity, Max context with KV format, Concurrent requests, Desktop reserve) sits beside a proof panel on Soft with 12px corners: one claim sentence with its figures in 600 at 18px, one small horizontal bar chart (18px; 28px column cells for requests), and a two-ended caption. Dragging any control redraws every proof and the memory bar in the same frame; bars ease 150ms, and reduced motion jumps. If the plan would not start the claim turns Red, other charts dim to 40% and claims prefix `If it fit:`. With no running engine every proof says `Start the engine to see what this buys.`
@@ -534,7 +551,7 @@ Each memory control (Context capacity, Max context with KV format, Concurrent re
 At the top of Settings Memory: a head line with the fit verdict at the right, a 14px bar of the whole card split by 2px gaps into model weights (Gray 2), engine (Ink 2), context pool (Ink; Violet while capacity is unsaved), other apps (Gray 3) and free (an outlined Surface box holding the desktop reserve hatch at its right end), a legend of 10px swatches with values, and a basis note listing what is approximate until restart.
 
 ### Findings and severity
-Diagnose findings are rows on hairlines: a 96px severity word, a 14px title at 600, a Gray body and an Ink action, with `Evidence` as a text link. Severity is a word, not a hue: **Problem** in Red, **Review** and **Note** in Ink, **Info** in Gray. Log lines follow the same code: errors Red, warnings Ink at 600, requests Ink, info Ink 2, detail Gray.
+Diagnose findings are rows on hairlines: a 64px severity word, a 14px title at 600, a Gray body and an Ink action, with `Evidence` as a text link. Severity is a word, not a hue: **Problem** in Red, **Review** in Ink, **Note** and **Info** in Gray. Log lines follow the same code: errors Red, warnings Ink at 600, requests Ink, info Ink 2, detail Gray.
 
 ### Experts map
 One row per text layer and one column per expert, drawn as a single ramp from Soft to Ink for both decode and prefill; the bars at its right are Ink. The user's budget cuts are Violet (solid per layer, dashed for the even split), because they are the user's own setting. A stale map fades to 40%.
@@ -549,7 +566,7 @@ A Surface strip under the Settings body with a hairline on top: Discard, a statu
 - **Do** put a live proof beside any control whose cost the user cannot otherwise see, with one sentence and one small bar chart from the same reading.
 - **Do** mark an unsaved change in Violet at the field, the row, the index line, the page tab, the save bar and any marker that shows it, and return it to Ink once saved.
 - **Do** keep the current value visible: in the index summary, beside each control (`Running 12.00 GiB`), and as the running plan on the engine line.
-- **Do** draw charts in Ink and Gray on a hairline scale, name each scale in the legend, and show the current reading in the rounded label.
+- **Do** keep memory monochrome and match the rate readouts to their series.
 - **Do** draw the desktop reserve as the hatch everywhere it appears.
 - **Do** state severity as a word: Problem, Review, Note, Info.
 - **Do** mark approximate figures with `~` and say why a figure is unavailable instead of showing zero.
@@ -557,10 +574,9 @@ A Surface strip under the Settings body with a hairline on top: Discard, a statu
 - **Do** let bars ease 150ms and readings travel 380ms, and jump under reduced motion.
 
 ### Don't:
-- **Don't** use Violet for a resting reading, a heading, a status or decoration; the only violet fills are Save, Load and restart, Send and Confirm.
+- **Don't** use full-strength violet fills on large surfaces.
 - **Don't** set anything in capitals, condensed type or letter-spaced labels.
-- **Don't** add amber, green, blue or any second hue; red is only for a plan, input or state that fails.
-- **Don't** give a state class a new colour; historical class names resolve to Ink, Gray, Violet or Red.
+- **Don't** add new status hues. Keep words and icons available alongside colors.
 - **Don't** use monospace for numbers or sentences.
 - **Don't** add drop shadows, gradients, bezels, sheen or blur to cards and panels; the dialog is the only floating surface and the reserve hatch is the only pattern.
 - **Don't** hide a cost behind a restart: if a choice changes memory, its proof updates before Save.

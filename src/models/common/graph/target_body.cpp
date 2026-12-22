@@ -14,7 +14,8 @@ void select_readouts(DecodeGraphExecutable& executable, std::span<ContextBucketS
 
 } // namespace
 
-ProposalBody::ProposalBody(DeviceContext& device, const ProposalCapture& capture) {
+ProposalBody::ProposalBody(DeviceContext& device, const ProposalCapture& capture)
+    : has_lookup_(static_cast<bool>(capture.lookup)) {
     const auto cuda = device.execution_view();
     steps_.reserve(capture.steps.size());
     for (const auto& source : capture.steps) {
@@ -38,7 +39,8 @@ ProposalBody::ProposalBody(DeviceContext& device, const ProposalCapture& capture
 }
 
 void ProposalBody::record(CudaExecutionView cuda, ParallelExecution* parallel,
-                          const ProposalCapture& capture, bool gate_steps) {
+                          const ProposalCapture& capture, bool gate_steps,
+                          const GraphBody& independent_prefix) {
     const auto stream = cuda.stream();
     if (gate_steps && fork_) throw std::logic_error("gated proposal has a secondary handoff");
     if (capture.prefix) capture.prefix();
@@ -47,7 +49,11 @@ void ProposalBody::record(CudaExecutionView cuda, ParallelExecution* parallel,
         const auto forward = [&] {
             record_readouts(cuda, step.sites, capture.steps[i].forward.body);
         };
-        if (gate_steps)
+        if (gate_steps && i == 0 && has_lookup_) {
+            if (parallel) throw std::logic_error("lookup proposal requires a local graph");
+            gates_.capture_step(stream, nullptr,
+                                [&] { first_neural_step_.capture(stream, forward); });
+        } else if (gate_steps)
             gates_.capture_step(stream, parallel, forward);
         else
             forward();
@@ -57,14 +63,25 @@ void ProposalBody::record(CudaExecutionView cuda, ParallelExecution* parallel,
             step.handoff->append(capture.handoff_stream);
         }
     }
-    if (join_) {
-        join_->record(capture.handoff_stream);
-        join_->wait(stream);
+    const auto join_handoffs = [&] {
+        if (join_) {
+            join_->record(capture.handoff_stream);
+            join_->wait(stream);
+        }
+    };
+    if (!independent_prefix) join_handoffs();
+    if (capture.lookup) {
+        if (!gate_steps) throw std::logic_error("lookup replay requires gated proposal steps");
+        lookup_.capture(stream, capture.lookup);
     }
     if (capture.before_readback) capture.before_readback();
     if (capture.readback) draft_readback_.capture(stream, capture.readback);
     if (capture.drafts_ready) capture.drafts_ready();
     if (capture.verify_ids) capture.verify_ids();
+    if (independent_prefix) {
+        independent_prefix();
+        join_handoffs();
+    }
 }
 
 void ProposalBody::finish(const CommunicationGraphWork& work) {
@@ -83,11 +100,19 @@ const CommunicationGraphWork* ProposalBody::select(DecodeGraphExecutable& execut
                                                    const ProposalReplay& replay,
                                                    std::uint32_t active_steps) {
     const CommunicationGraphWork* work = nullptr;
+    if (replay.lookup) {
+        if (!has_lookup_) throw std::logic_error("lookup proposal was not captured");
+        active_steps = 1;
+    }
+    if (has_lookup_) {
+        first_neural_step_.set_enabled(executable, !replay.lookup);
+        lookup_.set_enabled(executable, replay.lookup);
+    }
     if (!gates_.empty())
         work = &gates_.set_depth(executable, active_steps);
     else if (active_steps != steps_.size())
         throw std::logic_error("proposal replay differs from its captured step count");
-    for (std::size_t i = 0; i < active_steps; ++i) {
+    for (std::size_t i = 0; !replay.lookup && i < active_steps; ++i) {
         auto& step = steps_[i];
         for (std::size_t s = 0; s < step.sites.size(); ++s) {
             const auto offset = step.bucket_offsets[s];
@@ -101,15 +126,60 @@ const CommunicationGraphWork* ProposalBody::select(DecodeGraphExecutable& execut
     return work;
 }
 
+void ProposalBody::reset_installed_cache() noexcept {
+    draft_readback_.reset_enabled_cache();
+    first_neural_step_.reset_enabled_cache();
+    lookup_.reset_enabled_cache();
+    gates_.reset_installed_cache();
+    for (auto& step : steps_) {
+        for (auto& site : step.sites) site.reset_installed_cache();
+        if (step.handoff) step.handoff->reset_installed_cache();
+    }
+}
+
 void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
                            GraphPreparation& preparation, const ResidentTargetCapture& capture,
                            const ProposalCapture* proposal, bool gate_steps) {
     const auto cuda   = device.execution_view();
     const auto stream = cuda.stream();
     parallel_         = parallel;
+    if (capture.prefix) {
+        if (proposal || !capture.handoff)
+            throw std::logic_error("split resident target needs a standalone slot handoff");
+        const auto& prefix = *capture.prefix;
+        prefix_            = std::make_unique<Prefix>();
+        prefix_->layers    = prefix.layers;
+        const auto count   = std::max<std::size_t>(1, prefix.proposals.size());
+        prefix_->segments.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            auto& segment           = prefix_->segments[i];
+            segment.sites           = prepare_readouts(cuda, prefix.forward.readouts);
+            const GraphBody forward = [&] {
+                record_readouts(cuda, segment.sites, prefix.forward.body);
+            };
+            if (prefix.proposals.empty()) {
+                segment.graph.prepare(cuda, forward, parallel);
+            } else {
+                const auto& draft = prefix.proposals[i];
+                if (draft.steps.size() != i + 1)
+                    throw std::logic_error("invalid proposal depth for target prefix");
+                segment.proposal.emplace(device, draft);
+                segment.graph.prepare(
+                    cuda, [&] { segment.proposal->record(cuda, parallel, draft, false, forward); },
+                    parallel);
+            }
+            GraphPatchCalibration calibration;
+            auto& executable = segment.graph.executable;
+            if (segment.proposal) segment.proposal->add_calibration(executable, calibration);
+            calibration.add(executable, segment.sites);
+            calibration.run(preparation, [&] { executable.upload(stream); });
+        }
+    }
     if (proposal) proposal_.emplace(device, *proposal);
     main_sites_ = prepare_readouts(cuda, capture.readouts);
     if (capture.handoff) handoff_.emplace(cuda, capture.handoff);
+    const auto recorder = [&](const GraphBody& body) { access_policy_.capture(stream, body); };
+    if (capture.access_policy_recorder) *capture.access_policy_recorder = recorder;
     graph_.prepare(
         cuda,
         [&] {
@@ -128,9 +198,11 @@ void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
                         readback_.capture(readback_stream, body);
                     });
             });
-            if (capture.decision) decision_.capture(stream, capture.decision);
+            if (capture.decision) decision_.emplace().capture(stream, capture.decision);
+            if (capture.optimistic_commit) capture.optimistic_commit();
         },
         parallel);
+    if (capture.access_policy_recorder) *capture.access_policy_recorder = {};
     if (handoff_ && !handoff_->appended())
         throw std::logic_error("target handoff was not recorded");
     if (proposal_) proposal_->finish(graph_.communication);
@@ -141,17 +213,83 @@ void ResidentBody::prepare(DeviceContext& device, ParallelExecution* parallel,
     calibration.run(preparation, [&] { graph_.executable.upload(stream); });
 }
 
-void ResidentBody::start(CudaExecutionView cuda, const TargetReplay& replay,
-                         std::uint32_t active_steps) {
+void ResidentBody::apply_access_policy(const TargetReplay& replay) {
+    auto& executable = graph_.executable;
+    if (replay.access_policy_window &&
+        access_policy_.apply(graph_.definition, executable, *replay.access_policy_window)) {
+        if (proposal_) proposal_->reset_installed_cache();
+        for (auto& site : main_sites_) site.reset_installed_cache();
+        if (handoff_) handoff_->reset_installed_cache();
+        head_.reset_enabled_cache();
+        readback_.reset_enabled_cache();
+        if (decision_) decision_->reset_enabled_cache();
+    }
+}
+
+void ResidentBody::select_body(const TargetReplay& replay) {
+    auto& executable = graph_.executable;
+    select_readouts(executable, main_sites_, replay.bucket);
+    head_.set_enabled(executable, replay.head);
+    readback_.set_enabled(executable, replay.readback || replay.proposal.readback);
+    if (decision_) decision_->set_enabled(executable, replay.decision);
+}
+
+TargetProgress ResidentBody::start(CudaExecutionView cuda, const TargetReplay& replay,
+                                   std::uint32_t active_steps) {
+    if (prefix_) {
+        begin_prefix(cuda, replay, active_steps);
+        return TargetProgress::AwaitingHook;
+    }
+    apply_access_policy(replay);
     auto& executable = graph_.executable;
     const auto* work =
         proposal_ ? proposal_->select(executable, replay.proposal, active_steps) : nullptr;
-    select_readouts(executable, main_sites_, replay.bucket);
     if (handoff_) handoff_->select(executable, replay.slot.value());
-    head_.set_enabled(executable, replay.head);
-    readback_.set_enabled(executable, replay.readback || replay.proposal.readback);
-    decision_.set_enabled(executable, replay.decision);
+    select_body(replay);
     graph_.launch(cuda, parallel_, work);
+    return TargetProgress::Complete;
+}
+
+std::size_t ResidentBody::prefix_proposal_depths() const noexcept {
+    return prefix_ && prefix_->segments.front().proposal ? prefix_->segments.size() : 0;
+}
+
+void ResidentBody::begin_prefix(CudaExecutionView cuda, const TargetReplay& replay,
+                                std::uint32_t active_steps) {
+    if (!prefix_ || prefix_->active) throw std::logic_error("invalid resident graph traversal");
+    auto& segment    = prefix_->segments.at(prefix_proposal_depths() ? active_steps - 1 : 0);
+    auto& executable = segment.graph.executable;
+    if (segment.proposal) (void)segment.proposal->select(executable, replay.proposal, active_steps);
+    select_readouts(executable, segment.sites, replay.bucket);
+    apply_access_policy(replay);
+    select_body(replay);
+    segment.graph.launch(cuda, parallel_);
+    prefix_->active = cuda;
+}
+
+TargetProgress ResidentBody::advance_until(std::size_t end) const {
+    if (!prefix_ || !prefix_->active || end != prefix_->layers)
+        throw std::logic_error("invalid resident graph traversal boundary");
+    return TargetProgress::Complete;
+}
+
+void ResidentBody::launch_hook(std::uint32_t slot) {
+    if (!prefix_ || !prefix_->active) throw std::logic_error("no pending resident graph suffix");
+    handoff_->select(graph_.executable, slot);
+    graph_.launch(*prefix_->active, parallel_);
+    prefix_->active.reset();
+}
+
+TargetProgress ResidentBody::poll() const noexcept {
+    return prefix_ && prefix_->active ? TargetProgress::AwaitingHook : TargetProgress::Complete;
+}
+
+void ResidentBody::cancel() noexcept {
+    if (prefix_) prefix_->active.reset();
+}
+
+std::optional<std::size_t> ResidentBody::hook_layer() const noexcept {
+    return prefix_ ? std::optional{prefix_->layers} : std::nullopt;
 }
 
 void OffloadedLayeredBody::prepare(CudaExecutionView cuda, ParallelExecution* parallel,
@@ -301,37 +439,43 @@ void TargetGraphBody::prepare(DeviceContext& device, ParallelExecution* parallel
 TargetProgress TargetGraphBody::start(CudaExecutionView cuda, const TargetReplay& replay,
                                       std::uint32_t active_steps) {
     if (auto* resident = std::get_if<ResidentBody>(&body_)) {
-        resident->start(cuda, replay, active_steps);
-        return TargetProgress::Complete;
+        return resident->start(cuda, replay, active_steps);
     }
     return std::get<OffloadedLayeredBody>(body_).start(cuda, replay);
 }
 
 void TargetGraphBody::begin_prefix(CudaExecutionView cuda, const TargetReplay& replay) {
-    std::get<OffloadedLayeredBody>(body_).begin_prefix(cuda, replay);
+    std::visit([&](auto& body) { body.begin_prefix(cuda, replay); }, body_);
 }
 
 TargetProgress TargetGraphBody::advance_until(std::size_t end) {
-    return std::get<OffloadedLayeredBody>(body_).advance_until(end);
+    return std::visit([&](auto& body) { return body.advance_until(end); }, body_);
 }
 
 void TargetGraphBody::launch_hook(std::uint32_t slot) {
-    std::get<OffloadedLayeredBody>(body_).launch_hook(slot);
+    std::visit([&](auto& body) { body.launch_hook(slot); }, body_);
 }
 
 TargetProgress TargetGraphBody::poll() {
-    if (auto* layered = std::get_if<OffloadedLayeredBody>(&body_)) return layered->poll();
-    return TargetProgress::Complete;
+    return std::visit([](auto& body) { return body.poll(); }, body_);
 }
 
 void TargetGraphBody::cancel() {
-    if (auto* layered = std::get_if<OffloadedLayeredBody>(&body_)) layered->cancel();
+    std::visit([&](auto& body) { body.cancel(); }, body_);
 }
 
 std::optional<std::size_t> TargetGraphBody::hook_layer() const noexcept {
-    if (const auto* layered = std::get_if<OffloadedLayeredBody>(&body_))
-        return layered->hook_layer();
-    return {};
+    return std::visit([](const auto& body) { return body.hook_layer(); }, body_);
+}
+
+bool TargetGraphBody::supports_decision() const noexcept {
+    const auto* resident = std::get_if<ResidentBody>(&body_);
+    return resident && resident->supports_decision();
+}
+
+std::size_t TargetGraphBody::prefix_proposal_depths() const noexcept {
+    const auto* resident = std::get_if<ResidentBody>(&body_);
+    return resident ? resident->prefix_proposal_depths() : 0;
 }
 
 } // namespace ninfer::models

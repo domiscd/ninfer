@@ -1,6 +1,7 @@
 #include "models/qwen4_exp/program/resources.h"
 #include "core/startup.h"
 #include "core/transfer.h"
+#include "ninfer/ops/overlay.h"
 #include "ninfer/ops/sampling.h"
 
 #include <cstring>
@@ -69,13 +70,29 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
                                                     : moe::ResourcePurpose::Execution);
     }
     if (const auto* table =
-            std::get_if<std::shared_ptr<const ple::disk::Table>>(&p.model.ple_table())) {
-        ple_upload  = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2);
+            std::get_if<std::shared_ptr<const ple::disk::Table>>(&p.model.ple_table());
+        table && *table) {
+        ple_upload = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2,
+                                                        p.profile->config.text.ple.embedding);
         ple_prepare = std::make_unique<ple::disk::PrepareService>(
             **table, p.profile->config.text.ple.eos, plan.ple, ple_upload->host_slots());
         if (ple_prepare->memory_bytes() != plan.ple_prepare_bytes ||
             ple_upload->memory().device_bytes != plan.ple_upload.device_bytes)
             throw std::logic_error("PLE allocated capacity differs from the execution plan");
+        active_ple_upload        = ple_upload->memory();
+        active_ple_prepare_bytes = ple_prepare->memory_bytes();
+    } else if (const auto* host_table =
+                   std::get_if<std::shared_ptr<const ple::host::Table>>(&p.model.ple_table());
+               host_table && *host_table) {
+        ple_upload = std::make_unique<ple::UploadSlots>(device, plan.ple.max_positions, 2,
+                                                        p.profile->config.text.ple.embedding);
+        ple_prepare = std::make_unique<ple::disk::PrepareService>(
+            **host_table, p.profile->config.text.ple.eos, plan.ple, ple_upload->host_slots());
+        if (ple_prepare->memory_bytes() != plan.ple_prepare_bytes ||
+            ple_upload->memory().device_bytes != plan.ple_upload.device_bytes)
+            throw std::logic_error("PLE allocated capacity differs from the execution plan");
+        active_ple_upload        = ple_upload->memory();
+        active_ple_prepare_bytes = ple_prepare->memory_bytes();
     }
     if (plan.persistent.buffers.mtp) {
         const auto& tail = *plan.persistent.buffers.mtp;
@@ -90,6 +107,11 @@ Resources::Resources(const execution::Parameters& p, ExecutionPlan input, Device
         upload_offsets(tail.tail_key_offsets,
                        qsa.index_key_width() * (qsa.compression - 1) * sizeof(std::uint16_t));
         upload_offsets(tail.tail_coordinate_offsets, 3 * sizeof(std::int32_t));
+    }
+    if (const auto& draft = plan.persistent.buffers.dflash) {
+        const auto count = dimension(plan.profile->draft->context.capacity);
+        copy_bytes(draft->window_count.region.bind(backing), {&count, sizeof(count), Device::cpu()},
+                   device.execution_view());
     }
     if (const auto& counts = plan.persistent.buffers.token_counts)
         CUDA_CHECK(
@@ -173,6 +195,12 @@ execution::BatchView bind_batch(Resources& resources, const Layout& layout,
                                 const TensorRegion& tables, const TensorRegion& ids,
                                 std::int32_t tokens, std::int32_t batch, std::uint32_t visible) {
     const auto row = [&](const TensorRegion& r) { return resources.tensor(r).slice(0, 0, batch); };
+    Tensor row_overlays;
+    if constexpr (requires { layout.row_overlays; }) {
+        row_overlays = resources.packed(
+            layout.row_overlays,
+            {static_cast<std::int32_t>(sizeof(ops::RowOverlayBinding) / 4), batch});
+    }
     return {tokens,
             batch,
             resources.packed(ids, {tokens, batch}),
@@ -185,14 +213,16 @@ execution::BatchView bind_batch(Resources& resources, const Layout& layout,
             row(layout.base_positions),
             row(layout.record_offsets),
             visible,
-            row(layout.live_rows)};
+            row(layout.live_rows),
+            0,
+            row_overlays};
 }
 } // namespace
 
 execution::BatchView Resources::main_batch(std::int32_t tokens, std::int32_t batch,
                                            std::uint32_t visible, bool sequence) {
     const auto& layout = sequence ? buffers_.batch : buffers_.decode;
-    const auto& ids    = !sequence && tokens > 1 ? buffers_.mtp->verify_ids : layout.ids;
+    const auto& ids    = !sequence && tokens > 1 ? buffers_.speculative->verify_ids : layout.ids;
     return bind_batch(*this, layout, layout.main_tables, ids, tokens, batch, visible);
 }
 

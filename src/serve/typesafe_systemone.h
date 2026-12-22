@@ -1,5 +1,6 @@
 #pragma once
 
+#include "serve/generation_service.h"
 #include "serve/request.h"
 #include "product/systemone_policy.h"
 
@@ -11,6 +12,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -28,8 +30,9 @@ using SystemOneJson = nlohmann::ordered_json;
 // Image assets (Jev 1.14). `assets` maps opaque reference strings to images; wherever a reference
 // appears as plain text in a string of `state`, a question's `instructions` or its `criteria`,
 // the model sees the image there. A request with assets needs this header set to `true`.
-inline constexpr const char* kSystemOneImagesHeader = "TypeSafe-Danger-Zone-Images";
-constexpr std::size_t kMaximumAssetReferenceBytes   = 1024;
+inline constexpr const char* kSystemOneImagesHeader         = "TypeSafe-Danger-Zone-Images";
+inline constexpr const char* kSystemOnePromptCacheKeyHeader = "X-Prompt-Cache-Key";
+constexpr std::size_t kMaximumAssetReferenceBytes           = 1024;
 constexpr std::size_t kMaximumAssetReferencesBytes  = 65536; // all references together
 constexpr std::size_t kMaximumAssetImageBytes       = 16ULL << 20; // per image, after base64
 constexpr std::size_t kMaximumImagesBytes           = 32ULL << 20; // all distinct images
@@ -40,10 +43,14 @@ constexpr std::size_t kMaximumImageOccurrences    = 1024;
 
 struct SystemOneImage {
     std::string reference;
-    // The image as a base64 data URI, its JPEG EXIF orientation cleared: TypeSafe drops image
-    // metadata, so the model sees the stored pixel grid.
-    std::string data_uri;
+    std::string media_type; // e.g. "image/png" or "image/jpeg"
+    // Decoded image bytes with JPEG EXIF orientation cleared: TypeSafe drops image metadata, so
+    // the model sees the stored pixel grid. Shared across internal branches without base64 churn.
+    std::shared_ptr<const std::vector<std::uint8_t>> raw_bytes;
     std::size_t bytes = 0; // decoded size
+
+    // Lazily formats a base64 data URI for external Chat Completions JSON rendering and tests.
+    [[nodiscard]] std::string data_uri() const;
 };
 
 // Prompt content in reading order: text, and images by index into SystemOneRequest::images.
@@ -93,6 +100,7 @@ struct SystemOneUpload {
 // What a request carries beside its JSON body.
 struct SystemOneTransport {
     bool images_enabled = false; // `TypeSafe-Danger-Zone-Images: true`
+    std::string prompt_cache_key; // optional `X-Prompt-Cache-Key` header hint
     std::vector<SystemOneUpload> uploads;
 };
 
@@ -180,7 +188,26 @@ struct SystemOneRequest {
     double temperature = 1.0;
     std::vector<SystemOneQuestion> questions;
     ninfer::product::SystemOnePolicy policy;
+    // Optional cache hint supplied via `X-Prompt-Cache-Key` (never a JSON body field).
+    std::string prompt_cache_key;
 };
+
+// Whether the first branch should publish the shared `state` prefix checkpoint. Always false for
+// read-only callers (e.g. `/v1/rerank`), unkeyed single-question text-only requests, and unkeyed
+// single-question Box requests whose Pass 2 confidence tree is disabled (none of which have sibling
+// questions or an `X-Prompt-Cache-Key` to amortize checkpoint storage).
+[[nodiscard]] bool should_publish_systemone_state(const SystemOneRequest& request,
+                                                  bool read_only) noexcept;
+// Whether to place a mid-prompt cache breakpoint right after `state` (splitting prefill into
+// state + question passes). Only warranted when sibling questions, a reusable image state, or an
+// explicit cache key can reuse the shared `state` prefix; unkeyed text-only 1Q and unkeyed fast
+// 1Q Box stay a single unsplit forward.
+[[nodiscard]] bool should_split_systemone_state_prefix(const SystemOneRequest& request,
+                                                       bool read_only) noexcept;
+// Whether a Box question's Pass 1 generation should checkpoint `kBoxAnswerHead` so Pass 2
+// confidence tree reads can resume from it.
+[[nodiscard]] bool should_publish_systemone_box_head(const SystemOneRequest& request,
+                                                     bool read_only) noexcept;
 
 // Parses the JSON body text; malformed or empty bodies fail with Jev's 422 `json_invalid`/`missing`.
 [[nodiscard]] SystemOneJson parse_systemone_body(std::string_view text);
@@ -205,11 +232,42 @@ struct SystemOneRequest {
 
 struct SystemOneTurn {
     enum class Role : std::uint8_t { System, User, Assistant };
+    // Optional in-turn prefix cache boundary inside `content.parts()[part]`, placed right after
+    // `text_bytes` bytes (or after the image part when `parts()[part].image` is set). Lowering
+    // splits that text part into two adjacent text parts with zero separator, keeping rendered
+    // bytes and tokens 100% identical while publishing a MessagePartBoundary checkpoint.
+    struct PrefixBreakpoint {
+        std::size_t part       = 0;
+        std::size_t text_bytes = 0;
+    };
+
     Role role = Role::User;
     SystemOneContent content;
     bool cache_breakpoint = false; // an explicit prompt-cache boundary after this turn
+    std::optional<PrefixBreakpoint> prefix_breakpoint;
 };
 using SystemOneMessages = std::vector<SystemOneTurn>;
+
+struct SystemOneBranchOptions {
+    std::uint32_t max_tokens = 1;
+    bool logprobs            = true;
+    std::vector<ninfer::TokenId> candidates;
+    bool publish              = false;
+    bool explicit_cache_hint  = true;
+    bool allow_packed_prefill = true;
+    bool enable_thinking      = false;
+    std::optional<std::uint32_t> thinking_budget;
+    ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    std::optional<ninfer::OutputConstraint> constraint;
+    std::string constraint_param;
+};
+
+// Lowers System One turns and decoded image bytes directly into a protocol-neutral
+// GenerationRequest, bypassing OpenAI JSON serialisation/parsing and base64 round-trips.
+[[nodiscard]] GenerationRequest
+build_systemone_generation_request(const SystemOneMessages& messages,
+                                   const std::vector<SystemOneImage>& images,
+                                   const SystemOneBranchOptions& options);
 
 // The Chat Completions messages a prompt runs as. Content without images stays a string, so a
 // text-only prompt keeps its bytes; images become `image_url` parts with the asset's data URI.
@@ -292,6 +350,40 @@ struct SystemOneBoxPath {
 [[nodiscard]] std::optional<SystemOneBoxPath>
 read_box_path(const std::vector<std::optional<int>>& digits,
               const std::vector<SystemOneDigits>& distributions);
+// Reads the four coordinate strings from a generation without digit distributions (used when
+// `policy.box_confidence == "none"`). Nullopt unless four numbers are complete.
+[[nodiscard]] std::optional<std::array<std::string, 4>>
+read_box_coordinates(const std::vector<std::optional<int>>& digits);
+
+// Multi-digit Box readout for `\p{N}{1,3}` tokenizers (e.g. o200k / Muse Glimmer / Inkling-2-Mini)
+// where every integer "0".."999" is a single native token and "1000" is either one token or
+// {"100", "0"}. One Pass 1 generation reads the exact full coordinate distribution per edge.
+struct SystemOneMultiDigitBoxReadout {
+    std::array<std::string, 4> edges;
+    std::array<std::array<double, kBoxCoordinateScale + 1>, 4> masses{};
+    std::array<bool, 4> hundred_resolved{};
+    std::array<double, 4> hundred_mass{};
+};
+
+// Concatenates consecutive numeric token strings into four coordinates ("0".."1000"). Handles
+// canonical 1-token "0".."999", 2-token "100"+"0", and rare multi-token splits. Nullopt unless
+// exactly four valid coordinates are complete.
+[[nodiscard]] std::optional<std::array<std::string, 4>>
+read_multidigit_box_coordinates(std::span<const std::optional<std::string_view>> token_digits);
+
+// Extracts the four edge coordinate distributions from Pass 1 `positions` (indexed 0..999 or
+// 0..1000 matching `candidate_count`). When an edge starts with token "100" and a following position
+// exists, splits mass[100] using P("0" | next) and marks `hundred_resolved[e] = true`.
+[[nodiscard]] std::optional<SystemOneMultiDigitBoxReadout>
+read_multidigit_box_path(std::span<const std::optional<std::string_view>> token_digits,
+                         std::span<const TokenLogprobPosition> positions,
+                         std::size_t candidate_count, std::size_t hundred_index = 100,
+                         std::size_t zero_index = 0);
+
+// Exact 1,001-level dispersion confidence, identical formula to `SystemOneEdgeTree::confidence()`.
+[[nodiscard]] double calculate_multidigit_edge_confidence(std::span<const double> masses);
+[[nodiscard]] double calculate_multidigit_box_confidence(
+    const std::array<std::array<double, kBoxCoordinateScale + 1>, 4>& masses);
 
 // Box confidence: each edge's distribution over 0..1000 is read as a digit tree and scored with
 // the Score confidence over 1001 levels, 1 - E|v - mode| / (floor(1001^2 / 4) / 1001); the box
@@ -312,21 +404,74 @@ public:
     [[nodiscard]] std::optional<std::string> next() const;
     // Expands `node`, which must be the one next() names.
     void supply(const std::string& node, const SystemOneDigits& digits);
+    // Seeds every prefix of `greedy` using the distributions already observed during greedy
+    // generation, leaving only off-greedy nodes queued in BFS order.
+    void seed_greedy_path(std::string_view greedy, std::span<const SystemOneDigits> greedy_path);
+    // Drains all currently queued nodes in exact BFS order for batched execution.
+    [[nodiscard]] std::vector<std::string> take_wave();
+    // Supplies distributions for the exact wave previously returned by take_wave().
+    void supply_wave(const std::vector<std::string>& nodes,
+                     std::span<const SystemOneDigits> distributions);
     // Value -> probability mass reached so far, before normalisation.
     [[nodiscard]] const std::vector<std::pair<std::uint32_t, double>>& values() const noexcept {
         return values_;
     }
     [[nodiscard]] double confidence() const;
+    // Fast 0-extra-read confidence after seeding the greedy path with prune = 0: keeps exact
+    // terminal leaves in `values_`, projects each unexpanded prefix node in `pending_` to its
+    // same-scale midpoint at `min(greedy.size(), 3)` digits, and scores expected L1 distance
+    // anchored at `greedy` on the 1,001-level Score scale.
+    [[nodiscard]] double greedy_confidence(std::string_view greedy) const;
     [[nodiscard]] std::size_t supplied() const noexcept { return supplied_; }
 
 private:
     void add_value(std::uint32_t value, double mass);
+    void expand(const std::string& node, double mass, const SystemOneDigits& digits);
 
     double prune_;
     std::vector<std::pair<std::string, double>> pending_; // FIFO: node, path mass
     std::size_t front_ = 0;
+    std::vector<std::pair<std::string, double>> active_wave_;
     std::vector<std::pair<std::uint32_t, double>> values_;
     std::size_t supplied_ = 0;
+    bool overflowed_      = false;
+};
+
+// Fast Box confidence from Pass 1 greedy digit distributions alone (0 Pass 2 reads):
+// takes the minimum `SystemOneEdgeTree::greedy_confidence` across all four edges.
+[[nodiscard]] double calculate_greedy_box_confidence(const SystemOneBoxPath& path);
+
+struct SystemOneBoxRead {
+    std::size_t edge = 0;
+    std::string prefix;
+    std::string node;
+};
+
+// Coordinates all four independent edge trees of one Box question in deterministic cross-edge BFS
+// waves (depth <= 2, or 3 only when "100" expands to "1000"), enforcing the shared read budget.
+class SystemOneBoxConfidencePlanner {
+public:
+    SystemOneBoxConfidencePlanner(std::string_view head, const SystemOneBoxPath& path,
+                                  double prune = kBoxTreePrune);
+
+    // Returns the next cross-edge wave in deterministic (edge, bfs_order) order and deducts its
+    // size from `reads_left`. Returns empty when all four trees finish or when the wave exceeds
+    // `reads_left` (zeroing `reads_left` and marking confidence unavailable).
+    [[nodiscard]] std::vector<SystemOneBoxRead> next_wave(std::size_t& reads_left);
+
+    void supply_wave(std::span<const SystemOneDigits> distributions);
+
+    [[nodiscard]] bool done() const noexcept { return done_; }
+    [[nodiscard]] bool budget_exhausted() const noexcept { return exhausted_; }
+    [[nodiscard]] std::optional<double> confidence() const;
+
+private:
+    std::array<std::string, 4> prefixes_;
+    std::array<SystemOneEdgeTree, 4> trees_;
+    std::array<std::vector<std::string>, 4> active_nodes_;
+    std::size_t active_total_ = 0;
+    bool done_                = false;
+    bool exhausted_           = false;
 };
 
 struct SystemOneAnswer {
@@ -366,5 +511,84 @@ struct SystemOneExecution {
     SystemOneUsage usage;
     std::shared_ptr<RequestLifetime> lifetime;
 };
+
+// Coalesces per-branch GenerationOutcomes from one System One (or /v1/rerank) request into a
+// single parent GenerationOutcome for request logging, metrics and operational logs.
+//
+// Accounting invariant:
+//   - `prompt_tokens` equals the deduplicated billed input tokens of the request
+//     (`systemone_billed_input_tokens`: full prompt for the primary branch and any independent
+//     prompt-family roots, fresh uncached tokens for every shared-state follower branch).
+//   - `stats.computed_prefill_tokens` sums actual GPU prefill tokens computed across all branches.
+//   - `stats.reused_prompt_tokens` records inter-request prefix cache hits from the primary branch
+//     plus any independent prompt-family roots (clamped to `prompt_tokens`), never inflating
+//     inter-request hits with intra-request fan-out reuse (which is tracked separately in
+//     `intra_request_reused_tokens()`). For completed branches where `prompt == reused + computed`,
+//     this guarantees `reused_prompt_tokens + computed_prefill_tokens == prompt_tokens` and
+//     unconditionally `0 <= reused_prompt_tokens <= prompt_tokens`.
+//   - `stats.prefix_reuse_path` is `Checkpoint` iff `reused_prompt_tokens > 0`, else `Root`.
+//   - `stats.timings.{prefill,decode,vision}_seconds` use the merged wall-clock union of active
+//     branch windows when provided (preventing concurrent fan-out branches from inflating prefill
+//     time and under-reporting tok/s), clamped to the request wall clock otherwise.
+class SystemOneOutcomeAccumulator {
+public:
+    struct BranchWindow {
+        double start_seconds = 0.0;
+        double end_seconds   = 0.0;
+    };
+
+    void record(const GenerationOutcome& outcome, bool is_primary,
+                std::optional<BranchWindow> window = std::nullopt,
+                bool is_independent_root           = false);
+
+    [[nodiscard]] std::size_t branch_count() const noexcept { return branch_count_; }
+    [[nodiscard]] bool any_cancelled() const noexcept { return any_cancelled_; }
+    [[nodiscard]] std::uint64_t intra_request_reused_tokens() const noexcept {
+        return intra_request_reused_tokens_;
+    }
+    [[nodiscard]] std::uint64_t raw_prompt_tokens() const noexcept { return raw_prompt_tokens_; }
+    [[nodiscard]] GenerationOutcome finalize(double wall_seconds,
+                                             bool force_cancelled = false) const;
+
+private:
+    GenerationOutcome outcome_;
+    std::size_t branch_count_                             = 0;
+    bool have_primary_                                    = false;
+    bool first_was_independent_root_                      = false;
+    bool any_cancelled_                                   = false;
+    bool all_have_windows_                                = true;
+    std::int64_t deduplicated_prompt_tokens_              = 0;
+    std::int64_t total_completion_tokens_                 = 0;
+    std::int64_t total_reasoning_tokens_                  = 0;
+    std::uint64_t total_computed_prefill_                 = 0;
+    std::uint64_t raw_prompt_tokens_                      = 0;
+    std::uint32_t first_reused_tokens_                    = 0;
+    std::uint32_t primary_reused_tokens_                  = 0;
+    std::uint64_t independent_nonprimary_reused_tokens_   = 0;
+    std::uint64_t intra_request_reused_tokens_            = 0;
+    double sum_prefill_seconds_                           = 0.0;
+    double sum_decode_seconds_                            = 0.0;
+    double sum_vision_seconds_                            = 0.0;
+    std::vector<std::pair<double, double>> prefill_intervals_;
+    std::vector<std::pair<double, double>> decode_intervals_;
+    std::vector<std::pair<double, double>> vision_intervals_;
+};
+
+// Extracts vocabulary-wide candidate log-probabilities from a branch outcome. Returns nullopt when
+// the branch was cancelled (or client_cancelled is true and the distribution is absent); throws
+// std::runtime_error when a non-cancelled branch unexpectedly returns no candidate distribution.
+[[nodiscard]] std::optional<std::vector<double>>
+extract_systemone_candidate_logprobs(const GenerationOutcome& outcome, std::size_t expected,
+                                     bool client_cancelled = false);
+
+// Extracts the 10-digit probability distribution from one Box logprob position; throws
+// std::runtime_error if the position does not carry 10 digit candidates.
+[[nodiscard]] SystemOneDigits extract_systemone_box_digits(const TokenLogprobPosition& position);
+
+// Extracts the 10-digit distribution from a single-token Box confidence read outcome. Returns
+// nullopt when cancelled; throws std::runtime_error when a non-cancelled read returns no
+// distribution.
+[[nodiscard]] std::optional<SystemOneDigits>
+extract_systemone_box_read_digits(const GenerationOutcome& outcome, bool client_cancelled = false);
 
 } // namespace ninfer::serve

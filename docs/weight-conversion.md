@@ -58,6 +58,7 @@ The built-in recipes are ordinary Python functions in
 
 | Recipe | Main representation choices | Additional source |
 |---|---|---|
+| `lightonocr_3_0_8b` | BF16 text and Vision, tied embedding and language head. Use `--components text,vision` and [BF16 KV](serving.md#lightonocr) | None |
 | `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
 | `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
 | `qwen3_6_35b_a3b` | Q4 experts, Q5/Q6 expert down, Q8 shared/projection weights | None |
@@ -67,6 +68,10 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_orcarouter_nvfp4` | Imported compressed-tensors NVFP4/FP8, BF16 embedding and full output head | None |
 | `qwen3_8_flash_next_mixed` | Official BF16 checkpoint to NVFP4 expert banks, FP8 row-FP32 Text mixers, U4Z8 PLE; BF16 MTP mixers/Vision/vocabulary | None |
 | `qwen3_8_flash_next` | Q8 main projections, NVIDIA NVFP4 expert banks, NVIDIA block-FP8 MTP experts, paged NF4 PLE, BF16 auxiliary projections/Vision | `nvidia` |
+| `qwen4_35b_a3b_pro6000_rco_balanced` | GSQ-RCO mixed precision for 96 GB PRO 6000: Top-16 block-FP8 + 8 A16 NVFP4 MSE + 16 A4 NVFP4 MSE experts, BF16 shared/embedding/final HC/QSA index, mixed BF16/Q8/FP8 mixers, FP8 output head (DFlash2 shortlist compatible), paged NF4 PLE, quantized Vision | Optional `calibration`, `dflash2` |
+| `qwen4_35b_a3b_pro6000_rco_quality` | GSQ-RCO high-quality profile for 96 GB PRO 6000: Top-24 block-FP8 + 16 A16 NVFP4 MSE experts (zero W4A4), BF16 shared/embedding/final HC/QSA/GDN out, Q8 GDN in, FP8 output head & layer HCs (DFlash2 shortlist compatible), paged NF4 PLE, quantized Vision | Optional `dflash2` |
+| `qwen4_35b_a3b_rtx5090_rco_asym` | GSQ-RCO asymmetric profile for 32 GB RTX 5090 / PRO 4500: Top-20 `Q4_G64`/`Q6_G64` (`Q8` shared) + 20 A4 NVFP4 MSE (`BF16` shared) experts (CPU offload compatible), BF16 embedding/final HC/QSA index, selective BF16/Q8 mixers, FP8 output head, Host/Disk NF4 PLE, quantized Vision | Optional `calibration`, `dflash2` |
+| `muse_glimmer_1_5_30b` | Official NVFP4 target and assistant, mixed MXFP8/NVFP4 Vision, or BF16 text | `dflash2` when selected |
 | `inkling2` | Native `nvfp4_mul` (layers 0-19) and `mxfp8` (layers 20-23) routed MoE experts; BF16/FP32 backbone, PE-Lang Vision and 3-layer DSpark | None (`mtp.safetensors` from `--model` or `--source dspark=PATH`) |
 
 These names select conversion choices. Runtime execution is selected from the architecture,
@@ -120,6 +125,40 @@ tokenizer executes, with NFC normalization; the two differ only for text with co
 added tokens come from `tokenizer.json`). `ninfer_qwen3_5_orcarouter_tokenizer_test` compares 17
 cases, including combining marks, multilingual text, special tokens and a 3,613-token input, with the
 ids and decodes of the stored tokenizer, when `NINFER_ORCAROUTER_MODEL_DIR` names the source.
+
+### Muse Glimmer 1.5 30B
+
+The [published NInfer v3 checkpoint](https://huggingface.co/igorls/Muse-Glimmer-1.5-30B-NVFP4-NInfer)
+includes text, Vision and the DFlash2 assistant in one file.
+The [model card](../model-cards/Muse-Glimmer-1.5-30B-NVFP4-NInfer/README.md) provides
+download, checksum and launch instructions. To reproduce the conversion, follow
+the steps below.
+
+Use a complete local [NVFP4 target](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4)
+directory as `--model`, including the tokenizer, generation settings, chat template and processor.
+For speculative decoding also supply the matching
+[NVFP4 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant).
+This command builds one v3 artifact containing all three components.
+
+```bash
+python3 -m tools.convert \
+  --model /models/Muse-Glimmer-1.5-30B-NVFP4 \
+  --recipe muse_glimmer_1_5_30b --components text,vision,dflash2 \
+  --source dflash2=/models/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --name Muse-Glimmer-1.5-30B-NVFP4 \
+  --device cpu --cpu-threads 3 --out out/muse-full.ninfer
+```
+
+`text` is required. Omit `vision` to exclude the encoder, or omit both `dflash2` and its
+`--source` to exclude speculation. For the [BF16 text reference](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B),
+use its directory and name with `--components text`. Keep all numbered parts beside the
+first file of a split artifact.
+
+The recipe preserves trained FP4 values, block scales and multiplier-form `input_scale`
+values. It adds 64 storage rows to both vocabulary matrices. Only the first 202,048
+IDs are visible to the tokenizer, sampler, scoring and speculation. See the
+[model contract](maintainer/muse-glimmer.md) for component selection and the
+[measured sizes](performance.md#muse-glimmer-15-30b).
 
 ### Qwen3.8-27B `nvfp4full`
 
@@ -343,7 +382,7 @@ The converter currently writes these formats:
 | `fp8_e4m3fn_row_bf16` | `fp8_row_maxabs` | `import_encoded` |
 | `fp8_e4m3fn_row_fp32` | `fp8_row_maxabs` | Custom encoded source |
 | `nvfp4` matrix with calibrated A4 Uses | `nvfp4_maxabs` | `import_encoded` |
-| `nvfp4` bank `[E,N,K]` | `nvfp4_batched_maxabs` with explicit per-Use activation divisors | `import_encoded` |
+| `nvfp4` bank `[E,N,K]` | `nvfp4_batched_maxabs` or `nvfp4_batched_mse` (explicit per-Use activation divisors required for `AllowA4`; none for `A16Only`) | `import_encoded` |
 | `u4z8_g16_fp16` | `u4z8_maxabs` | Custom encoded source |
 | `fp8_e4m3fn_block128x128_bf16` | None | `import_encoded` |
 | `nvfp4` | `stored_scale_mse` | `import_encoded` |
@@ -365,7 +404,10 @@ weights can also use `csf_32x2_v1`. Each bank matrix owns its scale domain. Bloc
 `block_scale_m128_k128_v1` for matrices and banks.
 
 `stored_scale_mse` computes one FP32 divisor from the complete parent amax, then searches stored
-E4M3FN scales per G16 group using FP64 reconstruction error. NF4 uses the fixed codebook;
+E4M3FN scales per G16 group using FP64 reconstruction error. `nvfp4_batched_mse` applies the same
+exhaustive E4M3FN G16 MSE search independently per expert across rank-three `[E,N,K]` NVFP4 banks
+(with CPU and CUDA parity), retaining `nvfp4_batched_maxabs` on pre-existing official recipes for
+artifact reproducibility. NF4 uses the fixed codebook;
 NVFP4 uses E2M1. The method provides no activation calibration. ModelOpt import into `nvfp4`
 converts FP32 global multipliers to stored reciprocals; native `nvfp4_mul` import keeps them as
 multipliers. The recipe selects which numerical representation to preserve.

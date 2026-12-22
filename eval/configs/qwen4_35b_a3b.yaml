@@ -1,0 +1,95 @@
+schema_version: 1
+
+# Capability jobs adapted from eval/configs/qwen3_8_flash_next.yaml.
+# Perplexity stays on the existing corpus, not a new one:
+#   ninfer-perplexity ARTIFACT --corpus eval/corpora/perplexity-1m/manifest.json --quick
+#   ninfer-perplexity ARTIFACT --corpus eval/corpora/perplexity-1m/manifest.json
+# --quick is the 4-stream slice of ninfer-ppl-1m-v1; the bare command is all 16 streams.
+# The KLD reference is eval/kld/build_reference.py --model <official Qwen4-35B-A3B checkout>.
+# That script still defaults its recorded model identity to Qwen3.8-27B; the Qwen4
+# reference is produced by passing the official checkout, on a GPU, later.
+# The 30-case HTTP contract is tools/smoke/qwen4_contract.py.
+targets:
+  qwen4_api:
+    protocol: openai_chat
+    base_url: http://127.0.0.1:18080/v1
+    model: qwen4-35b-a3b
+    max_concurrency: 1
+    request:
+      timeout_seconds: 86400
+      retries: 2
+      retry_interval_seconds: 10
+    provenance:
+      corpus: ninfer-ppl-1m-v1
+      kld: kld-400k-v1
+      contract: tools/smoke/qwen4_contract.py
+
+suites:
+  reasoning:
+    jobs:
+      - id: gpqa_diamond
+        backend: evalscope
+        dataset: gpqa_diamond
+        target: qwen4_api
+        repeats: 4
+        generation: &generation
+          temperature: 1.0
+          top_p: 0.95
+          top_k: 20
+          presence_penalty: 0.0
+          frequency_penalty: 0.0
+          max_tokens: 131072
+          extra_body:
+            enable_thinking: true
+            reasoning_effort: xhigh
+            min_p: 0.0
+        backend_args: &backend
+          seed: 42
+          few_shot_num: 0
+          judge_strategy: rule
+          dataset_hub: modelscope
+
+      - id: aime26
+        backend: evalscope
+        dataset: aime26
+        target: qwen4_api
+        repeats: 3
+        generation: *generation
+        backend_args: *backend
+
+  vision:
+    jobs:
+      - id: erqa
+        backend: evalscope
+        dataset: erqa
+        target: qwen4_api
+        generation: *generation
+        backend_args: *backend
+
+      - id: real_world_qa
+        backend: evalscope
+        dataset: real_world_qa
+        target: qwen4_api
+        generation: *generation
+        backend_args: *backend
+
+      - id: mmmu_pro
+        backend: evalscope
+        dataset: mmmu_pro
+        target: qwen4_api
+        generation: *generation
+        backend_args:
+          <<: *backend
+          dataset_args:
+            extra_params:
+              dataset_format: standard (10 options)
+
+runtime:
+  max_parallel_jobs: 1
+  runs_dir: .agent-tmp/qwen4-35b-a3b/runs
+  progress:
+    enabled: true
+    refresh_seconds: 1
+    heartbeat_seconds: 30
+  samples:
+    retention: all

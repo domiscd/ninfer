@@ -38,6 +38,12 @@ std::vector<RecordCase> cases(Profile p) {
         append_batch_cases(result, p);
         return result;
     }
+    if (p.format == QType::BF16) {
+        return {{2, 1, {}, 2021U},
+                {4, 2, {4, 3}, 2022U},
+                {3, 3, {3, 0, 2}, 2023U},
+                {16, 8, {16, 13, 9, 0, 7, 5, 2, 1}, 2024U}};
+    }
     if (p.format == QType::Q4_G64_FP16) {
         for (int t = 2; t <= 16; ++t) {
             result.push_back({t, 1, {}, 1400U + t});
@@ -65,8 +71,11 @@ std::vector<RecordCase> cases(Profile p) {
             }
             if (!fp8 && policy == Policy::A16Only)
                 result.push_back({8, 4, ragged(8, 4), 1671U, policy});
-            if (fp8)
+            if (fp8) {
                 for (int b : {2, 3, 4}) result.push_back({4, b, ragged(4, b), 1810U + b, policy});
+                result.push_back({8, 5, ragged(8, 5), 1825U, policy});
+                result.push_back({8, 8, {}, 1828U, policy});
+            }
         }
     }
     append_batch_cases(result, p);
@@ -101,6 +110,8 @@ int main(int argc, char** argv) {
     std::vector<Profile> selected_profiles(std::begin(profiles), std::end(profiles));
 #if NINFER_TARGET_SPARK
     selected_profiles.push_back(local_profile);
+#elif NINFER_TARGET_RTX5090
+    selected_profiles.push_back(bf16_profile);
 #endif
     for (auto profile : selected_profiles) {
         const auto tests = cases(profile);

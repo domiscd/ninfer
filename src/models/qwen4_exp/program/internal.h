@@ -3,17 +3,24 @@
 #include "runtime/observability/gpu_timing.h"
 
 #include "models/qwen4_exp/program/program.h"
+#include "models/qwen4_exp/program/graph_preparation.h"
 #include "models/qwen4_exp/program/resources.h"
 #include "models/qwen4_exp/program/ple_pipeline.h"
 #include "models/qwen4_exp/program/graph_inputs.h"
+#include "models/qwen4_exp/program/graph_kernels.h"
 #include "models/qwen4_exp/execution/text.h"
 #include "models/qwen4_exp/execution/mtp.h"
+#include "models/qwen4_exp/execution/dflash.h"
+#include "core/decode_graph.h"
+#include "models/common/grammar_mask_upload.h"
 #include "models/common/graph/suite.h"
 #include "models/common/qwen/vision/vision.h"
 #include "models/common/vocabulary.h"
 #include "ninfer/ops/sampling.h"
 
 #include <deque>
+#include <map>
+#include <vector>
 
 namespace ninfer::models::qwen4_exp::detail {
 
@@ -53,6 +60,31 @@ struct PackedPrefill {
     ops::RaggedSequenceView ragged;
 };
 
+class RankProgramImpl;
+
+class PrefillGraphSuite {
+public:
+    struct Entry {
+        DecodeGraphExecutable executable;
+        std::size_t workspace_bytes = 0;
+    };
+
+    void prepare(RankProgramImpl&, GraphPreparation&);
+    [[nodiscard]] Entry* find(PrefillGraphKey) noexcept;
+    [[nodiscard]] const Entry* find(PrefillGraphKey) const noexcept;
+    void launch(Entry&, CudaExecutionView);
+
+    [[nodiscard]] std::span<const std::uint32_t> widths() const noexcept { return widths_; }
+    [[nodiscard]] std::size_t graph_count() const noexcept { return entries_.size(); }
+    [[nodiscard]] std::size_t workspace_peak() const noexcept { return workspace_peak_; }
+    void reset_workspace_peak() noexcept { workspace_peak_ = 0; }
+
+private:
+    std::vector<std::uint32_t> widths_;
+    std::map<PrefillGraphKey, Entry> entries_;
+    std::size_t workspace_peak_ = 0;
+};
+
 struct ComputeFrame {
     runtime::ExecutionRequest<ExecutionTypes> request;
     ComputePhase phase = ComputePhase::Prepare;
@@ -62,27 +94,33 @@ struct ComputeFrame {
     std::optional<VerifyRound> verify;
     std::optional<PackedPrefill> packed;
     std::unique_ptr<execution::TextRun> run;
-    models::TargetGraphBody* graph = nullptr;
+    models::DecodeGraphSuite* active_graphs = nullptr;
+    models::TargetGraphBody* graph          = nullptr;
+    PrefillGraphSuite::Entry* prefill_graph = nullptr;
     std::optional<speculative::RoundRoute> graph_route;
     TargetReplay target_replay;
     execution::BatchView batch;
-    Tensor sample, conditioning, previous_conditioning;
+    Tensor sample, conditioning, previous_conditioning, features;
     std::optional<models::vision::EmbeddingView> visual;
     std::optional<runtime::DecisionInput> decision;
     bool decision_requested = false, sequence = false;
     bool release_vision = false;
     bool first_sample = false, timer_started = false;
-    bool graph_main = false;
+    bool graph_main = false, optimistic_commit = false;
     std::vector<ops::ContextBucket> draft_buckets;
     std::uint32_t tokens = 0, visible = 0, layer = 0;
     std::uint32_t score_at = 0, score_count = 0;
     CausalScores scores;
     std::vector<std::size_t> prompt_indices;
     bool feature_pending = false;
+    // Layer-major BF16 staging of one capturing prefill window, and its residual taps.
+    std::vector<std::uint16_t> hidden_capture;
+    std::vector<execution::HiddenTap> hidden_taps;
     std::uint32_t control_row    = 0;
     std::uint32_t control_offset = 0;
     std::optional<WorkRow> control_window;
     std::vector<std::uint32_t> dead_positions;
+    std::vector<models::GrammarMaskMode> row_mask_modes;
     runtime::CommandSequence retirement;
     GpuExecutionObservation gpu;
     AttentionWorkCounters attention;
@@ -102,6 +140,13 @@ public:
 
     GraphPreparationSample initialize_graphs(GraphPreparationMode = GraphPreparationMode::Complete);
     void release_graphs();
+    [[nodiscard]] bool needs_overlay_graph_refresh() const;
+    void prepare_overlay_graphs();
+    void release_overlay_graphs_if_unused();
+    [[nodiscard]] PleResidencyStatus ple_residency_status() const;
+    [[nodiscard]] PleResidencyTransition set_ple_residency(ModelShard&, PlePlacement target,
+                                                           std::size_t desktop_reserve_bytes,
+                                                           std::size_t headroom_bytes);
     void validate_work(const Work&, runtime::FrameKind) const;
     void start(runtime::ExecutionRequest<ExecutionTypes>&&);
     void validate_decision(runtime::ExecutionTicket, const runtime::DecisionInput&) const;
@@ -117,6 +162,24 @@ public:
     void advance_context();
     void prepare_forward();
     void prepare_mtp();
+    void prepare_dflash();
+    [[nodiscard]] bool is_host_ram_ple() const noexcept {
+        return std::holds_alternative<std::shared_ptr<const ple::host::Table>>(
+            parameters.model.ple_table());
+    }
+    [[nodiscard]] execution::DFlashRun dflash_run(int batch, ops::ContextBucket, int steps);
+    void dflash_forward(int batch, ops::ContextBucket, int steps,
+                        const execution::DraftSubmit& = {});
+    void accept_dflash(int batch, int width, int steps);
+    [[nodiscard]] Tensor draft_features(const execution::BatchView&);
+    void append_dflash_context(const execution::BatchView&, const Tensor& counts,
+                               ops::ContextKVMaterializeExecutionEnvelope);
+    void append_packed_dflash_context(const PackedPrefill&);
+    void prepare_verify_ids(const execution::BatchView&, int proposal_columns);
+    void fold_main(int width, int batch, const execution::BatchView&, const Tensor& accepted,
+                   const Tensor& live);
+    void update_decode_counts(int width, int batch, const SectionRecorder& record_counts,
+                              bool count_tokens);
     void prepare_main();
     void prepare_device_ple(const execution::BatchView&, bool read_drafts = false,
                             const StreamSectionRecorder& readback = {});
@@ -126,6 +189,7 @@ public:
     void finish_result();
     void enqueue_round_readout();
     void enqueue_prompt_readout();
+    void bind_hidden_taps();
     void collect_readout(std::size_t row, RowResult&);
     void collect_trace();
     void score_next();
@@ -143,22 +207,42 @@ public:
                                                              std::int32_t tokens, bool history,
                                                              ops::RaggedSequenceView&);
     void prepare_packed_device_ple(const PackedInputLayout&);
+    void prepare_packed_device_ple(const PackedInputLayout&, const execution::BatchView&,
+                                   const ops::RaggedSequenceView&);
+    [[nodiscard]] PrefillGraphSupport prefill_graph_support() const noexcept;
+    [[nodiscard]] PrefillGraphSuite::Entry* select_prefill_graph() noexcept;
     void align_packed_mtp();
     void align_mtp(std::span<const WorkRow>, std::uint32_t tokens, const Tensor& previous,
                    const Tensor& conditioning, std::optional<models::vision::EmbeddingView>);
-    void commit_mtp(const Commit&);
+    [[nodiscard]] bool commit_mtp(const Commit&);
     void execute_mtp_commit(std::int32_t batch, std::int32_t width, bool rebuild_history,
                             bool count_tokens, const SectionRecorder& repair = {},
                             const SectionRecorder& counts = {});
+    void execute_optimistic_mtp_commit(std::int32_t batch, std::int32_t width);
+    void stage_dflash2_lookup(const MtpWork&);
+    void dflash2_lookup_bypass(std::int32_t batch, std::int32_t steps);
+    [[nodiscard]] bool commit_dflash(const Commit&);
+    void execute_dflash_commit(std::int32_t batch, std::int32_t width, bool count_tokens,
+                               const SectionRecorder& counts = {});
+    void execute_optimistic_dflash_commit(std::int32_t batch, std::int32_t width);
+    void append_shortlist_device(std::int32_t batch, std::int32_t width);
+    [[nodiscard]] std::optional<cudaAccessPolicyWindow>
+    compute_gdn_l2_window(std::span<const WorkRow>) const;
+    void apply_gdn_l2_persistence(const std::optional<cudaAccessPolicyWindow>& window);
     [[nodiscard]] execution::MtpRun draft_run(std::uint32_t step, std::int32_t batch,
                                               std::uint32_t visible);
     void draft_forward(std::uint32_t step, std::int32_t batch, std::uint32_t visible,
                        const execution::QsaSubmit& = {});
+    void initialize_shortlist();
+    void stage_shortlist(const MtpWork& work);
+    void stage_lookup(const MtpWork&);
+    void replay_lookup(std::int32_t batch, std::int32_t depth);
     void install_decode(std::int32_t batch);
-    [[nodiscard]] Tensor draft_proposals(std::int32_t batch);
+    [[nodiscard]] Tensor draft_proposals(std::int32_t batch, std::int32_t columns);
     [[nodiscard]] Tensor draft_output_ids(std::uint32_t step, std::int32_t batch);
     void sample_forward(std::int32_t batch, bool first_token);
-    void accept_forward(std::int32_t batch, std::int32_t width);
+    void accept_forward(std::int32_t batch, std::int32_t width, std::int32_t proposal_columns);
+    void accept_mtp(std::int32_t batch, std::int32_t width);
     [[nodiscard]] Vocabulary vocabulary();
     void copy_sample_result(std::int32_t batch, bool verify, bool first_token = false);
     [[nodiscard]] execution::BatchView mtp_inputs(const MtpBatchLayout&, std::span<const WorkRow>,
@@ -193,6 +277,9 @@ public:
     PinnedHostBuffer draft_output;
     const ExecutionShape& shape;
     std::unique_ptr<models::DecodeGraphSuite> graphs;
+    std::unique_ptr<PrefillGraphSuite> prefill_graphs;
+    std::unique_ptr<models::DecodeGraphSuite> overlay_graphs;
+    std::optional<OverlayGraphPlan> overlay_graph_plan;
     std::unique_ptr<GraphInputs> graph_inputs;
     std::optional<GraphMemorySummary> graph_memory;
     std::size_t workspace_lifetime_peak = 0;
@@ -206,6 +293,9 @@ public:
     std::optional<ComputeFrame> compute;
     std::optional<ContextFrame> context;
     std::deque<runtime::ExecutionEvent<ExecutionTypes>> events;
+    std::vector<LaneShortlistState> lane_shortlist;
+    models::GrammarMaskUploadCache mask_cache;
+    bool l2_persistence_enabled = false;
     bool drained = false;
 };
 

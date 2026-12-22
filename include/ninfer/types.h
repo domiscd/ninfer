@@ -24,10 +24,12 @@ namespace ninfer {
 
 using TokenId = std::int32_t;
 
-// Fork: the Engine admits at most eight resident requests. Upstream lifted this limit
-// (54466d120); the fork keeps it until its token readouts, expert trace and top-k keys
-// path are qualified above eight lanes.
-inline constexpr std::uint32_t kMaximumConcurrency               = 8;
+// The general resident limit remains eight. The compact dense Qwen3.5 BF16
+// generation profile can admit up to twelve, and Qwen4 up to thirty-two, after
+// model-specific validation.
+inline constexpr std::uint32_t kStandardMaximumConcurrency       = 8;
+inline constexpr std::uint32_t kCompactQwen3_5MaximumConcurrency = 12;
+inline constexpr std::uint32_t kMaximumConcurrency               = 32;
 inline constexpr std::size_t kMaximumContextCacheSessionKeyBytes = 256;
 inline constexpr std::size_t kMaximumExplicitPromptCacheMarkers  = 4;
 // Aggregate encoded image/video payload retained by one prompt, independent of item count.
@@ -39,6 +41,22 @@ inline constexpr std::size_t kDefaultMediaLiveBytes   = 2ULL << 30;
 enum class EnginePurpose : std::uint8_t {
     Generation,
     CausalScoring,
+    Embedding,
+};
+
+struct EmbeddingOptions {
+    // Largest packed token count per micro-batch and largest captured CUDA Graph bucket T_cap.
+    // Single sequences exceeding max_batch_tokens (up to EngineOptions::max_context) execute on
+    // the Eager path with the same kernels.
+    std::uint32_t max_batch_tokens = 8192;
+    // Maximum packed sequences per micro-batch (S_cap = min(T_cap, max_batch_seqs)).
+    std::uint32_t max_batch_seqs = 256;
+    // Optional multimodal component loading:
+    //   nullopt = auto-load when component is present in the .ninfer artifact
+    //   true    = require component (fail startup if missing)
+    //   false   = disable component even if present in artifact (--no-vision / --no-audio)
+    std::optional<bool> enable_vision;
+    std::optional<bool> enable_audio;
 };
 
 
@@ -70,7 +88,7 @@ enum class SpeculativeLengthPolicy : std::uint8_t {
 
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
-    // Startup-fixed K: MTP 1..5; DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
+    // Startup-fixed K: MTP 1..5 (Qwen4Exp 1..7); DFlash and DFlash2 1..15; DSpark 1..7 (query width K+1).
     std::uint32_t draft_tokens = 0;
     ProposalHead proposal_head = ProposalHead::Full;
     // Fork divergence: every entry point defaults to Fixed. Upstream defaults serve, bench and
@@ -80,6 +98,9 @@ struct SpeculativeOptions {
     // Lookup drafts: a row may take its draft window from the continuation of an earlier place
     // in its own token history that agrees on at least this many tokens. 0 disables.
     std::uint32_t lookup_min_match = 0;
+    // Optional companion draft model artifact (.ninfer) for external speculative drafters
+    // (e.g., Causal DFlash2 alongside a standalone Qwen4 main artifact).
+    std::filesystem::path draft_model_path;
 };
 
 enum class StartupPhase : std::uint8_t {
@@ -200,6 +221,32 @@ public:
     virtual void expert_route(const ExpertRouteRecord& record) noexcept = 0;
 };
 
+enum class PlePlacement : std::uint8_t {
+    Auto,
+    Disk,
+    Device,
+    Host,
+};
+
+struct PleResidencyStatus {
+    bool supported           = false;
+    bool released            = false;
+    PlePlacement current     = PlePlacement::Device;
+    std::uint64_t held_bytes = 0;
+    std::uint64_t max_bytes  = 0;
+    std::uint64_t host_bytes = 0;
+    std::string reason;
+};
+
+struct PleResidencyTransition {
+    bool changed             = false;
+    PlePlacement previous    = PlePlacement::Device;
+    PlePlacement current     = PlePlacement::Device;
+    std::uint64_t held_bytes = 0;
+    std::uint64_t host_bytes = 0;
+    double elapsed_ms        = 0.0;
+};
+
 struct MoeOptions {
     // Descending cache priority: a permutation of all logical expert IDs per Main layer.
     // Dense layers have empty rows. nullopt uses the model's calibrated default when available,
@@ -250,6 +297,8 @@ struct EngineOptions {
     // Zero uses 4096 for Qwen4Exp, GLM5Next, or CPU expert offload, otherwise 1024.
     std::uint32_t prefill_chunk = 0;
     MoeOptions moe;
+    PlePlacement ple_placement          = PlePlacement::Auto;
+    EmbeddingOptions embedding;
     KvCacheStorage kv_cache             = KvCacheStorage::BFloat16;
     KvCacheStorage swa_kv_cache         = KvCacheStorage::BFloat16;
     LinearStateDType linear_state_dtype = LinearStateDType::Float32;
@@ -340,6 +389,10 @@ struct ThinkingControlOptions {
     // Omitted means unlimited. Injected target-control tokens consume the total output budget but
     // not this model-origin budget.
     std::optional<std::uint32_t> budget;
+    // Opt-in bounded reasoning loop guard. When enabled and thinking remains open, triggers the
+    // same canonical closing sequence via ApplyTargetControl if repeated frames or rolling token
+    // windows reach the repetition threshold. Composable with budget (whichever fires first wins).
+    bool loop_guard = false;
 };
 
 // Opt-in per-token log probabilities. They are read from the target model's logits before any
@@ -418,6 +471,88 @@ inline constexpr std::uint32_t kMaximumHiddenStateTapLayers = 8;
 inline constexpr std::int32_t kHiddenStateTapFinalNorm      = -1;
 inline constexpr std::int32_t kHiddenStateTapEmbedding      = -2;
 
+enum class HiddenStateTapPoint : std::uint8_t {
+    PostLayer  = 0, // post-layer residual stream [4*H], or -2 embedding, or -1 final RMSNorm [H]
+    AttnInput  = 1, // pre-mixer input [H] right before gdn/qsa
+    AttnOutput = 2, // post-mixer output [H] after reduce_output + active overlays, before combine
+    MlpInput   = 3, // pre-MoE input [H] right before resident/offloaded MoE
+    MlpOutput  = 4, // post-MoE output [H] after MoE + active overlays, before hc_combine
+};
+
+[[nodiscard]] inline constexpr const char*
+hidden_state_tap_point_name(HiddenStateTapPoint point) noexcept {
+    switch (point) {
+    case HiddenStateTapPoint::PostLayer: return "post_layer";
+    case HiddenStateTapPoint::AttnInput: return "attn_input";
+    case HiddenStateTapPoint::AttnOutput: return "attn_output";
+    case HiddenStateTapPoint::MlpInput: return "mlp_input";
+    case HiddenStateTapPoint::MlpOutput: return "mlp_output";
+    }
+    return "post_layer";
+}
+
+enum class OverlayKind : std::uint8_t {
+    SubspaceV1,
+    PleEngramV1,
+    LoraV1,
+    KbCartridgeV1,
+};
+
+[[nodiscard]] inline constexpr const char* overlay_kind_name(OverlayKind kind) noexcept {
+    switch (kind) {
+    case OverlayKind::SubspaceV1: return "subspace_v1";
+    case OverlayKind::PleEngramV1: return "ple_engram_v1";
+    case OverlayKind::LoraV1: return "lora_v1";
+    case OverlayKind::KbCartridgeV1: return "kb_cartridge_v1";
+    }
+    return "unknown";
+}
+
+struct OverlayRequestBinding {
+    std::string id;
+    std::optional<float> scale; // unset => overlay's default_scale
+    bool operator==(const OverlayRequestBinding&) const = default;
+};
+
+struct OverlaySlotInfo {
+    std::string id;
+    OverlayKind kind = OverlayKind::SubspaceV1;
+    std::string name;
+    std::string path;
+    std::string sha256;
+    std::string base_artifact_id;
+    std::string architecture;
+    std::string base_model;
+    float default_scale           = 1.0F;
+    std::int32_t slot_index       = -1;
+    std::uint64_t vram_bytes      = 0;
+    std::uint64_t file_bytes      = 0;
+    std::uint32_t layer_count     = 0;
+    std::uint32_t max_rank        = 0;
+    std::uint32_t row_count       = 0;
+    bool has_row_norm_scales      = false;
+    bool has_routed_expert_mask   = false;
+    std::uint32_t active_requests = 0;
+};
+
+enum class OverlayErrorKind : std::uint8_t {
+    InvalidArgument,
+    NotFound,
+    Conflict,
+    Unsupported,
+};
+
+class OverlayError : public std::runtime_error {
+public:
+    OverlayError(OverlayErrorKind kind, std::string message)
+        : std::runtime_error(std::move(message)), kind_(kind) {}
+
+    [[nodiscard]] OverlayErrorKind kind() const noexcept { return kind_; }
+
+private:
+    OverlayErrorKind kind_;
+};
+
 struct ExecutionOptions {
     SamplingOverrides sampling;
     TokenLogprobOptions logprobs;
@@ -429,15 +564,23 @@ struct ExecutionOptions {
     // Each entry in hidden_states_layers is 0..N-1 (post-layer residual), kHiddenStateTapFinalNorm (-1),
     // or kHiddenStateTapEmbedding (-2, post-prefix raw embeddings). Empty defaults to {-1}.
     // Rows are emitted token-major as [seq_len, layers.size(), hidden_size]. Disables prefix reuse.
-    bool capture_prompt_hidden_states     = false;
+    bool capture_prompt_hidden_states        = false;
     std::vector<std::int32_t> hidden_states_layers;
+    HiddenStateTapPoint hidden_states_tap_point = HiddenStateTapPoint::PostLayer;
     std::uint32_t requested_output_tokens = 0;
     bool allow_prefix_reuse               = true;
     // With allow_prefix_reuse, false makes the request read-only in the context cache: it may
     // start from a published prefix but captures no checkpoint and publishes no continuation,
     // so it cannot displace another conversation's cached state. For one-shot requests.
     bool allow_prefix_publication = true;
+    // Opt-in multi-sequence packed prefill coalescing for batch scoring/classification workloads
+    // (System One, /v1/rerank, /v1/score). Kept false by default so Chat/Anthropic/Responses
+    // prefills remain width-independent of concurrent arrivals.
+    bool allow_packed_prefill     = false;
     ThinkingControlOptions thinking;
+    // Per-request runtime overlays mounted in the Engine (subspace_v1 / lora_v1 / ple_engram_v1).
+    // Empty selects Stock weights.
+    std::vector<OverlayRequestBinding> overlays;
 };
 
 struct OutputOptions {
@@ -504,6 +647,7 @@ struct RequestOptions {
 enum class MediaKind : std::uint8_t {
     Image,
     Video,
+    Audio,
 };
 
 enum class ImageResizePolicy : std::uint8_t {
@@ -1015,6 +1159,81 @@ struct GenerationResult {
     FinishReason finish_reason     = FinishReason::None;
     std::optional<std::string> matched_stop_string;
     RequestStats stats;
+};
+
+struct PleRowPatch {
+    std::uint64_t global_row = 0;
+    std::array<std::uint8_t, 72> nf4_bytes{};
+};
+
+struct PlePatchResult {
+    std::size_t rows_patched = 0;
+    std::uint64_t elapsed_us = 0;
+};
+
+class PlePatchUnsupportedError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// One multimodal embedding part: either UTF-8 text or owned encoded media bytes.
+// Per-part overrides (max_soft_tokens, video_fps, video_max_frames) take precedence over the
+// enclosing MultimodalEmbeddingInput overrides and processor defaults.
+struct EmbeddingPart {
+    MessagePartKind kind = MessagePartKind::Text;
+    std::string text;
+    OwnedMedia media;
+    std::optional<std::uint32_t> max_soft_tokens;
+    std::optional<double> video_fps;
+    std::optional<std::uint32_t> video_max_frames;
+};
+
+struct MultimodalEmbeddingInput {
+    std::vector<EmbeddingPart> parts;
+    std::optional<std::uint32_t> max_soft_tokens;
+    std::optional<double> video_fps;
+    std::optional<std::uint32_t> video_max_frames;
+};
+
+// One item to embed: raw UTF-8 text, pre-tokenized token IDs, or an ordered sequence of
+// text + media parts (image / video / audio).
+using EmbeddingInput =
+    std::variant<std::string, std::vector<TokenId>, MultimodalEmbeddingInput>;
+
+struct EmbeddingRequest {
+    // Non-empty list of inputs to embed in request order.
+    std::vector<EmbeddingInput> inputs;
+    // Optional Matryoshka output dimension in [1, native_output_dim]. When unset, returns the
+    // full native dimension (e.g. 768 for GemmaEmbedding2). When set, vectors are truncated to
+    // [:dimensions] and re-normalized to unit L2 norm when `normalize` is true.
+    std::optional<std::uint32_t> dimensions;
+    // When true, inputs exceeding EngineOptions::max_context are truncated to max_context
+    // (retaining the model's trailing EOS token for text inputs). When false, overflow throws
+    // RequestError(RequestErrorKind::ContextLengthExceeded, ...).
+    // OpenAI /v1/embeddings sets false; Ollama /api/embed defaults to true.
+    bool truncate = false;
+    // Apply L2 normalization (and re-normalize after Matryoshka truncation).
+    bool normalize = true;
+};
+
+struct EmbeddingTimings {
+    double tokenize_seconds = 0.0;
+    double queue_seconds    = 0.0;
+    double execute_seconds  = 0.0;
+    double total_seconds    = 0.0;
+};
+
+struct EmbeddingResult {
+    // Row-major FP32 embeddings: [inputs.size(), dimensions], total count = inputs.size() * dimensions.
+    std::vector<float> embeddings;
+    std::uint32_t dimensions = 0;
+    // Post-truncation token count per input, parallel to EmbeddingRequest::inputs.
+    std::vector<std::uint32_t> input_tokens;
+    // Sum of input_tokens across all inputs (OpenAI usage.prompt_tokens / Ollama prompt_eval_count).
+    std::uint64_t total_tokens = 0;
+    // Number of GPU micro-batches executed to fulfill this request.
+    std::uint32_t batches = 0;
+    EmbeddingTimings timings;
 };
 
 } // namespace ninfer

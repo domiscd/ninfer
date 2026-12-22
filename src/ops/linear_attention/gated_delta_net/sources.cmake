@@ -1,8 +1,11 @@
 include("${CMAKE_CURRENT_LIST_DIR}/control/sources.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/input_conv/sources.cmake")
-target_sources(ninfer_ops PRIVATE
+target_sources(ninfer_ops_non_rdc PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/recurrence/chunked/prepare.cu"
   "${CMAKE_CURRENT_LIST_DIR}/recurrence/chunked/recurrence.cu"
+)
+target_sources(ninfer_ops PRIVATE
+  "${CMAKE_CURRENT_LIST_DIR}/output/gated_rmsnorm_linear.cu"
   "${CMAKE_CURRENT_LIST_DIR}/recurrence/gated_delta_net.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/recurrence/plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/recurrence/${NINFER_TARGET}/plan.cpp"

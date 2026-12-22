@@ -7,12 +7,13 @@
 namespace ninfer::ops::detail::hc::mix::fp8 {
 // Encode the down input and compute all four BF16/A16 injection dots from the
 // same original values. The encoded activation is never used by injection.
-template <int Threads>
+template <int Total, int Threads>
 __global__ __launch_bounds__(Threads) void encode_injection(const __nv_bfloat16* input,
                                                             const __nv_bfloat16* weight,
                                                             std::uint8_t* codes, float* scales,
                                                             float* injection) {
-    constexpr int Pairs = kTotal / 2, Slots = Pairs / Threads;
+    constexpr int Pairs = Total / 2, Slots = Pairs / Threads;
+    static_assert(Total % 2 == 0 && Pairs % Threads == 0);
     const auto m  = std::int64_t(blockIdx.x);
     const int tid = threadIdx.x;
     __nv_bfloat162 values[Slots];
@@ -53,9 +54,11 @@ __global__ __launch_bounds__(Threads) void encode_injection(const __nv_bfloat16*
 
 // Materialize complete MMA token tiles in private codes/scales. Padding does
 // not read BF16 u and is never published as an output column.
+template <int Rank>
 __global__ __launch_bounds__(256) void encode_up(const __nv_bfloat16* input, std::uint8_t* codes,
                                                  float* scales, int columns) {
-    constexpr int Pairs = kRank / 2, Slots = (Pairs + 255) / 256;
+    constexpr int Pairs = Rank / 2, Slots = (Pairs + 255) / 256;
+    static_assert(Rank % 2 == 0);
     const int token = blockIdx.x, tid = threadIdx.x;
     if (token >= columns) {
         for (int pair = tid; pair < Pairs; pair += 256)

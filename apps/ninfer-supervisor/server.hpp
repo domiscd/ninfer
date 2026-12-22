@@ -4,6 +4,7 @@
 #include "dashboard.hpp"
 #include "engine_child.hpp"
 #include "frontend_server.hpp"
+#include "sidecar_manager.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -12,6 +13,8 @@
 #include <string>
 #include <thread>
 
+namespace httplib { class Server; }
+
 namespace ninfer::supervisor {
 
 class DashboardServer {
@@ -19,6 +22,7 @@ public:
     DashboardServer(SupervisorConfig cfg, EngineChild& child, Collector& collector);
     ~DashboardServer();
 
+    bool bind();
     void run();
     void stop();
 
@@ -30,6 +34,7 @@ public:
     // The web frontends: their status for /api/state and the target of POST /api/frontends.
     // Set before run(); owned by main and alive until after run() returns.
     void set_frontend_host(FrontendHost* host) noexcept { frontends_ = host; }
+    void set_sidecar_manager(SidecarManager* sidecars) noexcept { sidecars_ = sidecars; }
 
 private:
     nlohmann::json state_json();
@@ -40,7 +45,7 @@ private:
     // Validates, writes the config file, and reports what still has to happen for
     // the change to take effect. Never applies a partially valid edit. Returns the
     // HTTP status and body rather than taking a response, so this header stays free
-    // of httplib -- the same reason server_ is a void*.
+    // of httplib throughout.
     struct ConfigResult {
         int status = 200;
         nlohmann::json body;
@@ -56,6 +61,16 @@ private:
     // Validates the frontend list, saves it, and applies it to the running frontends. The engine
     // keeps running.
     ConfigResult apply_frontends(const std::string& request_body);
+    // Live runtime overlay discovery & management (proxies to engine /admin/overlays without
+    // restarting base weights, while persisting autoload/default choices to supervisor config).
+    [[nodiscard]] nlohmann::json overlays_json() const;
+    ConfigResult overlay_load(const std::string& request_body);
+    ConfigResult overlay_unload(const std::string& request_body);
+    ConfigResult overlay_set_default(const std::string& request_body);
+    ConfigResult overlay_save_config(const std::string& request_body);
+    // Live VRAM tier control (Device PLE <-> Host PLE) and optional auto-pressure policy.
+    ConfigResult vram_transition(bool release, const std::string& request_body);
+    ConfigResult vram_update_policy(const std::string& request_body);
     // Blocks until the engine answers /health, the crash-loop breaker halts, or
     // the limit passes. Used on both the switch and the rollback so a reported
     // "serving" is observed rather than merely requested.
@@ -67,8 +82,9 @@ private:
     Collector& collector_;
     std::atomic<bool> stop_{false};
     std::atomic<bool> listen_failed_{false};
-    FrontendHost* frontends_ = nullptr;
-    void* server_ = nullptr; // httplib::Server*
+    FrontendHost* frontends_    = nullptr;
+    SidecarManager* sidecars_   = nullptr;
+    std::unique_ptr<httplib::Server> server_;
 };
 
 } // namespace ninfer::supervisor

@@ -114,12 +114,39 @@ ninfer::SamplingOverrides resolve_sampling_overrides(const SamplingParams& reque
 }
 
 std::string render_tool_definition(const ToolDefinition& tool) {
-    using Json  = RequestJson;
-    Json schema = Json::parse(tool.input_schema_json);
-    Json function{{"name", tool.name}, {"parameters", std::move(schema)}, {"strict", tool.strict}};
-    if (!tool.description.empty()) { function["description"] = tool.description; }
-    if (tool.input_examples_json) {
-        function["input_examples"] = Json::parse(*tool.input_examples_json);
+    using Json    = RequestJson;
+    Json function = Json::object();
+    const auto append = [&](ToolPromptField field) {
+        switch (field) {
+        case ToolPromptField::Name:
+            function["name"] = tool.name;
+            break;
+        case ToolPromptField::Description:
+            function["description"] = tool.description;
+            break;
+        case ToolPromptField::Parameters:
+            if (!tool.input_schema_json.empty()) {
+                function["parameters"] = Json::parse(tool.input_schema_json);
+            }
+            break;
+        case ToolPromptField::Strict:
+            function["strict"] = tool.strict;
+            break;
+        case ToolPromptField::InputExamples:
+            if (tool.input_examples_json) {
+                function["input_examples"] = Json::parse(*tool.input_examples_json);
+            }
+            break;
+        }
+    };
+    if (!tool.prompt_fields.empty()) {
+        for (ToolPromptField field : tool.prompt_fields) { append(field); }
+    } else {
+        append(ToolPromptField::Name);
+        if (!tool.description.empty()) { append(ToolPromptField::Description); }
+        if (!tool.input_schema_json.empty()) { append(ToolPromptField::Parameters); }
+        if (tool.input_examples_json) { append(ToolPromptField::InputExamples); }
+        if (tool.strict) { append(ToolPromptField::Strict); }
     }
     return Json{{"type", "function"}, {"function", std::move(function)}}.dump();
 }
@@ -199,8 +226,9 @@ PromptOptionInputs resolve_prompt_semantics(const GenerationRequest& request,
         if (!kwargs["reasoning_effort"].is_string())
             invalid_prompt_option("reasoning_effort must be a string", "reasoning_effort",
                                   "invalid_template_option");
-        const auto nested =
-            parse_requested_reasoning_effort(kwargs["reasoning_effort"].get<std::string>());
+        const auto raw    = kwargs["reasoning_effort"].get<std::string>();
+        const auto nested = raw == "off" ? std::optional(RequestedReasoningEffort::None)
+                                         : parse_requested_reasoning_effort(raw);
         if (!nested)
             invalid_prompt_option("invalid reasoning_effort", "reasoning_effort",
                                   "invalid_template_option");
@@ -380,12 +408,16 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
     options.execution.requested_output_tokens = static_cast<std::uint32_t>(request.max_tokens);
     options.execution.allow_prefix_reuse      = allow_prefix_reuse;
     options.execution.allow_prefix_publication = !request.prompt_cache_read_only;
+    options.execution.allow_packed_prefill     = request.allow_packed_prefill;
     options.execution.capture_prompt_hidden_states = request.capture_prompt_hidden_states;
     options.execution.hidden_states_layers         = request.hidden_states_layers;
+    options.execution.hidden_states_tap_point      = request.hidden_states_tap_point;
+    options.execution.overlays                     = request.overlays;
     if (semantics.enable_thinking != false) {
         options.execution.thinking.budget = request.thinking_budget
                                                 ? request.thinking_budget
                                                 : server.launch.generation.thinking_budget;
+        options.execution.thinking.loop_guard = request.thinking_loop_guard;
     }
     options.execution.sampling             = resolve_sampling_overrides(request.sampling, server);
     options.output.raw                     = false;

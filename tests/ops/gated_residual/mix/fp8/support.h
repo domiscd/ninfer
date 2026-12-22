@@ -20,12 +20,22 @@ void add_fp8_mix_cases(OpSuite& suite);
 }
 
 namespace ninfer::test::hc::mix::fp8 {
-inline constexpr int H = 5120, R = 640, K = 4 * H, Catalog = 7;
+struct Geometry {
+    int H;
+    int R;
+
+    constexpr int K() const noexcept { return 4 * H; }
+};
+
+inline constexpr Geometry kH5120{5120, 640};
+inline constexpr Geometry kH2048{2048, 256};
+inline constexpr int Catalog = 7;
 enum class Pattern { Dense, Mapping, Saturation, Zero };
 
 struct Weights {
-    Weights(Pattern);
+    Weights(Pattern, Geometry = kH5120);
     Pattern pattern;
+    Geometry geometry;
     quantized_weight::PackedWeight down, up;
     direct_bf16_weight::HostWeight inject;
     std::vector<float> wd, wu;
@@ -33,7 +43,7 @@ struct Weights {
     ops::HcFp8MixWeights bound;
 };
 
-std::vector<float> input(Pattern, int phase = 0);
+std::vector<float> input(Pattern, Geometry = kH5120, int phase = 0);
 
 struct Ref {
     std::vector<double> output, injection;

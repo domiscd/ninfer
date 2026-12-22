@@ -1,12 +1,13 @@
 #include "core/platform.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/execute.h"
-#include "ops/linear_attention/gated_delta_net/input_conv/fp8/fp8_gdn_input_plan.h"
+#include "ops/linear_attention/gated_delta_net/input_conv/fp8/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/nvfp4/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/projected_conv.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/q4_q5/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/q8/launch.h"
 #include "ops/linear_attention/gated_delta_net/input_conv/workspace.h"
-
+#include "ops/linear/split/dispatch.h"
+#include <array>
 #include <stdexcept>
 
 namespace ninfer::ops::detail::gdn_input {
@@ -15,20 +16,29 @@ void launch_projection(const Tensor& x, const WeightOperands& weights, Projected
                        ProjectionPlan plan, const Scratch& scratch, cudaStream_t stream) {
     const auto& w = *weights.first;
     switch (weights.format) {
+    case Format::Bf16: {
+#if NINFER_TARGET_RTX5090
+        const std::array outputs{out.qkv, out.z};
+        linear_split::kBf16SplitN8192K1024.launch(x, {w}, outputs, nullptr, stream);
+        break;
+#else
+        throw std::logic_error("GDN input: no BF16 projection on this target");
+#endif
+    }
     case Format::Q4Q5:
         q4_q5_gdn_input_dispatch(x, w, *weights.second, out.qkv, out.z, stream);
         break;
     case Format::Q8:
         q8_gdn_input_dispatch(x, w, out.qkv, out.z, stream);
         break;
-    case Format::Fp8: {
-        const auto& profile = *find_fp8_gdn_input_profile(w.qtype, w.n, w.k);
+    case Format::Fp8:
         if (plan.compute == Compute::A8)
-            profile.a8(x, w, out.qkv, out.z, scratch.fp8, stream);
+            launch_fp8_gdn_input_a8(x, w, out.qkv, out.z, scratch.fp8, stream);
+        else if (x.ne[1] == 1)
+            launch_fp8_gdn_input_decode(x, w, out.qkv, out.z, stream);
         else
-            profile.a16(x, w, out.qkv, out.z, stream);
+            launch_fp8_gdn_input_matrix(x, w, out.qkv, out.z, stream);
         break;
-    }
     case Format::Nvfp4:
         if (plan.compute == Compute::A4)
             launch_nvfp4_gdn_input_a4(x, w, out.qkv, out.z, scratch.nvfp4, stream);
@@ -71,8 +81,8 @@ void launch_snapshot(const Tensor& x, const WeightOperands& weights, const Tenso
                                                  out.key, out.value, out.z, plan.kernel, stream);
         return;
     case ConvKernel::Fp8Fused:
-        find_fp8_gdn_input_profile(w.qtype, w.n, w.k)->snapshot_fused(
-            x, w, conv, state, valid, destination, out.query, out.key, out.value, out.z, stream);
+        launch_fp8_gdn_snapshot_fused(x, w, conv, state, valid, destination, out.query, out.key,
+                                      out.value, out.z, stream);
         return;
     case ConvKernel::Nvfp4Decode:
         launch_nvfp4_gdn_snapshot_decode(x, w, conv, state, valid, destination, out.query, out.key,
@@ -128,8 +138,8 @@ void launch_record(const Tensor& x, const WeightOperands& weights, const Tensor&
                                                out.value, out.z, plan.kernel, stream);
         return;
     case ConvKernel::Fp8Fused:
-        find_fp8_gdn_input_profile(w.qtype, w.n, w.k)->record_fused(
-            x, w, conv, state, valid, record, out.query, out.key, out.value, out.z, stream);
+        launch_fp8_gdn_record_fused(x, w, conv, state, valid, record, out.query, out.key, out.value,
+                                    out.z, stream);
         return;
     case ConvKernel::Nvfp4Window:
         launch_nvfp4_gdn_record_small_t(x, w, conv, state, valid, record, out.query, out.key,

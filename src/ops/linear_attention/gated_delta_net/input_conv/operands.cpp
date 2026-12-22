@@ -51,6 +51,10 @@ WeightProfile describe_profile(const ProjectionProfile& weights) {
     const auto& w = weights.first;
     if (!valid_linear_policy(w.policy))
         throw std::invalid_argument("GDN input: invalid activation permission");
+#if NINFER_TARGET_RTX5090
+    if (w.n == 8192 && w.k == 1024 && w.qtype == QType::BF16)
+        return {Format::Bf16, {1024, 2048}, w.policy};
+#endif
     if (w.qtype == QType::Q8_G32_FP16) {
         if (w.n == 12288 && w.k == 2048) return {Format::Q8, {2048, 4096}, w.policy};
         if (w.n == 16384 && w.k == 2560) return {Format::Q8, {2560, 6144}, w.policy};
@@ -58,11 +62,13 @@ WeightProfile describe_profile(const ProjectionProfile& weights) {
         if (w.n == 8192 && w.k == 2560) return {Format::Q8, {2560, 3072, 1024, 1024}, w.policy};
 #endif
     }
-    if (w.n == 16384 && w.k == 2560 && w.qtype == QType::FP8_E4M3FN_ROW_FP32)
-        return {Format::Fp8, {2560, 6144}, w.policy, w.qtype};
+    if ((w.qtype == QType::FP8_E4M3FN_ROW_BF16 || w.qtype == QType::FP8_E4M3FN_ROW_FP32) &&
+        w.n == 12288 && w.k == 2048)
+        return {Format::Fp8, {2048, 4096}, w.policy};
+    if (w.qtype == QType::FP8_E4M3FN_ROW_FP32 && w.n == 16384 && w.k == 2560)
+        return {Format::Fp8, {2560, 6144}, w.policy};
     if (w.n == 16384 && w.k == 5120) {
-        if (w.qtype == QType::FP8_E4M3FN_ROW_BF16)
-            return {Format::Fp8, {5120, 6144}, w.policy, w.qtype};
+        if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) return {Format::Fp8, {5120, 6144}, w.policy};
         if (w.qtype == QType::NVFP4) return {Format::Nvfp4, {5120, 6144}, w.policy};
     }
     throw std::invalid_argument("GDN input: unsupported single-parent weight geometry");
@@ -79,6 +85,16 @@ WeightOperands describe_weights(const ProjectionWeights& weights) {
 
 void validate_weights(const WeightOperands& weights) {
     switch (weights.format) {
+    case Format::Bf16: {
+        const auto& w = *weights.first;
+        if (w.layout != QuantLayout::Contiguous || w.ndim != 2 || w.shape[0] != w.n ||
+            w.shape[1] != w.k || w.padded_shape[0] != w.n || w.padded_shape[1] != w.k ||
+            w.payload_bytes < std::uint64_t(w.n) * w.k * 2 || !w.qdata ||
+            !common::operand::aligned(w.qdata, 16) || w.group || w.group_size || w.scales ||
+            w.qhigh || w.high_plane_bytes)
+            throw std::invalid_argument("GDN input: invalid BF16 weight storage");
+        break;
+    }
     case Format::Q4Q5:
         validate_rowsplit(*weights.second);
         [[fallthrough]];
@@ -102,6 +118,8 @@ void validate_interval(std::int32_t first, std::int32_t last) {
 void validate_batch_interval(Publication publication, std::int32_t batch, std::int32_t first,
                              std::int32_t last) {
     validate_interval(first, last);
+    if (publication == Publication::Update && (first != 1 || last != 1))
+        throw std::invalid_argument("GDN input update requires one token per row");
     if (batch < 1 || std::int64_t(batch) * last > std::numeric_limits<std::int32_t>::max() ||
         (batch > 1 && last > 16) ||
         (publication == Publication::Record && (first < 2 || last > 16)))
@@ -132,6 +150,15 @@ Batch validate_convolution(const Tensor& x, const WeightOperands& weights,
         require_tensor(destination, DType::BF16, g.channels(), batch.tokens, batch.rows, 16,
                        "convolution record");
     return batch;
+}
+
+void validate_update_destination(const StateFieldView& destination, int channels, Batch batch,
+                                 Device device) {
+    common::operand::state_field(destination, DType::BF16, {channels, 3}, 16, "GDN input",
+                                 "destination", device);
+    if (destination.field.layers != 1 || destination.records.byte_offsets.ne[0] != batch.rows) {
+        throw std::invalid_argument("GDN input: destination row count differs from batch");
+    }
 }
 
 void validate_storage(const WeightOperands& weights, std::span<const Tensor* const> tensors,

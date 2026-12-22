@@ -1,11 +1,57 @@
 #pragma once
 
+#include "../gdn_control/fixture.cuh"
 #include "core/buffer.h"
+#include "ninfer/ops/gdn_input_conv.h"
 #include "options.h"
 #include "quantized_weight.cuh"
 #include <memory>
 
 namespace ninfer::bench::gdn_input {
+namespace detail {
+static __global__ void fill_fp8_fp32_scales(float* scales, int rows, std::uint64_t seed,
+                                            float extent) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < rows; i += gridDim.x * blockDim.x)
+        scales[i] = extent / 224.F * fixture::uniform(i, seed ^ 0x51ca1eU, .5F, 1.5F);
+}
+
+inline PackedQuantizedWeight make_fp8_fp32_weight(int n, int k, std::uint64_t seed = 501U,
+                                                  float extent = 0.05F) {
+    const std::uint64_t code_bytes   = std::uint64_t(n) * k;
+    const std::uint64_t scale_offset = (code_bytes + 255ULL) & ~255ULL;
+    const std::uint64_t scale_bytes  = std::uint64_t(n) * sizeof(float);
+    PackedQuantizedWeight result{
+        DeviceBuffer(ninfer::bench::device_context().device(), scale_offset + scale_bytes),
+        {}, code_bytes, 0, 0, scale_offset, scale_bytes};
+    auto* base = static_cast<std::uint8_t*>(result.storage.data());
+    CUDA_CHECK(cudaMemset(base, 0x38, code_bytes));
+    fill_fp8_fp32_scales<<<(n + 255) / 256, 256>>>(
+        reinterpret_cast<float*>(base + scale_offset), n, seed, extent);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaDeviceSynchronize());
+    Weight& w         = result.weight;
+    w.device          = result.storage.device();
+    w.payload         = base;
+    w.payload_bytes   = scale_offset + scale_bytes;
+    w.qtype           = QType::FP8_E4M3FN_ROW_FP32;
+    w.layout          = QuantLayout::RowScaleFp32;
+    w.scale_dtype     = DType::FP32;
+    w.group_size      = static_cast<std::uint32_t>(k);
+    w.group           = k;
+    w.ndim            = 2;
+    w.n = w.shape[0] = w.padded_shape[0] = n;
+    w.k = w.shape[1] = w.padded_shape[1] = k;
+    w.qdata          = base;
+    w.scales         = base + scale_offset;
+    w.scale_ne[0]    = n;
+    w.scale_nb[0]    = 4;
+    w.scale_nb[1]    = static_cast<std::int64_t>(n) * 4;
+    w.scale_nb[2]    = w.scale_nb[1];
+    w.scale_nb[3]    = w.scale_nb[1];
+    return result;
+}
+} // namespace detail
+
 struct Weights {
     explicit Weights(const Options& o) {
         if (o.format == "q4q5") {
@@ -15,23 +61,33 @@ struct Weights {
         } else {
             if (o.format == "q8")
                 first = make_row_split_weight(QType::Q8_G32_FP16, o.n, o.k, o.k, 501U);
+            else if (o.format == "fp8_fp32" || (o.format == "fp8" && o.k == 2560))
+                first = detail::make_fp8_fp32_weight(o.n, o.k, 501U);
             else if (o.format == "fp8")
                 first = make_fp8_weight(o.n, o.k, 501U);
             else
                 first = make_nvfp4_weight(o.n, o.k, 501U);
             native = ops::SingleProjectionWeight{first.weight, policy(o)};
         }
+        if (o.control) {
+            gdn_control::Options control_options;
+            control_options.heads      = 32;
+            control_options.input_rows = o.k;
+            control.emplace(control_options);
+        }
     }
 
     PackedQuantizedWeight first, second;
+    std::optional<gdn_control::Weights> control;
     ops::ProjectionWeights native;
 };
 
 struct Fixture {
-    Fixture(const Options& o, const ops::ProjectionWeights& weights, int t)
-        : options(o), weights(weights), tokens(t), query_rows(o.query_rows),
-          value_rows((o.n - 2 * query_rows) / 2), channels(2 * query_rows + value_rows),
-          columns(t * o.batch), slots(columns + o.batch),
+    Fixture(const Options& o, const Weights& weights, int t)
+        : options(o), weights(weights.native),
+          control_weights(weights.control ? &weights.control->native : nullptr), tokens(t),
+          query_rows(o.query_rows), value_rows((o.n - 2 * query_rows) / 2),
+          channels(2 * query_rows + value_rows), columns(t * o.batch), slots(columns + o.batch),
           x(make_bf16(std::size_t(o.k) * columns, 101U)),
           z(make_zeros(std::size_t(value_rows) * columns * 2)),
           conv(make_bf16(std::size_t(channels) * 4, 103U)),
@@ -60,9 +116,19 @@ struct Fixture {
                               cudaMemcpyHostToDevice));
         base = measurement::make_i32(bases);
         if (!o.valid.empty()) valid = measurement::make_i32(o.valid);
+        if (control_weights) {
+            a_log   = make_f32(32, 111, -2.F, 1.F);
+            dt_bias = make_f32(32, 113, -1.F, 1.F);
+            g       = make_zeros(std::size_t(32) * columns * sizeof(float));
+            beta    = make_zeros(std::size_t(32) * columns * sizeof(float));
+        }
     }
 
     std::size_t workspace_capacity() const {
+        if (control_weights)
+            return ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
+                ops::projection_profile(weights), ops::projection_profile(*control_weights),
+                options.batch, tokens, tokens);
         if (options.op != "record")
             return ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
                 weights, options.batch, tokens, tokens);
@@ -89,7 +155,24 @@ struct Fixture {
                                 Tensor(k.span(), DType::BF16, {query_rows, tokens, b}),
                                 Tensor(v.span(), DType::BF16, {value_rows, tokens, b}),
                                 Tensor(z.span(), DType::BF16, {value_rows, tokens, b})};
-        if (options.op == "update") {
+        if (control_weights) {
+            ops::GdnConvDestination publish;
+            if (options.op == "update") {
+                auto target                 = source_view;
+                target.records.byte_offsets = Tensor(destination.span(), DType::I64, {b});
+                publish                     = target;
+            } else {
+                publish = Tensor(records.span(), DType::BF16, {channels, tokens, b});
+            }
+            ops::gdn_input_proj_conv_control(input, weights, weight, source_view, publish, mask,
+                                             out,
+                                             {*control_weights,
+                                              Tensor(a_log.span(), DType::FP32, {32}),
+                                              Tensor(dt_bias.span(), DType::FP32, {32}),
+                                              {Tensor(g.span(), DType::FP32, {32, columns}),
+                                               Tensor(beta.span(), DType::FP32, {32, columns})}},
+                                             arena, cuda);
+        } else if (options.op == "update") {
             auto target                 = source_view;
             target.records.byte_offsets = Tensor(destination.span(), DType::I64, {b});
             ops::gdn_input_proj_conv_update(input, weights, weight, source_view, target, mask, out,
@@ -106,6 +189,7 @@ struct Fixture {
 
     const Options& options;
     const ops::ProjectionWeights& weights;
+    const ops::ProjectionWeights* control_weights;
     int tokens, query_rows, value_rows, channels, columns, slots;
     DeviceBuffer x;
     DeviceBuffer z;
@@ -120,6 +204,7 @@ struct Fixture {
     DeviceBuffer destination;
     DeviceBuffer base;
     DeviceBuffer valid;
+    DeviceBuffer a_log, dt_bias, g, beta;
     std::size_t capacity;
     DeviceBuffer arena_storage;
     MemoryArena arena;

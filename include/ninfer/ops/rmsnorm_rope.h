@@ -9,8 +9,8 @@ namespace ninfer::ops {
  * Apply plain per-head RMSNorm followed by full-head split-half 1-D RoPE in place.
  *
  * q is BF16 [128,Hq,W,B], k is BF16 [128,Hkv,W,B], q_norm_weight and k_norm_weight
- * are BF16 [128], and positions is I32 [W,B]. Supported (Hq,Hkv) are (32,8), (24,8), and (16,4),
- * with W=2..16 and B>=1. Epsilon and theta are positive and finite. For each head and
+ * are BF16 [128], and positions is I32 [W,B]. Supported (Hq,Hkv) are (32,8), (24,8), (16,4),
+ * and (16,2), with W=2..16 and B>=1. Epsilon and theta are positive and finite. For each head and
  * physical token, the complete mathematical operation is
  *
  *   inv       = 1 / sqrt(sum_d x[d]^2 / 128 + epsilon)
@@ -30,7 +30,7 @@ void rmsnorm_rope(const Tensor& positions, const Tensor& q_norm_weight, const Te
                   float epsilon, float theta, Tensor& q, Tensor& k, CudaExecutionView execution);
 
 /**
- * Single-K form of the same formula and effects. x is BF16 [128,Hkv,T], Hkv=4 or 8,
+ * Single-K form of the same formula and effects. x is BF16 [128,Hkv,T], Hkv=2, 4 or 8,
  * norm_weight is BF16 [128], and positions is I32 [T], with T>=1. x is completely
  * overwritten in place and must not overlap either read-only input.
  */
@@ -93,5 +93,62 @@ void rmsnorm_rope(const Tensor& projected, const Tensor& positions, const Tensor
  */
 void rmsnorm_rope_2d(const Tensor& positions, const Tensor& q_weight, const Tensor& k_weight,
                      float epsilon, float theta, Tensor& q, Tensor& k, CudaExecutionView execution);
+
+/**
+ * Split a packed QKV projection and apply direct-gain per-head RMSNorm + full-head split-half
+ * NeoX 1-D RoPE to Q and K, plus optional unweighted per-head RMSNorm to V.
+ *
+ * Logical shapes (for head_dim D, query heads Hq, KV heads Hkv, tokens T > 0):
+ *   - projected:     contiguous, 16-byte-aligned Device BF16 [(Hq + 2 * Hkv) * D, T].
+ *                    Column t stores Q rows [0, Hq*D), K rows [Hq*D, (Hq+Hkv)*D), and
+ *                    V rows [(Hq+Hkv)*D, (Hq+2*Hkv)*D) in head-major order.
+ *   - positions:     contiguous, 4-byte-aligned Device I32 [T] (per-sequence local positions).
+ *   - q_norm_weight: contiguous Device BF16 [D] direct gain (NOT 1 + w).
+ *   - k_norm_weight: contiguous Device BF16 [D] direct gain (NOT 1 + w).
+ *   - q:             contiguous, 16-byte-aligned Device BF16 [D, Hq, T].
+ *   - k, v:          contiguous, 16-byte-aligned Device BF16 [D, Hkv, T].
+ *
+ * Registered profiles: (D=256, Hq=4, Hkv=2) and (D=512, Hq=4, Hkv=1), at any T > 0.
+ * epsilon and theta must be positive and finite.
+ *
+ * Math, for each query head h in [0, Hq) (w = q_norm_weight) and key head g in [0, Hkv)
+ * (w = k_norm_weight) of token t with input slice x[0..D):
+ *
+ *   inv       = 1 / sqrt(sum_{d=0}^{D-1} x[d]^2 / D + epsilon)
+ *   n[d]      = x[d] * inv * w[d]
+ *   phi(i)    = positions[t] * theta^(-2*i / D),                    0 <= i < D/2
+ *   out[i]    = RN_BF16(n[i]       * cos(phi(i)) - n[i + D/2] * sin(phi(i)))
+ *   out[i+D/2]= RN_BF16(n[i + D/2] * cos(phi(i)) + n[i]       * sin(phi(i))).
+ *
+ * Normalization and rotation form one semantic operation with no intermediate BF16 rounding of n.
+ * For each value head g in [0, Hkv) of token t:
+ *   - if v_norm is true:  v[d, g, t] = RN_BF16(x[d] / sqrt(sum_j x[j]^2 / D + epsilon))
+ *   - if v_norm is false: v[d, g, t] = x[d] (bit-exact copy).
+ *
+ * Effects: q, k, v are completely overwritten and must be mutually disjoint and disjoint from all
+ * inputs. Read-only inputs are preserved. No workspace or persistent state; CUDA Graph capturable.
+ */
+void qkv_rmsnorm_rope_split(const Tensor& projected, const Tensor& positions,
+                            const Tensor& q_norm_weight, const Tensor& k_norm_weight, float epsilon,
+                            float theta, bool v_norm, Tensor& q, Tensor& k, Tensor& v,
+                            CudaExecutionView execution);
+
+/**
+ * Split a packed QKV projection for a 2D axial vision encoder (gemma4_vision) and apply:
+ *   - Direct-gain per-head RMSNorm + 2D axial split-half RoPE (X on dims 0..31 pairing i with i+16,
+ *     Y on dims 32..63 pairing 32+i with 48+i) to Q and K.
+ *   - Optional unweighted per-head RMSNorm to V.
+ *
+ * Registered profile: D=64, Hq=12, Hkv=12 at any P > 0.
+ *   - projected:     contiguous, 16-byte-aligned Device BF16 [2304, P] ([Q; K; V])
+ *   - positions_xy:  contiguous, 4-byte-aligned Device I32 [2, P] ([2*p] = x, [2*p+1] = y)
+ *   - q_norm_weight: contiguous Device BF16 [64] direct gain (NOT 1 + w)
+ *   - k_norm_weight: contiguous Device BF16 [64] direct gain (NOT 1 + w)
+ *   - q, k, v:       contiguous, 16-byte-aligned Device BF16 [64, 12, P]
+ */
+void qkv_rmsnorm_rope_2d_axial_split(const Tensor& projected, const Tensor& positions_xy,
+                                     const Tensor& q_norm_weight, const Tensor& k_norm_weight,
+                                     float epsilon, float theta, bool v_norm, Tensor& q, Tensor& k,
+                                     Tensor& v, CudaExecutionView execution);
 
 } // namespace ninfer::ops

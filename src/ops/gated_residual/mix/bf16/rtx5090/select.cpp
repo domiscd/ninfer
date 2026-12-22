@@ -17,10 +17,11 @@ constexpr int kLast = std::numeric_limits<int>::max();
 
 // Wide prefill keeps four K partitions across window sizes. Changing this reduction
 // order at the former wave boundaries changed the observable BF16 low-rank state.
-// Decode and target verification share one low-rank reduction and up schedule.
+// Decode M=1..3 stays on 1-pass SIMT; M=4..64 uses fixed 8-way split-K BF16 MMA (1 pass).
 constexpr std::array block_routes{
-    Route{1, 48, {Down::Simt, Up::Folded16x16}},
-    Route{49, 64, {Down::Split8x32, Up::Folded32x32}},
+    Route{1, 3, {Down::Simt, Up::Folded16x16}},
+    Route{4, 16, {Down::Split8x32, Up::Folded16x16}},
+    Route{17, 64, {Down::Split8x32, Up::Folded32x32}},
     Route{65, 96, {Down::Split8x32, Up::TmaFolded32x64}},
     Route{97, 128, {Down::TmaSplit4, Up::TmaFolded32x64}},
     Route{129, 160, {Down::Split8x32, Up::TmaFolded32x64}},
@@ -32,8 +33,9 @@ constexpr std::array block_routes{
     Route{449, kLast, {Down::Tma96Split4, Up::TmaFolded16x64}},
 };
 constexpr std::array final_routes{
-    Route{1, 48, {Down::Simt, Up::Folded16x16}},
-    Route{49, 64, {Down::Split8x32, Up::Folded32x32}},
+    Route{1, 3, {Down::Simt, Up::Folded16x16}},
+    Route{4, 16, {Down::Split8x32, Up::Folded16x16}},
+    Route{17, 64, {Down::Split8x32, Up::Folded32x32}},
     Route{65, 128, {Down::Split8x32, Up::TmaFolded32x64}},
     Route{129, 192, {Down::Tma96Split8, Up::TmaFolded16x64}},
     Route{193, 256, {Down::TmaSplit4, Up::TmaFolded32x64}},
@@ -59,7 +61,7 @@ std::span<const Route> routes(Kind kind) {
 }
 } // namespace
 
-Plan select_plan(Kind kind, std::int32_t columns) {
+Plan select_plan(Geometry, Kind kind, std::int32_t columns) {
     validate_interval(columns, columns);
     for (const auto& route : routes(kind))
         if (columns >= route.first && columns <= route.last) return route.plan;
@@ -67,15 +69,15 @@ Plan select_plan(Kind kind, std::int32_t columns) {
 }
 
 std::size_t capacity(Weights weights, std::int32_t first, std::int32_t last) {
-    describe_weights(weights);
+    const auto g = describe_weights(weights);
     validate_interval(first, last);
     std::size_t peak = 0;
     // Each route's allocation grows monotonically; the complete interval need not.
     for (const auto& route : routes(weights.kind)) {
         if (route.last < first || route.first > last) continue;
         peak = std::max(
-            peak,
-            layout(weights.kind, std::min(last, route.last), split_factor(route.plan.down)).bytes);
+            peak, layout(g, weights.kind, std::min(last, route.last), split_factor(route.plan.down))
+                      .bytes);
     }
     return peak;
 }

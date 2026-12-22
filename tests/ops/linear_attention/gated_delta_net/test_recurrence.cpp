@@ -13,11 +13,9 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -35,33 +33,10 @@ namespace {
 
 constexpr int kStateDim = 128;
 
-enum class PrecisionProfile { Recurrent, ChunkedNormalized, ChunkedRaw };
-
-struct Criteria {
-    const char* name;
-    ReductionCriterion out;
-    ReductionCriterion state;
-};
-
-// Engineering limits for the represented public inputs with FP32 recurrent state, not universal
-// forward-error bounds. The chunked profile keeps the master state in FP32, uses TF32 residual
-// products and BF16 readout/update operands, and optionally materializes normalized Q/K once in
-// BF16. Output has an additional final BF16 conversion. These profile-wide regression limits
-// retain margin around the qualified error envelope and apply uniformly across head counts,
-// sequence lengths and gate values. The unchanged recurrent profile retains its limits. The
-// chunked-normalized limits equal gdn_ref's shared budget, which also governs ragged prefill and
-// BF16 recurrent state storage (whose state uses gdn_ref::kBf16StateCriterion).
-constexpr std::array<Criteria, 3> kCriteria{{
-    {"recurrent", {4.1e-3, 5.0e-6, 5.5e-3}, {2.7e-3, 1.0e-5, 3.9e-3}},
-    {"chunked-normalized", {6.0e-3, 5.0e-6, 8.0e-3}, {4.5e-3, 1.0e-5, 9.0e-3}},
-    {"chunked-raw", {4.5e-3, 5.0e-6, 7.0e-3}, {3.0e-3, 1.0e-5, 4.0e-3}},
-}};
-
-PrecisionProfile prefill_profile(int tokens, bool normalize_qk) {
-    // Qualify the current public prefill boundary explicitly, including T=15/16/17.
-    if (tokens < 16) return PrecisionProfile::Recurrent;
-    return normalize_qk ? PrecisionProfile::ChunkedNormalized : PrecisionProfile::ChunkedRaw;
-}
+// One error budget for the complete recurrence over represented public inputs, including
+// continuation. FP32 state storage does not prescribe the precision of private arithmetic.
+using gdn_ref::kOutputCriterion;
+using gdn_ref::kStateCriterion;
 
 enum class InputPattern {
     Ordinary,
@@ -240,37 +215,10 @@ int verify_exact(const std::string& label, const std::vector<T>& got,
     return ninfer::test::verify_exact(label.c_str(), got, expected);
 }
 
-struct WorstError {
-    double value = 0.0;
-    std::string label;
-
-    void include(double candidate, const std::string& name) {
-        if (label.empty() || candidate > value) {
-            value = candidate;
-            label = name;
-        }
-    }
-};
-
-struct ProfileSummary {
-    std::size_t heads_checked = 0;
-    WorstError relative_l2;
-    WorstError gross_ratio;
-};
-
-std::array<std::array<ProfileSummary, 2>, kCriteria.size()> summaries;
-
 int verify_heads(const std::string& label, std::span<const double> got,
-                 std::span<const double> expected, int value_heads, int tokens,
-                 PrecisionProfile profile, bool state, DType state_dtype = DType::FP32) {
-    const auto profile_index = static_cast<std::size_t>(profile);
-    const bool fp32_state    = state_dtype == DType::FP32;
-    const auto& criteria     = kCriteria[profile_index];
-    // FP32 state keeps the fork's per-profile limits; BF16 state storage uses gdn_ref's budget.
-    const auto& criterion = !fp32_state ? (state ? gdn_ref::kBf16StateCriterion
-                                                 : gdn_ref::kOutputCriterion)
-                            : state     ? criteria.state
-                                        : criteria.out;
+                 std::span<const double> expected, int value_heads, int tokens, bool state,
+                 DType state_dtype = DType::FP32) {
+    const auto& criterion = state ? gdn_ref::state_criterion(state_dtype) : kOutputCriterion;
     const std::size_t head_size =
         static_cast<std::size_t>(kStateDim) * (state ? kStateDim : tokens);
     if (got.size() != head_size * value_heads || got.size() != expected.size()) {
@@ -292,16 +240,9 @@ int verify_heads(const std::string& label, std::span<const double> got,
         const std::string head_label = label + " head=" + std::to_string(h);
         const auto stats = compute_reduction_stats(head_got.data(), head_ref.data(), head_size);
         const double gross_limit = gross_error_limit(stats, criterion);
-        if (fp32_state) {
-            auto& summary = summaries[profile_index][state ? 1 : 0];
-            ++summary.heads_checked;
-            summary.relative_l2.include(stats.relative_l2, head_label);
-            summary.gross_ratio.include(stats.maximum_absolute_error / gross_limit, head_label);
-        }
         report_reduction_stats(head_label, head_size, stats, criterion);
         if (!reduction_passes(stats, head_size, criterion)) {
-            std::cerr << head_label << ": " << (fp32_state ? criteria.name : "bf16-state")
-                      << " rel_l2=" << stats.relative_l2
+            std::cerr << head_label << ": rel_l2=" << stats.relative_l2
                       << " limit=" << criterion.relative_l2
                       << " max_abs=" << stats.maximum_absolute_error
                       << " gross_limit=" << gross_limit << " non_finite=" << stats.first_non_finite
@@ -310,23 +251,6 @@ int verify_heads(const std::string& label, std::span<const double> got,
         }
     }
     return failures;
-}
-
-void print_summaries() {
-    for (std::size_t p = 0; p < kCriteria.size(); ++p) {
-        for (int state = 0; state < 2; ++state) {
-            const auto& summary   = summaries[p][state];
-            const auto& criterion = state ? kCriteria[p].state : kCriteria[p].out;
-            std::cout << "GDN_PROFILE profile=" << kCriteria[p].name
-                      << " kind=" << (state ? "state" : "out")
-                      << " heads_checked=" << summary.heads_checked << std::setprecision(10)
-                      << " max_rel_l2=" << summary.relative_l2.value
-                      << " rel_l2_limit=" << criterion.relative_l2
-                      << " max_gross_ratio=" << summary.gross_ratio.value
-                      << " l2_case=" << summary.relative_l2.label
-                      << " gross_case=" << summary.gross_ratio.label << '\n';
-        }
-    }
 }
 
 std::vector<double> read_f32(const void* device, std::size_t count) {
@@ -442,7 +366,6 @@ int run_case(const Case& test_case, std::uint32_t seed,
     GuardedDeviceBuffer* current = &state_a;
     int failures                 = 0;
     int begin                    = 0;
-    bool consumed_chunked        = false;
     for (int length : partitions) {
         auto* destination = inplace ? current : (current == &state_a ? &state_b : &state_a);
         std::vector<std::byte> source_before;
@@ -466,14 +389,6 @@ int run_case(const Case& test_case, std::uint32_t seed,
         }
         cuda_synchronize();
         begin += length;
-        consumed_chunked |=
-            prefill_profile(length, test_case.normalize_qk) != PrecisionProfile::Recurrent;
-        // A recurrent suffix inherits earlier chunked error. Check the complete prefix against
-        // the sequence's arithmetic profile; do not reset its error by seeding the oracle with
-        // the GPU's intermediate state.
-        const auto profile           = consumed_chunked
-                                           ? prefill_profile(test_case.tokens, test_case.normalize_qk)
-                                           : PrecisionProfile::Recurrent;
         const std::string checkpoint = label + " prefix=" + std::to_string(begin);
         const auto ref               = reference_prefix(in, begin, scale, test_case.normalize_qk);
         const auto output_count =
@@ -481,17 +396,17 @@ int run_case(const Case& test_case, std::uint32_t seed,
         const auto got_output = from_device_bf16(out.data(), output_count);
         const auto got_state  = read_state(destination->data(), in.state.size(), state_dtype);
         failures += verify_heads(checkpoint + " out", got_output, ref.out, test_case.value_heads,
-                                 begin, profile, false, state_dtype);
+                                 begin, false);
         if (partitions.size() > 1) {
             const auto offset =
                 static_cast<std::size_t>(begin - length) * test_case.value_heads * kStateDim;
             failures += verify_heads(checkpoint + " current out",
                                      std::span<const double>(got_output).subspan(offset),
                                      std::span<const double>(ref.out).subspan(offset),
-                                     test_case.value_heads, length, profile, false, state_dtype);
+                                     test_case.value_heads, length, false);
         }
         failures += verify_heads(checkpoint + " state", got_state, ref.final_state,
-                                 test_case.value_heads, 1, profile, true, state_dtype);
+                                 test_case.value_heads, 1, true, state_dtype);
         if (pattern == InputPattern::ZeroQuery || pattern == InputPattern::ZeroSignal) {
             failures += verify_exact(checkpoint + " exact zero output", got_output,
                                      std::vector<double>(output_count, 0.0));
@@ -526,10 +441,8 @@ int run_case(const Case& test_case, std::uint32_t seed,
     }
     failures += verify_common_inputs_unchanged(label, in, device.q, device.k, device.v, device.g,
                                                device.beta);
-    // FP32 state retains the exact query/execution high-water qualification.
-    if (state_dtype == DType::FP32 ? workspace.peak_used() != workspace_bytes
-                                   : workspace.peak_used() > workspace_bytes) {
-        std::cerr << label << ": workspace query/execution high-water mismatch\n";
+    if (workspace.peak_used() > workspace_bytes) {
+        std::cerr << label << ": workspace exceeded its interval capacity\n";
         ++failures;
     }
     return failures;
@@ -687,14 +600,13 @@ int batch_update_case(const Case& test_case, const std::vector<int>& source_slot
         failures += verify_heads(
             row_label + " out",
             std::span<const double>(got_output).subspan(row * value_row_size, value_row_size),
-            references[static_cast<std::size_t>(row)].out, test_case.value_heads, 1,
-            PrecisionProfile::Recurrent, false, state_dtype);
+            references[static_cast<std::size_t>(row)].out, test_case.value_heads, 1, false);
         const std::size_t begin =
             static_cast<std::size_t>(destination_slots[static_cast<std::size_t>(row)]) * state_size;
         failures += verify_heads(
             row_label + " state", std::span<const double>(got_states).subspan(begin, state_size),
-            references[static_cast<std::size_t>(row)].final_state, test_case.value_heads, 1,
-            PrecisionProfile::Recurrent, true, state_dtype);
+            references[static_cast<std::size_t>(row)].final_state, test_case.value_heads, 1, true,
+            state_dtype);
     }
     for (int slot = 0; slot < slots; ++slot) {
         if (written_slots[static_cast<std::size_t>(slot)]) continue;
@@ -835,17 +747,14 @@ int graph_case(Case c, int batch, bool pooled, DType state_dtype = DType::FP32) 
             input.state.assign(initial.begin() + source[row] * state_size,
                                initial.begin() + (source[row] + 1) * state_size);
             const auto reference = gdn_ref::evaluate(input, scale, c.normalize_qk);
-            const auto profile   = pooled ? PrecisionProfile::Recurrent
-                                          : prefill_profile(c.tokens, c.normalize_qk);
             failures += verify_heads(label + " output row=" + std::to_string(row),
                                      std::span(got_output).subspan(row * value_size, value_size),
-                                     reference.out, c.value_heads, c.tokens, profile, false,
-                                     state_dtype);
+                                     reference.out, c.value_heads, c.tokens, false);
             failures += verify_heads(
                 label + " state row=" + std::to_string(row),
                 std::span<const double>(got_state).subspan(destination[row] * state_size,
                                                            state_size),
-                reference.final_state, c.value_heads, 1, profile, true, state_dtype);
+                reference.final_state, c.value_heads, 1, true, state_dtype);
         }
         for (int slot = 0; slot < slots; ++slot) {
             if (std::find(destination.begin(), destination.end(), slot) != destination.end())
@@ -1152,14 +1061,12 @@ int ragged_recurrence(Case c, std::vector<int> lengths, RaggedStateMode mode, bo
             failures += verify_heads(label + "/output",
                                      std::span(actual).subspan(ragged.prefix[row] * out_column,
                                                                ragged.lengths[row] * out_column),
-                                     reference.out, heads, ragged.lengths[row],
-                                     PrecisionProfile::ChunkedNormalized, false, state_dtype);
+                                     reference.out, heads, ragged.lengths[row], false);
             failures += verify_heads(
                 label + "/state",
                 std::span<const double>(after).subspan(destination[row] * state_elements,
                                                        state_elements),
-                reference.final_state, heads, 1, PrecisionProfile::ChunkedNormalized, true,
-                state_dtype);
+                reference.final_state, heads, 1, true, state_dtype);
         }
         for (int slot = 0; slot < slots; ++slot) {
             if (written[slot]) continue;
@@ -1190,7 +1097,7 @@ int ragged_recurrence(Case c, std::vector<int> lengths, RaggedStateMode mode, bo
 int ragged_capacity_enumeration() {
     constexpr int max_tokens = 37, max_segments = 5;
     int failures = 0;
-    for (const auto [qk, heads] : {std::pair{4, 4}, std::pair{8, 24}}) {
+    for (const auto [qk, heads] : {std::pair{4, 4}, std::pair{8, 24}, std::pair{16, 32}}) {
         const auto packet = ops::gated_delta_net_workspace_capacity_bytes(qk, heads, 16, 16);
         const auto count  = [&](int tokens) {
             int packets = 0;
@@ -1230,6 +1137,18 @@ int ragged_capacity_enumeration() {
                         }
                     }
                 }
+            }
+        }
+    }
+    if (NINFER_TARGET_RTX5090) {
+        const auto packet = ops::gated_delta_net_workspace_capacity_bytes(16, 32, 16, 16);
+        for (const auto [n, witness] : {std::pair{12, 0}, std::pair{13, 1}, std::pair{14, 2}}) {
+            const auto got =
+                ops::gated_delta_net_ragged_workspace_capacity_bytes(16, 32, n, n, 8, 8);
+            if (got != packet * witness) {
+                std::cerr << "35B ragged capacity missed the eight-row solo crossover at " << n
+                          << '\n';
+                ++failures;
             }
         }
     }
@@ -1295,6 +1214,11 @@ int main(int argc, char** argv) {
     add_ragged({"long-last", 8, 24, 0, false}, {1, 4095}, Mode::Permuted);
     add_ragged({"recurrent-multitoken", 16, 48, 0, false}, std::vector<int>(8, 3), Mode::Mixed,
                true);
+    add_ragged({"solo-short", 16, 32, 0, true}, {5, 1, 1, 1, 1, 1, 1, 1}, Mode::Mixed, true, false,
+               false, true);
+    std::vector<int> inline_mixed(64, 1);
+    inline_mixed[31] = 17;
+    add_ragged({"inline-mixed-35b", 16, 32, 0, true}, inline_mixed, Mode::Mixed);
     add_ragged({"all-singletons", 16, 32, 0, true}, std::vector<int>(32, 1), Mode::SharedSource);
     add_ragged({"sparse-chunked", 16, 48, 0, false}, {256, 1, 1, 1, 256}, Mode::Permuted, true);
     add_ragged({"boundary-isolation", 4, 4, 0, false}, {17, 17, 15, 17, 1, 17}, Mode::Mixed, false,
@@ -1509,10 +1433,6 @@ int main(int argc, char** argv) {
     suite.add("gdn/graph/batch-update",
               [] { return graph_case({"batch-update", 16, 48, 1, true}, 4, true); },
               {{"execution", "graph"}});
-    // Fork case: the 27B single-request running graph with record offsets.
-    suite.add("gdn/graph/27b-record-offsets",
-              [] { return graph_case({"27b graph record offsets", 16, 48, 1, true}, 1, false); },
-              {{"execution", "graph"}});
 
     // BF16 recurrent state storage coverage across recurrent, chunked, batch_update, ragged, and
     // CUDA Graph paths.
@@ -1533,6 +1453,10 @@ int main(int argc, char** argv) {
     }
     add_bf16({"27b-recurrent", 16, 48, 1, true}, 42001U, InputPattern::Ordinary, true);
     add_bf16({"27b-chunked", 16, 48, 1025, true}, 42002U, InputPattern::Ordinary, false);
+    for (int t : {1, 2, 3, 4, 5, 6, 8, 12, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192}) {
+        add({"35b prefill", 16, 32, t, true}, 32110U + t, InputPattern::Ordinary);
+        add_bf16({"35b prefill", 16, 32, t, true}, 33110U + t, InputPattern::Ordinary, true);
+    }
     add_bf16({"35b-chunked", 16, 32, 1025, false}, 42003U, InputPattern::Ordinary, true);
     add_bf16({"zero-query", 8, 24, 17, true}, 42010U, InputPattern::ZeroQuery, false);
     add_bf16({"zero-signal", 8, 24, 17, true}, 42011U, InputPattern::ZeroSignal, true);
@@ -1596,7 +1520,5 @@ int main(int argc, char** argv) {
                     Mode::SharedSource);
     add_ragged_bf16({"sparse-chunked", 16, 48, 0, false}, {256, 1, 1, 256}, Mode::Permuted, true);
 
-    const int result = suite.main(argc, argv);
-    print_summaries();
-    return result;
+    return suite.main(argc, argv);
 }

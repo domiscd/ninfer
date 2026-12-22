@@ -5,34 +5,44 @@
 #include "ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh"
 #include "ops/common/cuda/pipeline.cuh"
 
+#include <cstdint>
+#include <stdexcept>
+
 namespace ninfer::ops::detail::hc::mix::fp8 {
 
-inline constexpr int kSegmentThreads = 64, kSegmentK = kTotal / kDownPartitions;
+inline constexpr int kSegmentThreads = 64;
 
-template <int Columns>
-struct SmallDownSchedule : Fp8A8TmaMmaSchedule<Columns, 32, 128, Columns / 16, 2, 2, 1> {
+template <int Rank, int Columns, int Rows = 16, int Parts = kDownPartitions>
+struct SmallDownSchedule
+    : Fp8A8TmaMmaSchedule<Columns, Rows, 128, Columns / 16, Rows / 16, 2, 1> {
     static constexpr std::size_t kPartialBytes =
-        std::size_t(kRank) * kDownPartitions * Columns * sizeof(float);
+        std::size_t(Rank) * Parts * Columns * sizeof(float);
 };
 
 // Every CTA owns one fixed row/K partition and publishes raw FP32 partials.
 // Partition scaling and nonlinearities belong to finish_small_down.
-template <int Columns>
-__global__ __launch_bounds__(SmallDownSchedule<Columns>::kThreads,
+template <int Width, int Rank, int Columns, int Rows = 16, int Parts = kDownPartitions,
+          bool WaitPdl = false>
+__global__ __launch_bounds__(SmallDownSchedule<Rank, Columns, Rows, Parts>::kThreads,
                              1) void down_small(const __grid_constant__ Fp8TmaDescriptors maps,
                                                 float* partials) {
-    if (threadIdx.x == 0) pdl::trigger_dependents();
-    using S            = SmallDownSchedule<Columns>;
-    constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
-    constexpr int Steps = kSegmentK / K;
-    static_assert(kSegmentK % K == 0 && kRank % Rows == 0);
+    if constexpr (!WaitPdl) {
+        if (threadIdx.x == 0) pdl::trigger_dependents();
+    }
+    using S                 = SmallDownSchedule<Rank, Columns, Rows, Parts>;
+    constexpr int Total     = Width * kStreams;
+    constexpr int SegmentK  = Total / Parts;
+    constexpr int K = S::kBlockK, Stages = S::kStages;
+    constexpr int Steps = SegmentK / K;
+    static_assert(Total % Parts == 0 && SegmentK % K == 0 && Rank % Rows == 0);
     extern __shared__ __align__(128) unsigned char storage[];
     auto* x           = storage;
     auto* w           = x + Stages * Columns * K;
     auto* full        = reinterpret_cast<std::uint64_t*>(storage + S::kStorageBytes);
     auto* empty       = full + Stages;
-    const int row     = blockIdx.x / kDownPartitions * Rows;
-    const int first_k = blockIdx.x % kDownPartitions * Steps;
+    const int row     = blockIdx.x / Parts * Rows;
+    const int first_k = blockIdx.x % Parts * Steps;
+    const int token0  = static_cast<int>(blockIdx.y) * Columns;
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int stage = 0; stage < Stages; ++stage) {
@@ -44,13 +54,17 @@ __global__ __launch_bounds__(SmallDownSchedule<Columns>::kThreads,
     __syncthreads();
     if (threadIdx.x < S::kProducerThreads) {
         if (threadIdx.x == 0) {
+            if constexpr (WaitPdl) {
+                pdl::wait_for_dependencies();
+                pdl::trigger_dependents();
+            }
 #pragma unroll
             for (int kt = 0; kt < Steps; ++kt) {
                 const int stage = kt % Stages;
                 common::cta_mbarrier_wait(empty + stage, 1U ^ ((kt / Stages) & 1U));
                 common::cta_mbarrier_arrive_expect_tx(full + stage, (Columns + Rows) * K);
                 common::tma_load_2d(x + stage * Columns * K, &maps.activation, (first_k + kt) * K,
-                                    0, full + stage);
+                                    token0, full + stage);
                 common::tma_load_2d(w + stage * Rows * K, &maps.weight, (first_k + kt) * K, row,
                                     full + stage);
             }
@@ -67,50 +81,55 @@ __global__ __launch_bounds__(SmallDownSchedule<Columns>::kThreads,
         __syncwarp();
         if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
     }
+    const int part = blockIdx.x % Parts;
 #pragma unroll
     for (int mt = 0; mt < S::kMmaTokens; ++mt) {
         const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
 #pragma unroll
         for (int mr = 0; mr < S::kMmaRows; ++mr) {
             const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
-            auto* out   = partials + blockIdx.x * Columns * Rows + token * Rows + r;
+            constexpr int TokenStride = Parts * Rank;
+            auto* out = partials + (std::int64_t(token0 + token) * Parts + part) * Rank + row + r;
             *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
-            *reinterpret_cast<float2*>(out + 8 * Rows) =
+            *reinterpret_cast<float2*>(out + 8 * TokenStride) =
                 make_float2(sum[mt][mr][2], sum[mt][mr][3]);
         }
     }
 }
 
+template <int Parts = kDownPartitions>
 inline int down_control_elements(int columns, bool injection) {
-    return columns * kDownPartitions * (injection ? kStreams + 1 : 1);
+    return columns * Parts * (injection ? kStreams + 1 : 1);
 }
 
 // Each K partition owns its activation scale and four original-BF16 injection dots.
 // Those scales are applied to the corresponding raw MMA partials before K reduction.
-template <bool Injection>
+template <int Total, bool Injection>
 __global__ __launch_bounds__(kSegmentThreads) void encode_segments(const __nv_bfloat16* input,
                                                                    const __nv_bfloat16* weight,
                                                                    std::uint8_t* codes,
                                                                    float* control, int columns) {
-    constexpr int Slots = kSegmentK / (2 * kSegmentThreads);
-    constexpr int Warps = kSegmentThreads / common::kWarpSize;
-    static_assert(kSegmentK % (2 * kSegmentThreads) == 0);
+    constexpr int SegmentK = Total / kDownPartitions;
+    constexpr int Slots    = SegmentK / (2 * kSegmentThreads);
+    constexpr int Warps    = kSegmentThreads / common::kWarpSize;
+    static_assert(Total % kDownPartitions == 0 && SegmentK % (2 * kSegmentThreads) == 0);
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const int token = blockIdx.x, part = blockIdx.y;
+    pdl::wait_for_dependencies();
     __nv_bfloat162 values[Slots];
     float dots[4]{}, maximum = 0;
 #pragma unroll
     for (int i = 0; i < Slots; ++i) {
-        const int k = part * kSegmentK + 2 * (tid + i * kSegmentThreads);
+        const int k = part * SegmentK + 2 * (tid + i * kSegmentThreads);
         values[i] =
-            *reinterpret_cast<const __nv_bfloat162*>(input + std::int64_t(token) * kTotal + k);
+            *reinterpret_cast<const __nv_bfloat162*>(input + std::int64_t(token) * Total + k);
         const auto value = __bfloat1622float2(values[i]);
         maximum          = fmaxf(maximum, fmaxf(fabsf(value.x), fabsf(value.y)));
         if constexpr (Injection) {
 #pragma unroll
             for (int stream = 0; stream < kStreams; ++stream) {
                 const auto w = __bfloat1622float2(
-                    *reinterpret_cast<const __nv_bfloat162*>(weight + stream * kTotal + k));
+                    *reinterpret_cast<const __nv_bfloat162*>(weight + stream * Total + k));
                 dots[stream] = fmaf(value.x, w.x, dots[stream]);
                 dots[stream] = fmaf(value.y, w.y, dots[stream]);
             }
@@ -134,9 +153,9 @@ __global__ __launch_bounds__(kSegmentThreads) void encode_segments(const __nv_bf
     const float inverse = scale > 0 ? 1.F / scale : 0.F;
 #pragma unroll
     for (int i = 0; i < Slots; ++i) {
-        const int k      = part * kSegmentK + 2 * (tid + i * kSegmentThreads);
+        const int k      = part * SegmentK + 2 * (tid + i * kSegmentThreads);
         const auto value = __bfloat1622float2(values[i]);
-        *reinterpret_cast<std::uint16_t*>(codes + std::int64_t(token) * kTotal + k) =
+        *reinterpret_cast<std::uint16_t*>(codes + std::int64_t(token) * Total + k) =
             __nv_cvt_float2_to_fp8x2(make_float2(value.x * inverse, value.y * inverse),
                                      __NV_SATFINITE, __NV_E4M3);
     }
@@ -152,78 +171,101 @@ __global__ __launch_bounds__(kSegmentThreads) void encode_segments(const __nv_bf
     }
 }
 
-// TMA partials have [row tile, partition, token, row] order. The SIMT route
+// TMA partials have token-major [token, partition, row] order. The SIMT route
 // uses [partition, token, row]. Both finish at the same public FP32 nonlinearities.
-template <bool Segmented, bool EncodeUp, bool Injection, int PartialColumns = kSmallColumns>
-__global__ __launch_bounds__(kUpGroup) void finish_small_down(
+template <int Rank, bool Segmented, bool EncodeUp, bool Injection, int GroupSize = kUpGroup,
+          int Parts = kDownPartitions, bool TriggerPdl = true>
+__global__ __launch_bounds__(GroupSize) void finish_small_down(
     const float* partial, const __nv_bfloat16* weights, const float* control, __nv_bfloat16* u,
     std::uint8_t* codes, float* scales, float* injection, int columns) {
-    if (threadIdx.x == 0) pdl::trigger_dependents();
-    pdl::wait_for_dependencies();
+    static_assert(Rank % GroupSize == 0);
     const int tid = threadIdx.x, token = blockIdx.y, group = blockIdx.x;
-    const int row = group * kUpGroup + tid;
-    float sum     = 0;
+    const int row = group * GroupSize + tid;
+    if constexpr (TriggerPdl) {
+        if (tid == 0) pdl::trigger_dependents();
+    }
+    // Preload weights, segment scales, and (for Segmented) injection dots from earlier kernels
+    // before waiting for down_small's partial writes.
+    const float w_scale = __bfloat162float(__ldg(weights + row)) * .25F;
+    float ctrl[Parts];
+    if constexpr (Segmented) {
+        const float* ctrl_row = control + token * Parts;
 #pragma unroll
-    for (int part = 0; part < kDownPartitions; ++part) {
-        if constexpr (Segmented) {
-            constexpr int Rows   = SmallDownSchedule<PartialColumns>::kBlockRows;
-            constexpr int Tokens = PartialColumns;
-            const float value    = partial[((row / Rows) * kDownPartitions + part) * Tokens * Rows +
-                                        token * Rows + row % Rows];
-            sum                  = fmaf(value, control[token * kDownPartitions + part], sum);
-        } else {
-            sum += partial[(std::int64_t(part) * columns + token) * (kRank + kStreams) + row];
+        for (int part = 0; part < Parts; ++part) ctrl[part] = __ldg(ctrl_row + part);
+        if constexpr (Injection) {
+            if (group == 0 && tid < kStreams) {
+                float dot = 0;
+#pragma unroll
+                for (int part = 0; part < Parts; ++part) {
+                    dot += __ldg(control + columns * Parts + (token * Parts + part) * kStreams +
+                                 tid);
+                }
+                injection[token * kStreams + tid] = 2.F * common::sigmoid(dot * .25F);
+            }
         }
     }
-    const float value = common::silu(sum * __bfloat162float(weights[row]) * .25F);
+    pdl::wait_for_dependencies();
+    float sum = 0;
+    if constexpr (Segmented) {
+        const float* partial_base = partial + std::int64_t(token) * Parts * Rank + row;
+#pragma unroll
+        for (int part = 0; part < Parts; ++part) {
+            sum = fmaf(__ldg(partial_base + part * Rank), ctrl[part], sum);
+        }
+    } else {
+#pragma unroll
+        for (int part = 0; part < Parts; ++part) {
+            sum += partial[(std::int64_t(part) * columns + token) * (Rank + kStreams) + row];
+        }
+    }
+    const float value = common::silu(sum * w_scale);
     if constexpr (EncodeUp) {
-        const float maximum = common::block_max_broadcast<kUpGroup>(fabsf(value));
+        const float maximum = common::block_max_broadcast<GroupSize>(fabsf(value));
         const float scale   = maximum > 0 ? maximum / 448.F : 0.F;
         const float inverse = scale > 0 ? 1.F / scale : 0.F;
-        codes[token * kRank + row] =
+        codes[token * Rank + row] =
             __nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3);
-        if (tid == 0) scales[token * (kRank / kUpGroup) + group] = scale;
+        if (tid == 0) scales[token * (Rank / GroupSize) + group] = scale;
     } else {
-        u[token * kRank + row] = __float2bfloat16_rn(value);
+        u[token * Rank + row] = __float2bfloat16_rn(value);
     }
-    if constexpr (Injection) {
+    if constexpr (Injection && !Segmented) {
         if (group == 0 && tid < kStreams) {
             float dot = 0;
 #pragma unroll
             for (int part = 0; part < kDownPartitions; ++part) {
-                if constexpr (Segmented)
-                    dot += control[columns * kDownPartitions +
-                                   (token * kDownPartitions + part) * kStreams + tid];
-                else
-                    dot += partial[(std::int64_t(part) * columns + token) * (kRank + kStreams) +
-                                   kRank + tid];
+                dot += partial[(std::int64_t(part) * columns + token) * (Rank + kStreams) + Rank +
+                               tid];
             }
             injection[token * kStreams + tid] = 2.F * common::sigmoid(dot * .25F);
         }
     }
 }
 
-template <int Tokens>
+template <int Rank, int Tokens>
 struct GroupedUpSchedule
     : Fp8A8MmaSchedule<Tokens, 32, kUpGroup, Tokens / 16, 64 / Tokens, 2, 2, Cache::cg, Cache::ca,
                        Fp8MmaFragmentPipeline::PingPong, Fp8MmaRaster::TokenFast> {
     static constexpr int kScaleOffset       = 2 * (Tokens + 32) * kUpGroup;
-    static constexpr int kWeightScaleOffset = kScaleOffset + Tokens * (kRank / kUpGroup) * 4;
+    static constexpr int kWeightScaleOffset = kScaleOffset + Tokens * (Rank / kUpGroup) * 4;
     static constexpr int kNormalizedOffset  = kWeightScaleOffset + 32 * 2;
     static constexpr int kSharedBytes       = kNormalizedOffset + Tokens * 32 * 2;
 };
 
 // Scales and normalized values enter shared memory with the first K group.
 // Their consumers then stay off the global-memory dependency path.
-template <int Tokens>
+template <int Width, int Rank, int Tokens>
 __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* input,
                                                             const float* input_scales,
                                                             const std::uint8_t* weights,
                                                             const __nv_bfloat16* weight_scales,
                                                             UpOutput output) {
-    using S            = GroupedUpSchedule<Tokens>;
-    constexpr int Rows = S::kBlockRows, Group = kUpGroup, Groups = kRank / Group;
+    using S             = GroupedUpSchedule<Rank, Tokens>;
+    using UpEpilogue    = A8UpEpilogue<Width>;
+    constexpr int Total = Width * kStreams;
+    constexpr int Rows = S::kBlockRows, Group = kUpGroup, Groups = Rank / Group;
     constexpr int Threads = S::kThreads;
+    static_assert(Rank % Group == 0 && Groups >= 2 && (Tokens * Groups) % 4 == 0);
     auto* shared          = common::shared_storage<S::kSharedBytes>();
     auto* x               = shared;
     auto* w               = x + S::kStages * Tokens * Group;
@@ -237,10 +279,10 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
         for (int i = 0; i < Rows * (Group / 16) / Threads; ++i) {
             const int row    = tid / (Group / 16) + i * Threads / (Group / 16);
             const int k      = tid % (Group / 16) * 16;
-            const int parent = row / (Rows / 4) * kWidth + row_begin / 4 + row % (Rows / 4);
+            const int parent = row / (Rows / 4) * Width + row_begin / 4 + row % (Rows / 4);
             common::cp_async<16, Cache::cg>(w + (slot * Rows + row) * Group +
                                                 fp8_mma_shared_byte<S>(row, k),
-                                            weights + parent * kRank + group * Group + k);
+                                            weights + parent * Rank + group * Group + k);
         }
     };
     const auto stage_input = [&](int slot, int group) {
@@ -251,7 +293,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
             const bool valid = row < output.columns;
             common::cp_async_zfill<16, Cache::ca>(
                 x + (slot * Tokens + row) * Group + fp8_mma_shared_byte<S>(row, k),
-                input + (valid ? row : 0) * kRank + group * Group + k, valid ? 16 : 0);
+                input + (valid ? row : 0) * Rank + group * Group + k, valid ? 16 : 0);
         }
         if (group == 0) {
             if (tid < Tokens * Groups / 4) {
@@ -261,14 +303,13 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
             }
             if (tid < kStreams)
                 common::cp_async<16, Cache::ca>(row_scales + tid * (Rows / kStreams),
-                                                weight_scales + tid * kWidth +
-                                                    row_begin / kStreams);
+                                                weight_scales + tid * Width + row_begin / kStreams);
             if (tid < Tokens * kStreams) {
                 const int token = tid / kStreams, stream = tid % kStreams;
                 const bool valid = token < output.columns;
                 common::cp_async_zfill<16, Cache::ca>(
-                    normalized + A8UpEpilogue::at<Tokens>(stream * (Rows / kStreams), token),
-                    output.z + std::int64_t(valid ? token : 0) * kTotal + stream * kWidth +
+                    normalized + UpEpilogue::template at<Tokens>(stream * (Rows / kStreams), token),
+                    output.z + std::int64_t(valid ? token : 0) * Total + stream * Width +
                         row_begin / kStreams,
                     valid ? 16 : 0);
             }
@@ -283,6 +324,7 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     stage_weight(0, 0);
     stage_weight(1, 1);
     pdl::wait_for_dependencies();
+    if (tid == 0) pdl::trigger_dependents();
     stage_input(0, 0);
     common::cp_commit();
     stage_input(1, 1);
@@ -316,11 +358,164 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
         if (group + 2 < Groups) stage(slot, group + 2);
     }
     const auto load = [&](int row, int token, int) {
-        return A8UpEpilogue::GateInput{
+        return typename UpEpilogue::GateInput{
             __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(
-                normalized + A8UpEpilogue::at<Tokens>(row, token))),
+                normalized + UpEpilogue::template at<Tokens>(row, token))),
             __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(row_scales + row))};
     };
-    A8UpEpilogue::finish<S, true>(output, shared, sum, row_begin, 0, load);
+    UpEpilogue::template finish<S, true>(output, shared, sum, row_begin, 0, load);
+}
+
+template <class Schedule>
+__device__ __forceinline__ std::int32_t fp8_mma_tile_linear(std::int32_t row_tile,
+                                                            std::int32_t token_tile,
+                                                            std::int32_t row_tiles,
+                                                            std::int32_t token_tiles) {
+    if constexpr (Schedule::kRaster == Fp8MmaRaster::RowFast) {
+        return token_tile * row_tiles + row_tile;
+    } else if constexpr (Schedule::kRaster == Fp8MmaRaster::TokenFast) {
+        return row_tile * token_tiles + token_tile;
+    } else {
+        constexpr int group_rows       = Schedule::kRasterGroupRows;
+        const std::int32_t group       = row_tile / group_rows;
+        const std::int32_t first_row   = group * group_rows;
+        const std::int32_t active_rows = min(group_rows, row_tiles - first_row);
+        return group * group_rows * token_tiles + token_tile * active_rows +
+               (row_tile - first_row);
+    }
+}
+
+inline constexpr int kFixedDownSplitParts  = 4;
+inline constexpr int kFixedDownWideMaxCtas = 256;
+
+// Fused split-K down reduction + SiLU(0.25 * x) + BF16 semantic round + FP8 E4M3 encode_up.
+// Uses a fixed width-independent K-split (kFixedDownSplitParts = 4) so prefill chunk widths
+// across A8Medium and A8Wide remain bit-identical while eliminating intermediate BF16 u traffic.
+template <class Schedule, int Rank>
+__global__ __launch_bounds__(256) void finish_split_k_down_encode_up_kernel(
+    const float* partials, const __nv_bfloat16* weight_scales, std::uint8_t* codes, float* scales,
+    Fp8TmaSplitKPlan plan, int token_offset, int slab_tokens) {
+    constexpr int BT    = Schedule::kBlockTokens;
+    constexpr int BR    = Schedule::kBlockRows;
+    constexpr int Slots = (Rank + 255) / 256;
+    static_assert(Rank % BR == 0 && Rank % 2 == 0);
+
+    const int local = static_cast<int>(blockIdx.x);
+    const int token = token_offset + local;
+    const int tid   = static_cast<int>(threadIdx.x);
+    if (local >= slab_tokens) {
+        for (int row = tid; row < Rank; row += 256) {
+            codes[std::int64_t(token) * Rank + row] = 0;
+        }
+        if (tid == 0) scales[token] = 0.0F;
+        return;
+    }
+
+    const int row_tiles   = Rank / BR;
+    const int token_tiles = (slab_tokens + BT - 1) / BT;
+    const int token_tile  = local / BT;
+    const int token_local = local - token_tile * BT;
+    // Read down activation scale before block_max_broadcast's barrier; thread 0 writes the new
+    // up activation scale to scales[token] only after that barrier.
+    const float x_scale = scales[token];
+
+    float vals[Slots];
+    float maximum = 0.0F;
+#pragma unroll
+    for (int slot = 0; slot < Slots; ++slot) {
+        const int row = tid + slot * 256;
+        if (row < Rank) {
+            const int row_tile  = row / BR;
+            const int local_row = row - row_tile * BR;
+            const int tail =
+                fp8_mma_tile_linear<Schedule>(row_tile, token_tile, row_tiles, token_tiles);
+            const int first = plan.first_part(tail);
+            const int parts = plan.parts(tail);
+            float sum       = 0.0F;
+            const float* base =
+                partials + std::size_t(first) * BT * BR + token_local * BR + local_row;
+            for (int part = 0; part < parts; ++part) {
+                sum += base[std::size_t(part) * BT * BR];
+            }
+            const float scaled = sum * x_scale * fp8_row_scale(weight_scales + row);
+            const float v = __bfloat162float(__float2bfloat16_rn(common::silu(scaled * 0.25F)));
+            vals[slot]    = v;
+            maximum       = fmaxf(maximum, fabsf(v));
+        } else {
+            vals[slot] = 0.0F;
+        }
+    }
+
+    const float bound = common::block_max_broadcast<256>(maximum);
+    const float scale = bound > 0.0F ? bound / 448.0F : 0.0F;
+    const float inv   = scale > 0.0F ? 1.0F / scale : 0.0F;
+
+#pragma unroll
+    for (int slot = 0; slot < Slots; ++slot) {
+        const int row = tid + slot * 256;
+        if (row < Rank) {
+            codes[std::int64_t(token) * Rank + row] = static_cast<std::uint8_t>(
+                __nv_cvt_float_to_fp8(vals[slot] * inv, __NV_SATFINITE, __NV_E4M3));
+        }
+    }
+    if (tid == 0) scales[token] = scale;
+}
+
+template <class Schedule, int Rank>
+bool try_launch_split_k_down_and_encode_up(const Fp8A8OperandsT<__nv_bfloat16>& down_op,
+                                           LinearBf16Output down_out, Fp8A8Workspace encoded,
+                                           int up_columns, cudaStream_t stream) {
+    if constexpr (Schedule::kSplitWaveCtas <= 0) return false;
+    if (down_op.tokens > common::kCudaGridYLimit * Schedule::kBlockTokens) return false;
+    validate_fp8_operands<Schedule>(down_op);
+    if (down_op.rows != Rank || down_op.rows % Schedule::kBlockRows ||
+        down_op.k % Schedule::kBlockK) {
+        return false;
+    }
+    const int k_tiles = down_op.k / Schedule::kBlockK;
+    if (k_tiles < kFixedDownSplitParts || k_tiles % kFixedDownSplitParts != 0) return false;
+    const int row_tiles = down_op.rows / Schedule::kBlockRows;
+    const int max_token_tiles =
+        Schedule::kSplitWaveCtas / (row_tiles * kFixedDownSplitParts);
+    if (max_token_tiles < 1) return false;
+    if (!encoded.partials || reinterpret_cast<std::uintptr_t>(encoded.partials) % 16) {
+        throw std::invalid_argument("FP8 TMA split-K requires aligned caller partials");
+    }
+    const Fp8TmaDescriptors descriptors{
+        fp8_tma_map(down_op.x, down_op.tokens, down_op.k, Schedule::kBlockTokens,
+                    Schedule::kBlockK),
+        fp8_tma_map(down_op.codes, down_op.rows, down_op.k, Schedule::kBlockRows,
+                    Schedule::kBlockK)};
+    const int slab_max_tokens = max_token_tiles * Schedule::kBlockTokens;
+    for (int token_offset = 0; token_offset < down_op.tokens; token_offset += slab_max_tokens) {
+        const int slab_tokens      = std::min(slab_max_tokens, down_op.tokens - token_offset);
+        const int slab_token_tiles = common::div_up(slab_tokens, Schedule::kBlockTokens);
+        const int slab_blocks      = row_tiles * slab_token_tiles;
+        const Fp8TmaSplitKPlan plan{0, slab_blocks, slab_blocks * kFixedDownSplitParts};
+        const auto invoke = [&]<bool Full>() {
+            constexpr auto kernel =
+                fp8_a8_tma_mma_kernel<Schedule, Full, LinearBf16Output, DownEpilogue, true,
+                                      Fp8IdentityRows, __nv_bfloat16>;
+            constexpr int bytes =
+                fp8_tma_scratch_bytes<Schedule, DownEpilogue> + Schedule::kBarrierBytes;
+            const int dynamic = common::prepare_shared<bytes, kernel, true>();
+            kernel<<<plan.split_ctas, Schedule::kThreads, dynamic, stream>>>(
+                descriptors, down_op, down_out, DownEpilogue{}, Fp8IdentityRows{}, token_offset,
+                slab_tokens, plan, encoded.partials);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        if (slab_tokens % Schedule::kBlockTokens == 0)
+            invoke.template operator()<true>();
+        else
+            invoke.template operator()<false>();
+        const int pad_tokens =
+            (token_offset + slab_tokens == down_op.tokens) ? (up_columns - down_op.tokens) : 0;
+        finish_split_k_down_encode_up_kernel<Schedule, Rank>
+            <<<slab_tokens + pad_tokens, 256, 0, stream>>>(encoded.partials, down_op.scales,
+                                                           encoded.codes, encoded.scales, plan,
+                                                           token_offset, slab_tokens);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return true;
 }
 } // namespace ninfer::ops::detail::hc::mix::fp8

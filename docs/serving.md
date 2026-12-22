@@ -58,6 +58,11 @@ Vision is disabled by default: its weights and Vision-specific unified-workspace
 allocated, and media requests and token-count requests fail with HTTP 400 `vision_disabled`. Add
 `--vision` when the server must accept image or video input. Speculative residency is likewise
 frozen by `--spec mtp|dflash|dflash2|dspark` and `--draft-tokens`; omitting `--spec` loads no speculative backend.
+[Muse Glimmer 1.5](maintainer/muse-glimmer.md) supports `--spec dflash2` with 1 to 15
+draft tokens and `--proposal-head full`, optionally together with `--vision` for images
+or video. Its global and sliding KV caches both require `bf16`. Set Host context capacity
+to zero. The model uses up to 20 sampling candidates in NInfer (the checkpoint specifies 64).
+
 `dspark` is Inkling-2-Mini's backend and uses `--proposal-head full`. Verification length follows
 `--spec-length-policy`: the fork defaults to `fixed` on every entry point, while `adaptive` adds a
 startup cost calibration and lets the Engine shorten or bypass verification per row.
@@ -66,6 +71,51 @@ with `--vision`; each accelerates generated-text decode after multimodal prefill
 and prefill remain outside speculative acceleration. A later request cannot enable a capability
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
+
+## LightOnOCR
+
+[LightOnOCR-3-0.8B](https://huggingface.co/lightonai/LightOnOCR-3-0.8B) uses the dense Qwen3.5
+model on RTX Blackwell. Convert an existing local checkpoint with its tokenizer, chat template
+and processor resources. The recipe keeps a single BF16 vocabulary tensor shared by the
+embedding and language head. Use BF16 KV for its eight query heads and two KV heads.
+The converter reads the image and video settings from the standalone processor files
+when available. It fills missing settings from the corresponding nested objects in
+`processor_config.json`. Explicit resource overrides take precedence.
+
+```bash
+python -m tools.convert --model /models/LightOnOCR-3-0.8B \
+  --recipe lightonocr_3_0_8b --components text,vision --name lighton-ocr-3-0.8b \
+  --device cpu --out models/lighton.ninfer
+./build/rtx5090-release/apps/ninfer-serve models/lighton.ninfer \
+  --model-id lighton-ocr-3-0.8b --host 127.0.0.1 --port 18102 \
+  --vision --no-thinking --max-context 16384 --prefill-chunk 4096 \
+  --max-concurrency 12 --kv-dtype bf16 --context-capacity 2GiB \
+  --host-cache-capacity 0B --no-prefix-reuse
+```
+
+Send one user message with an `image_url` part to `/v1/chat/completions` for transcription.
+Pass a PNG or JPEG data URI as `image_url.url`. Use `chat_template_kwargs.enable_thinking=false`
+if the server was started without `--no-thinking`. The artifact has no MTP weights.
+
+For parallel service, copy the `sidecars` entry from the
+[supervisor example](../apps/ninfer-supervisor/supervisor.lightonocr.example.json)
+into the supervisor configuration. Set the executable, working directory, model path, and
+unused loopback port on the target host. The two port settings must match. Preserve the
+main engine configuration and any other sidecars. The complete example monitors an existing
+main engine and manages only OCR. Check the OCR process on its own `/health` and `/v1/models`
+endpoints. Each process reserves its own GPU memory. The context budget excludes weights,
+vision workspace, CUDA graphs and other fixed allocations. On a 32 GiB card that also hosts a
+generation engine, give each sidecar `--desktop-reserve 1GiB --memory-headroom 256MiB`; the
+engine default reserve is 8 GiB and refuses to start a sidecar once the main engine is resident.
+
+Keep the sidecar ID `lighton-ocr` and model ID `lighton-ocr-3-0.8b` for the
+[Windows document reader](windows-app.md#document-reader). After restarting the
+supervisor, choose **Monitor → Sidecars → Test OCR** to try a sample. The supervisor
+reads the sidecar list at startup. Select **Rates** to inspect its own throughput.
+
+When serving this model as the main engine, the supervisor reads the decoder dimensions
+from the artifact before offering 9–12 concurrent requests. Those batch sizes require BF16
+KV, FP32 recurrent state and speculation off. The Engine validates the profile at startup.
 
 ## Docker
 
@@ -105,6 +155,8 @@ docker run --rm \
 | `POST /v1/score` | closed-set scoring of isolated questions against one shared prefix |
 | `POST /v1/hidden_states` | per-token hidden states of a prompt at up to 8 layers, from one prefill pass |
 | `POST /v1/rerank` | Jina-shaped document reranking scored by an in-process System One Choice |
+| `POST /v1/embeddings` | OpenAI-compatible dense text & multimodal (image/video/audio) embeddings (`float` / `base64`, Matryoshka `dimensions`, strict overflow) |
+| `POST /api/embed` | Ollama-compatible dense text embeddings (`truncate` default `true`, Matryoshka `dimensions`) |
 | `POST /v1/responses` | OpenAI Responses Core generation, state, typed Items, and SSE |
 | `POST /v1/responses/input_tokens` | Responses prompt-token count without generation |
 | `GET /v1/responses/{id}` | retrieve a locally stored terminal Response |
@@ -120,6 +172,11 @@ docker run --rm \
 | `POST /admin/quiesce` | hold the Engine still at an execution boundary (diagnostic) |
 | `GET /admin/residency` | model residency and idle-unload limit |
 | `POST /admin/residency` | change the idle-unload limit of the running server |
+| `GET /admin/overlays` | loopback-only inventory of loaded runtime overlays, `base_artifact_id`, and server default |
+| `POST /admin/overlays` | loopback-only hot-load of a `.ninfer-overlay` file at an Engine quiescence boundary |
+| `DELETE /admin/overlays/{id}` | loopback-only hot-unload of a loaded runtime overlay (returns HTTP 409 while active) |
+| `POST /admin/overlays/default` | loopback-only update of the default overlay stack applied when requests specify none |
+| `POST /v1/overlays/patch-ple` | loopback-only in-VRAM sparse 72-byte NF4 PLE scratch row patch and revert |
 
 `GET /health` returns HTTP 200 with `"status":"ok"` while the Engine can accept work. After an
 Engine-wide failure it returns HTTP 503 with `"status":"unavailable"`. Temporary queue
@@ -198,8 +255,9 @@ The endpoint supports:
 - function tools, optional `strict:true` argument schemas, `tool_choice` `auto`/`none`/`required`,
   named selection, `allowed_tools`, and `parallel_tool_calls`; assistant tool-call history,
   tool-result messages, and legacy function-call history;
-- the top-level `reasoning_effort` field, and llama.cpp's `thinking_budget_tokens` (a positive
-  reasoning budget, or `-1` for none) for requests that think;
+- the top-level `reasoning_effort` field, llama.cpp's `thinking_budget_tokens` (a positive
+  reasoning budget, or `-1` for none), and opt-in `thinking_loop_guard` (boolean, default `false`)
+  for requests that think;
 - `enable_thinking` and `preserve_thinking`, either at top level or in
   `chat_template_kwargs`;
 - Assistant `reasoning_content` and `reasoning` history aliases.
@@ -421,6 +479,13 @@ candidate), which prefills and publishes the prefix once; the remaining question
 a time against that prefix, read-only in the context cache. The published prefix stays in the
 cache under normal retention, so a later call over the same `messages` starts warm.
 
+When a parallel call group is immediately followed by one result per call, Chat
+Completions matches unique, nonempty `tool_call_id` values and renders the results in
+declaration order. This keeps repeated calls to the same function distinguishable
+in templates such as Muse Glimmer's, which only print the function name. Media and
+explicit cache markers move with their result. Incomplete or ambiguous groups keep
+the input order.
+
 A string `name` on a `tool` message is accepted as an ignored, output-neutral compatibility
 extension for clients that mirror the function name onto tool results. It does not participate in
 tool identity, prompt rendering, or output. Non-string values are malformed; non-empty names on
@@ -495,19 +560,55 @@ and vision encoder.
 
 `messages` is in Chat Completions format, including image parts, and goes through the model's
 chat template. `model` is optional. `enable_thinking` defaults to `false`; a
-`chat_template_kwargs` object replaces it when present.
+`chat_template_kwargs` object replaces it when present. Tool definitions (`tools`),
+`tool_choice`, `parallel_tool_calls` and `reasoning_effort` follow Chat Completions
+validation and contribute to the rendered prompt. Supply the same options when
+matching a generation request to its hidden states.
 
 Name the layers with `layers`, an array of 1 to 8 integers, or with a single `layer`; sending
-both is an error, and sending neither reads the final normalized state.
+both is an error, and sending neither reads the final normalized state (when `tap_point` is
+omitted or `"post_layer"`).
 
-| Layer | Hidden state |
+An optional `tap_point` field selects which per-block hook point is captured:
+
+| `tap_point` | Captured tensor | Allowed layers | Values per token on Qwen4 |
+|---|---|---|---:|
+| `"post_layer"` (default) | residual stream after the block (`0..N-1`), raw embedding (`-2`), or final normalized state (`-1`) | `-2`, `-1`, `0..N-1` | `streams x hidden_size` (`-2`, `0..N-1`) or `hidden_size` (`-1`) |
+| `"attn_input"` | pre-attention RMSNorm input fed into the mixer | `0..N-1` (explicit) | `hidden_size` |
+| `"attn_output"` | attention / mixer output (after active overlays) | `0..N-1` (explicit) | `hidden_size` |
+| `"mlp_input"` | pre-MLP RMSNorm input fed into the FFN / MoE | `0..N-1` (explicit) | `hidden_size` |
+| `"mlp_output"` | FFN / MoE output (after active overlays) | `0..N-1` (explicit) | `hidden_size` |
+
+Block tap points (`attn_input`, `attn_output`, `mlp_input`, `mlp_output`) require explicit
+non-negative block indices (`0..N-1`) and are supported on Qwen4Exp and Muse Glimmer.
+On Muse Glimmer all taps have 6,656 values. `-2` returns the normalized embedding or
+injected visual feature. Projection output taps precede their sandwich post-normalization.
+The final norm (`-1`) can be combined with any other post-layer tap.
+
+| Layer | Hidden state (`tap_point: "post_layer"`) |
 |---|---|
 | `0` to `N-1` | the residual stream after that block |
 | `-1` | the output of the final normalization |
 | `-2` | the input embeddings, before the first block |
 
-The request reads the prompt cache without writing to it. `prompt tokens x layers` may not
-exceed 262,144.
+On the Qwen4 architecture (Qwen4-35B-A3B and Qwen3.8-Flash-Next) the residual stream is several
+parallel streams, so a residual tap returns all of them: `hidden_size` in the header is the
+stream count times the model's hidden size (4 x 2,048 = 8,192 for Qwen4-35B-A3B), and each
+token's row holds the streams one after another.
+
+| Layer on Qwen4 | Hidden state | Values per token |
+|---|---|---:|
+| `0` to `N-1` | the streams after that block: the output of that decoder layer in the reference implementation | streams x hidden size |
+| `-2` | the streams before the first block: every stream holds the input embedding, or the vision feature at an image position | streams x hidden size |
+| `-1` | the mixed and normalized output that the output head reads (`last_hidden_state`) | hidden size |
+
+One response has one `hidden_size`, so on Qwen4 `-1` cannot be combined with other layers; such
+a request is refused with status 400.
+
+The request runs its own prefill: it neither reuses a cached prefix nor writes one.
+`prompt tokens x layers` may not exceed 262,144. A Qwen4 residual layer is four times as wide
+as the final output, so the same token and layer count returns four times the bytes (16,384
+per token and layer on Qwen4-35B-A3B).
 
 The response is `application/octet-stream` in three parts:
 
@@ -522,7 +623,8 @@ The response is `application/octet-stream` in three parts:
 | `seq_len` | prompt tokens, after the chat template and image expansion |
 | `num_layers`, `layers` | how many layers, and which, in payload order |
 | `layer` | the block index when one non-negative `layer` was asked for, else `null` |
-| `hidden_size` | values per token per layer |
+| `tap_point` | the resolved tap point (`"post_layer"`, `"attn_input"`, `"attn_output"`, `"mlp_input"`, or `"mlp_output"`) |
+| `hidden_size` | values per token per layer; on Qwen4 see the tables above |
 | `dtype` | `"bf16"` |
 | `token_ids` | the prompt's token ids |
 | `token_types` | per token: `0` for text, `1` for an image position |
@@ -647,6 +749,28 @@ capacity extends past the cap but cannot fit the complete tokenizer-derived cont
 post-close model token, preparation is rejected with HTTP 400 code
 `thinking_budget_capacity_insufficient` rather than partially inserting control. The server does
 not promise that the model will emit nonempty content or a tool call after the marker.
+
+For Chat Completions, top-level `thinking_loop_guard: true` (default `false`) enables an opt-in
+bounded per-request reasoning loop detector while thinking remains open. It tracks repeated
+whitespace-normalized complete frames (`\n\n` or `</tool_call>`, at least 80 bytes, preserving
+digits and arguments verbatim) and shift-invariant 64-token rolling windows on committed tokens
+only, discarding speculative previews. When a repetition threshold is reached and enough output
+budget remains for the complete canonical closing sequence plus one post-close model token, Engine
+injects the same canonical closing sequence via target control without promoting reasoning XML into
+executable calls; if remaining capacity is insufficient, generation terminates normally at the
+output/context limit instead of inserting partial control. `thinking_loop_guard` composes with
+`thinking_budget_tokens` (whichever fires first closes reasoning), is ignored when thinking is
+disabled, and records `thinking_control_reason` (`"none"`, `"budget"`, or `"loop_guard"`) alongside
+`thinking_control_applied` in request logs.
+
+Muse Glimmer accepts `low`, `medium`, `high` and `xhigh` (default). `none` or
+`enable_thinking: false` directs a new assistant message to the user when no tools are
+available. With tools, the prompt ends with an empty private block followed by a new
+recipient header. This adds prompt tokens and generates no reasoning tokens. The tool
+choice policy still applies. `self`, `commentary` and `user` are reserved
+recipient names. ATEM function calls become typed OpenAI or Anthropic calls. Strict tools
+must specify a closed object and unambiguous string or JSON parameter types. See
+[the protocol and scoring notes](maintainer/muse-glimmer.md#frontend).
 
 For Chat Completions, top-level `reasoning_effort` and `chat_template_kwargs.reasoning_effort` name
 the same option and must agree. `reasoning_effort: "none"` requests disabled thinking with any
@@ -1409,29 +1533,45 @@ How the answer is produced:
    `Locate the object described as "<instructions>" in this image, and output its bbox
    coordinates in JSON format.` (`the main object` without instructions). The model answers
    `[{"bbox_2d": [x1, y1, x2, y2], ...}]` with integers 0 to 1000 relative to the image.
-2. One greedy generation, thinking off, continues the assistant turn after
-   ```` ```json\n[\n\t{"bbox_2d": [ ```` and is held by a regex constraint to four integers 0 to
-   1000 and the closing bracket, so it always parses. The box is left = x1/1000, top = y1/1000,
-   right = x2/1000, bottom = y2/1000, swapped into order; an edge pair of zero width is widened by
-   1/1000.
-3. `confidence` measures how spread each edge's value is. Every digit is one token, so an edge's
-   distribution over 0 to 1000 is a digit tree: a node's next-digit probabilities are read over
-   the whole vocabulary at one position, and the remaining mass ends the number (`100` may still
-   become `1000`). The generation's own candidate logprobs give every node on the greedy path;
-   each other node with path mass of at least 0.01 costs one one-token read from the cached
-   prefix. Each edge is scored with the Score confidence over 1,001 levels,
-   $1 - E|v - k| \,/\, (\lfloor 1001^2/4 \rfloor / 1001)$ with $k$ the edge's mode, and the box
-   takes its least certain edge. It ranks boxes; it is not a calibrated probability.
+2. One greedy generation, thinking off, with explicit neutral sampling penalties
+   (`presence_penalty = 0`, `frequency_penalty = 0`, `repetition_penalty = 1`) continues the
+   assistant turn after ```` ```json\n[\n\t{"bbox_2d": [ ```` and is held by a regex constraint to
+   four integers 0 to 1000 and the closing bracket, so it always parses. The box is left = x1/1000,
+   top = y1/1000, right = x2/1000, bottom = y2/1000, swapped into order; an edge pair of zero width
+   is widened by 1/1000.
+3. `confidence` measures how spread each edge's value is and is controlled by the NInfer
+   `policy.box_confidence` extension:
+   - `"tree"` (default): every digit is one token, so an edge's distribution over 0 to 1000 is a
+     digit tree where a node's next-digit probabilities are read over the whole vocabulary at one
+     position and the remaining mass ends the number (`100` may still become `1000`). The
+     generation's own candidate logprobs give every node on the greedy path; each other node with
+     path mass of at least 0.01 costs one one-token read from the cached prefix. Each edge is scored
+     with the Score confidence over 1,001 levels,
+     $1 - E|v - k| \,/\, (\lfloor 1001^2/4 \rfloor / 1001)$ with $k$ the edge's mode, and the box
+     takes its least certain edge. It ranks boxes; it is not a calibrated probability.
+   - `"greedy_path"`: zero extra continuation reads. Computes the same 1,001-level dispersion score
+     directly from the Pass 1 greedy-path digit distributions, keeping exact terminal leaves,
+     projecting each unexpanded prefix node to its same-scale midpoint at $\min(|g|, 3)$ digits,
+     anchored at the greedy coordinate $g$, and taking the minimum across the four edges.
+   - `"none"`: zero extra continuation reads and no Pass 1 logprob readout; returns
+     `"confidence": null`.
 4. `usage.output_tokens` counts the generated coordinate tokens. `usage.input_tokens` bills the
-   generation prompt and every read past its prefix-cache hit.
+   generation prompt and, in `"tree"` mode, every read past its prefix-cache hit.
 
-Box questions run after the other questions of a call and are not read through a `policy`. On 100
+Box questions run after the other questions of a call and do not use the Choice/Noul/Score
+`readout` or `reasoning_budget` decision policy (setting only `policy.box_confidence` does not emit
+`usage.policy`). On 100
 RefCOCO validation boxes the Qwen3.8-27B NVFP4 artifact answered with mean IoU 0.834, the same as
 its unconstrained Chat answer, in a median of 0.91 s per one-question call; see
-[Box measurements](decision-arcade.md#box-measurements). Box reads every coordinate one digit
-token at a time, as Qwen's tokenizer writes numbers. A model whose tokenizer merges digits, such
-as Inkling-2-Mini, answers a request with Box questions HTTP 400 `api_usage_error` ("Box
-questions need a model that writes numbers one digit per token") before running anything.
+[Box measurements](decision-arcade.md#box-measurements). For tokenizers that write digits one token
+at a time (Qwen), Box reads every coordinate through the digit tree. For `\p{N}{1,3}` tokenizers
+where every integer `0`..`999` is one token and `1000` is either one token or `["100", "0"]`
+(Muse Glimmer 1.5, Inkling-2-Mini), Box reads the full `0`..`999` (or `0`..`1000`) distribution
+directly in Pass 1 via NInfer's 1,024-candidate readout — adding at most one continuation read per
+edge when `"100"` has mass >= `0.01` and was not chosen greedily — using the same 1,001-level
+dispersion confidence. Any other tokenizer answers HTTP 400 `api_usage_error` ("Box questions need
+a model whose tokenizer writes 0..1000 as single-digit or 1-to-3-digit integer tokens") before
+running anything.
 
 ### Response
 
@@ -1519,6 +1659,12 @@ improvements for questions with at most 26 options (a Noul, a Choice of up to 26
   any other outcome leaves the distribution as it was. An escalated question costs seconds, so
   the budget is a per-request or per-deployment latency decision.
 
+- `"box_confidence": "tree" | "greedy_path" | "none"` (default `"tree"`, request-only) selects how
+  Box questions compute `confidence`: full cross-edge digit-tree reads (`"tree"`), zero-extra-read
+  uncertainty from the Pass 1 greedy digit logprobs (`"greedy_path"`), or skipping confidence
+  altogether with `"confidence": null` (`"none"`). Setting only `box_confidence` does not mark the
+  decision policy active or add `usage.policy`.
+
 `usage.policy` reports `readout`, the number of `escalated` questions and their
 `reasoning_tokens` whenever a policy was active. `usage.input_tokens` bills every readout and
 escalation prompt. On the 231 public JevBench items the averaged readout alone moved the
@@ -1534,7 +1680,7 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
 |---|---|---|
 | 422 | list of `{"type", "loc", "msg", "input"}` (and `"ctx"`) | the body is not valid JSON or is empty, or violates the schema: a missing or mistyped field, empty `questions`, a Score without levels, a null level, `assets` that is not a nonempty map of objects with string fields. Every violation is listed. |
 | 400 | message | `Question key cannot be empty.`, `Noul question must have criteria or instructions: <id>`, `Choice question must have at least one choice: <id>`, `Too many choices. Must have at most 255 choices.`, `Too many score levels. Must have at most 10 levels.`, `Too many box questions. Must have at most 64 box questions.` |
-| 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field or question type, an empty `model`, an invalid `temperature`; assets or a Box question without the `TypeSafe-Danger-Zone-Images: true` header, a Box without an image, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
+| 400 | `{"error_type": "api_usage_error", "message"}` | an unknown top-level field, `policy` field, or question type, an empty `model`, an invalid `temperature` or `policy` value (including `policy.box_confidence` outside `"tree"`, `"greedy_path"`, `"none"`); assets or a Box question without the `TypeSafe-Danger-Zone-Images: true` header, a Box without an image, an empty or whitespace reference, an unreferenced asset, a `type` other than `image`, a missing or unknown `format`, missing or invalid base64, an empty image; a multipart form without one JSON `request` part, a part no asset names, a part two assets name, an asset naming a missing part, a duplicate part name, an image part of another content type; a media failure such as an image the decoder rejects |
 | 400 | `{"error_type": "max_tokens_exceeded"}` | a branch longer than `--max-context`, or more than 8,192 questions |
 | 413 | `{"error_type": "api_usage_error", "message"}` | an image over 16 MiB (after base64 decoding); images over 32 MiB together, or over 32 MiB with every reference expanded (`state` counted once); more than 1,024 references to images; a reference over 1,024 UTF-8 bytes, references over 65,536 bytes together; or a body over `--max-request-size` |
 | 401, 403 | `{"error_type": "authentication_error", "message"}` | with `--api-key`: a wrong key (401) or none (403) |
@@ -1556,8 +1702,12 @@ Errors use FastAPI's `{"detail": ...}` body with the statuses Jev returns:
    prefills it once and publishes it. Later branches read it and prefill only their own question.
 4. A Choice with letter-digit labels also publishes its question, so each letter branch prefills
    only the answer opener and one letter.
-5. Box questions run after the others. A Box generation publishes its question, image included,
-   and each confidence read prefills only the answer head, the earlier coordinates and its digits.
+5. Box questions run after the others. In `"tree"` mode, a Box generation checkpoints its answer
+   head so each confidence read prefills only the earlier coordinates and its digits. When
+   `policy.box_confidence` is `"greedy_path"` or `"none"`, Pass 2 tree reads and the answer-head
+   checkpoint are skipped; an unkeyed single-question Box call also runs read-only without a
+   mid-prompt `state` split (while multi-question calls and calls carrying `X-Prompt-Cache-Key`
+   still publish the shared `state` prefix).
 6. Branches run one after another as separate Engine requests, so a call's latency grows with its
    question count, with the letters of a large Choice and with a Box's confidence reads. Jev
    evaluates a whole call in one pass.
@@ -2133,8 +2283,29 @@ mutually exclusive Host phases as `engine_timing.host_exposed_seconds` and their
 `scheduler_yield_seconds` counts yield/relock time separately. `executor_flush_seconds` repeats
 the `executor_flush` phase already included in `total`. `work_class_seconds` reports Host and
 scheduler-yield times for decode, prefill, and control.
-`detail_subset_seconds` and `detail_invocations` expose stats-publication work; these detail values
-are already contained in a top-level Host phase and must not be added to `total`.
+`detail_subset_seconds`, `detail_invocations`, and `detail_microseconds_per_invocation`
+report worker time inside these operations. The detail times overlap the Host phases above.
+Do not add them to `total` or assume they all belong to the control work class.
+
+| Detail | Measurement boundary |
+|---|---|
+| `stats_publication` | Building a statistics snapshot |
+| `reclaim_exec` | Reclaim for a resident execution unit, including any new cursor setup |
+| `reclaim_admit` | Reclaim after a failed admission or restore reservation, including any new cursor setup |
+| `prepare_semantic_capture` | Processing one offered capture, including skips, retries and preservation. The initial Session query is outside this timer |
+| `candidates` | ResourceManager admission source lookup before lane-specific ordering |
+
+`host_work.reclaim` reports interval counts. `reclaim_calls` counts ResourceManager reclaim
+entries. `capture_probes` counts capture budget quotes, `capture_rejected` the rejected subset,
+and `capture_preserve_calls` preservation attempts. One capture can try multiple quotes.
+`start_demote_started`, `start_demote_deferred` and `start_demote_stale` distinguish submitted
+transactions from retries. `demotion_tier_stops` and `demotion_waiting_stops` count failed
+priority and waiting checks during combining, including headroom attempts. A single transaction
+can cover multiple sources. For actual transfer volumes, use `context_cache.kv_pools[].transfers.d2h`
+(`page_groups`, `copy_operations`) and `context_cache.state_transfers.d2h` (`images`,
+`copy_operations`). Completion can fall in a different interval from submission. The admin
+snapshot exposes cumulative counts and nanoseconds under `host_work`.
+
 Per-round, per-row-round, and per-invocation normalized values are
 `null` when their denominator is zero. Pretty throughput contains nonzero token rates and counts,
 the current running/prefill/decode-ready composition, nonzero waiting/materialization/terminal
@@ -2146,9 +2317,12 @@ raw counters and seconds over rounded stderr rates.
 
 ## Execution behavior
 
-The server owns one resident Engine with `1..8` execution lanes fixed at startup. At each decode
+The server owns one resident Engine with a fixed number of execution lanes. The normal range
+is `1..8`. The [compact OCR profile](#lightonocr) accepts up to 12 on RTX Blackwell with BF16
+KV, FP32 recurrent state and no speculative decoding. At each decode
 boundary, eligible decode-ready requests form one compact batch, processed by one model traversal
-and, when graphs are enabled, one exact-batch CUDA Graph replay. A
+and, when graphs are enabled, one CUDA Graph replay. Nine and eleven active lanes use
+ten- and twelve-row graphs respectively, with the unused row masked. A
 request joins that batch only after its single-request prefill finishes; when it completes or is
 cancelled, the next boundary rebuilds the batch without an empty row.
 
@@ -2239,7 +2413,145 @@ facts. Events uses SSE with at most four subscribers, each bounded to 64 events 
 Supervisor remains the workstation control surface; the separate upstream dashboard
 is not activated as a second application.
 
+## Runtime overlays
+
+Qwen4Exp serving supports hot-loaded `.ninfer-overlay` v1 artifacts:
+
+- `subspace_v1`: output subspace projections with optional MPOA row-norm scales and selective
+  `routed_expert_mask`;
+- `ple_engram_v1`: per-request L2-resident NF4 PLE row overrides;
+- `lora_v1`: per-layer dense residual adapters (`attn_in_out`, `mlp_in_out`), per-projection
+  adapters (`attn_out`, `shared_mlp_down` with optional MPOA `row_norm_scale`), and shared-B
+  sparse-expert MoE down adapters (`routed_mlp_down` with `expert_indices`, `lora_A`,
+  `lora_B_shared`) — rank `1..256`, `BF16`/`F32` weights, optional `lora_bias`, `activation`
+  `none`/`relu`/`silu`, and `norm_input`. Unknown `lora_v1` tensor targets return HTTP 501
+  `unsupported`.
+- `kb_cartridge_v1`: host-CPU knowledge cartridges (`kb.manifest_json`) with entity + BM25
+  retrieval and `B_user_prefix` prompt injection (zero VRAM, composable with GPU overlays).
+
+Overlays validate `base_artifact_id` against the active `.ninfer` v3 artifact (when non-empty), run
+without modifying base weights, compose per request across `subspace_v1`, `lora_v1`, and
+`ple_engram_v1`, isolate prefix-cache domains by a deterministic 128-bit SHA-256 + quantized-scale
+signature (`{0, 0}` for Stock), and keep Stock and `ple_engram_v1` on the untouched Stock CUDA Graph
+while capturing a lazy dedicated `overlay_graphs` suite for `subspace_v1` / `lora_v1` topologies.
+
+Configure startup overlays with repeatable `--overlay ID=PATH|PATH`, `--overlay-dir DIR`, and
+`--default-overlay SPEC`, or hot-manage them from loopback clients via `GET /admin/overlays`,
+`POST /admin/overlays` (`{"id","path"}`), `DELETE /admin/overlays/{id}`, and
+`POST /admin/overlays/default` (`{"default":"..."}` or `{"overlays":[{"id","scale"}]}`).
+Loopback training loops may also patch/revert sparse 72-byte NF4 PLE rows in place via
+`POST /v1/overlays/patch-ple`.
+
+Per-request selection works across `/v1/chat/completions`, `/v1/responses`, `/v1/score`, and
+`/v1/hidden_states` via either:
+
+- **Model suffix:** `<model>:<ov1>+<ov2>` or `<model>+<ov1>+<ov2>`, with optional `@scale`
+  (e.g. `Qwen4-35B-A3B:style@0.85+kb`) or `:stock` to bypass any server default; or
+- **Explicit JSON field:** `"ninfer_overlays": [{"id": "style", "scale": 0.85}]` (`[]` forces
+  Stock). Supplying both a model suffix and `ninfer_overlays` returns HTTP 400.
+
+`GET /v1/models` advertises loaded overlay aliases (`<model>:<id>`, plus `<model>:stock` when a
+server default overlay is active). Structured request logs (`requests.jsonl`) record
+`request.requested_model`, `request.overlays`, and `request.overlays_source` (`client`,
+`server_default`, or `stock`).
+
 Request JSONL schema is 31. Benchmark readers must use the matching source schema
 and correlate terminal records by response/request identity. Shared Context pool
 occupancy and request versus retained ownership are reported from actual backing;
 estimated token capacity is diagnostic and is not a fixed scheduling quota.
+
+## Linux supervisor
+
+Build the dashboard with `cmake --build build --target ninfer-supervisor -j`. Run it in
+the foreground with `build/apps/ninfer-supervisor/ninfer-supervisor --config supervisor.json`
+and open `http://127.0.0.1:8099/`. The HTML is embedded in the executable.
+
+For an engine already managed by systemd, use this configuration. Run the supervisor as
+a user that can write the log directory. Add `engine.api_key_file` for authenticated engine
+endpoints and `engine.request_log` to read the engine's request JSONL.
+
+```json
+{
+  "engine": {"unmanaged": true, "engine_host": "127.0.0.1", "engine_port": 8010, "device": 0},
+  "supervisor": {"host": "127.0.0.1", "port": 8099, "monitor_only": true, "logs_dir": "./supervisor-logs"}
+}
+```
+
+The monitor reconnects when the engine returns. Process controls return HTTP 409 in this
+mode. For a supervisor-owned engine, remove `unmanaged` and `monitor_only`, then set
+`engine.executable` to the path of `ninfer-serve`, `engine.workdir` to its working
+directory, and `engine.args` to its argument array, for example
+`["/models/model.ninfer", "--port", "8010"]`. Set `engine.auto_start` to `false` to bring up
+configured sidecars while leaving the engine stopped until the dashboard or `POST /api/start`
+starts it. The supervisor captures stdout and stderr
+in `engine.log`, applies the configured restart policy, and stops its child process group
+with SIGTERM at shutdown. A group that still runs after five seconds receives SIGKILL. For systemd, use the foreground command as `ExecStart` and set
+`WorkingDirectory` for any relative paths. SIGINT and SIGTERM shut down the dashboard.
+
+GPU memory and per-process allocations come from the NVIDIA driver's NVML library when
+available. Process names and available host RAM come from `/proc`. The dashboard reports
+unavailable readings when the driver or container cannot expose them. Windows keeps its
+tray, login settings, and DXGI and PDH readings.
+
+## Embeddings
+
+When `ninfer-serve` loads an encoder-only embedding v3 artifact (such as `GemmaEmbedding2`), the
+Engine runs in `EnginePurpose::Embedding` mode with dynamic ragged micro-batching and bucketed
+CUDA Graph replay (`32..8192` tokens by default; oversized single sequences up to `max_context`
+fall back to eager execution, and oversized multi-document batches split transparently across the
+batch token cap). Generation endpoints (`POST /v1/chat/completions`, `/v1/responses`,
+`/v1/messages`, `/v1/score`, `/v1/rerank`, `/v1/systemone`, `/v1/hidden_states`) return HTTP 400
+on an embedding server, and embedding endpoints return HTTP 400 on a generation server.
+
+```bash
+./build/rtx5090-release/apps/ninfer-serve models/embeddinggemma_2_bf16.ninfer \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --max-batch-tokens 8192
+```
+
+- `--max-batch-tokens N` sets the maximum ragged token capacity packed per GPU forward step
+  (default `8192`).
+- `--vision / --no-vision`: when a multimodal embedding v3 artifact carries a `vision` component
+  (e.g. `GemmaEmbedding2` converted with `--components auto` / `text,vision` / `text,vision,audio`),
+  `ninfer-serve` auto-loads the vision encoder by default (`GET /props` reports
+  `modalities.vision: true`, `modalities.video: true`). Pass `--no-vision` to omit vision weights
+  from VRAM (image/video requests then return HTTP 400 `vision_not_supported`).
+- `--audio / --no-audio`: when a multimodal embedding v3 artifact carries an `audio` component
+  (`gemma4_audio`, converted with `--components auto` / `text,audio` / `text,vision,audio`),
+  `ninfer-serve` auto-loads the audio encoder by default (`GET /props` reports
+  `modalities.audio: true`). Pass `--no-audio` to omit audio weights from VRAM (audio requests then
+  return HTTP 400 `audio_not_supported`). Text-only embedding artifacts load cleanly without extra
+  flags and report `modalities.vision: false`, `modalities.video: false`, `modalities.audio: false`.
+- `POST /v1/embeddings` follows the OpenAI embeddings contract plus dual multimodal input forms:
+  - **Text / token IDs**: `input` as a single string, array of strings, single array of token IDs,
+    or array of token-ID arrays (pre-tokenized inputs are forwarded verbatim).
+  - **OpenAI / vLLM multimodal**: `messages` array (chat-style `[{"role":"user","content":[...]}]`)
+    or `input` as a content-parts array (or batch of content-parts arrays / heterogeneous batch
+    mixing strings, content-parts arrays, and Sentence-Transformers dicts) with parts of type
+    `text`, `image_url` (`{"url": "data:...|https://...|file://", "max_soft_tokens": 70..1120}`),
+    `video_url` (`{"url": "...", "max_soft_tokens": 70..1120, "fps": (0..120], "max_frames": 1..256}`),
+    `audio_url` (`{"url": "data:...|https://...|file://"}`), and `input_audio`
+    (`{"data": "<base64>", "format": "wav|mp3|ogg|flac|m4a|opus|webm"}`).
+    `file://` URIs are restricted to loopback HTTP clients (non-loopback peers receive HTTP 400
+    `loopback_only`) and local-host paths only (remote hosts, UNC/SMB shares, and NUL bytes are
+    rejected). `system` messages accept `text` parts only.
+  - **Sentence-Transformers dict**: `input` as an object (or array of objects)
+    `{"text": "...", "image": "..."|[...], "video": "..."|[...], "audio": "..."|[...]}` with
+    optional `<|image|>` / `<|video|>` / `<|audio|>` placeholders (when omitted, media items are
+    appended in order).
+  - Top-level `max_soft_tokens`, `fps`, and `max_frames` set request-wide defaults (overridable per
+    item/part). Audio is decoded via LGPL FFmpeg (`libswresample`) to 16 kHz mono FP32 PCM with
+    strict byte and duration/sample caps.
+  - `encoding_format`: `"float"` (default) or `"base64"` (IEEE-754 little-endian `float32`).
+  - `dimensions`: optional Matryoshka truncation (`1..output_dim`, re-applying L2 normalization).
+  - Strict context validation: any sequence exceeding `max_model_len` returns HTTP 400.
+- `POST /api/embed` follows the Ollama embeddings contract:
+  - `input`: single string or array of strings.
+  - `truncate`: defaults to `true` (truncates inputs to `max_model_len`, preserving framing tokens);
+    `truncate: false` returns HTTP 400 on overflow.
+  - `dimensions`: optional Matryoshka truncation (`1..output_dim`, re-normalized).
+  - Returns `embeddings`, `prompt_eval_count`, `total_duration`, and `load_duration`.
+
+`ninfer-supervisor` also supports running embedding servers alongside a primary generation engine
+via the `sidecars[]` configuration list.

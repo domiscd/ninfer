@@ -7,7 +7,8 @@
 ## 1. 核心思路
 
 Engine 集中产生调度计划，通过 LocalExecutor 或 DistributedExecutor 驱动各 rank，
-启动固定 1–8 个 resident lanes。Hybrid 模型复用一个前缀，需要
+启动时通常固定 1–8 个 resident lanes。[紧凑 BF16 OCR 配置](../serving.md#lightonocr)
+最多可用 12 个。Hybrid 模型复用一个前缀，需要
 该位置的完整 recurrent state 和连续 KV 覆盖。KV 可以逐页共享，recurrent state 则是某个位置
 的完整恢复镜像。因此，缓存管理同时使用三个单位：
 
@@ -68,7 +69,7 @@ reader lease 保护实际读取的副本直至计算或传输完成；保留等�
 |---|---|
 | `max_context` | 单请求逻辑上下文上限 |
 | `context_capacity` | 每 rank Device Context 的总字节容量；`auto` 按启动预算求解 |
-| `max_concurrency` | 同时占用执行绑定的上限 C，范围 1–8 |
+| `max_concurrency` | 同时占用执行绑定的上限 C，通常为 1–8，紧凑 BF16 OCR 配置为 1–12 |
 | `context_cache.host_capacity_bytes` | Host State、KV、暂停快照和在途目的共用的 pinned 字节容量 |
 
 State 与各 history 的记录共用 Context backing，容量不预先按用途切分。模型声明记录布局与
@@ -183,6 +184,7 @@ Prefill、Replay、Control 共用同一对齐规则。DFlash context append 与�
   指定位置解释，不改成内容边界。
 - Responses 展开存储历史并规范化本次输入后应用策略；原始存储输入不携带新增自动 marker。
 - 允许模型自动结构位置的其他输入，Frontend 可提供 leading instructions、tools 等有限机会。
+- 允许自动检查点（`automatic_checkpoints`）且可发布续接的新请求，若 `PrefixStore` 精确匹配出超过已复用前沿至少 64 个 token 的边内分叉位置（且不切分媒体项），绑定时自动在该分叉前沿插入 `SharedPrefix` 捕获机会，并为其预置一次先前观察记录，使本次提交即可晋升为重复需求、后续同前缀请求从该分叉点直接复用。
 
 Source provenance、tokenizer 的精确 frontier 和完整媒体范围共同决定位置是否有效。字符串追加
 可能改变 BPE 尾 token，因此 source-part 位置仍须通过真实前缀匹配。协议参数见 [Serving](../serving.md)。
@@ -201,6 +203,13 @@ Engine 在跨过语义 frontier 前调用 Native 准备目的 state 与检查点
 同点兼有私有与共享用途时，共享部分不足仍可保留私有点。捕获属于可选缓存写入，回收须通过
 新增恢复收益与被替换内容的准入检查，不抢占 active 请求。没有合适空间就跳过保存，继续必要执行。
 已有兼容输入点直接携带；完整恢复许可生效期间跳过可选捕获，必要数学分界仍执行。
+
+启动 prefill 前准备语义捕获采用 `EssentialOnly` 回收策略：仅 mid-prompt 的必要前沿（显式/请求
+marker、结构发现、边内分叉发现或已有 follower 等待的共享前沿）允许触发同步回收；prompt 末端捕获与
+piggyback lane 仅使用立即可用空间，不足则推迟到 prefill 提交后（首 token 之后）重试。对于未缓存后缀
+短于 100 token 的普通 mid-suffix 边界，若不具备上述必要语义，不再为捕获切分 prefill。仅含 mid-prompt
+共享 marker 的单 token packed 候选 logprob 打分分支不再额外落盘末端 `InputReplay`/`Continuation`
+叶节点。
 
 ### 5.2 历史、Move 与 Fork
 
@@ -351,9 +360,11 @@ Device→Host 降级在排序前固定所需 Host 受害者，完整动作的净
 删除完整恢复内容时才是零损失，不能仅因 Device 来源得到保全就优先。提交前复核同一受害集合，
 变化后重新报价。
 
-只缺几页时，降级选取满足缺口的有限页组，State 和另一 typed pool 不因同属一条历史而全部搬走。
-有完整 Host 副本时直接释放 Device 副本；否则报价并申请 Host 目的。启动动作前重新验证内容和
-引用，完成后重新查询真实缺口。
+只缺几页时，降级按缺口类别分别规划有限页组，State、Main KV 与 MTP 等 typed pool 不因同属一条历史而
+混入同一降级动作；仅当目标类别不足时，才允许从兼容的冷供体按类转换补齐。必要执行触发单步 Device→Host
+降级且 Host 目标具备空闲余量（不引入额外 Host 驱逐）时，可在同一次事务内把同源冷页组扩展到有界 headroom
+上限（最多 32 页），以摊薄满缓存下的重复规划与传输开销；可选捕获仍只按实际缺口降级。有完整 Host 副本时
+直接释放 Device 副本；否则报价并申请 Host 目的。启动动作前重新验证内容和引用，完成后重新查询真实缺口。
 
 迁移可以选择满足本次需求的有限记录。动作按真实身份去重；Host 目标同样进行完整预检，
 不会因为 Device 侧可释放而忽略 Host 空间。物理碎片需要维护时关闭新地址借用，待消费者退休
@@ -383,10 +394,10 @@ Host 与 Device 分步删除共用预算，累计已经牺牲的恢复覆盖；�
 捕获位置同等替换权限。
 
 只由 Engine 结构发现提供的共享前缀候选（没有请求 marker，也不与私有输入恢复点或长锚点同组，
-例如 leading instructions 的边界）首次出现时没有候选自身的重复需求，只使用空闲容量，不回收
-其他内容。捕获发生在本请求越过该位置的提交之前，所以已有另一个请求越过该位置时，本次即第二次
-出现：按普通可选捕获的覆盖预算准入；两个请求都提交后才计为重复需求。否则它作为 surviving fallback 会把同一请求
-更深的私有输入恢复点的新增覆盖预算压缩到两者之间的少数 token，缓存已满时会话链无法保留。
+例如 leading instructions 的边界）首次出现即按普通可选捕获的覆盖预算准入（不再推迟到第二次出现）；
+同一请求随后评估更深的非结构化捕获（例如私有输入恢复点或自动 turn 闭合点）时，将其自身本次新发布的
+结构发现检查点排除出 surviving fallback 集合，从而保留完整的恢复覆盖预算，避免在满缓存下把会话链
+压缩回 system 边界。
 
 降级的 Host 受害集合同时满足迁移源与外层可选捕获的保留权限，并受捕获剩余预算约束。必要执行需要 Device 空间
 不会把自己的权限转授给正在尝试保存的冷缓存。保存没有足够收益或空间时跳过，不阻塞必要执行。
@@ -405,10 +416,19 @@ Host 先释放安全的重复副本，再对有限物理动作作完整预检：
 执行已许可的紧凑 Control/Decode 集合和一个 Prefill/Replay chunk；Control 提交的行下一周期
 重新取得 Decode 许可。Graph 使用实际成员数与执行 profile。
 
+存在活跃 resident 请求时，单周期至多执行一次需要回收空间的 fresh admission，并为 fresh admission 的
+同步回收循环设置每周期墙钟预算（有活跃 resident 时默认 12 ms，空闲时默认 50 ms）；预算用尽即保留进度
+交回调度周期先推进驻留 decode，下一周期继续回收而不空转，并在压力、暂停、活跃捕获、恢复、取消或
+quiescence 时及时清理过期的新准入决策状态。
+
 Fresh 队列保留 FIFO 票号，每个受阻请求最多被 C 个更年轻请求成功越过。每次扫描检查队首及最多
 C 个后续候选，失败检查不消耗额度，未完成扫描按票号继续。没有空 lane 时仍可保留选中的恢复来源。
 队列变化、实际容量释放、搬运完成与引用撤销触发扫描，同一事件下已失败的请求不重复报价，普通 decode
 不重新开启扫描。Paused 请求的等待只约束它自身，空闲 lane 和容量可服务能够进入的 fresh。
+对于并发冷启动批次，若已有处于 materializing 或 prefill 的 leader 正在预热并计划发布与当前 fresh
+候选精确匹配、且比候选当前最佳已有复用深至少 64 个 token 的共享前缀（含自动检查点开启时按共同前缀
+动态注入的分叉位置），该 follower 暂留等待队列而不占用额外 lane，同时不阻塞后续无关前缀请求进入；
+leader 发布、跳过捕获、结束 prefill、暂停或取消时立即重新触发准入扫描。
 
 ### 8.2 压力与完整恢复
 

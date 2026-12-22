@@ -84,7 +84,10 @@ int main() {
         bank_binding();
         require(models::resolve_architecture("Qwen4ExpForCausalLM", "qwen4_exp_text") ==
                     models::Architecture::Qwen4Exp,
-                "architecture identity");
+                "legacy Qwen4Exp architecture identity");
+        require(models::resolve_architecture("Qwen4MoeForCausalLM", "qwen4_moe_text") ==
+                    models::Architecture::Qwen4Exp,
+                "official Qwen4Moe architecture identity");
         std::cout << "PASS\n";
         return 0;
     } catch (const std::exception& e) {

@@ -1,12 +1,70 @@
 #include "ops/linear/split/runner.h"
 #include "core/platform.h"
+#include "ninfer/ops/linear_split.h"
+
+#include <iostream>
+#include <limits>
 
 namespace ninfer::test::linear_split {
+namespace {
+
+void add_q8_attention_splits(Suite& suite, ReductionCriterion a16) {
+    using Policy = ops::LinearPolicy;
+    for (const std::vector<int>& rows : {std::vector{2048, 256, 256}, std::vector{256, 256, 2048},
+                                         std::vector{1, 257, 3, 64, 7, 8, 9, 32, 2179}}) {
+        const bool attention = rows.size() == 3;
+        Profile profile{2048, {{QType::Q8_G32_FP16, 2560, 347U}}, rows, {}, a16};
+        profile.binding        = attention ? Binding::LinearInputs : Binding::Direct;
+        profile.zero_workspace = true;
+        int begin              = 0;
+        for (int count : rows) {
+            profile.regions.push_back({begin, count});
+            begin += count;
+        }
+
+        std::vector<Invocation> calls;
+        for (int t : {1, 2, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 96, 97, 128, 129, 192, 193, 257})
+            calls.push_back({.t = t, .input_seed = 349U, .full_rows = t <= 2, .convenience = true});
+        calls.push_back({.t = 7, .graph = true, .input_seed = 349U, .shared_output = attention});
+        calls.push_back({.t = 112, .policy = Policy::AllowA8, .input_seed = 349U});
+        calls.push_back({.t = 0, .workspace_intervals = true});
+        if (attention) calls.push_back({.t = 0, .validate_operands = true});
+        add_profile(suite, profile, std::move(calls));
+    }
+
+    suite.add(linear_suite::make_case("q8", 2560, 2048, 0, Policy::A16Only,
+                                      linear_suite::Execution::Eager, "split-domain"),
+              [] {
+                  const ops::ProjectionProfile profile{
+                      {QType::Q8_G32_FP16, 2560, 2048, Policy::A16Only, QuantLayout::RowSplit}, {}};
+                  int failures = 0;
+                  for (const auto& rows : {std::vector<int>{}, std::vector{2559}, std::vector{2561},
+                                           std::vector{2560, 0}, std::vector{-1, 2561},
+                                           std::vector{std::numeric_limits<int>::max(), 257}}) {
+                      try {
+                          (void)ops::linear_split_workspace_capacity_bytes(profile, rows, 1, 128);
+                          std::cerr << "Q8 LinearSplit accepted an invalid partition\n";
+                          ++failures;
+                      } catch (const std::invalid_argument&) {}
+                  }
+                  for (const auto& rows : {std::vector{2560}, std::vector<int>(2560, 1)}) {
+                      if (ops::linear_split_workspace_capacity_bytes(
+                              profile, rows, 1, std::numeric_limits<int>::max()) != 0) {
+                          std::cerr << "Q8 LinearSplit expected zero workspace\n";
+                          ++failures;
+                      }
+                  }
+                  return failures;
+              });
+}
+
+} // namespace
 
 void add_multi_output_cases(Suite& suite) {
     using Policy = ops::LinearPolicy;
     constexpr ReductionCriterion a16{2.9e-3, 4.0e-3, 4.5e-3};
     constexpr ReductionCriterion fp8_a16{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
+    add_q8_attention_splits(suite, a16);
 #if NINFER_TARGET_SPARK
     {
         Profile profile{4096,
@@ -29,6 +87,30 @@ void add_multi_output_cases(Suite& suite) {
     }
 #endif
 #if NINFER_TARGET_RTX5090
+    {
+        Profile profile{2048,
+                        {{QType::FP8_E4M3FN_ROW_FP32, 9216, 463U}},
+                        {4096, 4096, 512, 512},
+                        {{0, 4096, 256}, {4096, 4096, 256}, {8192, 512, 128}, {8704, 512, 128}},
+                        fp8_a16};
+        std::vector<Invocation> calls{{.t = 0, .validate_operands = true}};
+        for (int t : {1, 2, 3, 4, 8, 9, 16, 17, 24, 32, 33, 48, 49, 64, 65, 96, 97, 128, 129, 192,
+                      193, 512, 513})
+            calls.push_back({.t          = t,
+                             .policy     = t > 48 ? Policy::AllowA8 : Policy::A16Only,
+                             .input_seed  = 467U,
+                             .sample_rows = 31,
+                             .full_rows   = t == 1});
+        for (int t : {1, 8, 24, 49, 129})
+            calls.push_back({.t            = t,
+                             .policy       = t > 48 ? Policy::AllowA8 : Policy::A16Only,
+                             .graph        = true,
+                             .input_seed   = 467U,
+                             .changed_seed = 469U,
+                             .sample_rows  = 31});
+        calls.push_back({.t = 0, .policy = Policy::AllowA8, .workspace_intervals = true});
+        add_profile(suite, profile, std::move(calls));
+    }
     for (bool history : {false, true}) {
         Profile profile{5120,
                         {{QType::FP8_E4M3FN_ROW_BF16, 14976, 457U}},
@@ -170,6 +252,17 @@ void add_multi_output_cases(Suite& suite) {
         std::vector<Invocation> calls;
         for (int t : {1, 2, 17, 48, 64, 65, 129})
             calls.push_back({.t = t, .input_seed = 201U, .convenience = true});
+        add_profile(suite, profile, std::move(calls));
+    }
+    {
+        Profile profile{2048,
+                        {{QType::Q8_G32_FP16, 9216, 263U}},
+                        {4096, 4096, 512, 512},
+                        {{0, 4096}, {4096, 4096}, {8192, 512}, {8704, 512}},
+                        a16};
+        std::vector<Invocation> calls;
+        for (int t : {1, 2, 17, 48, 64, 65, 129})
+            calls.push_back({.t = t, .input_seed = 211U, .convenience = true});
         add_profile(suite, profile, std::move(calls));
     }
     for (int k : {2048, 5120}) {

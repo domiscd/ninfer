@@ -6,6 +6,7 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
+#include "runtime/engine/embedding_core.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/startup.h"
 
@@ -33,6 +34,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const SamplingPreset& pr
     resolved.execution.requested_output_tokens  = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse       = options.execution.allow_prefix_reuse;
     resolved.execution.allow_prefix_publication = options.execution.allow_prefix_publication;
+    resolved.execution.allow_packed_prefill     = options.execution.allow_packed_prefill;
     resolved.execution.thinking                 = options.execution.thinking;
     TokenLogprobOptions& logprobs               = options.execution.logprobs;
     if (!logprobs.enabled && (logprobs.top != 0 || !logprobs.candidates.empty())) {
@@ -90,6 +92,14 @@ struct CoreKind<std::unique_ptr<runtime::CausalScoreCore<Instance>>> {
     static constexpr bool scoring    = true;
 };
 
+template <class Frontend>
+constexpr bool kSupportsContinuationTokenAppend =
+    requires(const Frontend& frontend,
+             const std::remove_cvref_t<decltype(frontend.prepare_tokens({}))>& base,
+             std::span<const TokenId> suffix, bool clear_cache) {
+        frontend.append_continuation_tokens(base, suffix, clear_cache);
+    };
+
 } // namespace
 
 class PreparedPrompt::Impl {
@@ -109,6 +119,13 @@ public:
         : summary(prompt.summary()), prepare(prompt.preparation_stats()),
           sampling(frontend.sampling_for(prompt)), domain(frontend.identity()),
           value(std::make_unique<ModelPayload<Prompt>>(std::move(prompt))) {}
+
+    template <class Prompt>
+    const Prompt& view() const {
+        const auto* selected = dynamic_cast<const ModelPayload<Prompt>*>(value.get());
+        if (!selected) throw std::logic_error("prepared prompt has a different model input type");
+        return selected->value;
+    }
 
     template <class Prompt>
     Prompt take() {
@@ -232,17 +249,30 @@ GenerationResult GenerationHandle::wait(OutputSink* sink, const CancellationView
 
 class Engine::Impl {
 public:
+#if NINFER_ENABLE_QWEN3_5
     using Qwen35         = runtime::InferenceInstance<models::qwen3_5::RuntimeTypes>;
     using GenerationCore = runtime::EngineCore<Qwen35>;
     using ScoringCore    = runtime::CausalScoreCore<Qwen35>;
-    using Qwen4          = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
-    using Inkling        = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
-    using Core =
-        std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
-                     std::unique_ptr<runtime::EngineCore<Qwen4>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
-                     std::unique_ptr<runtime::EngineCore<Inkling>>,
-                     std::unique_ptr<runtime::CausalScoreCore<Inkling>>>;
+#endif
+    using MuseGlimmer = runtime::InferenceInstance<models::muse_glimmer::RuntimeTypes>;
+    using Qwen4 = runtime::InferenceInstance<models::qwen4_exp::RuntimeTypes>;
+#if NINFER_ENABLE_INKLING2
+    using Inkling = runtime::InferenceInstance<models::inkling2::RuntimeTypes>;
+#endif
+    using GemmaEmbed2 = runtime::EmbeddingInstance<models::gemma_embedding2::RuntimeTypes>;
+    using Core = std::variant<std::monostate,
+#if NINFER_ENABLE_QWEN3_5
+                              std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
+#endif
+#if NINFER_ENABLE_INKLING2
+                              std::unique_ptr<runtime::EngineCore<Inkling>>,
+                              std::unique_ptr<runtime::CausalScoreCore<Inkling>>,
+#endif
+                              std::unique_ptr<runtime::EngineCore<MuseGlimmer>>,
+                              std::unique_ptr<runtime::CausalScoreCore<MuseGlimmer>>,
+                              std::unique_ptr<runtime::EngineCore<Qwen4>>,
+                              std::unique_ptr<runtime::CausalScoreCore<Qwen4>>,
+                              std::unique_ptr<runtime::EmbeddingCore<GemmaEmbed2>>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(std::move(engine_options))) {
@@ -252,15 +282,24 @@ public:
         startup.load     = std::move(constructed.load);
         std::visit(
             [&](const auto& instance) {
-                sampling_defaults = instance->frontend.sampling_defaults();
-                frontend_domain   = instance->frontend.identity();
+                using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+                if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                    sampling_defaults = {};
+                } else {
+                    sampling_defaults = instance->frontend.sampling_defaults();
+                }
+                frontend_domain = instance->frontend.identity();
             },
             active);
         initialize_description();
         std::visit(
             [&](auto& instance) {
                 using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
-                if (options.purpose == EnginePurpose::CausalScoring) {
+                if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                    StartupPhaseScope phase(options.startup_observer, StartupPhase::EngineFinalize);
+                    core = std::make_unique<runtime::EmbeddingCore<Instance>>(*instance, options);
+                    phase.complete();
+                } else if (options.purpose == EnginePurpose::CausalScoring) {
                     StartupPhaseScope phase(options.startup_observer, StartupPhase::EngineFinalize);
                     core = std::make_unique<runtime::CausalScoreCore<Instance>>(*instance);
                     phase.complete();
@@ -314,18 +353,27 @@ private:
         description.linear_state_dtype = options.linear_state_dtype;
         std::visit(
             [&](const auto& instance) {
-                description.context_token_capacity_estimate =
-                    runtime::estimate_context_token_capacity(instance->context_capacities);
-                const auto usage = instance->session->physical_usage();
-                for (const auto& pool : usage.pools)
-                    description.context_pools.push_back(
-                        {pool.rank, pool.domain, pool.capacity_bytes, pool.block_bytes});
-                startup.ranks = instance->rank_budgets;
-                for (const auto& pool : instance->session->kv_pools())
-                    description.kv_pools.push_back({pool.id.index, std::string(pool.label), 0});
-                const auto ranks = instance->executor->rank_descriptions();
-                description.ranks.assign(ranks.begin(), ranks.end());
-                description.placements = instance->session->placement_descriptions();
+                using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+                if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                    description.embedding_dim   = instance->definition->info().embedding_dim;
+                    description.supports_vision = instance->definition->info().supports_vision;
+                    description.supports_audio  = instance->definition->info().supports_audio;
+                    startup.ranks               = instance->rank_budgets;
+                    description.ranks           = {instance->rank_descriptor};
+                } else {
+                    description.context_token_capacity_estimate =
+                        runtime::estimate_context_token_capacity(instance->context_capacities);
+                    const auto usage = instance->session->physical_usage();
+                    for (const auto& pool : usage.pools)
+                        description.context_pools.push_back(
+                            {pool.rank, pool.domain, pool.capacity_bytes, pool.block_bytes});
+                    startup.ranks = instance->rank_budgets;
+                    for (const auto& pool : instance->session->kv_pools())
+                        description.kv_pools.push_back({pool.id.index, std::string(pool.label), 0});
+                    const auto ranks = instance->executor->rank_descriptions();
+                    description.ranks.assign(ranks.begin(), ranks.end());
+                    description.placements = instance->session->placement_descriptions();
+                }
             },
             active);
     }
@@ -346,9 +394,14 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime);
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     auto prepared = std::visit(
-        [&](const auto& instance) {
-            auto value = instance->frontend.prepare(std::move(input), control);
-            return std::make_unique<PreparedPrompt::Impl>(instance->frontend, std::move(value));
+        [&](const auto& instance) -> std::unique_ptr<PreparedPrompt::Impl> {
+            using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+            if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                throw std::logic_error("prepare requires a Generation or CausalScoring Engine");
+            } else {
+                auto value = instance->frontend.prepare(std::move(input), control);
+                return std::make_unique<PreparedPrompt::Impl>(instance->frontend, std::move(value));
+            }
         },
         impl_->active);
     if (prepared->summary.prompt_tokens > impl_->options.max_context)
@@ -367,14 +420,79 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
             runtime::context_length_error_message(token_ids.size(), impl_->options.max_context));
     }
     auto prepared = std::visit(
-        [&](const auto& instance) {
-            auto value =
-                instance->frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
-            return std::make_unique<PreparedPrompt::Impl>(instance->frontend, std::move(value));
+        [&](const auto& instance) -> std::unique_ptr<PreparedPrompt::Impl> {
+            using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+            if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                throw std::logic_error(
+                    "prepare_tokens requires a Generation or CausalScoring Engine");
+            } else {
+                auto value =
+                    instance->frontend.prepare_tokens(std::move(token_ids), allow_prefix_identity);
+                return std::make_unique<PreparedPrompt::Impl>(instance->frontend, std::move(value));
+            }
         },
         impl_->active);
     if (prepared->summary.prompt_tokens > impl_->options.max_context)
         throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
+    return PreparedPrompt(std::move(prepared));
+}
+
+bool Engine::supports_continuation_token_append() const noexcept {
+    if (impl_ == nullptr) { return false; }
+    return std::visit(
+        [](const auto& instance) noexcept -> bool {
+            using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+            if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                return false;
+            } else {
+                using Frontend = std::remove_cvref_t<decltype(instance->frontend)>;
+                return kSupportsContinuationTokenAppend<Frontend>;
+            }
+        },
+        impl_->active);
+}
+
+PreparedPrompt Engine::append_continuation_tokens(const PreparedPrompt& base,
+                                                  std::span<const TokenId> suffix,
+                                                  bool clear_cache_opportunities) const {
+    nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime,
+                                    static_cast<std::uint64_t>(suffix.size()));
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (!base) { throw std::logic_error("PreparedPrompt is empty"); }
+    if (base.impl_->domain != impl_->frontend_domain) {
+        throw std::logic_error("PreparedPrompt belongs to a different Engine");
+    }
+    const std::size_t total_tokens =
+        static_cast<std::size_t>(base.impl_->summary.prompt_tokens) + suffix.size();
+    if (total_tokens > impl_->options.max_context) {
+        throw RequestError(
+            RequestErrorKind::ContextLengthExceeded,
+            runtime::context_length_error_message(total_tokens, impl_->options.max_context));
+    }
+    auto prepared = std::visit(
+        [&](const auto& instance) -> std::unique_ptr<PreparedPrompt::Impl> {
+            using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+            if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                throw std::logic_error(
+                    "append_continuation_tokens requires a Generation or CausalScoring Engine");
+            } else {
+                using Frontend = std::remove_cvref_t<decltype(instance->frontend)>;
+                using Prompt =
+                    std::remove_cvref_t<decltype(instance->frontend.prepare_tokens({}))>;
+                if constexpr (kSupportsContinuationTokenAppend<Frontend>) {
+                    auto value = instance->frontend.append_continuation_tokens(
+                        base.impl_->view<Prompt>(), suffix, clear_cache_opportunities);
+                    return std::make_unique<PreparedPrompt::Impl>(instance->frontend,
+                                                                  std::move(value));
+                } else {
+                    throw std::logic_error(
+                        "target Frontend does not support continuation token append");
+                }
+            }
+        },
+        impl_->active);
+    if (prepared->summary.prompt_tokens > impl_->options.max_context)
+        throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
     return PreparedPrompt(std::move(prepared));
 }
 
@@ -449,11 +567,37 @@ CausalScores Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t fir
     return result;
 }
 
+EmbeddingResult Engine::embed(EmbeddingRequest request,
+                              const CancellationView& cancellation) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    if (impl_->options.purpose != EnginePurpose::Embedding) {
+        throw std::logic_error("embed requires an Embedding Engine");
+    }
+    return std::visit(
+        [&](auto& core) -> EmbeddingResult {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (CoreState::element_type::purpose == EnginePurpose::Embedding) {
+                return core->embed(std::move(request), cancellation);
+            } else {
+                throw std::logic_error("Engine embedding core is unavailable");
+            }
+        },
+        impl_->core);
+}
+
 std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& control) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(
-        [&](const auto& instance) {
-            return instance->frontend.count_tokens(std::move(input), control);
+        [&](const auto& instance) -> std::uint32_t {
+            using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+            if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                throw std::logic_error(
+                    "count_tokens requires a Generation or CausalScoring Engine");
+            } else {
+                return instance->frontend.count_tokens(std::move(input), control);
+            }
         },
         impl_->active);
 }
@@ -466,14 +610,26 @@ ModelSamplingDefaults Engine::sampling_defaults() const {
 const PromptCapabilities& Engine::prompt_capabilities() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit([](const auto& instance) -> const PromptCapabilities& {
-        return instance->frontend.prompt_capabilities();
+        using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+        if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+            throw std::logic_error(
+                "prompt_capabilities requires a Generation or CausalScoring Engine");
+        } else {
+            return instance->frontend.prompt_capabilities();
+        }
     }, impl_->active);
 }
 
 const std::string& Engine::chat_template_source() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit([](const auto& instance) -> const std::string& {
-        return instance->frontend.chat_template_source();
+        using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+        if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+            throw std::logic_error(
+                "chat_template_source requires a Generation or CausalScoring Engine");
+        } else {
+            return instance->frontend.chat_template_source();
+        }
     }, impl_->active);
 }
 
@@ -493,9 +649,11 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         throw std::invalid_argument("live generation observations require a Streaming consumer");
     }
 
-    const bool capture_features      = options.execution.capture_reasoning_features;
-    const bool capture_prompt_hidden = options.execution.capture_prompt_hidden_states;
-    const auto hidden_states_layers  = options.execution.hidden_states_layers;
+    const bool capture_features         = options.execution.capture_reasoning_features;
+    const bool capture_prompt_hidden    = options.execution.capture_prompt_hidden_states;
+    const auto hidden_states_layers     = options.execution.hidden_states_layers;
+    const auto hidden_states_tap_point  = options.execution.hidden_states_tap_point;
+    const auto requested_overlays       = options.execution.overlays;
     if (capture_features) {
         const PromptSummary& summary = prompt.impl_->summary;
         if (summary.has_media || !summary.reasoning_frontier || *summary.reasoning_frontier == 0 ||
@@ -515,10 +673,14 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         }
         const std::uint32_t model_layers = std::visit(
             [](const auto& instance) -> std::uint32_t {
-                if constexpr (requires { instance->session->prompt_hidden_layer_count(); })
+                using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+                if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                    return 0U;
+                } else if constexpr (requires { instance->session->prompt_hidden_layer_count(); }) {
                     return instance->session->prompt_hidden_layer_count();
-                else
+                } else {
                     return 0U; // the model has no prompt hidden-row readout
+                }
             },
             impl_->active);
         if (model_layers == 0) {
@@ -529,21 +691,64 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             throw std::invalid_argument(
                 "hidden_states_layers exceeds kMaximumHiddenStateTapLayers");
         }
-        for (const std::int32_t layer : hidden_states_layers) {
-            const bool valid =
-                layer == kHiddenStateTapFinalNorm || layer == kHiddenStateTapEmbedding ||
-                (layer >= 0 && static_cast<std::uint32_t>(layer) < model_layers);
-            if (!valid) {
+        if (hidden_states_tap_point != HiddenStateTapPoint::PostLayer) {
+            if (hidden_states_layers.empty()) {
                 throw std::invalid_argument(
-                    "hidden_states_layers entry " + std::to_string(layer) +
-                    " is outside the model layer range [0, " + std::to_string(model_layers) + ")");
+                    "block-level hidden_states_tap_point requires explicit layer indices [0, " +
+                    std::to_string(model_layers) + ")");
+            }
+            for (const std::int32_t layer : hidden_states_layers) {
+                if (layer < 0 || static_cast<std::uint32_t>(layer) >= model_layers) {
+                    throw std::invalid_argument(
+                        "block-level hidden_states_tap_point entry " + std::to_string(layer) +
+                        " must be in [0, " + std::to_string(model_layers) + ")");
+                }
+            }
+        } else {
+            for (const std::int32_t layer : hidden_states_layers) {
+                const bool valid =
+                    layer == kHiddenStateTapFinalNorm || layer == kHiddenStateTapEmbedding ||
+                    (layer >= 0 && static_cast<std::uint32_t>(layer) < model_layers);
+                if (!valid) {
+                    throw std::invalid_argument(
+                        "hidden_states_layers entry " + std::to_string(layer) +
+                        " is outside the model layer range [0, " + std::to_string(model_layers) +
+                        ")");
+                }
             }
         }
+        // A model whose taps differ in width states which ones one frame can carry.
+        std::visit(
+            [&](const auto& instance) {
+                using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+                if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                    throw std::logic_error("submit requires a Generation Engine");
+                } else if constexpr (requires {
+                                         instance->session->validate_prompt_hidden_layers(
+                                             hidden_states_layers, hidden_states_tap_point);
+                                     }) {
+                    instance->session->validate_prompt_hidden_layers(hidden_states_layers,
+                                                                     hidden_states_tap_point);
+                } else {
+                    if (hidden_states_tap_point != HiddenStateTapPoint::PostLayer) {
+                        throw std::invalid_argument(
+                            "hidden_states tap_point is not supported by this model architecture");
+                    }
+                    if constexpr (requires {
+                                      instance->session->validate_prompt_hidden_layers(
+                                          hidden_states_layers);
+                                  }) {
+                        instance->session->validate_prompt_hidden_layers(hidden_states_layers);
+                    }
+                }
+            },
+            impl_->active);
         options.execution.allow_prefix_reuse       = false;
         options.execution.allow_prefix_publication = false;
-    } else if (!hidden_states_layers.empty()) {
+    } else if (!hidden_states_layers.empty() ||
+               hidden_states_tap_point != HiddenStateTapPoint::PostLayer) {
         throw std::invalid_argument(
-            "hidden_states_layers requires capture_prompt_hidden_states");
+            "hidden_states_layers and hidden_states_tap_point require capture_prompt_hidden_states");
     }
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
         prompt.impl_->sampling, std::move(options));
@@ -554,6 +759,25 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     if (capture_prompt_hidden) {
         resolved_options.execution.capture_prompt_hidden_states = true;
         resolved_options.execution.hidden_states_layers         = hidden_states_layers;
+        resolved_options.execution.hidden_states_tap_point      = hidden_states_tap_point;
+    }
+    if (!requested_overlays.empty()) {
+        // Each model package has its own Executor<Types>::ResolvedOverlayBinding, so the
+        // alternatives cannot return it through one std::visit result type.
+        std::visit(
+            [&](const auto& instance) {
+                using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+                if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                    throw OverlayError(OverlayErrorKind::Unsupported,
+                                       "runtime overlays are not supported by embedding engines");
+                } else {
+                    auto resolved_ov = instance->executor->resolve_overlays(requested_overlays);
+                    resolved_options.execution.overlay_binding   = resolved_ov.binding;
+                    resolved_options.execution.overlay_signature = resolved_ov.signature;
+                    resolved_options.execution.overlay_lease     = std::move(resolved_ov.lease);
+                }
+            },
+            impl_->active);
     }
     const ResolvedSamplingParameters resolved_sampling = resolved_options.execution.sampling;
 
@@ -621,6 +845,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
         immediate.result.finish_reason = FinishReason::OutputLimit;
         immediate.result.stats.thinking.configured_budget =
             resolved_options.execution.thinking.budget;
+        immediate.result.stats.thinking.loop_guard_enabled =
+            resolved_options.execution.thinking.loop_guard && prompt_summary.thinking_enabled;
         immediate.result.stats.timings.prepare_seconds = prepare_seconds;
         immediate.result.stats.timings.total_seconds   = prepare_seconds;
         prompt.impl_.reset();
@@ -633,7 +859,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             using CoreState = std::remove_cvref_t<decltype(core)>;
             if constexpr (std::is_same_v<CoreState, std::monostate>) {
                 throw std::logic_error("Engine core is unavailable");
-            } else if constexpr (CoreState::element_type::purpose == EnginePurpose::CausalScoring) {
+            } else if constexpr (CoreState::element_type::purpose != EnginePurpose::Generation) {
                 throw std::logic_error("Engine generation core is unavailable");
             } else {
                 auto submission = core->submit(
@@ -658,6 +884,11 @@ GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options,
 const EngineOptions& Engine::options() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return impl_->options;
+}
+
+EnginePurpose Engine::purpose() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return impl_->options.purpose;
 }
 
 const EngineDescription& Engine::description() const {
@@ -751,6 +982,143 @@ Engine::QuiescenceReport Engine::run_at_quiescence(std::function<void()> work) {
     report.work          = outcome.work;
     report.requests_held = outcome.requests_held;
     return report;
+}
+
+PlePatchResult Engine::patch_ple_rows(std::string_view overlay_id,
+                                      std::span<const PleRowPatch> rows,
+                                      bool invalidate_prefix_cache) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> PlePatchResult {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires {
+                                     core->patch_ple_rows(overlay_id, rows,
+                                                          invalidate_prefix_cache);
+                                 }) {
+                return core->patch_ple_rows(overlay_id, rows, invalidate_prefix_cache);
+            } else {
+                throw PlePatchUnsupportedError(
+                    "this engine core does not support runtime PLE row patching");
+            }
+        },
+        impl_->core);
+}
+
+PlePatchResult Engine::revert_ple_rows(std::string_view overlay_id, bool invalidate_prefix_cache) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> PlePatchResult {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires {
+                                     core->revert_ple_rows(overlay_id, invalidate_prefix_cache);
+                                 }) {
+                return core->revert_ple_rows(overlay_id, invalidate_prefix_cache);
+            } else {
+                throw PlePatchUnsupportedError(
+                    "this engine core does not support runtime PLE row patching");
+            }
+        },
+        impl_->core);
+}
+
+OverlaySlotInfo Engine::load_overlay(std::string_view id, const std::string& path) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> OverlaySlotInfo {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires { core->load_overlay(id, path); }) {
+                return core->load_overlay(id, path);
+            } else {
+                throw OverlayError(OverlayErrorKind::Unsupported,
+                                   "this engine core does not support runtime overlays");
+            }
+        },
+        impl_->core);
+}
+
+void Engine::unload_overlay(std::string_view id) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::visit(
+        [&](auto& core) {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires { core->unload_overlay(id); }) {
+                core->unload_overlay(id);
+            } else {
+                throw OverlayError(OverlayErrorKind::Unsupported,
+                                   "this engine core does not support runtime overlays");
+            }
+        },
+        impl_->core);
+}
+
+std::vector<OverlaySlotInfo> Engine::list_overlays() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& instance) -> std::vector<OverlaySlotInfo> {
+            using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+            if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                return {};
+            } else {
+                return instance->executor->list_overlays();
+            }
+        },
+        impl_->active);
+}
+
+PleResidencyStatus Engine::ple_residency_status() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& instance) -> PleResidencyStatus {
+            using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+            if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                return PleResidencyStatus{
+                    .supported = false,
+                    .reason    = "embedding engine does not use dynamic PLE residency",
+                };
+            } else {
+                return instance->executor->ple_residency_status();
+            }
+        },
+        impl_->active);
+}
+
+PleResidencyTransition Engine::set_ple_residency(PlePlacement target) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [&](auto& core) -> PleResidencyTransition {
+            using CoreState = std::remove_cvref_t<decltype(core)>;
+            if constexpr (std::is_same_v<CoreState, std::monostate>) {
+                throw std::logic_error("Engine core is unavailable");
+            } else if constexpr (requires { core->set_ple_residency(target); }) {
+                return core->set_ple_residency(target);
+            } else {
+                throw std::invalid_argument(
+                    "this engine core does not support live PLE residency transitions");
+            }
+        },
+        impl_->core);
+}
+
+std::string Engine::artifact_id_hex() const {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    return std::visit(
+        [](const auto& instance) -> std::string {
+            using Instance = typename std::remove_cvref_t<decltype(instance)>::element_type;
+            if constexpr (runtime::kIsEmbeddingInstance<Instance>) {
+                return instance->artifact_id_hex();
+            } else {
+                return instance->executor->artifact_id_hex();
+            }
+        },
+        impl_->active);
 }
 
 void Engine::reset_measurement_peaks() {

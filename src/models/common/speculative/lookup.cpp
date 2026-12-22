@@ -20,11 +20,26 @@ constexpr float kLookupDecay      = 0.9f;
 constexpr float kModelDecay       = 0.9f;
 constexpr float kPriorModelAccept = 2.0f;
 
+std::size_t bucket_capacity(std::size_t tokens) {
+    return std::max(kMinimumBuckets, std::bit_ceil(2 * tokens));
+}
+
 } // namespace
 
-SuffixLookup::SuffixLookup(std::uint32_t min_match) : min_match_(min_match) {
+std::size_t SuffixLookup::capacity_bytes(std::uint32_t max_tokens) {
+    return std::size_t(max_tokens) * (sizeof(TokenId) + sizeof(std::uint32_t)) +
+           bucket_capacity(max_tokens) * sizeof(std::uint32_t);
+}
+
+SuffixLookup::SuffixLookup(std::uint32_t min_match, std::uint32_t reserve_tokens)
+    : min_match_(min_match) {
     if (!min_match || min_match > kLookupMinMatchMaximum)
         throw std::invalid_argument("lookup minimum match is outside its supported range");
+    if (reserve_tokens) {
+        tokens_.reserve(reserve_tokens);
+        previous_.reserve(reserve_tokens);
+        head_.reserve(bucket_capacity(reserve_tokens));
+    }
 }
 
 std::uint32_t SuffixLookup::bucket(std::size_t end) const noexcept {
@@ -59,8 +74,12 @@ void SuffixLookup::append(std::span<const TokenId> tokens) {
     if (tokens.size() >= std::numeric_limits<std::uint32_t>::max() - first)
         throw std::length_error("lookup sequence exceeds its index range");
     tokens_.insert(tokens_.end(), tokens.begin(), tokens.end());
+    index_appended(first);
+}
+
+void SuffixLookup::index_appended(std::size_t first) {
     previous_.resize(tokens_.size());
-    const auto wanted = std::max(kMinimumBuckets, std::bit_ceil(2 * tokens_.size()));
+    const auto wanted = bucket_capacity(tokens_.size());
     if (head_.size() < wanted) {
         rebuild_table(std::max(wanted, 2 * head_.size()));
         return;
@@ -73,9 +92,11 @@ void SuffixLookup::sync(const context::TokenView& committed) {
     if (size < tokens_.size()) clear();
     if (size == tokens_.size()) return;
     const auto first = tokens_.size();
-    std::vector<TokenId> gained(size - first);
-    committed.copy(first, gained);
-    append(gained);
+    if (size >= std::numeric_limits<std::uint32_t>::max())
+        throw std::length_error("lookup sequence exceeds its index range");
+    tokens_.resize(size);
+    committed.copy(first, std::span(tokens_).subspan(first));
+    index_appended(first);
 }
 
 void SuffixLookup::clear() noexcept {
@@ -126,7 +147,7 @@ LookupArbiter::LookupArbiter(std::uint32_t min_match)
     if (!min_match || min_match > kLookupMinMatchMaximum)
         throw std::invalid_argument("lookup minimum match is outside its supported range");
     for (std::size_t i = 0; i < lookup_.size(); ++i)
-        lookup_[i] = {kPriorSurvival[i] * kPriorTokens, kPriorTokens};
+        lookup_[i] = {kPriorSurvival[i] * kPriorTokens, kPriorTokens, 0.0f, 0.0f, 0, 0};
 }
 
 std::size_t LookupArbiter::match_class(std::uint32_t match) const noexcept {
@@ -138,7 +159,15 @@ double LookupArbiter::expected_lookup(std::uint32_t match, std::uint32_t depth) 
     const auto& stats   = lookup_[match_class(match)];
     const auto survival = std::min<double>(kMaximumSurvival, stats.kept / stats.tested);
     // Sum of survival^j for j in [1, depth].
-    return survival * (1.0 - std::pow(survival, depth)) / (1.0 - survival);
+    const double geometric = survival * (1.0 - std::pow(survival, depth)) / (1.0 - survival);
+    // Cap optimistic geometric survival by the recency-weighted realized mean once a match class
+    // has enough mixed observations (at least 4 rounds including a rejection).
+    if (stats.observations >= 4 && stats.rejections > 0 && stats.rounds > 0.0f) {
+        const double realized =
+            std::min<double>(depth, static_cast<double>(stats.realized_kept / stats.rounds));
+        return std::min(geometric, realized);
+    }
+    return geometric;
 }
 
 double LookupArbiter::expected_model(std::uint32_t depth) const noexcept {
@@ -151,10 +180,14 @@ bool LookupArbiter::prefer_lookup(std::uint32_t match, std::uint32_t depth) cons
 
 void LookupArbiter::observe_lookup(std::uint32_t match, LookupEvidence evidence) noexcept {
     if (match < min_match_ || (!evidence.agreed && !evidence.rejected)) return;
-    auto& stats  = lookup_[match_class(match)];
-    stats.kept   = stats.kept * kLookupDecay + static_cast<float>(evidence.agreed);
-    stats.tested = stats.tested * kLookupDecay + static_cast<float>(evidence.agreed) +
-                   (evidence.rejected ? 1.0f : 0.0f);
+    auto& stats         = lookup_[match_class(match)];
+    stats.kept          = stats.kept * kLookupDecay + static_cast<float>(evidence.agreed);
+    stats.tested        = stats.tested * kLookupDecay + static_cast<float>(evidence.agreed) +
+                          (evidence.rejected ? 1.0f : 0.0f);
+    stats.realized_kept = stats.realized_kept * kLookupDecay + static_cast<float>(evidence.agreed);
+    stats.rounds        = stats.rounds * kLookupDecay + 1.0f;
+    ++stats.observations;
+    if (evidence.rejected) ++stats.rejections;
 }
 
 void LookupArbiter::observe_model(std::uint32_t depth, std::uint32_t accepted) noexcept {

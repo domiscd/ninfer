@@ -12,6 +12,12 @@ std::uint64_t Session::checkpoint_catalog_revision() const noexcept {
     return impl_->checkpoints.revision();
 }
 
+bool Session::has_host_context() const noexcept { return impl_->directory.has_host_context(); }
+
+bool Session::device_needs_proactive_demote() const noexcept {
+    return impl_->directory.device_needs_proactive_demote();
+}
+
 std::vector<runtime::ContextTransferRequirement>
 Session::checkpoint_restore_requirements(CheckpointHandle h) const {
     return impl_->checkpoints.at(h).snapshot.restore_requirements(impl_->directory);
@@ -127,6 +133,10 @@ Session::inspect_source(const RequestBasePlan& base, std::optional<CheckpointHan
         out.consume_source = (consume || own) && p.checkpoints[h->index].pins == 0 &&
                              states.can_recover_exclusively(image);
         out.transfers = c.snapshot.restore_requirements(p.directory);
+        if (!out.consume_source && states.device_resident(image) &&
+            (!states.host_resident(image) || states.source_pins(image)))
+            if (const auto transfer = p.plan.draft_fork_transfer())
+                out.transfers.push_back(*transfer);
         out.local_device =
             states.device_resident(image) &&
             std::none_of(out.transfers.begin(), out.transfers.end(), [](const auto& transfer) {

@@ -1,5 +1,6 @@
 #include "models/qwen4_exp/session/internal.h"
 #include "core/paged_kv_geometry.h"
+#include "runtime/engine/context_cache/capture_policy.h"
 
 #include <utility>
 
@@ -9,7 +10,7 @@ namespace ninfer::models::qwen4_exp::detail {
 
 SessionImpl::SessionImpl(std::shared_ptr<const ModelDefinition> model, SessionPlan prepared)
     : definition(std::move(model)), plan(std::move(prepared)),
-      cost_model({definition ? definition->options().speculative : SpeculativeBackend::None,
+      cost_model({plan.shape.speculative_backend,
                   plan.shape.draft_tokens, 1,
                   definition ? definition->config().text.moe.experts : 0,
                   definition ? definition->config().text.moe.top_k : 0, 0}),
@@ -174,13 +175,53 @@ void SessionImpl::cleanup() noexcept {
 
 std::uint32_t SessionImpl::window_end(const Sequence& s, std::uint32_t begin,
                                       std::uint32_t end) const {
-    end = std::min(end, begin + shape.prefill_chunk);
+    const bool competing_decode = std::ranges::any_of(sequences, [&](const auto& other) {
+        return other && other.get() != &s && other->phase == Phase::Active;
+    });
+    end = std::min(end, begin + adaptive_prefill_chunk(shape.prefill_chunk, competing_decode));
     if (s.capture && s.next_capture < s.captures.size())
         end = std::min(end, s.captures[s.next_capture].frontier);
     if (s.request->vision && begin < s.request->summary.prompt_tokens && begin < end)
         end = vision_window.limit(member(s), s.request->vision->units, begin,
                                   std::min(end, s.request->summary.prompt_tokens),
                                   plan.vision_max_features);
+    return end;
+}
+
+std::uint32_t SessionImpl::prefetch_window_end(const Sequence& s, std::uint32_t begin,
+                                               std::uint32_t end) const {
+    if (begin >= end) return begin;
+    const bool competing_decode = std::ranges::any_of(sequences, [&](const auto& other) {
+        return other && other.get() != &s && other->phase == Phase::Active;
+    });
+    end = std::min(end, begin + adaptive_prefill_chunk(shape.prefill_chunk, competing_decode));
+    if (s.request->vision && begin < s.request->summary.prompt_tokens)
+        end = vision_window.limit_after(member(s), s.request->vision->units, begin,
+                                        std::min(end, s.request->summary.prompt_tokens),
+                                        plan.vision_max_features);
+    if (end <= begin) return begin;
+    const bool reserved_here = s.capture && s.next_capture < s.captures.size() &&
+                               s.captures[s.next_capture].frontier == begin;
+    if (s.capture && s.next_capture < s.captures.size() &&
+        s.captures[s.next_capture].frontier > begin)
+        return std::min(end, s.captures[s.next_capture].frontier);
+    if (s.phase == Phase::Prefill && !s.recovery_peak && s.request->summary.publish_continuation) {
+        std::size_t next_index = s.next_capture;
+        while (next_index < s.captures.size() && s.captures[next_index].frontier <= begin)
+            ++next_index;
+        const auto next_capture = next_index < s.captures.size()
+                                      ? std::optional{s.captures[next_index].frontier}
+                                      : std::nullopt;
+        const auto& advice      = s.request->prompt.context_cache;
+        const auto last_saved   = reserved_here ? begin : s.last_saved;
+        if (advice.automatic_checkpoints && end > s.last_intermediate_attempt) {
+            const auto point = runtime::intermediate_capture(begin, end, last_saved, next_capture,
+                                                             advice.semantic_boundaries,
+                                                             plan.checkpoint_interval);
+            if (point && s.request->can_checkpoint(*point)) end = std::min(end, *point);
+        }
+        if (next_capture) end = std::min(end, *next_capture);
+    }
     return end;
 }
 
@@ -230,16 +271,18 @@ WorkRow SessionImpl::work_row(const Sequence& s, std::uint32_t tokens) const {
     row.member     = member(s);
     row.states     = selectors(s);
     row.main_table = directory.pool(0).histories().execution_row(s.histories[0].handle()).handle();
-    if (pool_count() > 1)
+    const auto& m = s.continuation.metadata;
+    if (pool_count() > 1) {
         row.mtp_table =
             directory.pool(1).histories().execution_row(s.histories[1].handle()).handle();
-    const auto& m         = s.continuation.metadata;
+        row.mtp_frontier = m.mtp_frontier.value();
+    }
     row.main_frontier     = m.main_frontier;
-    row.mtp_frontier      = m.mtp_frontier.value_or(0);
     row.rope_delta        = m.rope_delta;
     row.ple_raw_tail      = m.ple_raw_tail;
     row.sampling          = s.request->sampling;
     row.logprobs          = s.request->logprobs;
+    row.overlay           = s.request->overlay_binding;
     row.sampling_position = m.main_frontier;
     const auto start      = m.main_frontier;
     if (start > s.ledger.size() || tokens > s.ledger.size() - start)
@@ -565,18 +608,78 @@ std::span<const float> Session::reasoning_features(std::uint32_t lane) const {
     const auto& s = impl_->sequences[lane];
     return s ? std::span<const float>(s->reasoning_features) : std::span<const float>{};
 }
-std::uint32_t Session::prompt_hidden_layer_count() const noexcept { return 0; }
-std::uint32_t Session::prompt_hidden_size(std::uint32_t) const { return 0; }
-std::span<const std::uint16_t> Session::prompt_hidden_rows(std::uint32_t) const { return {}; }
-std::vector<std::uint16_t> Session::take_prompt_hidden_rows(std::uint32_t) { return {}; }
-std::span<const std::uint8_t> Session::prompt_token_types(std::uint32_t) const { return {}; }
-std::span<const TokenId> Session::prompt_token_ids(std::uint32_t) const { return {}; }
+std::uint32_t Session::prompt_hidden_layer_count() const noexcept {
+    return static_cast<std::uint32_t>(impl_->definition->config().text.layers.size());
+}
+void Session::validate_prompt_hidden_layers(std::span<const std::int32_t> layers,
+                                            HiddenStateTapPoint tap_point) const {
+    const auto& text = impl_->definition->config().text;
+    if (impl_->plan.context.ranks.size() != 1)
+        throw std::invalid_argument("prompt hidden-state readout requires single-device execution");
+    if (layers.size() > kMaximumHiddenStateTapLayers)
+        throw std::invalid_argument("hidden_states_layers exceeds kMaximumHiddenStateTapLayers");
+    if (tap_point != HiddenStateTapPoint::PostLayer) {
+        if (layers.empty())
+            throw std::invalid_argument(
+                "block-level hidden_states_tap_point requires explicit layer indices [0, " +
+                std::to_string(text.layers.size()) + ")");
+        for (const auto layer : layers) {
+            if (layer < 0 || static_cast<std::size_t>(layer) >= text.layers.size()) {
+                throw std::invalid_argument(
+                    "block-level hidden_states_tap_point requires layer indices in [0, " +
+                    std::to_string(text.layers.size()) + ")");
+            }
+        }
+        return;
+    }
+    for (const auto layer : layers) {
+        if (layer == kHiddenStateTapFinalNorm) {
+            if (layers.size() != 1)
+                throw std::invalid_argument(
+                    "hidden_states_layers entry -1 is the " + std::to_string(text.hidden) +
+                    "-wide normalized output and cannot be combined with residual-stream taps, "
+                    "which are " + std::to_string(text.residual_width()) +
+                    " wide on this architecture");
+        } else if (layer != kHiddenStateTapEmbedding &&
+                   (layer < 0 || static_cast<std::size_t>(layer) >= text.layers.size())) {
+            throw std::invalid_argument("hidden_states_layers entry is outside the model layer range");
+        }
+    }
+}
+std::uint32_t Session::prompt_hidden_size(std::uint32_t lane) const {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    const auto& s = impl_->sequences[lane];
+    return s ? s->prompt_hidden_size : 0;
+}
+std::span<const std::uint16_t> Session::prompt_hidden_rows(std::uint32_t lane) const {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    const auto& s = impl_->sequences[lane];
+    return s ? std::span<const std::uint16_t>(s->prompt_hidden_rows)
+             : std::span<const std::uint16_t>{};
+}
+std::vector<std::uint16_t> Session::take_prompt_hidden_rows(std::uint32_t lane) {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    auto& s = impl_->sequences[lane];
+    return s ? std::exchange(s->prompt_hidden_rows, {}) : std::vector<std::uint16_t>{};
+}
+std::span<const std::uint8_t> Session::prompt_token_types(std::uint32_t lane) const {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    const auto& s = impl_->sequences[lane];
+    return s ? std::span<const std::uint8_t>(s->request->prompt.token_types)
+             : std::span<const std::uint8_t>{};
+}
+std::span<const TokenId> Session::prompt_token_ids(std::uint32_t lane) const {
+    if (lane >= impl_->sequences.size()) throw std::out_of_range("readout lane is out of range");
+    const auto& s = impl_->sequences[lane];
+    return s ? std::span<const TokenId>(s->request->prompt.token_ids) : std::span<const TokenId>{};
+}
 std::optional<ExpertRouteGeometry> Session::expert_route_geometry() const noexcept {
     if (!impl_->plan.route_trace) return {};
     const auto layers = static_cast<std::uint16_t>(impl_->definition->config().text.layers.size());
-    return ExpertRouteGeometry{layers,
-        impl_->definition->config().mtp ? std::optional{layers} : std::nullopt,
-        static_cast<std::uint16_t>(impl_->definition->config().text.moe.experts), 10};
+    return ExpertRouteGeometry{
+        layers, impl_->definition->config().mtp ? std::optional{layers} : std::nullopt,
+        static_cast<std::uint16_t>(impl_->definition->config().text.moe.experts),
+        static_cast<std::uint16_t>(impl_->definition->config().text.moe.top_k)};
 }
 std::vector<execution::RouteTraceRecord> Session::take_route_trace() noexcept {
     return std::exchange(impl_->route_records, {});

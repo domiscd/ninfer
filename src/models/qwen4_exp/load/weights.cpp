@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/load/bindings.h"
+#include "models/qwen4_exp/shortlist.h"
 
 #include <algorithm>
 
@@ -24,6 +25,10 @@ WeightId floating_control(Bindings& b, const std::string& name, std::uint64_t si
             throw artifact::ArtifactError(name + ": control requires BF16 or FP32");
     }
     return id;
+}
+
+WeightId embedding_table(Bindings& b, const std::string& name, const TextConfig& c) {
+    return b.parameter(name, {c.vocabulary, c.hidden}, {});
 }
 
 GdnWeights gdn(Bindings& b, const TextConfig& c, const std::string& p) {
@@ -95,8 +100,8 @@ BlockWeights block(Bindings& b, const TextConfig& c, const std::string& p, Mixer
 
 TextWeights bind_text(Bindings& b, const TextConfig& c) {
     TextWeights out;
-    out.embedding = b.parameter("text/token_embedding", {c.vocabulary, c.hidden}, {}, QType::BF16);
-    out.head     = b.parameter("text/output_head", {c.vocabulary, c.hidden}, {"text/final_hidden"});
+    out.embedding = embedding_table(b, "text/token_embedding", c);
+    out.head      = b.parameter("text/output_head", {c.vocabulary, c.hidden}, {"text/final_hidden"});
     out.final_hc = hc(b, c, "text/final_hc/", true);
     for (std::size_t l = 0; l < c.layers.size(); ++l)
         out.layers.push_back(
@@ -114,7 +119,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& c) {
 MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
                     ProposalHead proposal_head) {
     MtpWeights out;
-    out.embedding = b.parameter("mtp/token_embedding", {c.vocabulary, c.hidden}, {}, QType::BF16);
+    out.embedding = embedding_table(b, "mtp/token_embedding", c);
     const auto shared = [&](const artifact::ParameterReference& parameter, WeightId target_id) {
         const auto& a      = parameter.binding.parts;
         const auto& target = b.at(target_id).reference.binding.parts;
@@ -128,13 +133,38 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
     shared(b.binder.parameter("mtp/output_head", {c.vocabulary, c.hidden}), main.head);
     switch (proposal_head) {
     case ProposalHead::Full:
+        out.proposal_rows = c.vocabulary;
         out.head = b.parameter("mtp/output_head", {c.vocabulary, c.hidden}, {"mtp/final_hidden"});
         break;
     case ProposalHead::Optimized: {
         const auto& proposal = b.binder.reader().directory().component("text").proposal;
-        if (!proposal || proposal->indexed)
-            throw artifact::ArtifactError("Qwen4Exp requires a full-vocabulary proposal head");
-        out.head = b.parameter("proposal/head", {c.vocabulary, c.hidden}, {"mtp/final_hidden"});
+        if (!proposal) {
+            // Published BF16 and row-scaled FP8 artifacts score a runtime 32,768-id shortlist
+            // directly over the dense 2048-wide head; verification still uses the full vocabulary.
+            if (c.vocabulary != 248320 || c.hidden != 2048)
+                throw artifact::ArtifactError(
+                    "Qwen4Exp runtime shortlist requires the 2048-wide dense head");
+            const auto head_format =
+                b.binder.reader().geometry(b.at(main.head).reference.binding.parts.front().object).format;
+            if (head_format == QType::BF16 || head_format == QType::FP8_E4M3FN_ROW_BF16 ||
+                head_format == QType::FP8_E4M3FN_ROW_FP32) {
+                out.runtime_shortlist = true;
+                out.proposal_rows     = shortlist::rows;
+                out.head              = b.parameter("mtp/output_head", {c.vocabulary, c.hidden},
+                                                    {"mtp/final_hidden"});
+            } else {
+                throw artifact::ArtifactError(
+                    "Qwen4Exp optimized proposal requires a BF16 or row-scaled FP8 dense head");
+            }
+            break;
+        }
+        const auto rows = proposal->indexed ? proposal->rows : std::uint64_t(c.vocabulary);
+        if (!rows || rows > c.vocabulary)
+            throw artifact::ArtifactError("Qwen4Exp proposal rows exceed vocabulary");
+        out.proposal_rows = static_cast<std::uint32_t>(rows);
+        out.head          = b.parameter("proposal/head", {rows, c.hidden}, {"mtp/final_hidden"});
+        if (proposal->indexed)
+            out.proposal_token_ids = b.direct("proposal/token_ids", {rows}, QType::INT32);
         break;
     }
     default:
@@ -148,6 +178,59 @@ MtpWeights bind_mtp(Bindings& b, const TextConfig& c, const TextWeights& main,
         b.parameter("mtp/fc_hidden", {c.hidden, c.hidden}, {"mtp/normalized_hidden_streams"});
     out.layer    = block(b, c, "mtp/layers/0/", MixerKind::Qsa);
     out.final_hc = hc(b, c, "mtp/final_hc/", true);
+    return out;
+}
+
+dflash::Weights bind_dflash2(Bindings& b, const Config& config, const TextWeights& main,
+                             ProposalHead head, bool& runtime_shortlist) {
+    runtime_shortlist = false;
+    const auto& c     = config.text;
+    auto out          = dflash::bind_weights(
+        b, *config.draft, {c.hidden, c.vocabulary, static_cast<std::uint32_t>(c.layers.size())},
+        "dflash2");
+    out.token_embedding = b.parameter("dflash2/token_embedding", {c.vocabulary, c.hidden}, {});
+    require_shared_binding(b.at(out.token_embedding).reference, b.at(main.embedding).reference);
+    require_shared_binding(b.binder.parameter("dflash2/output_head", {c.vocabulary, c.hidden}),
+                           b.at(main.head).reference);
+    switch (head) {
+    case ProposalHead::Full:
+        out.output_head =
+            b.parameter("dflash2/output_head", {c.vocabulary, c.hidden}, {"dflash2/final_hidden"});
+        break;
+    case ProposalHead::Optimized: {
+        const auto& proposal = b.binder.reader().directory().component("text").proposal;
+        if (!proposal) {
+            if (c.vocabulary != 248320 || c.hidden != 2048)
+                throw artifact::ArtifactError(
+                    "Qwen4Exp DFlash2 runtime shortlist requires the 2048-wide dense head");
+            const auto head_format =
+                b.binder.reader()
+                    .geometry(b.at(main.head).reference.binding.parts.front().object)
+                    .format;
+            if (head_format != QType::FP8_E4M3FN_ROW_BF16)
+                throw artifact::ArtifactError(
+                    "Qwen4Exp DFlash2 optimized proposal without proposal/head requires an "
+                    "FP8_E4M3FN_ROW_BF16 dense head");
+            runtime_shortlist = true;
+            out.output_head   = b.parameter("dflash2/output_head", {c.vocabulary, c.hidden},
+                                            {"dflash2/final_hidden"});
+        } else {
+            if (proposal->indexed)
+                throw artifact::ArtifactError("Qwen4 requires a full-vocabulary proposal head");
+            out.output_head =
+                b.parameter("proposal/head", {c.vocabulary, c.hidden}, {"dflash2/final_hidden"});
+        }
+        break;
+    }
+    default:
+        throw artifact::ArtifactError("invalid Qwen4 proposal head selection");
+    }
+    out.output_head_use = b.use(out.output_head, "dflash2/final_hidden");
+    for (const auto& layer : out.layers) {
+        const auto& a = layer.attention;
+        require_shared_binding(b.at(a.context_key).reference, b.at(a.key).reference);
+        require_shared_binding(b.at(a.context_value).reference, b.at(a.value).reference);
+    }
     return out;
 }
 
@@ -167,7 +250,7 @@ qwen::FrontendResources bind_resources(artifact::Binder& binder, const Config& c
         out.video_preprocessor_config_json = resource("vision", "video_preprocessor_config.json");
         media = {c.vision->patch_size, c.vision->temporal_patch_size, c.vision->spatial_merge_size};
     }
-    qwen::parse_resources(out, c.text.vocabulary, media);
+    qwen::parse_resources(out, c.text.vocabulary, media, c.text.tight_reasoning_close());
     return out;
 }
 } // namespace ninfer::models::qwen4_exp::loading

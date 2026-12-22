@@ -2,6 +2,7 @@
 
 #include "core/platform.h"
 #include "ops/moe/kernels/cuda/block_scaled/nvfp4/launch.h"
+#include "ops/moe/kernels/cuda/block_scaled/chain.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/output.cuh"
 #include "ops/moe/kernels/cuda/block_scaled/shared_down.cuh"
 #include "ops/common/cuda/mma.cuh"
@@ -193,7 +194,7 @@ __device__ __forceinline__ void store_product(float lo, float hi, float divisor,
 }
 
 template <class G, int Columns, bool Gate, bool Atomic = false, int Stages = 2, int KStep = 128,
-          int Eviction = 0, bool CachedExpertMajor = true>
+          int Eviction = 0, bool CachedExpertMajor = true, class ContributionT = float>
 __global__ __launch_bounds__(
     Schedule<G, Columns, Gate, Stages, KStep, Eviction>::threads,
     Schedule<G, Columns, Gate, Stages, KStep,
@@ -204,7 +205,7 @@ __global__ __launch_bounds__(
                                                      float product_divisor, Groups groups,
                                                      std::uint8_t* product,
                                                      std::uint8_t* product_scales,
-                                                     float* contributions,
+                                                     ContributionT* contributions,
                                                      const float* coefficients, float* routed_sum,
                                                      int subtiles, int feature_rows = 0,
                                                      int cache_policy         = 0,
@@ -341,8 +342,13 @@ __global__ __launch_bounds__(
                                               row,
                                           acc[m][n][v] * factor * coefficients[assignment]);
                             } else {
-                                contributions[std::int64_t(c) * kHidden + row] =
-                                    acc[m][n][v] * factor;
+                                if constexpr (std::is_same_v<ContributionT, __nv_bfloat16>) {
+                                    contributions[std::int64_t(c) * kHidden + row] =
+                                        __float2bfloat16_rn(acc[m][n][v] * factor);
+                                } else {
+                                    contributions[std::int64_t(c) * kHidden + row] =
+                                        acc[m][n][v] * factor;
+                                }
                             }
                         }
                     }
@@ -373,6 +379,8 @@ template <class G>
 __global__ void vector_gate(const __nv_bfloat16* x, ExpertMatrixDeviceView bank, const int* ids,
                             ExpertSubsetKind kind, const int* mask, float* activation) {
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
+    // May be a programmatic dependent of the route selection that writes ids.
+    pdl::wait_for_dependencies();
     const int assignment = blockIdx.y, expert = ids[assignment];
     if (!expert_in_subset(kind, mask, expert)) { return; }
     const auto weight = resolve(bank, expert);
@@ -409,21 +417,25 @@ void vector_down_shared_row(const float* activation, ExpertMatrixDeviceView bank
                                        const float* shared_activation,
                                        const __nv_bfloat16* shared_down, const float* beta,
                                        Output output) {
-    constexpr int kIntermediate = G::intermediate, kTopK = G::top_k;
-    // One row per CTA keeps all eleven paths in flight. Vector loads and the
-    // independent expert accumulators hide the short reduction's load latency.
+    constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
+    // One (row, token) per CTA keeps all routed paths plus the shared down path in flight.
+    // Vector float4 loads and independent expert accumulators hide short-reduction latency.
     __shared__ float values[kTopK + 1];
-    const int row = blockIdx.x, route = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    float sum = 0;
+    pdl::wait_for_dependencies();
+    const int row = blockIdx.x, token = blockIdx.y, route = threadIdx.x >> 5,
+              lane = threadIdx.x & 31;
+    float sum      = 0;
     if (route < kTopK) {
-        const int expert = ids[route];
+        const int assignment = token * kTopK + route;
+        const int expert     = ids[assignment];
         if (expert_in_subset(kind, mask, expert)) {
             const auto weight = resolve(bank, expert);
             float even = 0, odd = 0;
             for (int group = lane; group < kIntermediate / 16; group += 32) {
                 float w[16];
                 expand_group(weight, row, group, kIntermediate, w);
-                const auto* input = activation + std::int64_t(route) * kIntermediate + group * 16;
+                const auto* input =
+                    activation + std::int64_t(assignment) * kIntermediate + group * 16;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float4 x = load_vec<float4>(input + j * 4);
@@ -433,10 +445,11 @@ void vector_down_shared_row(const float* activation, ExpertMatrixDeviceView bank
                     odd  = fmaf(x.w, w[j * 4 + 3], odd);
                 }
             }
-            sum = warp_reduce_sum(even + odd) * (coefficients[route] / weight.divisor);
+            sum = warp_reduce_sum(even + odd) * (coefficients[assignment] / weight.divisor);
         }
     } else {
-        sum = shared_down_dot<G>(shared_activation, shared_down, row, lane);
+        sum = shared_down_dot<G>(shared_activation + std::int64_t(token) * kIntermediate,
+                                 shared_down, row, lane);
     }
     if (!lane) values[route] = sum;
     __syncthreads();
@@ -444,8 +457,10 @@ void vector_down_shared_row(const float* activation, ExpertMatrixDeviceView bank
         float result = 0;
 #pragma unroll
         for (int j = 0; j < kTopK; ++j) result += values[j];
-        const bool live = output.is_live(0);
-        output.store(row, output.initial(row, live) + result + beta[0] * values[kTopK], live);
+        const int index = token * kHidden + row;
+        const bool live = output.is_live(token);
+        output.store(index, output.initial(index, live) + result + beta[token] * values[kTopK],
+                     live);
     }
 }
 
@@ -457,17 +472,21 @@ __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank
     constexpr int kHidden = G::hidden, kIntermediate = G::intermediate, kTopK = G::top_k;
     static_assert(Warps == kTopK);
     __shared__ float values[kTopK][Rows];
+    pdl::wait_for_dependencies();
     const int token = blockIdx.y, route = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int assignment = token * kTopK + route, expert = ids[assignment];
     float sum[Rows][2] = {};
     if (expert_in_subset(kind, mask, expert)) {
         const auto weight = resolve(bank, expert);
         for (int group = lane; group < kIntermediate / 16; group += 32) {
-            float x[16];
-#pragma unroll
-            for (int k = 0; k < 16; ++k) {
-                x[k] = activation[std::int64_t(assignment) * kIntermediate + group * 16 + k];
-            }
+            const auto* input =
+                activation + std::int64_t(assignment) * kIntermediate + group * 16;
+            const float4 x0 = load_vec<float4>(input);
+            const float4 x1 = load_vec<float4>(input + 4);
+            const float4 x2 = load_vec<float4>(input + 8);
+            const float4 x3 = load_vec<float4>(input + 12);
+            const float x[16]{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
+                              x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
                 float w[16];
@@ -515,10 +534,14 @@ __global__ void vector_down(const float* activation, ExpertMatrixDeviceView bank
         if (expert_in_subset(kind, mask, expert)) {
             const auto weight = resolve(bank, expert);
             for (int group = lane; group < kIntermediate / 16; group += 32) {
-                float x[16];
-#pragma unroll
-                for (int i = 0; i < 16; ++i)
-                    x[i] = activation[std::int64_t(assignment) * kIntermediate + group * 16 + i];
+                const auto* input =
+                    activation + std::int64_t(assignment) * kIntermediate + group * 16;
+                const float4 x0 = load_vec<float4>(input);
+                const float4 x1 = load_vec<float4>(input + 4);
+                const float4 x2 = load_vec<float4>(input + 8);
+                const float4 x3 = load_vec<float4>(input + 12);
+                const float x[16]{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w,
+                                  x2.x, x2.y, x2.z, x2.w, x3.x, x3.y, x3.z, x3.w};
 #pragma unroll
                 for (int r = 0; r < Rows; ++r) {
                     float w[16];

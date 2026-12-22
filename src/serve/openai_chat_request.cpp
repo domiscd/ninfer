@@ -1,4 +1,5 @@
 #include "serve/openai_chat.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -6,8 +7,10 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 namespace ninfer::serve {
@@ -563,6 +566,42 @@ ChatTurn parse_message(const Json& item, std::size_t index) {
     return parse_regular_message(item, index, role);
 }
 
+// A tool may be called more than once in a turn. Templates such as Muse Glimmer's
+// render only the tool name, so restore declaration order while we still have
+// both IDs. Preserve partial, imported or ambiguous histories as supplied.
+void order_parallel_results(const std::vector<ToolCall>& calls, std::span<ChatTurn> results) {
+    if (calls.size() != results.size() ||
+        std::equal(calls.begin(), calls.end(), results.begin(),
+                   [](const ToolCall& call, const ChatTurn& result) {
+                       return call.id == result.tool_call_id;
+                   }))
+        return;
+
+    std::unordered_map<std::string_view, std::size_t> positions;
+    positions.reserve(calls.size());
+    for (std::size_t i = 0; i < calls.size(); ++i) {
+        if (calls[i].id.empty() || !positions.emplace(calls[i].id, i).second) return;
+    }
+    std::vector<std::size_t> destination;
+    destination.reserve(results.size());
+    for (const auto& result : results) {
+        const auto match = positions.find(result.tool_call_id);
+        if (match == positions.end()) return;
+        destination.push_back(match->second);
+        positions.erase(match);
+    }
+
+    // Every result now has a unique destination. Move complete turns, including
+    // media and explicit cache markers, before resolving automatic breakpoints.
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        while (destination[i] != i) {
+            const auto j = destination[i];
+            std::swap(results[i], results[j]);
+            std::swap(destination[i], destination[j]);
+        }
+    }
+}
+
 void parse_messages(const Json& body, GenerationRequest& output) {
     if (!body.contains("messages")) { bad_request("missing required field: messages", "messages"); }
     const Json& messages = body.at("messages");
@@ -572,6 +611,14 @@ void parse_messages(const Json& body, GenerationRequest& output) {
     output.messages.reserve(messages.size());
     for (std::size_t index = 0; index < messages.size(); ++index) {
         output.messages.push_back(parse_message(messages.at(index), index));
+    }
+    auto turns = std::span(output.messages);
+    for (std::size_t i = 0; i < turns.size(); ++i) {
+        const auto& calls = turns[i].tool_calls;
+        if (calls.size() < 2) continue;
+        const auto first = i + 1;
+        while (i + 1 < turns.size() && turns[i + 1].role == ChatRole::Tool) ++i;
+        order_parallel_results(calls, turns.subspan(first, i + 1 - first));
     }
 }
 
@@ -604,12 +651,10 @@ void parse_tools(const Json& body, GenerationRequest& output) {
             }
             tool.description = function.at("description").get<std::string>();
         }
-        if (!function.contains("parameters") || function.at("parameters").is_null()) {
-            tool.input_schema_json =
-                Json{{"type", "object"}, {"properties", Json::object()}}.dump();
-        } else if (!function.at("parameters").is_object()) {
-            bad_request("function parameters must be a JSON object", "tools");
-        } else {
+        if (function.contains("parameters") && !function.at("parameters").is_null()) {
+            if (!function.at("parameters").is_object()) {
+                bad_request("function parameters must be a JSON object", "tools");
+            }
             tool.input_schema_json = function.at("parameters").dump();
         }
         if (function.contains("strict") && !function.at("strict").is_null()) {
@@ -617,6 +662,18 @@ void parse_tools(const Json& body, GenerationRequest& output) {
                 bad_request("function strict must be a boolean", "tools");
             }
             tool.strict = function.at("strict").get<bool>();
+        }
+        for (const auto& [key, value] : function.items()) {
+            if (value.is_null()) continue;
+            if (key == "name") {
+                tool.prompt_fields.push_back(ToolPromptField::Name);
+            } else if (key == "description") {
+                tool.prompt_fields.push_back(ToolPromptField::Description);
+            } else if (key == "parameters") {
+                tool.prompt_fields.push_back(ToolPromptField::Parameters);
+            } else if (key == "strict") {
+                tool.prompt_fields.push_back(ToolPromptField::Strict);
+            }
         }
         output.tools.push_back(std::move(tool));
     }
@@ -766,50 +823,63 @@ void parse_sampling(const Json& body, GenerationRequest& output) {
     }
 }
 
-struct TemplateOptions {
-    std::string kwargs_json;
-    std::optional<bool> enable_thinking;
-    std::optional<bool> preserve_thinking;
-};
-
-TemplateOptions parse_template_options(const Json& body) {
+void parse_template_options(const Json& body, GenerationRequest& output) {
     // Qwen's deployment examples use both top-level aliases and
     // chat_template_kwargs. vLLM/SGLang expose the kwargs form. They are normalized here so the
-    // Engine sees one value and conflicting aliases fail before execution.
-    TemplateOptions output;
+    // Engine, response builders, and rejection logs see one value and conflicting aliases fail
+    // before execution.
     output.enable_thinking   = get_optional_bool(body, "enable_thinking");
     output.preserve_thinking = get_optional_bool(body, "preserve_thinking");
 
     if (!body.contains("chat_template_kwargs") || body.at("chat_template_kwargs").is_null()) {
-        return output;
+        return;
     }
     const Json& kwargs = body.at("chat_template_kwargs");
     if (!kwargs.is_object()) {
         bad_request("chat_template_kwargs must be an object", "chat_template_kwargs");
     }
-    output.kwargs_json = kwargs.dump();
-    auto merge         = [&](const char* key, std::optional<bool>& top_level) {
+    output.chat_template_kwargs_json = kwargs.dump();
+    auto merge                       = [&](const char* key, std::optional<bool>& top_level) {
         const std::optional<bool> nested = get_optional_bool(kwargs, key);
         if (top_level && nested && *top_level != *nested) {
             bad_request(std::string("conflicting ") + key + " values", key,
-                                "conflicting_template_option");
+                        "conflicting_template_option");
         }
         if (nested) { top_level = nested; }
     };
     merge("enable_thinking", output.enable_thinking);
     merge("preserve_thinking", output.preserve_thinking);
-    return output;
+    if (kwargs.contains("reasoning_effort") && !kwargs.at("reasoning_effort").is_null()) {
+        if (!kwargs.at("reasoning_effort").is_string()) {
+            bad_request("reasoning_effort must be a string", "reasoning_effort",
+                        "invalid_template_option");
+        }
+        const auto nested =
+            parse_requested_reasoning_effort(kwargs.at("reasoning_effort").get<std::string>());
+        if (!nested) {
+            bad_request("invalid reasoning_effort", "reasoning_effort", "invalid_template_option");
+        }
+        if (output.reasoning_effort && *output.reasoning_effort != *nested) {
+            bad_request("conflicting reasoning_effort values", "reasoning_effort",
+                        "conflicting_template_option");
+        }
+        output.reasoning_effort = *nested;
+    }
 }
 
 void parse_thinking_budget(const Json& body, GenerationRequest& output) {
     // llama.cpp's reasoning budget: -1 leaves reasoning unbounded, a positive count ends it there.
     const std::optional<int> budget = optional_int(body, "thinking_budget_tokens");
-    if (!budget || *budget == -1) { return; }
-    if (*budget <= 0) {
-        bad_request("thinking_budget_tokens must be a positive integer, or -1 for no budget",
-                    "thinking_budget_tokens");
+    if (budget && *budget != -1) {
+        if (*budget <= 0) {
+            bad_request("thinking_budget_tokens must be a positive integer, or -1 for no budget",
+                        "thinking_budget_tokens");
+        }
+        output.thinking_budget = static_cast<std::uint32_t>(*budget);
     }
-    output.thinking_budget = static_cast<std::uint32_t>(*budget);
+    if (const std::optional<bool> guard = get_optional_bool(body, "thinking_loop_guard")) {
+        output.thinking_loop_guard = *guard;
+    }
 }
 
 void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
@@ -820,8 +890,8 @@ void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     const std::string value = body.at("reasoning_effort").get<std::string>();
     const std::optional<RequestedReasoningEffort> parsed = parse_requested_reasoning_effort(value);
     if (!parsed) {
-        bad_request("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, or "
-                    "max",
+        bad_request("reasoning_effort must be one of none, off, minimal, low, medium, high, "
+                    "xhigh, or max",
                     "reasoning_effort");
     }
     output.reasoning_effort = *parsed;
@@ -922,14 +992,15 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_output_limit(body, limits, output);
     parse_reasoning_effort(body, output.generation);
     parse_thinking_budget(body, output.generation);
-    const TemplateOptions template_options      = parse_template_options(body);
-    output.generation.enable_thinking           = template_options.enable_thinking;
-    output.generation.preserve_thinking         = template_options.preserve_thinking;
-    output.generation.chat_template_kwargs_json = template_options.kwargs_json;
+    parse_template_options(body, output.generation);
     if (body.contains("response_format") && !body["response_format"].is_null())
         parse_json_output_format(body["response_format"], output.generation, "response_format",
                                  JsonFormatProtocol::Chat);
     parse_structured_outputs(body, output.generation);
+    if (auto overlays = parse_ninfer_overlays_json(body)) {
+        output.generation.overlays          = std::move(*overlays);
+        output.generation.overlays_explicit = true;
+    }
     apply_openai_prompt_cache_policy(output.generation, cache_policy);
     return output;
 }

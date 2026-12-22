@@ -79,3 +79,7 @@ profiles/
 *.toml
 !/ninfer.example.toml
 !/examples/configs/*.toml
+
+# GitHub Pages docs site build output and packages
+site/node_modules/
+site/dist/

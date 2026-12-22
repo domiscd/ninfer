@@ -75,6 +75,10 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
     out->weights.text = loading::bind_text(b, c);
     if (out->config.mtp)
         out->weights.mtp = loading::bind_mtp(b, c, out->weights.text, options.proposal_head);
+    if (out->config.draft)
+        out->weights.draft =
+            loading::bind_dflash2(b, out->config, out->weights.text, options.proposal_head,
+                                  out->weights.draft_runtime_shortlist);
     if (out->config.vision)
         out->weights.vision = qwen::bind_vision(b, *out->config.vision, c.hidden);
     // The PLE loader validates the supported NF4 and U4Z8 shard representations.

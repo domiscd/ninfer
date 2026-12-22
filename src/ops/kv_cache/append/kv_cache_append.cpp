@@ -328,7 +328,7 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const RaggedSequenceView&
     for (std::int32_t s = 0; s < segments; ++s) {
         max_segment = std::max(max_segment, static_cast<std::uint32_t>(ragged.segment_length(s)));
     }
-    validate_cyclic_cache(cache, segments, {0, max_segment}, device);
+    validate_cyclic_cache(cache, segments, {0, std::min(max_segment, std::uint32_t(cache.capacity))}, device);
     const auto storage = common::operand::range(cache.k.records.storage.data,
                                                 cache.k.records.storage.bytes, kAppendOp);
     const std::array inputs{

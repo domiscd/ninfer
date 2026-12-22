@@ -22,12 +22,20 @@ public:
         return ops::describe_linear_weight(inputs);
     }
 
-    ops::HcBf16MixProfile hc(const HcWeights& w) const {
-        return {linear({w.down}), linear({w.injection.value()}), linear({w.up})};
+    HcMixProfile hc(const HcWeights& w) const {
+        const auto down      = linear({w.down});
+        const auto injection = linear({w.injection.value()});
+        const auto up        = linear({w.up});
+        if (down.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            return ops::HcFp8MixProfile{down, up, injection};
+        return ops::HcBf16MixProfile{down, injection, up};
     }
 
-    ops::HcBf16FinalMixProfile final_hc(const HcWeights& w) const {
-        return {linear({w.down}), linear({w.up})};
+    HcFinalMixProfile final_hc(const HcWeights& w) const {
+        const auto down = linear({w.down});
+        const auto up   = linear({w.up});
+        if (down.qtype == QType::FP8_E4M3FN_ROW_BF16) return ops::HcFp8FinalMixProfile{down, up};
+        return ops::HcBf16FinalMixProfile{down, up};
     }
 
     ops::ProjectionProfile projection(std::initializer_list<WeightId> ids) const {
@@ -55,7 +63,7 @@ public:
         return out;
     }
 
-    BlockProfile block(const BlockWeights& w, bool mtp) const {
+    BlockProfile block(const BlockWeights& w) const {
         BlockProfile out;
         out.attention_hc = hc(w.attention_hc);
         out.moe_hc       = hc(w.moe_hc);
@@ -71,16 +79,20 @@ public:
             QsaProfile profile;
             profile.output_rows = {rows(q.key),   rows(q.value), rows(q.index_key),
                                    rows(q.query), rows(q.gate),  rows(q.index_query)};
+            const std::array all{input(q.key),   input(q.value), input(q.index_key),
+                                 input(q.query), input(q.gate),  input(q.index_query)};
             const auto* q_parent = input(q.query).weight.parts.front().parent;
             const bool packed_pair = q_parent == input(q.key).weight.parts.front().parent &&
-                q_parent != input(q.index_query).weight.parts.front().parent;
-            if (packed_pair)
-                profile.input = PackedQsaProjectionProfile{
-                    linear({q.query,q.gate,q.key,q.value}), linear({q.index_query,q.index_key}),
-                    {rows(q.query),rows(q.gate),rows(q.key),rows(q.value)}, {rows(q.index_query),rows(q.index_key)}};
-            else if (mtp)
+                                     q_parent != input(q.index_query).weight.parts.front().parent;
+            if (ops::linear_rows_are_contiguous(all))
                 profile.input =
                     linear({q.key, q.value, q.index_key, q.query, q.gate, q.index_query});
+            else if (packed_pair)
+                profile.input = PackedQsaProjectionProfile{
+                    linear({q.query, q.gate, q.key, q.value}),
+                    linear({q.index_query, q.index_key}),
+                    {rows(q.query), rows(q.gate), rows(q.key), rows(q.value)},
+                    {rows(q.index_query), rows(q.index_key)}};
             else
                 profile.input = MainQsaProjectionProfile{
                     linear({q.query, q.gate}),
@@ -122,6 +134,8 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
                                              std::span<const BoundWeight> weights,
                                              std::span<const moe::ExpertDescription> experts,
                                              const RankPlan& rank) {
+    if (source.config().draft && rank.size != 1)
+        throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
     if (rank.size > 1 && experts.size() != source.expert_banks().size())
         throw std::invalid_argument("Qwen4Exp local expert descriptions are incomplete");
     auto out                   = std::make_shared<ModelProfile>();
@@ -142,14 +156,50 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
     out->control_token_limit   = source.resources().text.control_tokens->size();
     const Describe d(source, weights, experts);
     const auto& w = source.weights();
-    for (const auto& layer : w.text.layers) out->text.layers.push_back(d.block(layer, false));
+    for (const auto& layer : w.text.layers) out->text.layers.push_back(d.block(layer));
     out->text.final_hc = d.final_hc(w.text.final_hc);
     out->text.ple      = d.projection({w.text.ple.key, w.text.ple.value});
     out->text.head     = d.linear({w.text.head});
     if (w.mtp) {
         const auto& m = *w.mtp;
         out->mtp      = {d.linear({m.fc_embedding}), d.linear({m.fc_hidden}), d.linear({m.head}),
-                         d.block(m.layer, true),     d.final_hc(m.final_hc),  d.history(m.layer)};
+                         d.block(m.layer),           d.final_hc(m.final_hc),  d.history(m.layer),
+                         m.runtime_shortlist};
+    }
+    out->text.feature_slots.assign(out->text.layers.size(), -1);
+    if (w.draft) {
+        const auto& dw           = *w.draft;
+        const auto& dc           = *out->config.draft;
+        const auto& a            = dc.attention;
+        auto& draft              = out->draft.emplace();
+        draft.feature_projection = d.linear({dw.feature_projection});
+        draft.head               = d.linear({dw.output_head});
+        draft.selector           = d.linear({dw.selector->hidden_projection});
+        draft.attention          = {dimension(a.head_dim), dimension(a.num_attention_heads),
+                                    dimension(a.num_key_value_heads)};
+        draft.context            = {dimension(out->config.text.hidden),
+                                    draft.attention.head_dim,
+                                    draft.attention.kv_heads,
+                                    dc.sliding_window.value(),
+                                    d.linear({dw.layers.front().attention.context_key}).qtype,
+                                    dc.rms_norm_eps,
+                                    dc.rope_theta};
+        draft.runtime_shortlist  = w.draft_runtime_shortlist;
+        for (const auto& layer : dw.layers) {
+            const auto& attn = layer.attention;
+            draft.layers.push_back(
+                {d.linear({attn.query, attn.key, attn.value}), d.linear({attn.output}),
+                 d.linear({layer.mlp.gate, layer.mlp.up}), d.linear({layer.mlp.down}),
+                 d.linear({layer.attention_conv->kernel_projection}),
+                 d.linear({layer.mlp_conv->kernel_projection})});
+        }
+        for (std::size_t i = 0; i < dc.target_layer_ids.size(); ++i) {
+            const auto layer = dc.target_layer_ids[i];
+            if (layer + 1 >= out->text.layers.size())
+                throw std::invalid_argument(
+                    "Qwen4 DFlash2 feature capture requires a following attention_hc boundary");
+            out->text.feature_slots.at(layer + 1) = dimension(i);
+        }
     }
     if (w.vision)
         out->vision = qwen::describe_vision(*w.vision,
@@ -162,8 +212,9 @@ std::shared_ptr<const ModelProfile> describe(const ModelDefinition& source,
 
 } // namespace
 
-std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& source) {
-    return describe(source, source.weight_data(), {}, plan_single_rank(source));
+std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& source,
+                                                   ple::Placement ple_placement) {
+    return describe(source, source.weight_data(), {}, plan_single_rank(source, ple_placement));
 }
 
 std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition& source,

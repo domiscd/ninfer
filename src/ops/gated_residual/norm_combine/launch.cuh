@@ -6,30 +6,63 @@
 #include <limits>
 
 namespace ninfer::ops::detail::hc {
-template <int Width, Form Kind, int Block = 256, int LoadValues = 2, bool Streaming = false>
+template <int Width, Form Kind, int Block = 256, int LoadValues = 2, bool Streaming = false,
+          bool Dependent = false, bool TriggerPdl = false>
 void launch_norm_rows(Operands o, CudaExecutionView e) {
     static_assert(LoadValues == 2 || LoadValues == 8);
     const std::int64_t rows = std::int64_t(o.columns) * kStreams;
     for (std::int64_t first = 0; first < rows;) {
         const auto count = std::min(rows - first, std::int64_t(std::numeric_limits<int>::max()));
-        if constexpr (LoadValues == 8)
-            norm_vector_kernel<Width, Kind, Block, Streaming>
+        if constexpr (LoadValues == 8) {
+            if constexpr (Dependent) {
+                if (first == 0) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {dim3(unsigned(count)), dim3(Block), 0, e.stream()},
+                        norm_vector_kernel<Width, Kind, Block, Streaming, true, TriggerPdl>, o,
+                        first));
+                    first += count;
+                    continue;
+                }
+            }
+            norm_vector_kernel<Width, Kind, Block, Streaming, false, TriggerPdl>
                 <<<unsigned(count), Block, 0, e.stream()>>>(o, first);
-        else
-            norm_kernel<Width, Kind, Block><<<unsigned(count), Block, 0, e.stream()>>>(o, first);
-        CUDA_CHECK(cudaGetLastError());
+            CUDA_CHECK(cudaGetLastError());
+        } else {
+            if constexpr (Dependent) {
+                if (first == 0) {
+                    CUDA_CHECK(pdl::launch_dependent(
+                        {dim3(unsigned(count)), dim3(Block), 0, e.stream()},
+                        norm_kernel<Width, Kind, Block, true, TriggerPdl>, o, first));
+                    first += count;
+                    continue;
+                }
+            }
+            norm_kernel<Width, Kind, Block, false, TriggerPdl>
+                <<<unsigned(count), Block, 0, e.stream()>>>(o, first);
+            CUDA_CHECK(cudaGetLastError());
+        }
         first += count;
     }
 }
 
-template <int Width, Form Kind, int Block = 256>
+template <int Width, Form Kind, int Block = 256, bool TriggerPdl = false>
 void launch_combine(Operands o, CudaExecutionView e) {
     constexpr int block                = Block;
     const std::int64_t vectors         = std::int64_t(o.columns) * kStreams * (Width / 8);
     constexpr std::int64_t max_vectors = std::int64_t(std::numeric_limits<int>::max()) * block;
     for (std::int64_t first = 0; first < vectors;) {
         const auto count = std::min(vectors - first, max_vectors);
-        combine_vector_kernel<Width, Kind, block>
+        if constexpr (TriggerPdl) {
+            if (first + count == vectors) {
+                combine_vector_kernel<Width, Kind, block, true>
+                    <<<unsigned((count + block - 1) / block), block, 0, e.stream()>>>(o, first,
+                                                                                      count);
+                CUDA_CHECK(cudaGetLastError());
+                first += count;
+                continue;
+            }
+        }
+        combine_vector_kernel<Width, Kind, block, false>
             <<<unsigned((count + block - 1) / block), block, 0, e.stream()>>>(o, first, count);
         CUDA_CHECK(cudaGetLastError());
         first += count;
@@ -38,10 +71,12 @@ void launch_combine(Operands o, CudaExecutionView e) {
 
 template <int Width, Form Kind, int NormBlock = 256, int LoadValues = 2, bool Streaming = false>
 void launch_materialized_norm(Operands o, CudaExecutionView execution) {
-    launch_combine<Width, Kind == Form::AddNorm ? Form::AddNorm : Form::Combine>(o, execution);
+    launch_combine<Width, Kind == Form::AddNorm ? Form::AddNorm : Form::Combine, 256, true>(
+        o, execution);
     o.input = o.residual;
-    // Normalize the actual BF16 residual, with no eviction between launches.
-    launch_norm_rows<Width, Form::GroupedNorm, NormBlock, LoadValues, Streaming>(o, execution);
+    // Normalize the actual BF16 residual with PDL overlap against the draining combine tail.
+    launch_norm_rows<Width, Form::GroupedNorm, NormBlock, LoadValues, Streaming, true>(o,
+                                                                                       execution);
 }
 
 using Launch = void (*)(Operands, CudaExecutionView);

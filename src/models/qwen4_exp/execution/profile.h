@@ -3,6 +3,8 @@
 #include "models/qwen4_exp/config.h"
 #include "models/common/weights.h"
 #include "models/qwen4_exp/ple/parameters.h"
+#include "ninfer/ops/attention_geometry.h"
+#include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/moe.h"
 #include "ninfer/ops/gated_residual.h"
 #include "models/common/moe/weights.h"
@@ -46,21 +48,25 @@ struct MoeProfile {
     ops::ExpertSubsetKind subset = ops::ExpertSubsetKind::All;
 };
 
+using HcMixProfile      = std::variant<ops::HcBf16MixProfile, ops::HcFp8MixProfile>;
+using HcFinalMixProfile = std::variant<ops::HcBf16FinalMixProfile, ops::HcFp8FinalMixProfile>;
+
 struct BlockProfile {
-    ops::HcBf16MixProfile attention_hc, moe_hc;
+    HcMixProfile attention_hc, moe_hc;
     std::variant<GdnProfile, QsaProfile> mixer;
     MoeProfile moe;
 };
 
 struct TextProfile {
     std::vector<BlockProfile> layers;
-    ops::HcBf16FinalMixProfile final_hc;
+    std::vector<int> feature_slots;
+    HcFinalMixProfile final_hc;
     ops::ProjectionProfile ple;
     ops::LinearProfile head;
 };
 
 struct MtpHistoryProfile {
-    ops::HcBf16FinalMixProfile mix;
+    HcFinalMixProfile mix;
     std::variant<ops::LinearProfile, PackedQsaProjectionProfile> input;
     std::array<std::int32_t, 3> output_rows;
 };
@@ -68,8 +74,22 @@ struct MtpHistoryProfile {
 struct MtpProfile {
     ops::LinearProfile fc_embedding, fc_hidden, head;
     BlockProfile layer;
-    ops::HcBf16FinalMixProfile final_hc;
+    HcFinalMixProfile final_hc;
     MtpHistoryProfile history;
+    bool runtime_shortlist = false;
+};
+
+struct DraftLayerProfile {
+    ops::LinearProfile query_key_value, output, gate_up, down;
+    ops::LinearProfile attention_conv, mlp_conv;
+};
+
+struct DraftProfile {
+    ops::LinearProfile feature_projection, head, selector;
+    ops::AttentionHeadGeometry attention;
+    ops::ContextKVMaterializeProfile context;
+    std::vector<DraftLayerProfile> layers;
+    bool runtime_shortlist = false;
 };
 
 // Immutable, address-free descriptions of the selected actual representations.
@@ -93,11 +113,13 @@ struct ModelProfile {
     std::uint32_t control_token_limit = 0;
     TextProfile text;
     std::optional<MtpProfile> mtp;
+    std::optional<DraftProfile> draft;
     std::optional<qwen::VisionProfile> vision;
     std::vector<BankLayout> banks;
 };
 
-[[nodiscard]] std::shared_ptr<const ModelProfile> describe_model(const ModelDefinition&);
+[[nodiscard]] std::shared_ptr<const ModelProfile>
+describe_model(const ModelDefinition&, ple::Placement = ple::Placement::Disk);
 [[nodiscard]] std::shared_ptr<const ModelProfile>
 describe_model(const ModelDefinition&, std::span<const BoundWeight>,
                std::span<const moe::ExpertDescription>, const RankPlan&);

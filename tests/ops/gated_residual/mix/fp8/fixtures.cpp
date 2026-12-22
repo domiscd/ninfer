@@ -2,7 +2,7 @@
 
 namespace ninfer::test::hc::mix::fp8 {
 namespace {
-quantized_weight::PackedWeight matrix(int n, int k, Pattern p, bool up) {
+quantized_weight::PackedWeight matrix(Geometry g, int n, int k, Pattern p, bool up) {
     auto w =
         quantized_weight::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, n, k, up ? 719 : 701);
     for (int r = 0; r < n; ++r) {
@@ -20,7 +20,7 @@ quantized_weight::PackedWeight matrix(int n, int k, Pattern p, bool up) {
             auto code = std::uint8_t(0x28 + 4 * ((h >> 8) % 6));
             if (h & 1) code |= 0x80;
             if (p != Pattern::Dense) {
-                const int selected = up ? r % R : (r % 4) * H + (r * 7 + 3) % H;
+                const int selected = up ? r % g.R : (r % 4) * g.H + (r * 7 + 3) % g.H;
                 code               = (p != Pattern::Zero && c == selected)
                                          ? std::uint8_t((r % 3 == 0) ? 0xb8 : 0x38)
                                          : 0;
@@ -41,11 +41,12 @@ std::size_t capacity(Weights& w, int m, bool final, ops::LinearPolicy p, ops::Li
 }
 } // namespace
 
-Weights::Weights(Pattern p)
-    : pattern(p), down(matrix(R, K, p, false)), up(matrix(K, R, p, true)),
-      inject(direct_bf16_weight::make_patterned(4, K, 733)), wd(std::size_t(R) * K),
-      wu(std::size_t(K) * R), dd(down.payload.size()), du(up.payload.size()),
-      dj(inject.bits.size() * 2) {
+Weights::Weights(Pattern p, Geometry g)
+    : pattern(p), geometry(g), down(matrix(g, g.R, g.K(), p, false)),
+      up(matrix(g, g.K(), g.R, p, true)), inject(direct_bf16_weight::make_patterned(4, g.K(), 733)),
+      wd(std::size_t(g.R) * g.K()), wu(std::size_t(g.K()) * g.R), dd(down.payload.size()),
+      du(up.payload.size()), dj(inject.bits.size() * 2) {
+    const int H = g.H, R = g.R, K = g.K();
     for (int r = 0; r < R; ++r)
         for (int k = 0; k < K; ++k)
             wd[std::size_t(r) * K + k] = quantized_weight::logical_weight_fp64(down, r, k);
@@ -67,8 +68,8 @@ Weights::Weights(Pattern p)
              inject.device_weight(dj.span())};
 }
 
-std::vector<float> input(Pattern p, int phase) {
-    std::vector<float> x(std::size_t(K) * Catalog);
+std::vector<float> input(Pattern p, Geometry g, int phase) {
+    std::vector<float> x(std::size_t(g.K()) * Catalog);
     fill_uniform(x, 881 + phase, -1.F, 1.F);
     if (p == Pattern::Saturation)
         for (auto& a : x) a = std::copysign(2.F, a);
@@ -80,13 +81,16 @@ std::vector<float> input(Pattern p, int phase) {
 Fixture::Fixture(Weights& w, int n, bool f, ops::LinearPolicy p) : Fixture(w, n, f, p, p) {}
 
 Fixture::Fixture(Weights& w, int n, bool f, ops::LinearPolicy p, ops::LinearPolicy up)
-    : weights(w), m(n), final(f), policy(p), up_policy(up), dz(std::size_t(K) * m * 2),
-      dx(std::size_t(H) * m * 2), dj(final ? 0 : std::size_t(4) * m * 4),
-      scratch(capacity(w, m, final, p, up)), arena(scratch.span()),
-      z(dz.span(), DType::BF16, {H, 4, m}), x(dx.span(), DType::BF16, {H, m}),
-      j(final ? Tensor{} : Tensor(dj.span(), DType::FP32, {4, m})), words(std::size_t(K) * m) {}
+    : weights(w), m(n), final(f), policy(p), up_policy(up),
+      dz(std::size_t(w.geometry.K()) * m * 2), dx(std::size_t(w.geometry.H) * m * 2),
+      dj(final ? 0 : std::size_t(4) * m * 4), scratch(capacity(w, m, final, p, up)),
+      arena(scratch.span()), z(dz.span(), DType::BF16, {w.geometry.H, 4, m}),
+      x(dx.span(), DType::BF16, {w.geometry.H, m}),
+      j(final ? Tensor{} : Tensor(dj.span(), DType::FP32, {4, m})),
+      words(std::size_t(w.geometry.K()) * m) {}
 
 void Fixture::upload(std::span<const float> catalog, cudaStream_t stream) {
+    const int K = weights.geometry.K();
     parallel_rows(m, words.size(), [&](int first, int last) {
         for (int m0 = first; m0 < last; ++m0)
             for (int k = 0; k < K; ++k)

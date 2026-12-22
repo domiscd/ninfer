@@ -36,6 +36,8 @@ class ModelOptSource:
             )
         elif self.store.has(prefix + ".weight_scale"):
             names.append(prefix + ".weight_scale")
+        elif self.store.has(prefix + ".weight_scale_inv"):
+            names.append(prefix + ".weight_scale_inv")
         for field in ("weight_scale_2", "input_scale"):
             if self.store.has(prefix + "." + field):
                 names.append(prefix + "." + field)
@@ -44,7 +46,10 @@ class ModelOptSource:
     @lru_cache(maxsize=None)
     def scalar(self, name: str) -> bytes:
         info = self.store.describe(name)
-        if info.dtype != "F32" or info.shape != ():
+        # ModelOpt W4A16 exports the per-tensor weight multiplier as a length-one vector.
+        if info.dtype != "F32" or not (
+            info.shape == () or name.endswith(".weight_scale_2") and info.shape == (1,)
+        ):
             raise ValueError(f"{name}: expected an FP32 scalar multiplier")
         raw = self.store.read_flat(name).view(torch.uint8).numpy().tobytes()
         if not valid_positive_fp32_word(struct.unpack("<I", raw)[0]):
@@ -60,6 +65,12 @@ class ModelOptSource:
             return self._nvfp4(prefix, shape)
         if info.dtype != "F8_E4M3" or info.shape != shape:
             raise ValueError(f"{prefix}: unsupported ModelOpt encoded representation")
+        if self.store.has(prefix + ".weight_scale_inv"):
+            scale = self.store.describe(prefix + ".weight_scale_inv")
+            if (self.store.has(prefix + ".weight_scale") or scale.dtype != "U8"
+                    or k % 32 or scale.shape != (n, k // 32)):
+                raise ValueError(f"{prefix}: ambiguous or invalid MXFP8 exponent plane")
+            return self._fp8(prefix, shape, "mxfp8", 1, 32, ".weight_scale_inv")
         scale = self.store.describe(prefix + ".weight_scale")
         if scale.dtype == "U8" and scale.shape == (n, k // 32) and k % 32 == 0:
             return self._fp8(prefix, shape, "mxfp8", 1, 32)
@@ -71,7 +82,7 @@ class ModelOptSource:
             return self._fp8(prefix, shape, "fp8_e4m3fn_block128x128_fp32", 128, 128)
         raise ValueError(f"{prefix}: unsupported ModelOpt scale representation")
 
-    def _fp8(self, prefix, shape, format, block_rows, block_columns):
+    def _fp8(self, prefix, shape, format, block_rows, block_columns, suffix=".weight_scale"):
         n, k = shape
 
         def encoded(first, last):
@@ -81,7 +92,7 @@ class ModelOptSource:
                 )
             codes = self.store.read_flat(prefix + ".weight", first * k, last * k)
             scales = self.store.read_flat(
-                prefix + ".weight_scale",
+                prefix + suffix,
                 first // block_rows * (k // block_columns),
                 last // block_rows * (k // block_columns),
             )

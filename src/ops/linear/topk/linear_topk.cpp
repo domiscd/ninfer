@@ -18,6 +18,7 @@ enum class HeadProfile : std::uint8_t {
     Q8Full,
     Fp8Full,
     Bf16Full,
+    Q4Full,
     Q4Optimized,
 };
 
@@ -36,18 +37,27 @@ bool overlaps(const Tensor& lhs, const Tensor& rhs) {
     return overlaps(lhs.data, lhs.bytes(), rhs.data, rhs.bytes());
 }
 
+bool full_hidden(std::int32_t rows) {
+    return rows == detail::kLinearTopKHidden || rows == detail::kLinearTopKHidden2048;
+}
+
 HeadProfile resolve_profile(QType qtype, std::int32_t head_rows, std::int32_t input_rows) {
+    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::BF16 && full_hidden(input_rows)) {
+        return HeadProfile::Bf16Full;
+    }
+    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+        full_hidden(input_rows)) {
+        return HeadProfile::Fp8Full;
+    }
+    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::Q4_G64_FP16 &&
+        input_rows == detail::kLinearTopKHidden2048) {
+        return HeadProfile::Q4Full;
+    }
     if (input_rows != detail::kLinearTopKHidden) {
         throw std::invalid_argument("linear_topk: unsupported head profile");
     }
     if (head_rows == detail::kLinearTopKFullRows && qtype == QType::Q8_G32_FP16) {
         return HeadProfile::Q8Full;
-    }
-    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        return HeadProfile::Fp8Full;
-    }
-    if (head_rows == detail::kLinearTopKFullRows && qtype == QType::BF16) {
-        return HeadProfile::Bf16Full;
     }
     if (head_rows == detail::kLinearTopKOptimizedRows && qtype == QType::Q4_G64_FP16) {
         return HeadProfile::Q4Optimized;
@@ -68,7 +78,7 @@ Plan plan_for(HeadProfile profile, int columns) {
         if (columns <= 64) return {64, 64};
         return {64, 128, 64};
     }
-    if (profile == HeadProfile::Q4Optimized) {
+    if (profile == HeadProfile::Q4Optimized || profile == HeadProfile::Q4Full) {
         if (columns <= 16) return {16, 0};
         if (columns <= 32) return {64, 32};
         if (columns <= 48) return {64, 48};
@@ -97,7 +107,7 @@ void require_matrix(const Tensor& tensor, DType dtype, std::int32_t rows, std::i
 
 void validate_io(const Tensor& hidden, const Tensor& candidate_ids,
                  const Tensor& candidate_scores) {
-    if (hidden.dtype != DType::BF16 || hidden.ne[0] != detail::kLinearTopKHidden ||
+    if (hidden.dtype != DType::BF16 || !full_hidden(hidden.ne[0]) ||
         hidden.ne[1] <= 0 || hidden.ne[2] != 1 || hidden.ne[3] != 1 || !hidden.is_contiguous() ||
         !aligned_to(hidden.data, 16)) {
         throw std::invalid_argument("linear_topk: invalid hidden");
@@ -129,15 +139,15 @@ void require_q8(const Weight& head) {
     if (!common) { throw std::invalid_argument("linear_topk: invalid Q8 full head"); }
 }
 
-void require_q4(const Weight& head) {
+void require_q4(const Weight& head, std::int32_t expected_rows, std::int32_t expected_k) {
     const bool common =
         head.qtype == QType::Q4_G64_FP16 && head.layout == QuantLayout::RowSplit &&
         head.scale_dtype == DType::FP16 && head.group_size == 64 && head.group == 64 &&
-        head.ndim == 2 && head.n == detail::kLinearTopKOptimizedRows &&
-        head.k == detail::kLinearTopKHidden && head.shape[0] == head.n && head.shape[1] == head.k &&
+        head.ndim == 2 && head.n == expected_rows && head.k == expected_k &&
+        head.shape[0] == head.n && head.shape[1] == head.k &&
         head.padded_shape[0] == head.n && head.padded_shape[1] == head.k && head.qhigh == nullptr &&
         head.high_plane_bytes == 0 && aligned_to(head.qdata, 16) && aligned_to(head.scales, 16);
-    if (!common) { throw std::invalid_argument("linear_topk: invalid Q4 optimized head"); }
+    if (!common) { throw std::invalid_argument("linear_topk: invalid Q4 head"); }
 }
 
 void require_no_weight_overlap(const Weight& head, const Tensor& hidden,
@@ -193,6 +203,9 @@ Tensor column_slice(const Tensor& tensor, int first, int columns) {
 
 void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Tensor& ids,
              Tensor& scores, MemoryArena& workspace, cudaStream_t stream) {
+    if (hidden.ne[0] != head.k) {
+        throw std::invalid_argument("linear_topk: hidden rows do not match the head");
+    }
     const auto profile = resolve_profile(head.qtype, head.n, head.k);
     for (int first = 0; first < hidden.ne[1];) {
         const int columns  = std::min(detail::kLinearTopKMaxChunkColumns, hidden.ne[1] - first);
@@ -214,8 +227,12 @@ void execute(const Tensor& hidden, const Weight& head, const Tensor* id_map, Ten
         else if (profile == HeadProfile::Bf16Full)
             detail::linear_topk_bf16_launch(x, head, detail::kLinearTopKFullValidRows, scratch,
                                             stream);
+        else if (profile == HeadProfile::Q4Full)
+            detail::linear_topk_q4_launch(x, head, nullptr, detail::kLinearTopKFullValidRows,
+                                          scratch, stream);
         else
-            detail::linear_topk_q4_launch(x, head, *id_map, scratch, stream);
+            detail::linear_topk_q4_launch(x, head, id_map, detail::kLinearTopKOptimizedRows,
+                                          scratch, stream);
         detail::linear_topk_merge_launch(scratch, out_ids, out_scores, stream);
         first += columns;
     }
@@ -267,6 +284,8 @@ void linear_topk(const Tensor& hidden, const Weight& head, std::int32_t valid_ro
     }
     if (profile == HeadProfile::Q8Full) {
         require_q8(head);
+    } else if (profile == HeadProfile::Q4Full) {
+        require_q4(head, detail::kLinearTopKFullRows, detail::kLinearTopKHidden2048);
     } else if (profile == HeadProfile::Bf16Full) {
         if (head.layout != QuantLayout::Contiguous || !aligned_to(head.qdata, 16) ||
             head.scales != nullptr || head.qhigh != nullptr || head.high_plane_bytes != 0 ||
@@ -295,7 +314,7 @@ void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_
     if (resolve_profile(head.qtype, head.n, head.k) != HeadProfile::Q4Optimized) {
         throw std::invalid_argument("linear_topk: invalid optimized-head profile");
     }
-    require_q4(head);
+    require_q4(head, detail::kLinearTopKOptimizedRows, detail::kLinearTopKHidden);
     require_matrix(row_to_global_ids, DType::I32, detail::kLinearTopKOptimizedRows, 1,
                    "row_to_global_ids", 4);
     if (overlaps(hidden, row_to_global_ids) || overlaps(candidate_ids, row_to_global_ids) ||
@@ -304,6 +323,114 @@ void linear_topk(const Tensor& hidden, const Weight& head, const Tensor& row_to_
     }
 
     execute(hidden, head, &row_to_global_ids, candidate_ids, candidate_scores, workspace, stream);
+}
+
+std::size_t linear_split_shortlist_topk_workspace_capacity_bytes(
+    QType qtype, std::int32_t head_rows, std::int32_t input_rows, std::int32_t prefix_rows,
+    std::int32_t tail_rows, std::int32_t min_columns, std::int32_t max_columns) {
+    if (resolve_profile(qtype, head_rows, input_rows) != HeadProfile::Fp8Full) {
+        throw std::invalid_argument("linear_split_shortlist_topk: requires FP8_E4M3FN_ROW_BF16 head");
+    }
+    if (prefix_rows <= 0 || (prefix_rows % detail::kLinearTopKGroupedRows) != 0 ||
+        prefix_rows > head_rows || tail_rows <= 0 || min_columns < 1 ||
+        max_columns < min_columns) {
+        throw std::invalid_argument("linear_split_shortlist_topk: invalid workspace arguments");
+    }
+    const std::int32_t tail_groups = common::div_up(tail_rows, 64);
+    WorkspaceLayoutBuilder layout;
+    const int upper = std::min(max_columns, detail::kLinearTopKMaxChunkColumns);
+    const int lower = max_columns > detail::kLinearTopKMaxChunkColumns ? 1 : min_columns;
+    for (int columns = lower; columns <= upper; ++columns) {
+        const auto plan                = plan_for(HeadProfile::Fp8Full, columns);
+        const std::int32_t total_groups = prefix_rows / plan.rows + tail_groups;
+        auto scope                     = layout.scope();
+        (void)detail::allocate_linear_topk_workspace_groups(layout, total_groups, columns,
+                                                            plan.rows, plan.tile, plan.block_k);
+    }
+    return layout.peak_bytes();
+}
+
+void linear_split_shortlist_topk(const Tensor& hidden, const Weight& head,
+                                 std::int32_t prefix_rows, const Tensor& tail_ids,
+                                 std::int32_t valid_rows, std::int32_t steps_per_row,
+                                 Tensor& candidate_ids, Tensor& candidate_scores,
+                                 MemoryArena& workspace, CudaExecutionView execution) {
+    const auto stream = execution.stream();
+    common::operand::device(hidden.device, execution.device(), "linear_split_shortlist_topk",
+                            "hidden");
+    common::operand::device(head.device, execution.device(), "linear_split_shortlist_topk", "head");
+    common::operand::device(tail_ids.device, execution.device(), "linear_split_shortlist_topk",
+                            "tail_ids");
+    common::operand::device(candidate_ids.device, execution.device(), "linear_split_shortlist_topk",
+                            "ids");
+    common::operand::device(candidate_scores.device, execution.device(),
+                            "linear_split_shortlist_topk", "scores");
+    common::operand::device(workspace.device(), execution.device(), "linear_split_shortlist_topk",
+                            "workspace");
+    validate_io(hidden, candidate_ids, candidate_scores);
+    if (hidden.ne[0] != head.k ||
+        resolve_profile(head.qtype, head.n, head.k) != HeadProfile::Fp8Full) {
+        throw std::invalid_argument("linear_split_shortlist_topk: invalid FP8 head profile");
+    }
+    (void)common::validate_fp8_weight(head, "linear_split_shortlist_topk FP8 head");
+    if (prefix_rows <= 0 || (prefix_rows % detail::kLinearTopKGroupedRows) != 0 ||
+        valid_rows < prefix_rows || valid_rows > head.n || steps_per_row < 1 ||
+        steps_per_row > 16 || (hidden.ne[1] % steps_per_row) != 0) {
+        throw std::invalid_argument(
+            "linear_split_shortlist_topk: invalid prefix_rows, valid_rows, or steps_per_row");
+    }
+    const std::int32_t batch = hidden.ne[1] / steps_per_row;
+    if (tail_ids.dtype != DType::I32 || tail_ids.ne[0] <= 0 || tail_ids.ne[1] != batch ||
+        tail_ids.ne[2] != 1 || tail_ids.ne[3] != 1 ||
+        tail_ids.nb[0] != static_cast<std::int64_t>(sizeof(std::int32_t)) ||
+        tail_ids.nb[1] < static_cast<std::int64_t>(tail_ids.ne[0]) * sizeof(std::int32_t) ||
+        (tail_ids.nb[1] % static_cast<std::int64_t>(sizeof(std::int32_t))) != 0 ||
+        !aligned_to(tail_ids.data, 4)) {
+        throw std::invalid_argument("linear_split_shortlist_topk: invalid tail_ids");
+    }
+    const std::size_t tail_span_bytes =
+        static_cast<std::size_t>(batch - 1) * static_cast<std::size_t>(tail_ids.nb[1]) +
+        static_cast<std::size_t>(tail_ids.ne[0]) * sizeof(std::int32_t);
+    if (overlaps(tail_ids.data, tail_span_bytes, hidden.data, hidden.bytes()) ||
+        overlaps(tail_ids.data, tail_span_bytes, candidate_ids.data, candidate_ids.bytes()) ||
+        overlaps(tail_ids.data, tail_span_bytes, candidate_scores.data, candidate_scores.bytes())) {
+        throw std::invalid_argument(
+            "linear_split_shortlist_topk: tail_ids overlaps input or output");
+    }
+
+    const std::int32_t tail_groups = common::div_up(tail_ids.ne[0], 64);
+    const std::int32_t batch_chunk =
+        std::max<std::int32_t>(1, detail::kLinearTopKMaxChunkColumns / steps_per_row);
+    for (std::int32_t b_first = 0; b_first < batch; b_first += batch_chunk) {
+        const std::int32_t b_count = std::min(batch_chunk, batch - b_first);
+        const std::int32_t columns = b_count * steps_per_row;
+        const auto x               = column_slice(hidden, b_first * steps_per_row, columns);
+        auto out_ids               = column_slice(candidate_ids, b_first * steps_per_row, columns);
+        auto out_scores = column_slice(candidate_scores, b_first * steps_per_row, columns);
+        const auto tail_slice      = tail_ids.slice(1, b_first, b_count);
+        const auto plan            = plan_for(HeadProfile::Fp8Full, columns);
+        const std::int32_t prefix_groups = prefix_rows / plan.rows;
+        const std::int32_t total_groups  = prefix_groups + tail_groups;
+        auto scope                       = workspace.scope();
+        const auto scratch = detail::allocate_linear_topk_workspace_groups(
+            workspace, total_groups, columns, plan.rows, plan.tile, plan.block_k);
+        require_scratch_nonoverlap(hidden, candidate_ids, candidate_scores, nullptr, scratch);
+        require_no_weight_overlap(head, hidden, candidate_ids, candidate_scores, nullptr, scratch);
+        if (overlaps(tail_ids.data, tail_span_bytes, scratch.partial_keys.data,
+                     scratch.partial_keys.bytes()) ||
+            overlaps(tail_ids.data, tail_span_bytes, scratch.group_keys.data,
+                     scratch.group_keys.bytes()) ||
+            overlaps(tail_ids.data, tail_span_bytes, scratch.secondary_keys.data,
+                     scratch.secondary_keys.bytes())) {
+            throw std::invalid_argument(
+                "linear_split_shortlist_topk: workspace overlaps tail_ids");
+        }
+        detail::linear_topk_fp8_launch(x, head, prefix_rows, scratch, stream, prefix_groups);
+        detail::linear_topk_fp8_shortlist_tail_launch(x, head, prefix_rows, tail_slice, valid_rows,
+                                                      steps_per_row, prefix_groups, scratch,
+                                                      stream);
+        detail::linear_topk_merge_launch(scratch, out_ids, out_scores, stream);
+    }
 }
 
 } // namespace ninfer::ops

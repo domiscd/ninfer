@@ -10,6 +10,7 @@
 #include "models/common/context/directory/history.h"
 #include "models/qwen4_exp/execution_shape.h"
 #include "models/common/qwen/vision/control.h"
+#include "ninfer/ops/overlay.h"
 #include "ninfer/types.h"
 #include "runtime/contract/resources.h"
 #include "runtime/executor/contract.h"
@@ -18,6 +19,7 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -51,13 +53,24 @@ struct WorkRow {
     bool constrained                = false;
     bool sample                     = false;
     TokenLogprobOptions logprobs;
+    ops::RowOverlayBinding overlay{};
 };
 
 struct PromptReadout {
     TokenLogprobOptions options;
     std::vector<TokenId> next_ids;
     std::optional<std::uint32_t> feature_position;
+    // Hidden taps in output order: a block index, kHiddenStateTapEmbedding for the residual
+    // stream before block 0, or kHiddenStateTapFinalNorm alone. Empty requests no capture.
+    std::vector<std::int32_t> hidden_layers;
+    HiddenStateTapPoint hidden_tap_point = HiddenStateTapPoint::PostLayer;
 };
+
+// The final normalized output is one hidden row wide and is read alone; every other tap reads
+// the residual stream, which is hidden x streams wide.
+[[nodiscard]] inline bool final_hidden_tap(std::span<const std::int32_t> layers) noexcept {
+    return layers.size() == 1 && layers.front() == kHiddenStateTapFinalNorm;
+}
 
 struct PlePrefetch {
     runtime::ExecutionMember member;
@@ -78,6 +91,10 @@ struct ForwardWork {
     std::optional<qwen::VisionWork> visual;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    // False when no row in this forward can later read the speculative context ring (e.g.
+    // read-only max_tokens=1 branches or non-tail prefill chunks overwritten before any
+    // checkpoint or decode).
+    bool need_speculative_context = true;
 };
 
 struct MtpWork {
@@ -85,6 +102,12 @@ struct MtpWork {
     std::vector<std::uint32_t> draft_extents;
     PhysicalBatchShape shape;
     std::shared_ptr<const SpeculativeExecutionGeometry> speculative;
+    std::vector<std::vector<TokenId>> shortlist_tails;
+    // Lane-major verified candidates. Empty selects the neural proposer.
+    std::vector<TokenId> lookup_drafts;
+    // DFlash2 lookup-first bypass: when true, skip the 5-layer neural drafter inside the graph
+    // and publish lookup_drafts directly while keeping target feature capture & KV context hot.
+    bool bypass_neural_proposal = false;
 };
 
 struct ResidencyBinding {
@@ -120,6 +143,9 @@ struct RowResult {
     std::uint32_t dead_positions = 0;
     std::vector<TokenLogprobs> logprobs, prompt_logprobs;
     std::vector<float> reasoning_features;
+    // Token-major BF16 [processed, hidden taps, prompt_hidden_size] of a capturing prefill.
+    std::uint32_t prompt_hidden_size = 0;
+    std::vector<std::uint16_t> prompt_hidden_rows;
     std::vector<float> draft_confidences;
     std::optional<float> target_top1_probability;
 };
@@ -163,6 +189,9 @@ struct ExecutionTypes {
 
 // Value-level execution requirements shared by the coordinator and rank. Residency ownership,
 // physical ranges and current device stages are checked by RankProgram.
+[[nodiscard]] std::shared_ptr<const speculative::DecodeGraphRoutes>
+make_decode_routes(const ExecutionShape&, const BatchExecutionPlan&);
+
 struct WorkContract {
     ExecutionShape shape;
     std::uint32_t vocabulary, public_tokens;

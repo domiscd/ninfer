@@ -5,7 +5,7 @@
 
 namespace ninfer::ops::detail::gdn_input {
 
-enum class Format { Q4Q5, Q8, Fp8, Nvfp4 };
+enum class Format { Bf16, Q4Q5, Q8, Fp8, Nvfp4 };
 
 struct Geometry {
     std::int32_t input_rows;
@@ -20,7 +20,6 @@ struct WeightProfile {
     Format format;
     Geometry geometry;
     LinearPolicy policy;
-    QType qtype{};
 };
 
 struct WeightOperands : WeightProfile {
@@ -56,6 +55,8 @@ Batch validate_convolution(const Tensor& x, const WeightOperands& weights,
                            const Tensor& convolution, const ConstStateFieldView& history,
                            const Tensor& valid_columns, const GdnConvOutputs& outputs,
                            Publication publication, const Tensor& destination);
+void validate_update_destination(const StateFieldView& destination, int channels, Batch batch,
+                                 Device device);
 void validate_storage(const WeightOperands& weights, std::span<const Tensor* const> tensors,
                       CudaExecutionView execution, MemorySpan scratch = {},
                       const Tensor* alias_first = nullptr, const Tensor* alias_second = nullptr);

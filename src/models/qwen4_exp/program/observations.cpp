@@ -8,7 +8,9 @@ RankExecutionObservation RankProgramImpl::retirement_observation() const noexcep
     RankExecutionObservation out;
     const auto peak            = std::max({resources.workspace.peak_used(),
                                 resources.vision ? resources.vision->workspace_peak_bytes() : 0,
-                                graphs ? graphs->workspace_peak() : 0});
+                                graphs ? graphs->workspace_peak() : 0,
+                                prefill_graphs ? prefill_graphs->workspace_peak() : 0,
+                                overlay_graphs ? overlay_graphs->workspace_peak() : 0});
     out.expert_upload_bytes    = resources.experts ? resources.experts->uploaded_bytes() : 0;
     out.ple_upload_bytes       = resources.ple_upload ? resources.ple_upload->uploaded_bytes() : 0;
     out.workspace_peak_bytes   = std::max(workspace_lifetime_peak, peak);
@@ -32,9 +34,12 @@ RankMemoryUsage RankProgramImpl::observe_resources() const {
                         plan.pinned_context_bytes() + plan.pinned_aux_bytes() +
                         plan.pinned_context_counts_bytes();
     a.host_context_bytes = plan.host_context_bytes;
-    a.ple_device_bytes   = plan.ple_upload.device_bytes;
-    a.ple_pinned_bytes   = plan.ple_upload.pinned_host_bytes;
-    a.ple_host_bytes     = plan.ple_prepare_bytes + plan.ple_upload.ordinary_host_bytes;
+    a.ple_device_bytes   = resources.active_ple_upload.device_bytes +
+                           parameters.model.device_ple_bytes();
+    a.ple_pinned_bytes   = resources.active_ple_upload.pinned_host_bytes;
+    a.ple_host_bytes     = resources.active_ple_prepare_bytes +
+                           resources.active_ple_upload.ordinary_host_bytes +
+                           parameters.model.host_ple_bytes();
     if (plan.moe) {
         const auto& experts   = plan.moe->description();
         a.expert_device_bytes = experts.device_bytes;
@@ -43,7 +48,9 @@ RankMemoryUsage RankProgramImpl::observe_resources() const {
     }
     const auto peak = std::max({resources.workspace.peak_used(),
                                 resources.vision ? resources.vision->workspace_peak_bytes() : 0,
-                                graphs ? graphs->workspace_peak() : 0});
+                                graphs ? graphs->workspace_peak() : 0,
+                                prefill_graphs ? prefill_graphs->workspace_peak() : 0,
+                                overlay_graphs ? overlay_graphs->workspace_peak() : 0});
     out.workspace   = {resources.workspace.used(), std::max(workspace_lifetime_peak, peak), peak};
     if (resources.vision) {
         out.vision = resources.vision->observe();
@@ -93,9 +100,13 @@ void RankProgramImpl::reset_measurement_peaks() noexcept {
     workspace_lifetime_peak =
         std::max({workspace_lifetime_peak, resources.workspace.peak_used(),
                   resources.vision ? resources.vision->workspace_peak_bytes() : 0,
-                  graphs ? graphs->workspace_peak() : 0});
+                  graphs ? graphs->workspace_peak() : 0,
+                  prefill_graphs ? prefill_graphs->workspace_peak() : 0,
+                  overlay_graphs ? overlay_graphs->workspace_peak() : 0});
     resources.workspace.reset_peak();
     if (graphs) graphs->reset_workspace_peak();
+    if (prefill_graphs) prefill_graphs->reset_workspace_peak();
+    if (overlay_graphs) overlay_graphs->reset_workspace_peak();
     if (resources.vision) resources.vision->reset_peaks();
 }
 

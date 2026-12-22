@@ -6,6 +6,7 @@
 #include <functional>
 #include <optional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -90,6 +91,13 @@ public:
     [[nodiscard]] PreparedPrompt prepare_tokens(std::vector<TokenId> token_ids,
                                                 bool allow_prefix_identity = true) const;
 
+    // Clones a prepared continuation prompt and appends raw text tokens without re-running chat
+    // template rendering, media preprocessing, or tokenization.
+    [[nodiscard]] bool supports_continuation_token_append() const noexcept;
+    [[nodiscard]] PreparedPrompt
+    append_continuation_tokens(const PreparedPrompt& base, std::span<const TokenId> suffix,
+                               bool clear_cache_opportunities = true) const;
+
     // Artifact-tokenizer raw-text encoding. No chat template or implicit special token is added.
     [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view text) const;
     // Exact bytes one token id decodes to, for reporting TokenLogprobs entries.
@@ -102,6 +110,12 @@ public:
     // reference tokens and the model's most likely token.
     [[nodiscard]] CausalScores score_tokens(std::vector<TokenId> tokens, std::uint32_t first_target,
                                             const CausalScoreReadout& readout);
+
+    // Compute dense embeddings for one or more text or token-ID inputs. Requires an Engine
+    // constructed with EnginePurpose::Embedding. Thread-safe: concurrent callers are coalesced
+    // into packed ragged micro-batches on the Engine worker thread.
+    [[nodiscard]] EmbeddingResult embed(EmbeddingRequest request,
+                                        const CancellationView& cancellation = {});
 
     [[nodiscard]] std::uint32_t count_tokens(PromptInput input,
                                              const PreparationControl& control = {}) const;
@@ -130,6 +144,7 @@ public:
                               const CancellationView& cancellation = {});
 
     [[nodiscard]] const EngineOptions& options() const;
+    [[nodiscard]] EnginePurpose purpose() const;
     [[nodiscard]] const EngineDescription& description() const;
     [[nodiscard]] const StartupReport& startup_report() const;
     [[nodiscard]] EngineSnapshot snapshot(SnapshotOptions options = {}) const;
@@ -172,6 +187,27 @@ public:
     // does not disturb the engine: a capacity change that cannot proceed is a
     // refusal, not a failed engine.
     QuiescenceReport run_at_quiescence(std::function<void()> work);
+
+    // In-VRAM sparse 72-byte NF4 PLE scratch patching at an engine quiescence boundary.
+    // On patch, newly touched rows are snapshotted once into a host revert table before scattering
+    // into resident DevicePleTable pages; on revert, all rows owned by overlay_id are restored.
+    [[nodiscard]] PlePatchResult patch_ple_rows(std::string_view overlay_id,
+                                                std::span<const PleRowPatch> rows,
+                                                bool invalidate_prefix_cache = true);
+    [[nodiscard]] PlePatchResult revert_ple_rows(std::string_view overlay_id,
+                                                 bool invalidate_prefix_cache = true);
+
+    // Dynamic per-request runtime overlay registry (subspace_v1, ple_engram_v1).
+    // Load/unload synchronize at an engine quiescence boundary without restarting or touching
+    // base weights or captured CUDA Graphs.
+    [[nodiscard]] OverlaySlotInfo load_overlay(std::string_view id, const std::string& path);
+    void unload_overlay(std::string_view id);
+    [[nodiscard]] std::vector<OverlaySlotInfo> list_overlays() const;
+    [[nodiscard]] std::string artifact_id_hex() const;
+
+    // Live zero-restart PLE residency transitions (Device <-> Host) at an engine quiescence boundary.
+    [[nodiscard]] PleResidencyStatus ple_residency_status() const;
+    [[nodiscard]] PleResidencyTransition set_ple_residency(PlePlacement target);
 
 private:
     class Impl;

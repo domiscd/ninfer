@@ -77,6 +77,18 @@ const char* finish_reason_name(ninfer::FinishReason reason) {
     return "unknown";
 }
 
+const char* thinking_control_reason_name(ninfer::ThinkingControlReason reason) {
+    switch (reason) {
+    case ninfer::ThinkingControlReason::None:
+        return "none";
+    case ninfer::ThinkingControlReason::Budget:
+        return "budget";
+    case ninfer::ThinkingControlReason::LoopGuard:
+        return "loop_guard";
+    }
+    return "unknown";
+}
+
 Json tool_call_parse_json(const ninfer::ToolCallParseDiagnostics& diagnostics) {
     return Json{{"marker_seen", diagnostics.marker_seen},
                 {"structured_call_count", diagnostics.structured_call_count},
@@ -91,6 +103,8 @@ std::string tool_choice_name(const ToolChoice& choice) {
         return "auto";
     case ToolChoiceMode::None:
         return "none";
+    case ToolChoiceMode::Required:
+        return "required";
     }
     return "unknown";
 }
@@ -202,34 +216,61 @@ Json overrides_json(const ninfer::SamplingOverrides& overrides) {
     return result;
 }
 
+Json overlays_json(const std::vector<ninfer::OverlayRequestBinding>& overlays) {
+    Json list = Json::array();
+    for (const auto& binding : overlays) {
+        list.push_back(Json{{"id", binding.id},
+                            {"scale", binding.scale ? Json(*binding.scale) : Json(nullptr)}});
+    }
+    return list;
+}
+
+const char* overlays_source_name(bool explicit_flag, bool empty) noexcept {
+    if (explicit_flag) { return "client"; }
+    return empty ? "stock" : "server_default";
+}
+
 Json request_json(const RequestLogContext& context) {
     Json thinking_budget = nullptr;
     if (context.thinking_budget) { thinking_budget = *context.thinking_budget; }
-    return Json{{"request_id", context.id},
-                {"engine_request_id", context.engine_request_id},
-                {"http_request_id", context.http_request_id},
-                {"response_id", context.response_id},
-                {"protocol", context.protocol},
-                {"client", context.client},
-                {"tools_digest", context.tools_digest},
-                {"model", context.model},
-                {"stream", context.stream},
-                {"message_count", context.message_count},
-                {"media_item_count", context.media_item_count},
-                {"requested_output_tokens", context.requested_output_tokens},
-                {"requested_output_tokens_source",
-                 context.requested_output_tokens_client_set ? "client" : "server_default"},
-                {"tool_count", context.tool_count},
-                {"tool_choice", tool_choice_name(context.tool_choice)},
-                {"has_tool_history", context.has_tool_history},
-                {"enable_thinking", context.enable_thinking},
-                {"thinking_budget", std::move(thinking_budget)},
-                {"requested_reasoning_effort",
-                 requested_reasoning_effort_json(context.requested_reasoning_effort)},
-                {"preserve_thinking",
-                 context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
-                {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
-                {"sampling", sampler_json(context.sampling)}};
+    Json out{{"request_id", context.id},
+             {"engine_request_id", context.engine_request_id},
+             {"http_request_id", context.http_request_id},
+             {"response_id", context.response_id},
+             {"protocol", context.protocol},
+             {"client", context.client},
+             {"tools_digest", context.tools_digest},
+             {"model", context.model},
+             {"requested_model",
+              context.requested_model.empty() ? context.model : context.requested_model},
+             {"overlays", overlays_json(context.overlays)},
+             {"overlays_source",
+              overlays_source_name(context.overlays_explicit, context.overlays.empty())},
+             {"stream", context.stream},
+             {"message_count", context.message_count},
+             {"media_item_count", context.media_item_count},
+             {"requested_output_tokens", context.requested_output_tokens},
+             {"requested_output_tokens_source",
+              context.requested_output_tokens_client_set ? "client" : "server_default"},
+             {"tool_count", context.tool_count},
+             {"tool_choice", tool_choice_name(context.tool_choice)},
+             {"has_tool_history", context.has_tool_history},
+             {"enable_thinking", context.enable_thinking},
+             {"thinking_budget", std::move(thinking_budget)},
+             {"thinking_loop_guard", context.thinking_loop_guard},
+             {"requested_reasoning_effort",
+              requested_reasoning_effort_json(context.requested_reasoning_effort)},
+             {"preserve_thinking",
+              context.preserve_thinking ? Json(*context.preserve_thinking) : Json(nullptr)},
+             {"preserve_thinking_semantic_change", context.preserve_thinking_semantic_change},
+             {"sampling", sampler_json(context.sampling)}};
+    if (context.kb_cartridge.has_value()) {
+        out["kb_cartridge"] = Json{{"matched_chunks", context.kb_cartridge->matched_chunks},
+                                   {"top_score", context.kb_cartridge->top_score},
+                                   {"injected_chars", context.kb_cartridge->injected_chars},
+                                   {"elapsed_us", context.kb_cartridge->elapsed_us}};
+    }
+    return out;
 }
 
 Json preparation_json(const RequestLogContext& context) {
@@ -258,6 +299,11 @@ Json rejected_request_json(const RequestRejectionLogContext& context) {
                 {"protocol", context.protocol},
                 {"client", context.client},
                 {"model", context.model},
+                {"requested_model",
+                 context.requested_model.empty() ? context.model : context.requested_model},
+                {"overlays", overlays_json(context.overlays)},
+                {"overlays_source",
+                 overlays_source_name(context.overlays_explicit, context.overlays.empty())},
                 {"stream", context.stream},
                 {"message_count", context.message_count},
                 {"media_item_count", context.media_item_count},
@@ -439,6 +485,35 @@ ninfer::RuntimeHostWorkStats host_work_delta(const ninfer::RuntimeHostWorkStats&
             monotonic_delta(previous.stats_publication_ns, current.stats_publication_ns),
         .stats_publication_invocations = monotonic_delta(previous.stats_publication_invocations,
                                                          current.stats_publication_invocations),
+        .reclaim_exec_ns = monotonic_delta(previous.reclaim_exec_ns, current.reclaim_exec_ns),
+        .reclaim_exec_invocations =
+            monotonic_delta(previous.reclaim_exec_invocations, current.reclaim_exec_invocations),
+        .reclaim_admit_ns = monotonic_delta(previous.reclaim_admit_ns, current.reclaim_admit_ns),
+        .reclaim_admit_invocations =
+            monotonic_delta(previous.reclaim_admit_invocations, current.reclaim_admit_invocations),
+        .prepare_semantic_capture_ns = monotonic_delta(previous.prepare_semantic_capture_ns,
+                                                       current.prepare_semantic_capture_ns),
+        .prepare_semantic_capture_invocations =
+            monotonic_delta(previous.prepare_semantic_capture_invocations,
+                            current.prepare_semantic_capture_invocations),
+        .candidates_ns = monotonic_delta(previous.candidates_ns, current.candidates_ns),
+        .candidates_invocations =
+            monotonic_delta(previous.candidates_invocations, current.candidates_invocations),
+        .reclaim_calls    = monotonic_delta(previous.reclaim_calls, current.reclaim_calls),
+        .capture_probes   = monotonic_delta(previous.capture_probes, current.capture_probes),
+        .capture_rejected = monotonic_delta(previous.capture_rejected, current.capture_rejected),
+        .capture_preserve_calls =
+            monotonic_delta(previous.capture_preserve_calls, current.capture_preserve_calls),
+        .start_demote_started =
+            monotonic_delta(previous.start_demote_started, current.start_demote_started),
+        .start_demote_deferred =
+            monotonic_delta(previous.start_demote_deferred, current.start_demote_deferred),
+        .start_demote_stale =
+            monotonic_delta(previous.start_demote_stale, current.start_demote_stale),
+        .demotion_tier_stops =
+            monotonic_delta(previous.demotion_tier_stops, current.demotion_tier_stops),
+        .demotion_waiting_stops =
+            monotonic_delta(previous.demotion_waiting_stops, current.demotion_waiting_stops),
     };
 }
 
@@ -659,6 +734,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
          {"model_thinking_tokens", outcome.stats.thinking.model_thinking_tokens},
          {"thinking_control_tokens", outcome.stats.thinking.injected_tokens},
          {"thinking_control_applied", outcome.stats.thinking.applied},
+         {"thinking_control_reason", thinking_control_reason_name(outcome.stats.thinking.reason)},
          {"tool_call_count",
           std::count_if(outcome.tool_calls.begin(), outcome.tool_calls.end(),
                         [](const auto& call) { return call.status == ToolCallStatus::Complete; })},
@@ -794,8 +870,27 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                 {"control_host", nanoseconds_to_seconds(host.control_host_ns)},
                 {"control_scheduler_yield", nanoseconds_to_seconds(host.control_scheduler_yield_ns)}}},
            {"detail_subset_seconds",
-            Json{{"stats_publication", nanoseconds_to_seconds(host.stats_publication_ns)}}},
-           {"detail_invocations", Json{{"stats_publication", host.stats_publication_invocations}}},
+            Json{
+                {"stats_publication", nanoseconds_to_seconds(host.stats_publication_ns)},
+                {"reclaim_exec", nanoseconds_to_seconds(host.reclaim_exec_ns)},
+                {"reclaim_admit", nanoseconds_to_seconds(host.reclaim_admit_ns)},
+                {"prepare_semantic_capture", nanoseconds_to_seconds(host.prepare_semantic_capture_ns)},
+                {"candidates", nanoseconds_to_seconds(host.candidates_ns)}}},
+           {"detail_invocations",
+            Json{{"stats_publication", host.stats_publication_invocations},
+                 {"reclaim_exec", host.reclaim_exec_invocations},
+                 {"reclaim_admit", host.reclaim_admit_invocations},
+                 {"prepare_semantic_capture", host.prepare_semantic_capture_invocations},
+                 {"candidates", host.candidates_invocations}}},
+           {"reclaim", Json{{"reclaim_calls", host.reclaim_calls},
+                            {"capture_probes", host.capture_probes},
+                            {"capture_rejected", host.capture_rejected},
+                            {"capture_preserve_calls", host.capture_preserve_calls},
+                            {"start_demote_started", host.start_demote_started},
+                            {"start_demote_deferred", host.start_demote_deferred},
+                            {"start_demote_stale", host.start_demote_stale},
+                            {"demotion_tier_stops", host.demotion_tier_stops},
+                            {"demotion_waiting_stops", host.demotion_waiting_stops}}},
            {"units", Json{{"prefill", host.prefill_units}, {"control", host.control_units}}},
            {"decode_host_microseconds_per_round",
             microseconds_per(host.decode_host_ns, report.decode_rounds)},
@@ -805,7 +900,15 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
             microseconds_per(host.decode_scheduler_yield_ns, report.decode_rounds)},
            {"detail_microseconds_per_invocation",
             Json{{"stats_publication",
-                  microseconds_per(host.stats_publication_ns, host.stats_publication_invocations)}}},
+                  microseconds_per(host.stats_publication_ns, host.stats_publication_invocations)},
+                 {"reclaim_exec",
+                  microseconds_per(host.reclaim_exec_ns, host.reclaim_exec_invocations)},
+                 {"reclaim_admit",
+                  microseconds_per(host.reclaim_admit_ns, host.reclaim_admit_invocations)},
+                 {"prepare_semantic_capture",
+                  microseconds_per(host.prepare_semantic_capture_ns,
+                                   host.prepare_semantic_capture_invocations)},
+                 {"candidates", microseconds_per(host.candidates_ns, host.candidates_invocations)}}},
     };
     record["context_cache"] = Json{
         {"captures", Json{{"completed", monotonic_delta(previous.active_captures_completed,

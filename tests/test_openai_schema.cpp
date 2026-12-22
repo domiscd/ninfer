@@ -658,8 +658,25 @@ int test_tools() {
     failures += check(
         ordered_prompt.options.tool_jsons.size() == 1 &&
             ordered_prompt.options.tool_jsons.front() ==
-                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}},"strict":false}})",
-        "OpenAI Chat changed tool-schema member order before PromptInput");
+                R"({"type":"function","function":{"name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}})",
+        "OpenAI Chat changed tool-schema member order or synthesized strict before PromptInput");
+
+    const Json preserved = Json::parse(
+        R"({"model":"qwen","messages":[{"role":"user","content":"run"}],"tools":[)"
+        R"({"type":"function","function":{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}},)"
+        R"({"type":"function","function":{"parameters":{"type":"object"},"strict":false,"description":"Reversed","name":"rev","defer_loading":true}},)"
+        R"({"type":"function","function":{"name":"bare","description":null,"parameters":null,"strict":null}})"
+        R"(]})");
+    const ninfer::PromptInput preserved_prompt = prompt(parse(preserved).generation);
+    failures += check(
+        preserved_prompt.options.tool_jsons.size() == 3 &&
+            preserved_prompt.options.tool_jsons[0] ==
+                R"({"type":"function","function":{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}},"required":["cmd"]}}})" &&
+            preserved_prompt.options.tool_jsons[1] ==
+                R"({"type":"function","function":{"parameters":{"type":"object"},"strict":false,"description":"Reversed","name":"rev"}})" &&
+            preserved_prompt.options.tool_jsons[2] ==
+                R"({"type":"function","function":{"name":"bare"}})",
+        "OpenAI Chat did not preserve received function member order, explicit strict, and omitted/null fields");
     return failures;
 }
 
@@ -813,6 +830,52 @@ int test_messages_and_media() {
     return failures;
 }
 
+int test_parallel_tool_history() {
+    int failures                 = 0;
+    Json body                    = base_request();
+    body["prompt_cache_options"] = Json{{"mode", "explicit"}};
+    auto& messages               = body["messages"];
+    messages.push_back(Json::parse(R"({
+        "role":"assistant",
+        "tool_calls":[
+            {"id":"b","type":"function","function":{"name":"stock","arguments":"{\"site\":\"East\"}"}},
+            {"id":"c","type":"function","function":{"name":"stock","arguments":"{\"site\":\"West\"}"}},
+            {"id":"a","type":"function","function":{"name":"stock","arguments":"{\"site\":\"North\"}"}}
+        ]
+    })"));
+    messages.push_back(Json::parse(R"({"role":"tool","tool_call_id":"a","content":[
+        {"type":"text","text":"15","prompt_cache_breakpoint":{"mode":"explicit"}},
+        {"type":"image_url","image_url":{"url":"https://example.test/north.png"}}
+    ]})"));
+    messages.push_back(Json{{"role", "tool"}, {"tool_call_id", "b"}, {"content", "10"}});
+    messages.push_back(Json{{"role", "tool"}, {"tool_call_id", "c"}, {"content", "14"}});
+    messages.push_back(Json{{"role", "user"}, {"content", "Compare them."}});
+
+    const auto ordered = parse(body).generation.messages;
+    failures += check(ordered.size() == 6 && ordered[2].tool_call_id == "b" &&
+                          ordered[2].content.at(0).text == "10" && ordered[3].tool_call_id == "c" &&
+                          ordered[3].content.at(0).text == "14" && ordered[4].tool_call_id == "a" &&
+                          ordered[4].content.at(0).text == "15" &&
+                          ordered[4].content.at(0).cache_boundary_after &&
+                          ordered[4].content.at(1).kind == ContentKind::Image &&
+                          ordered[5].role == ninfer::ChatRole::User,
+                      "parallel results follow call IDs with their exact parts and cache markers");
+
+    // A partial or ambiguous history must not move even the first matching result.
+    for (const auto* id : {"unknown", "b", ""}) {
+        messages[4]["tool_call_id"] = id;
+        const auto turns            = parse(body).generation.messages;
+        failures += check(turns[2].tool_call_id == "a" && turns[3].tool_call_id == "b" &&
+                              turns[4].tool_call_id == id,
+                          "unmatched and duplicate result IDs keep input order");
+    }
+    messages.erase(messages.begin() + 4);
+    const auto partial = parse(body).generation.messages;
+    failures += check(partial[2].tool_call_id == "a" && partial[3].tool_call_id == "b",
+                      "partial tool history keeps input order");
+    return failures;
+}
+
 int test_reasoning_and_extensions() {
     int failures = 0;
     Json body    = base_request();
@@ -846,6 +909,28 @@ int test_reasoning_and_extensions() {
     failures += check(api_error([&] { (void)parse(body); }).code == "conflicting_template_option",
                       "conflicting thinking aliases rejected");
     body                         = base_request();
+    body["chat_template_kwargs"] = Json{{"reasoning_effort", "off"}};
+    failures += check(semantics(parse(body).generation).reasoning_effort ==
+                          ninfer::ReasoningEffort::None,
+                      "chat_template_kwargs reasoning_effort=off maps to none");
+    body["reasoning_effort"] = "none";
+    failures += check(semantics(parse(body).generation).reasoning_effort ==
+                          ninfer::ReasoningEffort::None,
+                      "top-level reasoning_effort=none agrees with template reasoning_effort=off");
+    body["reasoning_effort"] = "high";
+    failures +=
+        check(api_error([&] { (void)semantics(parse(body).generation); }).code ==
+                  "conflicting_template_option",
+              "top-level reasoning_effort=high conflicts with template reasoning_effort=off");
+    body                     = base_request();
+    body["reasoning_effort"] = "off";
+    failures += check(semantics(parse(body).generation).reasoning_effort ==
+                          ninfer::ReasoningEffort::None,
+                      "top-level reasoning_effort=off maps to none for Qwen4 compatibility");
+    body["reasoning_effort"] = "invalid_level";
+    failures += check(api_error([&] { (void)parse(body); }).param == "reasoning_effort",
+                      "unrecognized top-level reasoning_effort is rejected");
+    body                         = base_request();
     body["chat_template_kwargs"] = Json{{"future", 1}};
     failures +=
         check(Json::parse(parse(body).generation.chat_template_kwargs_json).at("future") == 1,
@@ -867,7 +952,10 @@ int test_reasoning_and_extensions() {
                       "Chat Completions reasoning_effort:high did not name the supported efforts");
     body                         = base_request();
     body["chat_template_kwargs"] = Json{{"reasoning_effort", "minimal"}};
-    effort                       = api_error([&] { (void)semantics(parse(body).generation); });
+    const GenerationRequest minimal_kwargs = parse(body).generation;
+    failures += check(minimal_kwargs.reasoning_effort == RequestedReasoningEffort::Minimal,
+                      "chat_template_kwargs.reasoning_effort did not populate parsed request");
+    effort                       = api_error([&] { (void)semantics(minimal_kwargs); });
     failures += check(effort.code == "reasoning_effort_not_supported" &&
                           effort.param == "reasoning_effort" &&
                           effort.message == "Unexpected reasoning effort minimal. Supported types "
@@ -877,6 +965,26 @@ int test_reasoning_and_extensions() {
     failures +=
         check(semantics(parse(body).generation).reasoning_effort == ninfer::ReasoningEffort::Low,
               "a supported kwargs effort was not resolved");
+    body["reasoning_effort"] = "high";
+    failures += check(api_error([&] { (void)parse(body); }).code == "conflicting_template_option",
+                      "conflicting top-level and kwargs reasoning_effort not rejected at parse");
+    body                     = base_request();
+    body["reasoning_effort"] = "off";
+    const GenerationRequest off_effort = parse(body).generation;
+    failures += check(off_effort.reasoning_effort == RequestedReasoningEffort::None &&
+                          semantics(off_effort).enable_thinking == false &&
+                          semantics(off_effort).reasoning_effort == ninfer::ReasoningEffort::None,
+                      "Qwen4 reasoning_effort:off did not map cleanly to disabled thinking");
+    body                         = base_request();
+    body["chat_template_kwargs"] = Json{{"reasoning_effort", "off"}};
+    const GenerationRequest off_kwargs = parse(body).generation;
+    failures += check(off_kwargs.reasoning_effort == RequestedReasoningEffort::None &&
+                          semantics(off_kwargs).enable_thinking == false,
+                      "chat_template_kwargs.reasoning_effort:off did not disable thinking");
+    body["enable_thinking"] = true;
+    failures += check(api_error([&] { (void)semantics(parse(body).generation); }).code ==
+                          "conflicting_template_option",
+                      "reasoning_effort:off did not conflict with enable_thinking:true");
 
     body                        = base_request();
     body["repetition_penalty"]  = 1.0;
@@ -1210,6 +1318,39 @@ int test_llamacpp_web_ui_surface() {
     failures += check(api_error([&] { (void)parse(budgeted); }).param == "thinking_budget_tokens",
                       "a zero thinking budget is rejected");
 
+    Json guarded = base_request();
+    failures += check(!parse(guarded).generation.thinking_loop_guard,
+                      "thinking_loop_guard defaults to false");
+    guarded["thinking_loop_guard"] = nullptr;
+    failures += check(!parse(guarded).generation.thinking_loop_guard,
+                      "null thinking_loop_guard leaves loop guard disabled");
+    guarded["thinking_loop_guard"] = true;
+    const auto parsed_guarded      = parse(guarded);
+    failures += check(parsed_guarded.generation.thinking_loop_guard,
+                      "thinking_loop_guard=true reaches GenerationRequest");
+    {
+        ninfer::product::ServeOptions server;
+        const auto enabled_sem =
+            resolve_prompt_semantics(parsed_guarded.generation, server, ninfer::PromptCapabilities{});
+        const auto enabled_opts =
+            to_request_options(parsed_guarded.generation, server, enabled_sem, true);
+        failures += check(enabled_opts.execution.thinking.loop_guard,
+                          "thinking_loop_guard forwards to Engine options when thinking is enabled");
+
+        Json disabled_think               = guarded;
+        disabled_think["enable_thinking"] = false;
+        const auto parsed_disabled        = parse(disabled_think);
+        const auto disabled_sem =
+            resolve_prompt_semantics(parsed_disabled.generation, server, ninfer::PromptCapabilities{});
+        const auto disabled_opts =
+            to_request_options(parsed_disabled.generation, server, disabled_sem, true);
+        failures += check(!disabled_opts.execution.thinking.loop_guard,
+                          "thinking_loop_guard is suppressed when thinking is disabled");
+    }
+    guarded["thinking_loop_guard"] = "yes";
+    failures += check(api_error([&] { (void)parse(guarded); }).param == "thinking_loop_guard",
+                      "non-boolean thinking_loop_guard is rejected");
+
     const Json props = Json::parse(make_llamacpp_props({.model_alias   = "qwen3.8-27b",
                                                         .model_path    = "qwen3_8_27b.ninfer",
                                                         .n_ctx         = 131072,
@@ -1285,6 +1426,7 @@ int main() {
     failures += test_constrained_decoding_extensions();
     failures += test_tools();
     failures += test_messages_and_media();
+    failures += test_parallel_tool_history();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
     failures += test_aggregate_response();

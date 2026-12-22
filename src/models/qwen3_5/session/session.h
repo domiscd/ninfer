@@ -70,6 +70,7 @@ public:
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
     [[nodiscard]] const models::frontend::PreparedContextCache& context_cache() const noexcept;
     [[nodiscard]] std::optional<PrefixKey> prefix_key(std::uint32_t frontier) const;
+    [[nodiscard]] std::uint32_t common_prefix_frontier(const RequestBasePlan& other) const;
 
 private:
     explicit RequestBasePlan(std::shared_ptr<const detail::RequestBasePlanImpl> impl) noexcept;
@@ -339,7 +340,9 @@ public:
     recovery_target(const RequestBasePlan&, std::uint32_t, runtime::PlacementId,
                     runtime::CaptureStorage = runtime::CaptureStorage::Device) const;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
-    demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {}) const;
+    demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {},
+                  bool host_ready_no_maintenance       = false,
+                  const ContextReleaseSet* host_released = nullptr) const;
     [[nodiscard]] runtime::PrefillBudgetPolicy prefill_budget_policy() const noexcept;
     [[nodiscard]] runtime::PrefillCandidateInfo prefill_candidate(SequenceHandle) const;
     [[nodiscard]] std::optional<SequenceHandle> prefill_continuation() const;
@@ -402,6 +405,9 @@ public:
     evaluate_recovery(std::span<const CheckpointHandle> advertised) const;
     [[nodiscard]] std::size_t checkpoint_extent() const noexcept;
     [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept;
+    [[nodiscard]] std::uint64_t context_residency_revision() const noexcept;
+    [[nodiscard]] bool has_host_context() const noexcept;
+    [[nodiscard]] bool device_needs_proactive_demote() const noexcept;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
         checkpoint_restore_requirements(CheckpointHandle) const;
     [[nodiscard]] bool valid_checkpoint(CheckpointHandle checkpoint) const noexcept;
@@ -443,6 +449,9 @@ public:
     [[nodiscard]] std::vector<CheckpointHandle> share_capture(SequenceHandle sequence,
                                                               CheckpointHandle source);
     [[nodiscard]] bool capture_is_discovered_prefix(SequenceHandle) const;
+    [[nodiscard]] std::optional<std::uint32_t> discovered_shared_frontier(SequenceHandle) const;
+    [[nodiscard]] std::vector<std::uint32_t> upcoming_shared_captures(SequenceHandle) const;
+    bool add_shared_capture(SequenceHandle, std::uint32_t frontier);
     [[nodiscard]] bool capture_is_input(SequenceHandle sequence) const;
     [[nodiscard]] bool capture_is_shared(SequenceHandle) const;
     [[nodiscard]] std::vector<std::uint32_t> capture_frontiers(SequenceHandle, std::uint32_t begin,
@@ -456,9 +465,17 @@ public:
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle> allowed,
                                                   std::span<const CheckpointHandle> excluded,
                                                   const ContextDemand&) const;
+    [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle> allowed,
+                                                  std::span<const CheckpointHandle> excluded,
+                                                  const ContextDemand&,
+                                                  bool materialize_releases) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle> allowed,
                   std::span<const CheckpointHandle> excluded, const ContextDemand&) const;
+    [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
+    plan_releases(std::span<const CheckpointHandle> allowed,
+                  std::span<const CheckpointHandle> excluded, const ContextDemand&,
+                  bool materialize_releases) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> victims = {});
     [[nodiscard]] bool start_pause(SequenceHandle sequence, runtime::PauseAction);

@@ -8,7 +8,7 @@ NInfer 由公共 Engine 组织模型执行。CLI、Serve、推理基准和 PPL �
 
 编译目标由 [Build system](build-system.md)定义：`rtx5090` 与 `dgx_spark` 各自选择本地源码和
 优化实现，模型 Config 与 Op 数学接口保持独立。一个模型实例由协调侧 Session 和一个或多个
-RankWorker 组成，启动时固定 `max_concurrency=1..8`。单 rank 由 LocalExecutor 在进程内执行；
+RankWorker 组成，启动时固定 `max_concurrency=1..8`（[LightOnOCR](../serving.md#lightonocr) 的 BF16 配置允许最多 12 个）。单 rank 由 LocalExecutor 在进程内执行；
 多 rank 由 DistributedExecutor 分发统一执行计划，通信与分片由对应模型实现。
 各 rank 独立拥有设备权重、固定执行资源和 Context backing。
 
@@ -27,6 +27,8 @@ Attention/GDN 分布及 expert 几何。架构入口为 `Qwen3_5ForCausalLM`、`
 与 `Qwen4ExpForCausalLM`；后者当前支持 Text/Vision/MTP。Checkpoint 与可处理的表示组合使用同一架构入口。
 本 fork 将 `Qwen4ExpForCausalLM` 绑定到 Qwen3.8-Flash-Next，并保留 Text、Vision、MTP 和
 CausalScoring。该包使用自己的 Session、RankProgram 和状态布局，不继承 Qwen3.5 执行实现。
+[Muse Glimmer 1.5](muse-glimmer.md) 以 `MuseGlimmerForConditionalGeneration` 为独立架构入口，
+支持文本、图像、视频、DFlash2 和 CausalScoring。该包将固定滑窗状态与全局分页 KV 分开管理。
 源集成与硬件资格分别记录在[移植记录](upstream-ports.md#flash-next-v3)。
 
 V3 artifact 保存配置、物理对象、逻辑参数 Binding、使用位置的 Use 和 Frontend 资源。

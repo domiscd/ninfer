@@ -1,8 +1,10 @@
 #include "collector.hpp"
+#include "engine_proxy.hpp"
+#ifdef _WIN32
 #include "gpu_processes.hpp"
+#endif
 #include "insights.hpp"
 #include "reserve_budget.hpp"
-#include "run_at_login.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -12,7 +14,13 @@
 
 #include <httplib.h>
 
+#ifdef _WIN32
 #include <windows.h>
+#include "child_process.hpp"
+#else
+#include <sys/resource.h>
+#include <sstream>
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -151,23 +159,8 @@ std::string capacity_line_from_server_start(const std::string& line) {
 
 // Runs a console command with no visible window and captures its stdout. The supervisor is a
 // windowless process, so `_popen` (which goes through cmd.exe) flashed a console on every poll.
+#ifdef _WIN32
 bool run_hidden_capture(const std::string& command_line, std::string& output, int& exit_code) {
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength        = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    HANDLE out_r = nullptr;
-    HANDLE out_w = nullptr;
-    if (!CreatePipe(&out_r, &out_w, &sa, 0)) { return false; }
-    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb         = sizeof(si);
-    si.dwFlags    = STARTF_USESTDHANDLES;
-    si.hStdOutput = out_w;
-    si.hStdError  = out_w;
-    si.hStdInput  = nullptr;
-
     // The command line is ASCII (a fixed nvidia-smi invocation); widen it byte by byte.
     std::vector<wchar_t> cmd_buf;
     cmd_buf.reserve(command_line.size() + 1);
@@ -176,14 +169,9 @@ bool run_hidden_capture(const std::string& command_line, std::string& output, in
     }
     cmd_buf.push_back(L'\0');
 
+    HANDLE out_r = nullptr;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
-                        nullptr, &si, &pi)) {
-        CloseHandle(out_r);
-        CloseHandle(out_w);
-        return false;
-    }
-    CloseHandle(out_w);
+    if (!spawn_captured_process(cmd_buf.data(), nullptr, out_r, pi)) { return false; }
     CloseHandle(pi.hThread);
 
     char buf[512];
@@ -198,6 +186,24 @@ bool run_hidden_capture(const std::string& command_line, std::string& output, in
     exit_code = static_cast<int>(code);
     return true;
 }
+#else
+nlohmann::json linux_host_memory() {
+    std::ifstream input("/proc/meminfo");
+    std::uint64_t total = 0, available = 0;
+    bool have_available = false;
+    for (std::string line; std::getline(input, line);) {
+        std::istringstream fields(line);
+        std::string key, unit;
+        std::uint64_t kib;
+        if (!(fields >> key >> kib >> unit) || unit != "kB") continue;
+        if (key == "MemTotal:") total = kib * 1024;
+        if (key == "MemAvailable:") { available = kib * 1024; have_available = true; }
+        if (total && have_available)
+            return {{"total_bytes", total}, {"available_bytes", available}};
+    }
+    return nullptr;
+}
+#endif
 
 std::string load_key(const std::string& path) {
     try {
@@ -218,7 +224,7 @@ httplib::Client engine_client(const EngineSpec& spec) {
 
 Collector::Collector(EngineSpec spec, std::string logs_dir)
     : spec_(std::move(spec)), logs_dir_(std::move(logs_dir)), series_(6000),
-      request_log_path_w_(widen_utf8(spec_.request_log)) {}
+      request_log_path_(std::u8string(spec_.request_log.begin(), spec_.request_log.end())) {}
 
 void Collector::poll_health(Collected& out) {
     auto cli = engine_client(spec_);
@@ -256,6 +262,7 @@ void Collector::poll_admin(Collected& out) {
 // nvidia-smi only when NVML cannot load.
 void Collector::poll_device_memory(Collected& out) {
     out.nvidia = nvml_.query(spec_.device);
+#ifdef _WIN32
     if (out.nvidia.ok || nvml_.available()) { return; }
     std::string csv;
     int rc = 0;
@@ -270,6 +277,7 @@ void Collector::poll_device_memory(Collected& out) {
         return;
     }
     out.nvidia = parse_nvidia_smi_memory_csv(csv, spec_.device);
+#endif
 }
 
 void Collector::poll_request_log(Collected& out) {
@@ -290,7 +298,7 @@ void Collector::poll_request_log(Collected& out) {
         case RequestLogStatus::Missing: out.requests.log_error = "request log not present"; return;
         case RequestLogStatus::Unreadable:
             out.requests.log_error =
-                "request log unreadable (Windows error " + std::to_string(log_poll_.error) + ")";
+                "request log unreadable (OS error " + std::to_string(log_poll_.error) + ")";
             return;
         }
         if (recent_cache_version_ != recent_version_) {
@@ -330,6 +338,7 @@ void Collector::poll_request_log(Collected& out) {
         if (!samples.empty() && now_ms() - samples.back().t_ms <= kThroughputStaleMs) {
             out.requests.decode_tok_s_total  = samples.back().decode_tok_s;
             out.requests.prefill_tok_s_total = samples.back().prefill_tok_s;
+            out.requests.throughput_window_s = samples.back().interval_s;
             out.requests.running_requests    = samples.back().running;
         }
         // Aged here as well as on every poll, so the list never shows a client that left while
@@ -464,6 +473,7 @@ void Collector::observe_loop() {
             poll_health(tmp);
             poll_admin(tmp);
             record_transitions(tmp);
+            maybe_step_auto_ple(tmp);
             // Outside mu_: the observer reaches into EngineChild, which takes its
             // own lock and may restart the engine.
             if (health_observer_) { health_observer_(tmp.health_status); }
@@ -497,6 +507,7 @@ void Collector::fold_live_line_locked(std::string_view line) {
         s.t_ms          = j.value("timestamp_unix_ms", std::int64_t{0});
         s.decode_tok_s  = tp.value("decode", 0.0);
         s.prefill_tok_s = tp.value("prefill", 0.0);
+        s.interval_s    = j.value("interval_seconds", 0.0);
         if (j.contains("scheduler") && j.at("scheduler").is_object()) {
             s.running = j.at("scheduler").value("running", 0);
         }
@@ -603,7 +614,7 @@ bool Collector::poll_request_log_file() {
         std::lock_guard lock(log_mu_);
         before = log_poll_.history_offset;
     }
-    const RequestLogPoll p = tail_.poll(request_log_path_w_, kRequestLogHistoryBytesPerPoll, sink);
+    const RequestLogPoll p = tail_.poll(request_log_path_, kRequestLogHistoryBytesPerPoll, sink);
     {
         std::lock_guard lock(log_mu_);
         log_poll_ = p;
@@ -624,7 +635,11 @@ bool Collector::poll_request_log_file() {
 void Collector::request_log_loop() {
     // Catching up on a large log is a few seconds of one core. It is background work and must
     // not take that core from the engine's host threads.
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#else
+    setpriority(PRIO_PROCESS, 0, 5);
+#endif
     while (series_run_.load()) {
         bool more = false;
         try {
@@ -676,28 +691,41 @@ void Collector::series_loop() {
     constexpr int kNvidiaEvery = 10;
     int nvidia_tick            = 0;
     NvidiaMemory nvidia_last;
+#ifdef _WIN32
     GpuProcessSource process_source;
+#endif
+    nlohmann::json host_memory;
     nlohmann::json process_last;
     while (series_run_.load()) {
         const auto t0 = std::chrono::steady_clock::now();
         try {
             VramSample sample;
             sample.t_ms = now_ms();
+#ifdef _WIN32
             DxgiSnapshot dxgi = query_dxgi_local(spec_.device);
-            if (nvidia_tick == 0 && dxgi.ok) {
+            if (dxgi.ok) sample.budget_bytes = dxgi.budget_bytes;
+#endif
+            if (nvidia_tick == 0) {
                 Collected nv;
                 poll_device_memory(nv);
                 nvidia_last = nv.nvidia;
-                process_last = process_source.sample(dxgi);
+#ifdef _WIN32
+                process_last = dxgi.ok ? process_source.sample(dxgi) : nlohmann::json{{"ok", false}, {"error", "Graphics card unavailable."}};
+#else
+                process_last = nvml_.processes(spec_.device);
+                host_memory = linux_host_memory();
+#endif
             }
             nvidia_tick = (nvidia_tick + 1) % kNvidiaEvery;
-            sample.budget_bytes      = dxgi.budget_bytes;
-            sample.nvidia_used_bytes = mib_to_bytes(nvidia_last.used_mib);
+            if (nvidia_last.ok) sample.nvidia_used_bytes = mib_to_bytes(nvidia_last.used_mib);
             {
                 std::lock_guard lock(mu_);
+#ifdef _WIN32
                 last_dxgi_   = dxgi;
+#endif
                 last_nvidia_ = nvidia_last;
-                last_gpu_processes_ = dxgi.ok ? process_last : nlohmann::json{{"ok", false}, {"error", "Graphics card unavailable."}};
+                last_gpu_processes_ = process_last;
+                last_host_memory_ = host_memory;
                 series_.push(sample);
                 persist_sample(sample);
             }
@@ -706,6 +734,86 @@ void Collector::series_loop() {
         const auto period  = std::chrono::milliseconds(100);
         if (elapsed < period) { std::this_thread::sleep_for(period - elapsed); }
     }
+}
+
+void Collector::set_auto_ple_policy(VramAutoPlePolicy policy) {
+    std::lock_guard lock(mu_);
+    auto_ple_.set_policy(policy);
+}
+
+VramAutoPlePolicy Collector::auto_ple_policy() {
+    std::lock_guard lock(mu_);
+    return auto_ple_.policy;
+}
+
+nlohmann::json Collector::auto_ple_status_json() {
+    std::lock_guard lock(mu_);
+    return {
+        {"enabled", auto_ple_.policy.enabled},
+        {"state", auto_ple_.state},
+        {"pressure_seconds", auto_ple_.pressure_seconds},
+        {"clear_seconds", auto_ple_.clear_seconds},
+        {"release_debounce_s", auto_ple_.policy.release_debounce_s},
+        {"reclaim_cooldown_s", auto_ple_.policy.reclaim_cooldown_s},
+        {"reclaim_margin_gib", auto_ple_.policy.reclaim_margin_gib},
+        {"last_error", auto_ple_.last_error},
+    };
+}
+
+void Collector::refresh_admin_vram_now() {
+    try {
+        Collected tmp;
+        poll_health(tmp);
+        poll_admin(tmp);
+        record_transitions(tmp);
+    } catch (...) {}
+}
+
+void Collector::maybe_step_auto_ple(const Collected& snap) {
+    AutoPleObservation obs;
+    obs.engine_ready = (snap.health_status == 200);
+    if (snap.admin_vram.is_object()) {
+        if (snap.admin_vram.contains("release") && snap.admin_vram.at("release").is_object()) {
+            obs.supported = snap.admin_vram.at("release").value("supported", false);
+        }
+        obs.last_reason = snap.admin_vram.value("last_reason", "");
+        if (snap.admin_vram.contains("tiers") && snap.admin_vram.at("tiers").is_array()) {
+            for (const auto& tier : snap.admin_vram.at("tiers")) {
+                if (tier.value("name", "") == "ple") {
+                    obs.ple_released   = tier.value("released", false);
+                    obs.ple_held_bytes = tier.value("held_bytes", std::uint64_t{0});
+                    obs.ple_max_bytes  = tier.value("max_bytes", std::uint64_t{0});
+                    break;
+                }
+            }
+        }
+        if (snap.admin_vram.contains("desktop_reserve") &&
+            snap.admin_vram.at("desktop_reserve").is_object()) {
+            const auto& r = snap.admin_vram.at("desktop_reserve");
+            const auto floor = r.value("runtime_floor_bytes", std::uint64_t{0});
+            const auto cfg   = r.value("configured_bytes", std::uint64_t{0});
+            obs.reserve_bytes = floor > 0 ? floor : cfg;
+            obs.free_bytes    = r.value("free_bytes", std::uint64_t{0});
+        }
+    }
+    const auto now = now_ms();
+    AutoPleAction action = AutoPleAction::None;
+    {
+        std::lock_guard lock(mu_);
+        action = auto_ple_.tick(obs, now);
+    }
+    if (action == AutoPleAction::None) { return; }
+    const bool release = (action == AutoPleAction::Release);
+    const std::string reason = release ? "auto_pressure" : "auto_pressure_cleared";
+    const EngineJsonResponse resp = post_engine_vram_transition(spec_, release, reason);
+    const bool ok = resp.reachable && resp.status == 200;
+    const std::string err = ok ? std::string{}
+                               : (!resp.error.empty() ? resp.error : "VRAM transition failed");
+    {
+        std::lock_guard lock(mu_);
+        auto_ple_.record_result(ok, err, now_ms());
+    }
+    if (ok) { refresh_admin_vram_now(); }
 }
 
 void Collector::record_transitions(const Collected& snap) {
@@ -788,8 +896,8 @@ nlohmann::json Collector::series_json() {
     nlohmann::json nvidia_used     = nlohmann::json::array();
     for (const auto& s : samples) {
         t_ms.push_back(s.t_ms);
-        budget.push_back(s.budget_bytes);
-        nvidia_used.push_back(s.nvidia_used_bytes);
+        budget.push_back(s.budget_bytes ? nlohmann::json(*s.budget_bytes) : nlohmann::json(nullptr));
+        nvidia_used.push_back(s.nvidia_used_bytes ? nlohmann::json(*s.nvidia_used_bytes) : nlohmann::json(nullptr));
     }
     nlohmann::json events = nlohmann::json::array();
     for (const auto& e : series_.events()) {
@@ -815,12 +923,31 @@ nlohmann::json Collector::vram_control_json() {
             if (released) { any_released = true; }
             tiers.push_back({{"name", tier.value("name", "")},
                              {"released", released},
-                             {"held_bytes", tier.value("held_bytes", 0)},
-                             {"min_bytes", tier.value("min_bytes", 0)},
-                             {"max_bytes", tier.value("max_bytes", 0)},
-                             {"reclaimable_bytes", tier.value("reclaimable_bytes", 0)}});
+                             {"held_bytes", tier.value("held_bytes", std::uint64_t{0})},
+                             {"min_bytes", tier.value("min_bytes", std::uint64_t{0})},
+                             {"max_bytes", tier.value("max_bytes", std::uint64_t{0})},
+                             {"reclaimable_bytes", tier.value("reclaimable_bytes", std::uint64_t{0})},
+                             {"host_bytes", tier.value("host_bytes", std::uint64_t{0})}});
         }
     }
+    nlohmann::json release_info = {{"supported", false}, {"reason", ""}};
+    if (last_admin_vram_.is_object() && last_admin_vram_.contains("release") &&
+        last_admin_vram_.at("release").is_object()) {
+        release_info = {
+            {"supported", last_admin_vram_.at("release").value("supported", false)},
+            {"reason", last_admin_vram_.at("release").value("reason", "")},
+        };
+    }
+    nlohmann::json auto_policy = {
+        {"enabled", auto_ple_.policy.enabled},
+        {"state", auto_ple_.state},
+        {"pressure_seconds", auto_ple_.pressure_seconds},
+        {"clear_seconds", auto_ple_.clear_seconds},
+        {"release_debounce_s", auto_ple_.policy.release_debounce_s},
+        {"reclaim_cooldown_s", auto_ple_.policy.reclaim_cooldown_s},
+        {"reclaim_margin_gib", auto_ple_.policy.reclaim_margin_gib},
+        {"last_error", auto_ple_.last_error},
+    };
     const auto now = now_ms();
     nlohmann::json out = {
         {"last_transition", admin_cursor_.last_transition},
@@ -831,6 +958,8 @@ nlohmann::json Collector::vram_control_json() {
              ? nlohmann::json((now - last_release_ms_) / 1000)
              : nlohmann::json(nullptr)},
         {"tiers", std::move(tiers)},
+        {"release", std::move(release_info)},
+        {"auto_policy", std::move(auto_policy)},
         {"note", last_admin_note_},
         {"detector_last_ran_ms", detector_last_ran_ms_},
         {"detector_age_s",
@@ -858,7 +987,7 @@ nlohmann::json Collector::request_log_report() {
                                 {"error", log_poll_.error}};
             report["insights"] = nlohmann::json::array({insight_unavailable(
                 "source.request_log", "Request log cannot be read",
-                "the request log exists but could not be opened (Windows error " +
+                "the request log exists but could not be opened (OS error " +
                     std::to_string(log_poll_.error) + "); no request_done records in window",
                 {{"path", spec_.request_log}, {"error", log_poll_.error}})});
             return report;
@@ -901,14 +1030,21 @@ Collected Collector::snapshot() {
         out.health_body      = last_health_body_;
         out.admin_vram       = last_admin_vram_;
         out.admin_vram_note  = last_admin_note_;
+#ifdef _WIN32
         out.dxgi             = last_dxgi_;
+#endif
+        out.host_memory      = last_host_memory_;
         out.nvidia           = last_nvidia_;
         out.gpu_processes    = last_gpu_processes_;
         return out;
     }
     poll_health(out);
     poll_admin(out);
+#ifdef _WIN32
     out.dxgi = query_dxgi_local(spec_.device);
+#else
+    out.host_memory = linux_host_memory();
+#endif
     poll_device_memory(out);
     record_transitions(out);
     return out;

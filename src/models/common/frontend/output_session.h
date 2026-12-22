@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 #include "runtime/contract/request.h"
+#include "runtime/executor/contract.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -94,6 +95,9 @@ struct OutputSessionOptions {
     bool starts_in_reasoning = false;
     bool has_content_prefix  = false;
     ThinkingControlOptions thinking;
+    // Specific special-token IDs (e.g. Qwen4 <tool_call>/</tool_call>) allowed through to the
+    // body decoder even when presentation.preserve_special_tokens is false.
+    std::vector<TokenId> allowed_special_tokens;
 };
 
 class OutputSession {
@@ -125,6 +129,7 @@ public:
     void observe_constraint(bool timings, double prepare_seconds) noexcept;
     void constraint_uploaded(std::size_t bytes) noexcept;
     [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const;
+    void grammar_masks(std::span<const TokenId> drafts, runtime::DecisionInput::Row& out);
     [[nodiscard]] std::uint32_t grammar_masks(std::span<const TokenId> drafts,
                                               std::span<std::uint32_t> words);
     [[nodiscard]] std::vector<GeneratedToolCall> take_tool_calls() noexcept;

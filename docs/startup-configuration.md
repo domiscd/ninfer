@@ -129,7 +129,7 @@ HTTP(S)、data URI、绝对路径保持原含义；显式 `--media-root` 的工�
 | `engine.max_context` | `--max-context` | 正 uint32 / 8192 | 单请求逻辑 context 上限，包含已处理输入和后续生成；不得超过模型的位置容量 |
 | `engine.yarn_factor` | `--yarn-factor` | (1,4] 实数或 `none` / `none` | 启动时选择的静态 YaRN RoPE 缩放，不写入 artifact。位置容量变为 floor(F × 原生 `max_position_embeddings`)，例如 Qwen3.8-27B 取 4 时为 1,048,576。对所有请求生效，短文本质量可能下降；只有 Qwen3.5 系列 Text RoPE 支持，MTP 随之缩放，DFlash/DFlash2 draft 仍受自身位置容量限制。见[模型数学](maintainer/qwen3_5-model.md#static-yarn-extension) |
 | `engine.kv_dtype` | `--kv-dtype` | 枚举 / `bf16` | `bf16/int8/fp8/nvfp4/k8v4`，实际表示支持由消费者判断 |
-| `engine.swa_kv_dtype` | `--swa-kv-dtype` | `bf16/fp8` / `bf16` | Inkling2 sliding-window attention KV representation |
+| `engine.swa_kv_dtype` | `--swa-kv-dtype` | `bf16/fp8` / `bf16` | Inkling2 支持 `bf16` 和 `fp8`。Muse Glimmer 的全局和滑动窗口 KV 均使用 `bf16`。 |
 | `engine.linear_state_dtype` | `--linear-state-dtype` | `fp32/bf16` / `fp32` | Linear-attention (GDN/KDA) recurrent state representation; conv history stays BF16. The fork qualifies only `fp32` |
 | `engine.context_capacity` | `--context-capacity` | 字节容量或 `auto` / `auto` | 每 rank Device Context 总容量，State 与各 KV history 共用；资源准备验证完整工作集与预算 |
 | `engine.prefill_chunk` | `--prefill-chunk` | 128 的正整数倍或 `default` / `default` | default 为 Qwen4Exp/CPU expert offload 4096，其余 1024；实际窗口还受 context 限制；不接受 `auto` 或 0 |
@@ -177,8 +177,9 @@ MoE CPU team override 保留原有调用/模型接口；这些内部选项不属
 
 | TOML 字段 | 命令行 | 类型 / 默认 | 含义与行为 |
 |---|---|---|---|
-| `speculative.backend` | `--spec` | `none/mtp/dflash/dflash2/dspark` / `none` | 选一个启动固定的 backend；`dspark` 仅用于 Inkling-2-Mini |
-| `speculative.draft_tokens` | `--draft-tokens` | 非负整数 / 0 | none 为 0；MTP 为 1..5；DFlash/DFlash2 为 1..15；DSpark 为 1..7 |
+| `speculative.backend` | `--spec` | `none/mtp/dflash/dflash2/dspark` / `none` | 选一个启动固定的 backend；`dspark` 仅用于 Inkling-2-Mini。Muse Glimmer 的 `dflash2` 使用同一 artifact 中的助手和 `full` 输出头。 |
+| `speculative.draft_tokens` | `--draft-tokens` | 非负整数 / 0 | none 为 0；MTP 为 1..5（Qwen4Exp 为 1..7）；DFlash/DFlash2 为 1..15；DSpark 为 1..7 |
+| `speculative.lookup_min_match` | `--lookup-draft` | 0..16 / 0 | 当前请求历史的最短匹配后缀，0 关闭。Qwen4 的本机 CUDA Graph、Device PLE 和全驻留 experts 支持命中时用历史 token 验证，未命中时运行最多两列神经 MTP。 |
 | `speculative.length_policy` | `--spec-length-policy` | `default/adaptive/fixed` / `default` | Fork: `default` resolves to `fixed` for every entry point (upstream resolves `ninfer-serve` and `ninfer_bench` to `adaptive`). `adaptive` calibrates execution cost at startup and can shorten or bypass verification per row |
 | `speculative.proposal_head` | `--proposal-head` | `full/optimized` / `full` | 选择 proposal head；实际可用表示由参数绑定与执行准备检查 |
 
@@ -250,6 +251,9 @@ HTTP 参数保留各协议的取值合同；例如 OpenAI 请求可以将输出�
 | `server.responses.max_records` | `--response-store-max-records` | 正整数 / 1024 | 进程本地 Responses store 记录数上限 |
 | `server.responses.max_size` | `--response-store-max-size` | 正容量 / `256MiB` | Responses store 内存上限，与 context cache 无关 |
 | `server.idle_unload` | `--idle-unload` | 毫秒时长 / `0ms` | 无模型请求达到该时长后卸载模型；HTTP 服务继续监听，下一个模型请求以相同启动参数重新加载；`0ms` 保持常驻，见 [serving](serving.md#idle-unload-and-reload) |
+| `server.overlays` | `--overlay`，可重复 | 非空字符串数组 / `[]` | 模型加载时预挂载的运行时 overlay（`ID=PATH` 或 `PATH`），serve-only |
+| `server.overlay_dir` | `--overlay-dir` | 路径 / `""` | 扫描并自动挂载兼容 `.ninfer-overlay` 文件的目录，serve-only |
+| `server.default_overlay` | `--default-overlay` | 字符串 / `""` | 请求未显式指定 overlay 时的默认规则（`id`、`id@scale`、`id1+id2`），serve-only |
 | `logging.level` | `--log-level` | `trace/debug/info/warning/error/critical/off` / `info` | 产品诊断日志级别 |
 | `logging.stats_interval` | `--stats-interval` | 毫秒时长 / `5s` | serve 吞吐统计周期；0 关闭周期输出 |
 | `logging.request_jsonl` | `--request-log-jsonl` | 路径 / `""` | serve 结构化启动/请求日志；空值关闭 |

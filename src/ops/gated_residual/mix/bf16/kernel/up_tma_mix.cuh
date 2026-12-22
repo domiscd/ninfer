@@ -6,14 +6,17 @@
 #include <type_traits>
 
 namespace ninfer::ops::detail::hc::mix::bf16 {
+template <int Width, int Rank>
 struct StripedTmaWeightAccess {
+    static constexpr int kResidualWidth = Width * kStreams;
+
     template <class Schedule>
     static CUtensorMap map(const Bf16A16Operands& p) {
-        if (p.rows != kResidualWidth || p.k != kRank)
+        if (p.rows != kResidualWidth || p.k != Rank)
             throw std::invalid_argument("hc_mix: invalid native striped Up geometry");
         CUtensorMap result{};
-        const std::uint64_t dimensions[]{64, kRank / 64, kWidth, kStreams};
-        const std::uint64_t strides[]{128, kRank * 2, std::uint64_t(kWidth) * kRank * 2};
+        const std::uint64_t dimensions[]{64, Rank / 64, Width, kStreams};
+        const std::uint64_t strides[]{128, Rank * 2, std::uint64_t(Width) * Rank * 2};
         const std::uint32_t box[]{64, Schedule::kBlockK / 64, Schedule::kBlockRows / kStreams,
                                   kStreams};
         const std::uint32_t steps[]{1, 1, 1, 1};
@@ -39,8 +42,10 @@ struct StripedTmaWeightAccess {
     }
 };
 
+template <int Width>
 struct TmaMixEpilogue {
     static constexpr bool kTmaCollective = true;
+    static constexpr int kResidualWidth  = Width * kStreams;
     const __nv_bfloat16* normalized;
     template <class Schedule>
     static constexpr int kSharedBytes =
@@ -62,7 +67,7 @@ struct TmaMixEpilogue {
             if (FullTokens || token_begin + t < tokens) {
                 const int s = r / Features, d = feature_begin + r % Features;
                 const float z = __bfloat162float(
-                    normalized[std::int64_t(token_begin + t) * kResidualWidth + s * kWidth + d]);
+                    normalized[std::int64_t(token_begin + t) * kResidualWidth + s * Width + d]);
                 partial[at(r, t)] = common::sigmoid_approx(value) * z;
             }
         };
@@ -110,8 +115,10 @@ struct TmaMixEpilogue {
     }
 };
 
+template <int Width>
 struct TmaPrefetchedMixEpilogue {
     static constexpr bool kTmaCollective = true;
+    static constexpr int kResidualWidth  = Width * kStreams;
     const __nv_bfloat16* normalized;
     template <class Schedule>
     static constexpr int kSharedBytes =
@@ -149,7 +156,7 @@ struct TmaPrefetchedMixEpilogue {
                     const int stream = r / Features, feature = feature_begin + r % Features;
                     words = common::load_vec<uint4>(normalized +
                                                     std::int64_t(token_begin + t) * kResidualWidth +
-                                                    stream * kWidth + feature);
+                                                    stream * Width + feature);
                 }
                 common::store_vec(z_tile + z_at(r, t), words);
             }
@@ -214,15 +221,20 @@ struct TmaPrefetchedMixEpilogue {
     }
 };
 
-struct TmaEarlyMixEpilogue : TmaPrefetchedMixEpilogue {
+template <int Width>
+struct TmaEarlyMixEpilogue : TmaPrefetchedMixEpilogue<Width> {
+    using Base = TmaPrefetchedMixEpilogue<Width>;
+    using Base::kResidualWidth;
+    using Base::normalized;
+
     template <class S, bool FullTokens>
-    __device__ __forceinline__ PreparedInputs<S> prepare_tile(int row_begin, int token_begin, int,
-                                                              int tokens) const {
+    __device__ __forceinline__ typename Base::template PreparedInputs<S>
+    prepare_tile(int row_begin, int token_begin, int, int tokens) const {
         constexpr int Features = S::kBlockRows / kStreams, Rows = S::kBlockRows,
                       Tokens = S::kBlockTokens;
-        PreparedInputs<S> result{};
+        typename Base::template PreparedInputs<S> result{};
 #pragma unroll
-        for (int i = 0; i < PreparedInputs<S>::kLoads; ++i) {
+        for (int i = 0; i < Base::template PreparedInputs<S>::kLoads; ++i) {
             const int v = threadIdx.x + i * S::kThreads;
             if (v < Tokens * (Rows / 8)) {
                 const int t = v / (Rows / 8), r = (v % (Rows / 8)) * 8;
@@ -230,7 +242,7 @@ struct TmaEarlyMixEpilogue : TmaPrefetchedMixEpilogue {
                     const int stream = r / Features, feature = row_begin / kStreams + r % Features;
                     result.words[i] = common::load_vec<uint4>(
                         normalized + std::int64_t(token_begin + t) * kResidualWidth +
-                        stream * kWidth + feature);
+                        stream * Width + feature);
                 }
             }
         }

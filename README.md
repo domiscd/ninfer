@@ -25,8 +25,8 @@ Qualification and performance records identify the device and execution route ac
 
 ## Models
 
-The engine loads **v3 `.ninfer` artifacts**. All models below have published v3 downloads on
-Hugging Face; no local upgrade is needed for those files.
+The engine loads **v3 `.ninfer` artifacts**. The table links to published files or the
+conversion recipe for each model.
 
 | Model | Weight profiles | Get the artifact | Optional components |
 |---|---|---|---|
@@ -35,7 +35,13 @@ Hugging Face; no local upgrade is needed for those files.
 | Qwen3.6-27B | `groupwise-int`, `nvfp4` | [Groupwise](https://huggingface.co/neroued/Qwen3.6-27B-NInfer), [NVFP4](https://huggingface.co/neroued/Qwen3.6-27B-nvfp4-NInfer) | Vision; MTP |
 | Qwen3.6-35B-A3B | `groupwise-int` | [Download](https://huggingface.co/neroued/Qwen3.6-35B-A3B-NInfer) | Vision; MTP; DFlash with companion weights |
 | Qwen3.8-27B OrcaRouter Uncensored | NVFP4, BF16 embedding and full head | [Download v3](https://huggingface.co/igorls/Qwen3.8-27B-Uncensored-NVFP4-NInfer) | Vision; MTP; DFlash2 |
+| LightOnOCR-3-0.8B | BF16 | [Convert the original checkpoint](docs/serving.md#lightonocr) | Image OCR, BF16 KV, RTX Blackwell |
+| Muse Glimmer 1.5 30B | Official NVFP4 with calibrated FFN activations, or BF16 text | [Download v3](https://huggingface.co/igorls/Muse-Glimmer-1.5-30B-NVFP4-NInfer) or [convert](docs/weight-conversion.md#muse-glimmer-15-30b) | Image and video Vision, DFlash2 (1-15 drafts, full head) |
 | Inkling-2-Mini | Native NVFP4_MUL / MXFP8 routed experts, BF16 elsewhere | [Upstream download](https://huggingface.co/neroued/Inkling-2-Mini-NInfer) or the `inkling2` [conversion recipe](docs/weight-conversion.md) | Image Vision; DSpark (1-7 drafts, full head) |
+
+[Muse Glimmer](docs/maintainer/muse-glimmer.md) has a native dense decoder, sliding and
+global attention, an optional Vision encoder and a companion DFlash2 drafter. Use BF16 KV
+for both caches. See [qualification and limits](docs/performance.md#muse-glimmer-15-30b).
 
 Inkling-2-Mini is adopted from upstream as a third native architecture. Its Context is Device-resident (Host context capacity 0), and its fork qualification status is recorded in [upstream ports](docs/maintainer/upstream-ports.md). The published artifact computes its NVFP4 experts with A4 activations and decodes faster from two streams on; the in-tree `inkling2` recipe keeps BF16 activations and agrees more closely with the reference implementation ([measurements](docs/performance.md#upstream-sync-22c225b60-and-inkling-2-mini-on-colab-g4-2026-11-30)).
 
@@ -155,9 +161,12 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 For one-shot generation, use `ninfer` instead of `ninfer-serve`; the [CLI guide](docs/cli.md)
 covers prompts, chat histories, image/video input, and output streams.
 
-### Windows app and Docker
+### Supervisor and Docker
 
-To install the Supervisor, edit a copy of the
+On Linux, build the `ninfer-supervisor` target and run its headless dashboard against a
+systemd-managed engine or let it launch a child. See [Linux supervisor operation](docs/serving.md#linux-supervisor).
+
+On Windows, edit a copy of the
 [example configuration](apps/ninfer-supervisor/supervisor.example.json) with your executable,
 v3 artifact, working directory, and API-key paths, then run:
 
@@ -197,7 +206,8 @@ for interpretation and reproduction.
 
 ## Limits and documentation
 
-One GPU and one resident model per Engine, with 1–8 execution lanes and bounded FIFO admission.
+One GPU and one resident model per Engine, with bounded FIFO admission and 1–8 execution lanes.
+The [compact BF16 OCR profile](docs/serving.md#lightonocr) supports up to 12 lanes.
 Supervisor model switching replaces the engine. Multi-GPU/distributed serving and priority/QoS
 are outside the current implementation. Tool calls are returned to clients; NInfer does not execute
 them. The in-tree C++ headers are not an installed SDK.

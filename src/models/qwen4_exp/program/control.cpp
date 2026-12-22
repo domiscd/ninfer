@@ -18,7 +18,7 @@ void RankProgramImpl::prepare_control_window() {
     row.ids.assign(original.ids.begin() + begin, original.ids.begin() + begin + count);
     row.control_last_token.reset();
     row.main_frontier += begin;
-    row.mtp_frontier = row.main_frontier ? row.main_frontier - 1 : 0;
+    if (parameters.mtp) row.mtp_frontier = row.main_frontier ? row.main_frontier - 1 : 0;
     if (begin) {
         row.states.at(parameters.profile->local.rank).source =
             row.states.at(parameters.profile->local.rank).destination;
@@ -57,9 +57,10 @@ void RankProgramImpl::finish_control_window() {
             f.control_offset = 0;
         }
         if (f.control_row != work.rows.size()) {
-            f.phase = ComputePhase::Prepare;
+            f.phase         = ComputePhase::Prepare;
             f.ple.reset();
-            f.graph = nullptr;
+            f.graph         = nullptr;
+            f.prefill_graph = nullptr;
             f.visual.reset();
             return;
         }

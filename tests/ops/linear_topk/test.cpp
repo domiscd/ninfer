@@ -320,7 +320,7 @@ void replay_graph_twice(Launch&& launch, cudaStream_t stream) {
 std::vector<int> test_columns() {
     std::vector<int> result;
     for (int n = 1; n <= 120; ++n) result.push_back(n);
-    for (int n : {121, 127, 128, 129, 257}) result.push_back(n);
+    for (int n : {121, 127, 128, 129, 224, 256, 257}) result.push_back(n);
     return result;
 }
 
@@ -422,8 +422,8 @@ int run_full(QType qtype, const char* profile, const DeviceBuffer& hidden,
         }
     }
 
-    for (int graph_columns : {1,  8,  9,  16, 17, 24, 25, 32,  33,  48,  49, 64,
-                              65, 80, 81, 88, 89, 96, 97, 112, 113, 120, 129}) {
+    for (int graph_columns : {1,  8,  9,  16, 17, 24, 25,  32,  33,  48,  49,  64,
+                              65, 80, 81, 88, 89, 96, 97, 112, 113, 120, 129, 224, 256}) {
         Tensor graph_hidden(const_cast<void*>(hidden.data()), hidden.device(), DType::BF16, {kHidden, graph_columns});
         Tensor graph_ids(ids.span(), DType::I32, {kTopK, graph_columns});
         Tensor graph_scores(scores.span(), DType::FP32, {kTopK, graph_columns});
@@ -498,8 +498,8 @@ int run_q4(const DeviceBuffer& hidden, const std::vector<double>& base_score) {
         }
     }
 
-    for (int graph_columns : {1,  8,  9,  16, 17, 24, 25, 32,  33,  48,  49, 64,
-                              65, 80, 81, 88, 89, 96, 97, 112, 113, 120, 129}) {
+    for (int graph_columns : {1,  8,  9,  16, 17, 24, 25,  32,  33,  48,  49,  64,
+                              65, 80, 81, 88, 89, 96, 97, 112, 113, 120, 129, 224, 256}) {
         Tensor graph_hidden(const_cast<void*>(hidden.data()), hidden.device(), DType::BF16, {kHidden, graph_columns});
         Tensor graph_ids(ids.span(), DType::I32, {kTopK, graph_columns});
         Tensor graph_scores(scores.span(), DType::FP32, {kTopK, graph_columns});
@@ -524,14 +524,278 @@ int run_q4(const DeviceBuffer& hidden, const std::vector<double>& base_score) {
     return failures;
 }
 
+// Qwen4 stores the vocabulary head as BF16 [248320, 2048]. Cover each MMA tile and the
+// 128-column chunk boundary. The rest of the head stays zero, so the 17 patched rows decide top-16.
+int run_bf16_k2048() {
+    constexpr std::int32_t kK = 2048;
+    FixtureWeight fixture{DeviceBuffer(ninfer::test::cuda_environment().context.device(),
+                                       static_cast<std::size_t>(kFullRows) * kK * 2),
+                          {},
+                          0};
+    fixture.payload.fill(0);
+    fixture.weight.device           = fixture.payload.device();
+    fixture.weight.payload          = fixture.payload.data();
+    fixture.weight.payload_bytes    = fixture.payload.size();
+    fixture.weight.qdata            = fixture.payload.data();
+    fixture.weight.qtype            = QType::BF16;
+    fixture.weight.layout           = QuantLayout::Contiguous;
+    fixture.weight.n                = kFullRows;
+    fixture.weight.k                = kK;
+    fixture.weight.shape[0]         = kFullRows;
+    fixture.weight.shape[1]         = kK;
+    fixture.weight.padded_shape[0]  = kFullRows;
+    fixture.weight.padded_shape[1]  = kK;
+    fixture.weight.ndim             = 2;
+    const auto patch                = [&](std::int32_t row, float factor) {
+        std::vector<std::uint16_t> words(kK);
+        for (std::int32_t k = 0; k < kK; ++k) words[static_cast<std::size_t>(k)] = bf16_weight(k, factor);
+        fixture.payload.copy_from_host(words.data(), words.size() * sizeof(std::uint16_t),
+                                       static_cast<std::size_t>(row) * kK * sizeof(std::uint16_t));
+    };
+    for (std::size_t index = 0; index < kFullWinnerRows.size(); ++index)
+        patch(kFullWinnerRows[index], factor_for(index));
+    patch(kFullRows - 1, 64.0F);
+
+    constexpr int kColumns = 257;
+    std::vector<std::uint16_t> host_hidden(static_cast<std::size_t>(kK) * kColumns);
+    for (int column = 0; column < kColumns; ++column) {
+        for (int k = 0; k < kK; ++k) {
+            const float source = 0.25F + static_cast<float>(k & 7) * 0.125F +
+                                 static_cast<float>(column % 17) * 0.0625F;
+            host_hidden[static_cast<std::size_t>(column) * kK + k] = f32_to_bf16(source);
+        }
+    }
+    std::vector<double> base_score(18 * kMaxColumns);
+    for (int factor = 1; factor <= 17; ++factor) {
+        for (int column = 0; column < kColumns; ++column) {
+            double sum = 0;
+            for (int k = 0; k < kK; ++k) {
+                sum += static_cast<double>(bf16_to_f32(bf16_weight(k, static_cast<float>(factor)))) *
+                       bf16_to_f32(host_hidden[static_cast<std::size_t>(column) * kK + k]);
+            }
+            base_score[factor * kMaxColumns + column] = sum;
+        }
+    }
+    DeviceBuffer hidden(ninfer::test::cuda_environment().context.device(),
+                        host_hidden.size() * sizeof(std::uint16_t));
+    hidden.copy_from_host(host_hidden.data(), hidden.size());
+    const auto expected = expected_order(kFullWinnerRows, nullptr);
+    const std::size_t capacity =
+        ops::linear_topk_workspace_capacity_bytes(QType::BF16, kFullRows, kK, 1, kColumns);
+    GuardedDeviceBuffer graph_scratch(capacity);
+    MemoryArena workspace(graph_scratch.span());
+    DeviceBuffer ids(ninfer::test::cuda_environment().context.device(),
+                     static_cast<std::size_t>(kTopK) * kColumns * sizeof(std::int32_t));
+    DeviceBuffer scores(ninfer::test::cuda_environment().context.device(),
+                        static_cast<std::size_t>(kTopK) * kColumns * sizeof(float));
+    int failures = 0;
+    for (int columns : {1, 32, 33, 64, 65, 128, 129, 224, 256, 257}) {
+        GuardedDeviceBuffer x(static_cast<std::size_t>(kK) * columns * 2);
+        GuardedDeviceBuffer out_ids(static_cast<std::size_t>(kTopK) * columns * 4);
+        GuardedDeviceBuffer out_scores(static_cast<std::size_t>(kTopK) * columns * 4);
+        cuda_check(cudaMemcpy(x.data(), hidden.data(), x.bytes(), cudaMemcpyDeviceToDevice),
+                   "copy k2048 input");
+        const auto exact = ops::linear_topk_workspace_capacity_bytes(QType::BF16, kFullRows, kK,
+                                                                     columns, columns);
+        GuardedDeviceBuffer scratch(exact);
+        MemoryArena point_workspace(scratch.span());
+        Tensor hidden_tensor(x.span(), DType::BF16, {kK, columns});
+        Tensor ids_tensor(out_ids.span(), DType::I32, {kTopK, columns});
+        Tensor scores_tensor(out_scores.span(), DType::FP32, {kTopK, columns});
+        ops::linear_topk(hidden_tensor, fixture.weight, kValidRows, ids_tensor, scores_tensor,
+                         point_workspace, ninfer::test::cuda_environment().default_execution);
+        cuda_synchronize();
+        failures += verify_invocation("bf16-k2048", columns, ids_tensor, scores_tensor, base_score,
+                                      expected);
+        failures += scratch.verify_guards("k2048 workspace tail");
+    }
+    for (int graph_columns : {1, 33, 65, 129, 224, 256}) {
+        Tensor graph_hidden(const_cast<void*>(hidden.data()), hidden.device(), DType::BF16,
+                            {kK, graph_columns});
+        Tensor graph_ids(ids.span(), DType::I32, {kTopK, graph_columns});
+        Tensor graph_scores(scores.span(), DType::FP32, {kTopK, graph_columns});
+        cudaStream_t stream = nullptr;
+        cuda_check(cudaStreamCreate(&stream), "linear_topk k2048 create graph stream");
+        replay_graph_twice(
+            [&](CudaExecutionView captured_stream) {
+                ops::linear_topk(graph_hidden, fixture.weight, kValidRows, graph_ids, graph_scores,
+                                 workspace, captured_stream);
+            },
+            stream);
+        cuda_check(cudaStreamDestroy(stream), "linear_topk k2048 destroy graph stream");
+        failures += verify_invocation("bf16-k2048 graph", graph_columns, graph_ids, graph_scores,
+                                      base_score, expected);
+    }
+    failures += graph_scratch.verify_guards("k2048 graph workspace tail");
+
+    DeviceBuffer zero_hidden(ninfer::test::cuda_environment().context.device(),
+                             static_cast<std::size_t>(kK) * 3 * 2);
+    zero_hidden.fill(0);
+    GuardedDeviceBuffer zero_ids(kTopK * 3 * 4), zero_scores(kTopK * 3 * 4);
+    Tensor zero_x(zero_hidden.span(), DType::BF16, {kK, 3});
+    Tensor zero_out_ids(zero_ids.span(), DType::I32, {kTopK, 3});
+    Tensor zero_out_scores(zero_scores.span(), DType::FP32, {kTopK, 3});
+    const auto zero_bytes =
+        ops::linear_topk_workspace_capacity_bytes(QType::BF16, kFullRows, kK, 3, 3);
+    DeviceBuffer zero_workspace_storage(ninfer::test::cuda_environment().context.device(), zero_bytes);
+    MemoryArena zero_workspace(zero_workspace_storage.span());
+    ops::linear_topk(zero_x, fixture.weight, kValidRows, zero_out_ids, zero_out_scores,
+                     zero_workspace, ninfer::test::cuda_environment().default_execution);
+    cuda_synchronize();
+    const auto got_ids    = from_device<int>(zero_ids.data(), kTopK * 3);
+    const auto got_scores = from_device<float>(zero_scores.data(), kTopK * 3);
+    for (int i = 0; i < kTopK * 3; ++i)
+        if (got_ids[i] != i % kTopK || got_scores[i] != 0) ++failures;
+    return failures;
+}
+
+int run_q4_k2048() {
+    constexpr std::int32_t kK     = 2048;
+    constexpr std::int32_t kGroup = 64;
+    const std::uint64_t code_bytes   = static_cast<std::uint64_t>(kFullRows) * kK / 2;
+    const std::uint64_t scale_offset = align_up(code_bytes, 256);
+    const std::uint64_t scale_bytes =
+        static_cast<std::uint64_t>(kFullRows) * (kK / kGroup) * sizeof(std::uint16_t);
+    FixtureWeight fixture{
+        DeviceBuffer(ninfer::test::cuda_environment().context.device(),
+                     static_cast<std::size_t>(scale_offset + scale_bytes)),
+        {},
+        scale_offset};
+    fixture.payload.fill(0);
+    fixture.weight.device           = fixture.payload.device();
+    fixture.weight.payload          = fixture.payload.data();
+    fixture.weight.payload_bytes    = fixture.payload.size();
+    fixture.weight.high_plane_bytes = 0;
+    fixture.weight.qtype            = QType::Q4_G64_FP16;
+    fixture.weight.group_size       = kGroup;
+    fixture.weight.shape[0]         = kFullRows;
+    fixture.weight.shape[1]         = kK;
+    fixture.weight.padded_shape[0]  = kFullRows;
+    fixture.weight.padded_shape[1]  = kK;
+    fixture.weight.ndim             = 2;
+    fixture.weight.qdata            = fixture.payload.data();
+    fixture.weight.qhigh            = nullptr;
+    fixture.weight.scales =
+        static_cast<std::uint8_t*>(fixture.payload.data()) + scale_offset;
+    fixture.weight.n           = kFullRows;
+    fixture.weight.k           = kK;
+    fixture.weight.group       = kGroup;
+    fixture.weight.layout      = QuantLayout::RowSplit;
+    fixture.weight.scale_dtype = DType::FP16;
+
+    const auto patch_q4_row = [&](std::int32_t row, float factor) {
+        std::vector<std::uint8_t> codes(static_cast<std::size_t>(kK / 2));
+        for (std::int32_t pair = 0; pair < kK / 2; ++pair) {
+            const int q0 = ((pair * 2) & 1) == 0 ? 3 : -1;
+            const int q1 = ((pair * 2 + 1) & 1) == 0 ? 3 : -1;
+            codes[static_cast<std::size_t>(pair)] =
+                static_cast<std::uint8_t>((q0 & 0x0f) | ((q1 & 0x0f) << 4));
+        }
+        std::vector<std::uint16_t> scales(
+            static_cast<std::size_t>(kK / kGroup),
+            quantized_weight::detail::f32_to_f16(0.015625F * factor));
+        fixture.payload.copy_from_host(codes.data(), codes.size(),
+                                       static_cast<std::size_t>(row) * (kK / 2));
+        fixture.payload.copy_from_host(
+            scales.data(), scales.size() * sizeof(std::uint16_t),
+            fixture.scale_offset +
+                static_cast<std::size_t>(row) * (kK / kGroup) * sizeof(std::uint16_t));
+    };
+    for (std::size_t index = 0; index < kFullWinnerRows.size(); ++index)
+        patch_q4_row(kFullWinnerRows[index], factor_for(index));
+    patch_q4_row(kFullRows - 1, 64.0F);
+    patch_q4_row(kValidRows, 64.0F);
+
+    constexpr int kColumns = 257;
+    std::vector<std::uint16_t> host_hidden(static_cast<std::size_t>(kK) * kColumns);
+    for (int column = 0; column < kColumns; ++column) {
+        for (int k = 0; k < kK; ++k) {
+            const float source = 0.25F + static_cast<float>(k & 7) * 0.125F +
+                                 static_cast<float>(column % 17) * 0.0625F;
+            host_hidden[static_cast<std::size_t>(column) * kK + k] = f32_to_bf16(source);
+        }
+    }
+    std::vector<double> base_score(18 * kMaxColumns);
+    for (int factor = 1; factor <= 17; ++factor) {
+        const double scale = quantized_weight::detail::f16_to_f32(
+            quantized_weight::detail::f32_to_f16(0.015625F * static_cast<float>(factor)));
+        for (int column = 0; column < kColumns; ++column) {
+            double sum = 0.0;
+            for (int k = 0; k < kK; ++k) {
+                const double q = (k & 1) == 0 ? 3.0 : -1.0;
+                sum += q * scale *
+                       bf16_to_f32(host_hidden[static_cast<std::size_t>(column) * kK + k]);
+            }
+            base_score[factor * kMaxColumns + column] = sum;
+        }
+    }
+    DeviceBuffer hidden(ninfer::test::cuda_environment().context.device(),
+                        host_hidden.size() * sizeof(std::uint16_t));
+    hidden.copy_from_host(host_hidden.data(), hidden.size());
+    const auto expected = expected_order(kFullWinnerRows, nullptr);
+    const std::size_t capacity =
+        ops::linear_topk_workspace_capacity_bytes(QType::Q4_G64_FP16, kFullRows, kK, 1, kColumns);
+    GuardedDeviceBuffer graph_scratch(capacity);
+    MemoryArena workspace(graph_scratch.span());
+    DeviceBuffer ids(ninfer::test::cuda_environment().context.device(),
+                     static_cast<std::size_t>(kTopK) * kColumns * sizeof(std::int32_t));
+    DeviceBuffer scores(ninfer::test::cuda_environment().context.device(),
+                        static_cast<std::size_t>(kTopK) * kColumns * sizeof(float));
+    int failures = 0;
+    for (int columns : {1, 7, 8, 16, 17, 32, 48, 56, 64, 96, 112, 120, 128, 129, 224, 256, 257}) {
+        GuardedDeviceBuffer x(static_cast<std::size_t>(kK) * columns * 2);
+        GuardedDeviceBuffer out_ids(static_cast<std::size_t>(kTopK) * columns * 4);
+        GuardedDeviceBuffer out_scores(static_cast<std::size_t>(kTopK) * columns * 4);
+        cuda_check(cudaMemcpy(x.data(), hidden.data(), x.bytes(), cudaMemcpyDeviceToDevice),
+                   "copy q4 k2048 input");
+        const auto exact = ops::linear_topk_workspace_capacity_bytes(QType::Q4_G64_FP16, kFullRows,
+                                                                     kK, columns, columns);
+        GuardedDeviceBuffer scratch(exact);
+        MemoryArena point_workspace(scratch.span());
+        Tensor hidden_tensor(x.span(), DType::BF16, {kK, columns});
+        Tensor ids_tensor(out_ids.span(), DType::I32, {kTopK, columns});
+        Tensor scores_tensor(out_scores.span(), DType::FP32, {kTopK, columns});
+        ops::linear_topk(hidden_tensor, fixture.weight, kValidRows, ids_tensor, scores_tensor,
+                         point_workspace, ninfer::test::cuda_environment().default_execution);
+        cuda_synchronize();
+        failures += verify_invocation("q4-k2048", columns, ids_tensor, scores_tensor, base_score,
+                                      expected);
+        failures += scratch.verify_guards("q4 k2048 workspace tail");
+    }
+    for (int graph_columns : {1, 7, 16, 56, 129, 224, 256}) {
+        Tensor graph_hidden(const_cast<void*>(hidden.data()), hidden.device(), DType::BF16,
+                            {kK, graph_columns});
+        Tensor graph_ids(ids.span(), DType::I32, {kTopK, graph_columns});
+        Tensor graph_scores(scores.span(), DType::FP32, {kTopK, graph_columns});
+        cudaStream_t stream = nullptr;
+        cuda_check(cudaStreamCreate(&stream), "linear_topk q4 k2048 create graph stream");
+        replay_graph_twice(
+            [&](CudaExecutionView captured_stream) {
+                ops::linear_topk(graph_hidden, fixture.weight, kValidRows, graph_ids, graph_scores,
+                                 workspace, captured_stream);
+            },
+            stream);
+        cuda_check(cudaStreamDestroy(stream), "linear_topk q4 k2048 destroy graph stream");
+        failures += verify_invocation("q4-k2048 graph", graph_columns, graph_ids, graph_scores,
+                                      base_score, expected);
+    }
+    failures += graph_scratch.verify_guards("q4 k2048 graph workspace tail");
+    return failures;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
     }
     try {
+        if (argc > 1 && std::string(argv[1]) == "2048") {
+            const int failures = run_bf16_k2048() + run_q4_k2048();
+            std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_topk k2048\n";
+            return failures == 0 ? 0 : 1;
+        }
         const std::vector<std::uint16_t> host_hidden = make_hidden();
         DeviceBuffer hidden(ninfer::test::cuda_environment().context.device(), host_hidden.size() * sizeof(std::uint16_t));
         hidden.copy_from_host(host_hidden.data(), hidden.size());
@@ -544,6 +808,7 @@ int main() {
         failures += run_full(QType::BF16, "bf16-full", hidden,
                              base_scores(QType::BF16, host_hidden));
         failures += run_q4(hidden, base_scores(QType::Q4_G64_FP16, host_hidden));
+        failures += run_q4_k2048();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_topk\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

@@ -1,33 +1,26 @@
 #include "ops/moe/topk_softmax_swiglu_moe/dispatch.h"
+#include "ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/h2048_engine.h"
 
 namespace ninfer::ops::detail::moe_complete {
 namespace {
-Plan select_plan(int tokens, int, ExpertSubsetKind) {
+Plan select_plan(int, int, ExpertSubsetKind) {
     Plan plan;
-    plan.implementation = kernel::ExpertImplementation::BlockScaled;
-    const int columns   = tokens <= 16 ? 8 : tokens <= 128 ? 32 : 64;
-    plan.block_scaled   = {.format                = QType::NVFP4,
-                           .hidden                = 2048,
-                           .intermediate          = 512,
-                           .experts               = 256,
-                           .top_k                 = 8,
-                           .gate_columns          = tokens >= 3584 ? 128 : columns,
-                           .down_columns          = columns,
-                           .vector                = tokens <= 48,
-                           .atomic_output         = false,
-                           .single_block_grouping = tokens <= 64,
-                           .shared_algorithm      = tokens <= 48
-                                                        ? kernel::block_scaled::SharedAlgorithm::Vector
-                                                        : kernel::block_scaled::SharedAlgorithm::Mma,
-                           .queued_ctas_per_sm    = 6};
+    plan.implementation = kernel::ExpertImplementation::Nvfp4H2048;
+    plan.router         = {.algorithm = RouterAlgorithm::Vector, .network_topk = true};
     return plan;
 }
 } // namespace
 
-// Tuning is inherited from the H2560 policy and has not been measured on hardware.
+// Native 3-regime H=2048, I=512, E=256, K=8 NVFP4 MoE engine (PRO 6000 188-SM primary,
+// RTX 5090 170-SM secondary): T=1 fused PDL decode, T=2..16 expert-grouped W4A4/A16,
+// T>=17 persistent warp-specialized TMA W4A4 / grouped A16 with deterministic fixed-rank
+// accumulation.
 const ShapePolicy& nvfp4_h2048_i512_e256_k8() {
-    static constexpr int boundaries[]{2, 17, 49, 65, 128, 129, 3584};
-    static const ShapePolicy policy{.select = select_plan, .allocation_boundaries = boundaries};
+    static const ShapePolicy policy{
+        .select                = select_plan,
+        .allocation_boundaries = kernel::nvfp4_h2048::kAllocationBoundaries,
+        .all_slice_tokens      = 8192,
+        .masked_slice_tokens   = 8192};
     return policy;
 }
 } // namespace ninfer::ops::detail::moe_complete

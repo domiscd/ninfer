@@ -25,7 +25,10 @@ int verify_projection(const gdn_input_conv::Weights& weights, const gdn_input_co
     const int value_rows = p.value_rows(), channels = 2 * p.qk_rows + value_rows;
     // Keep the original 7- and 32-point samples within a denser A4 grid
     // so normwise quantization error is measured across more channels.
-    const int sample_count  = c.policy == ops::LinearPolicy::AllowA4 ? 187 : c.width <= 4 ? 32 : 7;
+    const int sample_count  = p.format == QType::BF16 && c.width == 2 ? value_rows
+                              : c.policy == ops::LinearPolicy::AllowA4 ? 187
+                              : c.width <= 4                           ? 32
+                                                                       : 7;
     const std::string label = std::string(p.name) + " T=" + std::to_string(c.width) +
                               " B=" + std::to_string(c.batch) + " " +
                               gdn_input_conv::policy_name(c.policy);

@@ -34,6 +34,22 @@ set_tests_properties(ninfer_qwen4_exp_loading_real_test PROPERTIES
 ninfer_add_test(ninfer_qwen4_exp_loading_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_loading.cpp"
   LIBRARIES ninfer_model_loading)
+ninfer_add_test(ninfer_qwen4_exp_shortlist_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shortlist.cpp"
+  LIBRARIES ninfer_model_control)
+
+add_executable(ninfer_qwen4_exp_startup_test "${CMAKE_CURRENT_LIST_DIR}/test_startup.cpp")
+ninfer_test_includes(ninfer_qwen4_exp_startup_test)
+target_link_libraries(ninfer_qwen4_exp_startup_test PRIVATE ninfer_model_execution)
+add_test(NAME ninfer_qwen4_exp_startup_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_startup.py"
+    $<TARGET_FILE:ninfer_qwen4_exp_startup_test>)
+set_tests_properties(ninfer_qwen4_exp_startup_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+
+ninfer_add_test(ninfer_qwen4_exp_graph_kernels_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graph_kernels.cu"
+  LIBRARIES ninfer_model_execution)
+set_tests_properties(ninfer_qwen4_exp_graph_kernels_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "gpu" TIMEOUT 30)
 ninfer_add_test(ninfer_qwen4_exp_state_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_state.cpp"
   LIBRARIES ninfer_model_execution)
@@ -51,6 +67,14 @@ add_test(NAME ninfer_qwen4_exp_packed_prefill_test
   COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_packed_prefill.py"
     $<TARGET_FILE:ninfer_qwen4_exp_packed_prefill_test>)
 set_tests_properties(ninfer_qwen4_exp_packed_prefill_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
+
+add_executable(ninfer_qwen4_exp_prefill_graph_test "${CMAKE_CURRENT_LIST_DIR}/test_prefill_graph.cpp")
+ninfer_test_includes(ninfer_qwen4_exp_prefill_graph_test)
+target_link_libraries(ninfer_qwen4_exp_prefill_graph_test PRIVATE ninfer_model_execution)
+add_test(NAME ninfer_qwen4_exp_prefill_graph_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_prefill_graph.py"
+    $<TARGET_FILE:ninfer_qwen4_exp_prefill_graph_test>)
+set_tests_properties(ninfer_qwen4_exp_prefill_graph_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 30)
 
 ninfer_add_test(ninfer_qwen4_exp_engine_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_real.cpp"
@@ -77,4 +101,18 @@ if(NINFER_ENABLE_DISTRIBUTED)
   target_compile_definitions(ninfer_qwen4_exp_dynamic_speculation_real_test PRIVATE NINFER_ENABLE_DISTRIBUTED=1)
 endif()
 set_tests_properties(ninfer_qwen4_exp_dynamic_speculation_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+
+add_executable(ninfer_qwen4_exp_graph_decision_real_test "${CMAKE_CURRENT_LIST_DIR}/test_graph_decision_real.cpp")
+target_link_libraries(ninfer_qwen4_exp_graph_decision_real_test PRIVATE ninfer_engine)
+foreach(mode IN ITEMS ordinary mtp)
+  add_test(NAME ninfer_qwen4_exp_graph_decision_${mode}_real_test COMMAND ninfer_qwen4_exp_graph_decision_real_test ${mode})
+  set_tests_properties(ninfer_qwen4_exp_graph_decision_${mode}_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+endforeach()
+
+ninfer_add_test(ninfer_qwen4_exp_dflash2_real_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dflash2_real.cpp"
+  LIBRARIES ninfer_engine)
+set_tests_properties(ninfer_qwen4_exp_dflash2_real_test PROPERTIES
   SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")

@@ -8,16 +8,18 @@
 #include "ninfer/ops/ple.h"
 
 namespace ninfer::models::qwen4_exp::execution {
-using LinearParameters = ops::SingleProjectionWeight;
+using LinearParameters  = ops::SingleProjectionWeight;
+using HcMixWeights      = std::variant<ops::HcBf16MixWeights, ops::HcFp8MixWeights>;
+using HcFinalMixWeights = std::variant<ops::HcBf16FinalMixWeights, ops::HcFp8FinalMixWeights>;
 
 struct HcParameters {
     Tensor norm;
-    ops::HcBf16MixWeights mix;
+    HcMixWeights mix;
 };
 
 struct FinalHcParameters {
     Tensor norm;
-    ops::HcBf16FinalMixWeights mix;
+    HcFinalMixWeights mix;
 };
 
 struct GdnParameters {
@@ -44,7 +46,7 @@ struct QsaHistoryParameters {
 };
 
 struct MtpHistoryParameters {
-    ops::HcBf16FinalMixWeights mix;
+    HcFinalMixWeights mix;
     QsaHistoryParameters attention;
 };
 
@@ -72,9 +74,33 @@ struct MtpParameters {
     Weight embedding;
     LinearParameters head, fc_embedding, fc_hidden;
     Tensor embedding_norm, hidden_norm;
+    std::optional<Tensor> proposal_token_ids;
+    std::uint32_t proposal_rows = 0;
+    bool runtime_shortlist      = false;
     BlockParameters layer;
     FinalHcParameters final_hc;
     MtpHistoryParameters history;
+};
+
+struct DynamicConvParameters {
+    Tensor base;
+    LinearParameters projection;
+};
+
+struct DraftLayerParameters {
+    Tensor input_norm, post_attention_norm, query_norm, key_norm;
+    LinearParameters query_key_value, output, gate_up, down;
+    Weight context_key, context_value;
+    DynamicConvParameters attention_conv, mlp_conv;
+};
+
+struct DraftParameters {
+    Weight embedding;
+    LinearParameters feature_projection, head, selector;
+    Tensor context_norm, final_norm;
+    Weight predecessor_codebook, successor_codebook;
+    std::vector<DraftLayerParameters> layers;
+    bool runtime_shortlist = false;
 };
 
 class Parameters {
@@ -86,6 +112,7 @@ public:
     const std::shared_ptr<const ModelProfile> profile;
     TextParameters text;
     std::optional<MtpParameters> mtp;
+    std::optional<DraftParameters> draft;
     std::optional<qwen::VisionParameters> vision;
 };
 } // namespace ninfer::models::qwen4_exp::execution

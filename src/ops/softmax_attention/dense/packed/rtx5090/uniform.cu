@@ -50,6 +50,10 @@ void launch_uniform_tile(const Tensor& q, const Tensor& k, const Tensor& v,
 void launch_packed_attention_uniform(const Tensor& q, const Tensor& k, const Tensor& v,
                                      std::int32_t segment_length, Tensor& out,
                                      cudaStream_t stream) {
+    if (q.ne[0] == 96) {
+        const int tiles = (q.ne[2] / segment_length) * ((segment_length - 1) / 64 + 1);
+        return launch_flash<64, 64, 96, 2, 96>(q, k, v, nullptr, segment_length, tiles, out, stream);
+    }
     if (q.ne[0] == 64) {
         const int tiles =
             (q.ne[2] / segment_length) * (segment_length / 64 + (segment_length % 64 != 0));

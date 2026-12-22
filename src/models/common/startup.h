@@ -4,7 +4,13 @@
 
 namespace ninfer::models {
 
-enum class WeightPlacement { Resident, HostExperts };
+enum class WeightPlacement {
+    Resident,
+    ResidentHostPle,
+    ResidentDevicePle,
+    HostExperts,
+    HostExpertsHostPle,
+};
 
 struct WeightCandidate {
     WeightPlacement placement;

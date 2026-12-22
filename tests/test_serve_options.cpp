@@ -57,6 +57,12 @@ void test_resources_and_units() {
         require(parsed.launch.engine.context_cache.host_capacity_bytes == bytes,
                 "capacity lost exact bytes");
     }
+    require(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "12"})
+                    .launch.engine.max_concurrency == 12,
+            "compact model concurrency should reach model validation");
+    require(parse({"ninfer-serve", "model.ninfer", "--max-concurrency", "32"})
+                    .launch.engine.max_concurrency == 32,
+            "Qwen4 concurrency should reach model validation");
     const auto controls =
         parse({"ninfer-serve", "--pending-timeout", "1.25s", "model.ninfer", "--stats-interval",
                "0ms", "--media-cache-capacity", "0B", "--max-request-size", "1.5MiB",
@@ -86,7 +92,7 @@ void test_resources_and_units() {
                                                {"--pending-timeout", "4294967296ms"},
                                                {"--media-live-capacity", "0B"},
                                                {"--max-concurrency", "0"},
-                                               {"--max-concurrency", "9"},
+                                               {"--max-concurrency", "33"},
                                                {"--max-concurrency", "4294967296"},
                                                {"--checkpoint-interval", "0"},
                                                {"--port", "65536"},

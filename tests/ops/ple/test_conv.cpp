@@ -8,8 +8,8 @@ using namespace ninfer::test::ple;
 namespace {
 
 int run(DeviceContext& device, int t, int b, int layout, bool inplace, bool norm,
-        bool graph = false, float scale = 1.f) {
-    ConvFixture f(t, b, layout, inplace);
+        bool graph = false, float scale = 1.f, int features = H) {
+    ConvFixture f(t, b, layout, inplace, features);
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     int failures = 0;
@@ -25,8 +25,8 @@ int run(DeviceContext& device, int t, int b, int layout, bool inplace, bool norm
             f.launch(norm, device.execution_view());
         device.synchronize();
         const auto label = std::string(norm ? "ple_conv_add_norm" : "ple_conv_add") +
-                           " T=" + std::to_string(t) + " B=" + std::to_string(b) +
-                           " layout=" + std::to_string(layout) +
+                           " H=" + std::to_string(features) + " T=" + std::to_string(t) +
+                           " B=" + std::to_string(b) + " layout=" + std::to_string(layout) +
                            " inplace=" + std::to_string(inplace) +
                            " phase=" + std::to_string(phase) + " scale=" + std::to_string(scale);
         failures += f.verify(norm, label);
@@ -195,21 +195,23 @@ int ragged_validation() {
 enum class RaggedConvLayout { Dense, ScalarPadded, WidePadded, PairedPadded };
 
 int ragged_conv(std::vector<int> lengths, bool norm, RaggedConvLayout layout, bool inplace,
-                bool graph) {
+                bool graph, int features = H) {
+    const int d = features * C;
     RaggedFixture ragged(std::move(lengths));
     const int n = ragged.tokens(), rows = ragged.segments();
     const int width           = *std::max_element(ragged.lengths.begin(), ragged.lengths.end());
     const bool scalar         = layout == RaggedConvLayout::ScalarPadded;
     const bool wide           = layout == RaggedConvLayout::WidePadded;
     const bool paired_padding = layout == RaggedConvLayout::PairedPadded;
-    auto strides              = column_strides(n, 1, scalar ? 1 : wide ? 2 : 0);
+    auto strides              = column_strides(n, 1, scalar ? 1 : wide ? 2 : 0, d);
     if (paired_padding) {
-        constexpr std::int64_t stride = D + 2;
-        strides                       = {1, stride, stride * n, stride * n};
+        const std::int64_t stride = d + 2;
+        strides                   = {1, stride, stride * n, stride * n};
     }
-    ConvFixture f(width, rows, scalar ? 1 : 0);
-    Words residual({H, C, n}), gated({H, C, n}), current({D, n}, scalar, strides),
-        updated({H, C, n}), normalized({H, C, n});
+    ConvFixture f(width, rows, scalar ? 1 : 0, false, features);
+    Words residual({features, C, n}), gated({features, C, n}),
+        current({d, n}, scalar, strides), updated({features, C, n}),
+        normalized({features, C, n});
     // The packed column stride is wide-aligned, while the unused batch stride is not.
     if (wide) current.tensor.nb[2] = n * current.tensor.nb[1] + 2;
     auto y      = inplace ? residual.tensor : updated.tensor;
@@ -228,7 +230,7 @@ int ragged_conv(std::vector<int> lengths, bool norm, RaggedConvLayout layout, bo
                               current.tensor, y, ex);
     };
     const auto unpack = [&](const Tensor& tensor) {
-        return ragged.unpack(from_device<std::uint16_t>(tensor.data, D * n), width, D);
+        return ragged.unpack(from_device<std::uint16_t>(tensor.data, std::size_t(d) * n), width, d);
     };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
@@ -240,11 +242,11 @@ int ragged_conv(std::vector<int> lengths, bool norm, RaggedConvLayout layout, bo
         f.source.back() = f.source.front();
         upload_i32(f.d_valid, f.valid);
         upload_offsets(f.d_source, f.history.tensor, f.source);
-        residual.host = ragged.pack(f.residual.host, width, D);
-        gated.host    = ragged.pack(f.gated.host, width, D);
+        residual.host = ragged.pack(f.residual.host, width, d);
+        gated.host    = ragged.pack(f.gated.host, width, d);
         for (int s = 0; s < rows; ++s)
             for (int t = 0; t < ragged.lengths[s]; ++t)
-                std::copy_n(f.records.host.begin() + f.records.index(0, t + f.offset[s], s), D,
+                std::copy_n(f.records.host.begin() + f.records.index(0, t + f.offset[s], s), d,
                             current.host.begin() + current.index(0, ragged.prefix[s] + t));
         for (const auto* data : {&residual, &gated, &current, &updated, &normalized})
             data->upload();
@@ -307,6 +309,13 @@ int main() {
             } else {
                 for (int t : {127, 128, 129}) failures += run(device, t, 1, 0, false, false);
             }
+            // Qwen4-35B-A3B H=2048 coverage (D=8192): dense, tiled, norm, in-place, Graph, ragged.
+            for (int t : {1, 4, 9, 16, 128, 1025})
+                failures += run(device, t, t <= 16 ? 3 : 1, 0, t % 2 == 0, norm, t == 1 || t == 9,
+                                1.f, 2048);
+            failures += run(device, 13, 3, 1, true, norm, true, 1.f, 2048);
+            failures += ragged_conv({1, 2, 5, 9, 17}, norm, Layout::WidePadded, false, true, 2048);
+            failures += ragged_conv({1, 2, 5, 9, 17}, norm, Layout::ScalarPadded, true, false, 2048);
         }
         if (failures) return 1;
         std::cout << "OK PLE convolution, BF16 residual seam, masks, strides and Graph replay\n";

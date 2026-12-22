@@ -9,6 +9,15 @@
 #include <type_traits>
 
 namespace ninfer::models::qwen4_exp {
+
+std::shared_ptr<const speculative::DecodeGraphRoutes>
+make_decode_routes(const ExecutionShape& shape, const BatchExecutionPlan& batches) {
+    if (batches.graph_shapes().empty()) return {};
+    const auto widths = shape.speculative_verify_widths();
+    return std::make_shared<const speculative::DecodeGraphRoutes>(
+        batches, shape.speculative_backend, shape.draft_tokens, widths);
+}
+
 ExecutionWork ExecutionTypes::describe_work(const Work& work) {
     ExecutionWork result;
     std::visit(
@@ -52,7 +61,9 @@ void member(const runtime::ExecutionMember& value, std::uint32_t lanes) {
 void tokens(std::span<const TokenId> values, std::uint32_t vocabulary) {
     for (auto value : values)
         if (value < 0 || static_cast<std::uint32_t>(value) >= vocabulary)
-            throw std::invalid_argument("Qwen4Exp token is outside its vocabulary");
+            throw std::invalid_argument("Qwen4Exp token " + std::to_string(value) +
+                                        " is outside vocabulary size " +
+                                        std::to_string(vocabulary));
 }
 } // namespace
 
@@ -116,7 +127,7 @@ const context::ContextActions& local_actions(const ContextActions& actions, std:
 runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_count) const {
     const std::size_t batch = shape.max_concurrency, chunk = shape.prefill_chunk;
     const auto header       = runtime::protocol::envelope_capacity(rank_count);
-    const std::size_t pools = shape.draft_tokens ? 2 : 1;
+    const std::size_t pools = mtp ? 2 : 1;
     const auto actions      = [&](std::size_t rows, std::size_t tokens) {
         return context::write_action_capacity(rows, pools, tokens);
     };
@@ -124,8 +135,8 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
         return header + actions(rows, span) + 136 + rows * (204 + token_bytes);
     };
     const std::size_t width = shape.draft_tokens + 1;
-    // Presence, physical width, proposal depth, path and optional graph entry.
-    constexpr std::size_t route_bytes = 1 + 4 + 4 + 1 + 1 + 4;
+    // Presence, target width, proposal geometry, path and optional graph entry.
+    constexpr std::size_t route_bytes = 1 + 4 + 4 + 4 + 1 + 1 + 4;
     const auto work =
         std::max({payload(1, chunk, 20 * chunk),
                   header + context::ragged_write_action_capacity(batch, pools, chunk) + 136 +
@@ -134,7 +145,7 @@ runtime::WorkPayloadCapacity WorkContract::payload_capacity(std::uint32_t rank_c
                   payload(batch, control_token_limit, 8ULL * control_token_limit)});
     const auto context = header + context::action_batch_capacity() + 128 + 88 +
                          TokenCounts::encoded_capacity(public_tokens) + 16 * batch;
-    const auto decision = header + 12 + batch * (20 + 4 * width * ((public_tokens + 31ULL) / 32));
+    const auto decision = header + 12 + batch * (32 + 4 * width * ((public_tokens + 31ULL) / 32));
     const auto commit   = header + 64 + batch * (64 + 20 * rank_count) + actions(batch, width);
     const auto context_rows = sizeof(Work) + sizeof(ContextWork) + sizeof(ResidencyBinding) +
                               4ULL * public_tokens + batch * sizeof(runtime::ResidencyId);
@@ -167,9 +178,13 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
             throw std::invalid_argument("Qwen4Exp physical shape differs from prepared batch plan");
         const auto described = ExecutionTypes::describe_work(work);
         const auto& geometry = described.speculative;
-        if (static_cast<bool>(geometry) != (decode && mtp && shape.draft_tokens))
+        const bool spec_enabled =
+            (mtp || shape.speculative_backend == SpeculativeBackend::DFlash2) &&
+            shape.draft_tokens != 0;
+        if (static_cast<bool>(geometry) != (decode && spec_enabled))
             throw std::invalid_argument("Qwen4Exp speculative route does not match decode work");
         if (geometry) {
+            const auto backend   = shape.speculative_backend;
             const auto* proposal = std::get_if<MtpWork>(&work.operation);
             const auto& g        = *geometry;
             const auto depth     = proposal && !proposal->draft_extents.empty()
@@ -181,10 +196,10 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                                                 g.mtp_steps,
                                                 g.head_columns,
                                                 g.graph_entry};
-            route.validate(SpeculativeBackend::Mtp, shape.draft_tokens);
+            route.validate(backend, shape.draft_tokens);
             const auto target = described.scheduled_positions;
             if ((proposal != nullptr) != (depth != 0) ||
-                !route.covers(SpeculativeBackend::Mtp, depth) || route.shape != expected ||
+                !route.covers(backend, depth) || route.shape != expected ||
                 g.valid_target_tokens != target || g.owner_target_tokens.size() != 1 ||
                 g.owner_target_tokens.front() != target ||
                 shape.cuda_graph != route.graph_entry.has_value() ||
@@ -333,19 +348,43 @@ void WorkContract::validate(const Work& work, runtime::FrameKind kind) const {
                     tokens(next.raw_tail, vocabulary);
                 }
             } else if constexpr (std::is_same_v<T, MtpWork>) {
-                if (shape.purpose != EnginePurpose::Generation || !mtp || !shape.draft_tokens ||
-                    operation.draft_extents.size() != rows.size())
-                    throw std::invalid_argument("Qwen4Exp MTP work is unavailable");
+                const bool spec_enabled =
+                    mtp || shape.speculative_backend == SpeculativeBackend::DFlash2;
+                if (shape.purpose != EnginePurpose::Generation || !spec_enabled ||
+                    !shape.draft_tokens || operation.draft_extents.size() != rows.size())
+                    throw std::invalid_argument("Qwen4Exp speculative work is unavailable");
                 bool any = false;
                 for (std::size_t i = 0; i < rows.size(); ++i) {
-                    const auto extent = operation.draft_extents[i];
-                    if (rows[i].ids.size() != 1 || (extent && !rows[i].main_frontier) ||
-                        extent > shape.draft_tokens ||
-                        extent >= shape.max_context - rows[i].main_frontier)
-                        throw std::invalid_argument("invalid Qwen4Exp MTP input extent");
+                    const auto extent   = operation.draft_extents[i];
+                    const auto frontier = rows[i].main_frontier;
+                    const auto room =
+                        frontier < shape.max_context ? shape.max_context - frontier - 1 : 0U;
+                    if (rows[i].ids.size() != 1 || (extent && mtp && !frontier) ||
+                        extent > std::min(room, shape.draft_tokens) ||
+                        (extent && shape.speculative_backend == SpeculativeBackend::DFlash2 &&
+                         shape.draft_tokens > room))
+                        throw std::invalid_argument("invalid Qwen4Exp speculative input extent");
                     any |= extent != 0;
                 }
                 if (!any) throw std::invalid_argument("Qwen4Exp MTP work has no draft positions");
+                if (!operation.lookup_drafts.empty()) {
+                    std::size_t count = 0;
+                    for (const auto n : operation.draft_extents) count += n;
+                    if (!shape.lookup_min_match ||
+                        (shape.speculative_backend == SpeculativeBackend::Mtp &&
+                         (operation.lookup_drafts.size() != count ||
+                          !operation.shortlist_tails.empty())))
+                        throw std::invalid_argument(
+                            "Qwen4Exp lookup candidates differ from the draft extents");
+                    if (shape.speculative_backend == SpeculativeBackend::Mtp)
+                        tokens(operation.lookup_drafts, public_tokens);
+                }
+                if (operation.bypass_neural_proposal &&
+                    (shape.speculative_backend != SpeculativeBackend::DFlash2 ||
+                     operation.lookup_drafts.empty() || !operation.shortlist_tails.empty())) {
+                    throw std::invalid_argument(
+                        "Qwen4Exp DFlash2 lookup bypass requires lookup drafts without shortlist");
+                }
             } else if constexpr (std::is_same_v<T, ScoreWork>) {
                 if (shape.purpose != EnginePurpose::CausalScoring || operation.row.ids.empty() ||
                     operation.row.ids.size() > shape.prefill_chunk ||
@@ -396,8 +435,7 @@ void validate_decision_rows(const runtime::DecisionInput& input, std::uint32_t s
     std::vector<std::uint8_t> seen(positions.size());
     for (const auto& row : input.rows) {
         if (row.member >= positions.size() || seen[row.member] || !positions[row.member] ||
-            row.positions != positions[row.member] || row.words.size() != words * row.positions ||
-            (row.positions < 32 && (row.dead_positions >> row.positions)))
+            !runtime::valid_decision_row(row, positions[row.member], words))
             throw std::invalid_argument(
                 "Qwen4Exp decision mask shape or membership is inconsistent");
         seen[row.member] = true;

@@ -1,5 +1,6 @@
 #include "models/qwen3_5/startup.h"
 #include "models/qwen3_5/execution/profile.h"
+#include "models/qwen3_5/lane_shape.h"
 #include "models/qwen3_5/measurement.h"
 #include "models/qwen3_5/program/planning/moe.h"
 #include "core/platform.h"
@@ -18,6 +19,27 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
             parallel.dp != 1 || parallel.pp != 1 || parallel.adp != 1)
             throw std::invalid_argument(
                 "Qwen3_5 model preparation supports one rank with TP=EP=DP=PP=ADP=1");
+    }
+    if (options.max_concurrency > kStandardMaximumConcurrency) {
+        const auto& text = definition_->config().text;
+        const auto* dense = std::get_if<DenseConfig>(&text.ffn);
+        const bool compact = dense && text.attention && text.gdn &&
+            DenseLaneShape{text.hidden_size, dense->intermediate_size,
+                           text.attention->num_attention_heads, text.attention->num_key_value_heads,
+                           text.attention->head_dim, text.gdn->linear_num_key_heads,
+                           text.gdn->linear_key_head_dim, text.gdn->linear_num_value_heads,
+                           text.gdn->linear_value_head_dim, text.gdn->linear_conv_kernel_dim}
+                .supports_extended_batch();
+        if (!NINFER_TARGET_RTX5090 || options.max_concurrency > kCompactQwen3_5MaximumConcurrency ||
+            options.purpose != EnginePurpose::Generation || options.expert_route_observer ||
+            options.speculative.backend != SpeculativeBackend::None ||
+            options.speculative.lookup_min_match != 0 ||
+            options.kv_cache != KvCacheStorage::BFloat16 ||
+            options.linear_state_dtype != LinearStateDType::Float32 || !compact) {
+            throw std::invalid_argument(
+                "max_concurrency above 8 requires compact dense Qwen3.5 generation on RTX "
+                "Blackwell with BF16 KV, FP32 state and no speculation");
+        }
     }
     profile       = execution::describe_model(*definition_);
     auto resident = resolve_load(reader_, definition_, device);

@@ -1,4 +1,5 @@
 #include "serve/operational_log.h"
+#include "serve/embedding_service.h"
 #include "product/statistics.h"
 
 #include "product/logging/pretty_format.h"
@@ -175,6 +176,7 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
         if (context.thinking_budget) {
             out << ", budget " << product::format_pretty_count(*context.thinking_budget);
         }
+        if (context.thinking_loop_guard) { out << ", loop guard"; }
     } else {
         out << "off";
     }
@@ -186,6 +188,16 @@ OperationalRecord render_request_start(const RequestLogContext& context) {
     }
     if (context.tool_count != 0) { append_counted_clause(out, "tools", context.tool_count); }
     if (context.preserve_thinking == true) { append_clause(out, "preserve thinking"); }
+    if (!context.overlays.empty()) {
+        out << " | overlays ";
+        for (std::size_t i = 0; i < context.overlays.size(); ++i) {
+            if (i != 0) { out << ", "; }
+            out << context.overlays[i].id;
+            if (context.overlays[i].scale.has_value()) {
+                out << '@' << *context.overlays[i].scale;
+            }
+        }
+    }
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 
@@ -526,6 +538,27 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                    ninfer::context_cost_preset_source_name(context_cost.prefill_source),
                    product::format_pretty_text(context_cost.hardware_class),
                    product::format_pretty_text(context_cost.prefill_signature));
+}
+
+void OperationalLog::embedding_capacity(const EmbeddingService& service) const {
+    const auto& description = service.description();
+    const auto& startup     = service.startup_report();
+    const auto& engine      = service.engine_options();
+    logger_->info("embedding | arch {} | dim {} | max context {} | max batch tokens {} | max batch "
+                  "seqs {} | cuda graph {}",
+                  product::format_pretty_text(description.architecture), description.embedding_dim,
+                  description.max_context, engine.embedding.max_batch_tokens,
+                  engine.embedding.max_batch_seqs, engine.use_cuda_graph ? "on" : "off");
+    for (std::size_t i = 0; i < description.ranks.size() && i < startup.ranks.size(); ++i) {
+        const auto& rank   = description.ranks[i];
+        const auto& budget = startup.ranks.at(i);
+        logger_->info("rank {} | node {} device {} | budget {} | runtime {} | startup free {}",
+                      rank.rank, rank.node, rank.device,
+                      product::format_pretty_bytes(budget.limit_bytes),
+                      product::format_pretty_bytes(budget.runtime_reservation_bytes),
+                      product::format_pretty_bytes(budget.available_after_startup_bytes));
+    }
+    logger_->info("desktop reserve | {}", product::format_pretty_bytes(engine.desktop_reserve_bytes));
 }
 
 void OperationalLog::warmup_started() const { logger_->debug("warming up"); }

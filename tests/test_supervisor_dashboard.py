@@ -1,6 +1,6 @@
 """Parse the JavaScript shipped in the Supervisor's executable HTML resource, check the capacity
 arithmetic the Settings page shows against a plan the engine reported, and check the chat's
-Markdown, code and math rendering."""
+Markdown, code and math rendering and the document its page preview runs."""
 
 import argparse
 from html.parser import HTMLParser
@@ -167,8 +167,96 @@ const proto = html('$\\constructor \\toString \\left\\valueOf x\\right)$');
 assert.ok(!/function|native code/.test(proto), 'command names never resolve through Object.prototype: ' + proto);
 assert.ok(MD.math('\\alpha', false) && MD.math('\\begin{nosuchenv}x\\end{nosuchenv}', true) === null);
 
+// A page preview: a Preview key on page blocks only; the policy comes first and allows no
+// network source; linked files come from the reply's other blocks without closing their elements.
+const previewKey = s => /class="md-preview"/.test(html(s));
+assert.ok(previewKey('```html\n<p>x</p>\n```') && previewKey('```svg\n<svg></svg>\n```'), 'html and svg blocks have a Preview key');
+assert.ok(previewKey('```\n<!DOCTYPE html><p>x</p>\n```'), 'so does an unlabelled page');
+assert.ok(!previewKey('```js\nlet a = 1;\n```') && !previewKey('```\nplain\n```'), 'other blocks have none');
+const page = MD.preview({lang: 'html', text: '<!DOCTYPE html>\n<html><head><link rel="stylesheet" href="./style.css">' +
+    '<script src="https://cdn.example/lib.js"></script><script src="game.js" defer></script></head><body><p>x</p></body></html>'},
+  [{lang: 'css', name: 'style.css', text: 'p{color:red}</style><b>'}, {lang: 'javascript', name: '', text: 'let s = "</script><!--";'}]);
+assert.ok(page.html.startsWith('<!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="'), 'the policy follows the doctype: ' + page.html.slice(0, 90));
+const csp = /content="([^"]*)"/.exec(page.html)[1];
+assert.ok(/default-src 'none'/.test(csp) && /connect-src 'none'/.test(csp) && /form-action 'none'/.test(csp), 'the policy denies by default: ' + csp);
+assert.ok(!/https?:|\*|'self'|\/\//.test(csp), 'the policy names no network source: ' + csp);
+assert.ok(page.html.includes('<style>p{color:red}<\\/style><b></style>'), 'a linked style sheet is inlined without closing its element early');
+assert.ok(page.html.includes('<p>x</p><script>let s = "<\\/script><\\!--";</script></body>'), 'a deferred script is inlined, escaped, at the end of the body: ' + page.html);
+assert.ok(!page.html.includes('src="game.js"') && page.html.includes('<script src="https://cdn.example/lib.js"></script>'), 'a remote script stays as written, for the policy to block');
+assert.deepStrictEqual(page.inlined, ['style.css', 'game.js']);
+assert.deepStrictEqual(page.missing, []);
+assert.deepStrictEqual(page.blocked, ['https://cdn.example/lib.js']);
+// A page that takes a library through an import map or a module import names its addresses in
+// script text, not in a tag attribute.
+const mods = MD.preview({lang: 'html', text: '<script type="importmap">{"imports": {"lib": "https://unpkg.example/lib.module.js", "lib/addons/": "https://unpkg.example/jsm/", "local": "./x.js"}}</script>' +
+    '<script type="module">import * as LIB from "lib";\nimport {a} from \'https://esm.example/a.js\';\nimport "//side.example/b.js";\n' +
+    'const c = await import("https://dyn.example/c.js");\nconst note = "see https://docs.example/ and <img src=\\"https://img.example/i.png\\">";</script>'}, []);
+assert.deepStrictEqual(mods.blocked, ['https://unpkg.example/lib.module.js', 'https://unpkg.example/jsm/', 'https://esm.example/a.js', '//side.example/b.js', 'https://dyn.example/c.js'],
+  'import map addresses and module imports are listed; other strings in a script are not');
+assert.deepStrictEqual(MD.preview({lang: 'html', text: '<script>let u = "https://a.example/x";</script><img src="https://after.example/i.png">'}, []).blocked, ['https://after.example/i.png'],
+  'tags after a script are still read');
+const byName = MD.preview({lang: 'html', text: '<script src="a.js"></script><script src="b.js"></script>'}, [{lang: 'js', name: 'b.js', text: 'B'}, {lang: 'js', name: 'a.js', text: 'A'}]);
+assert.ok(byName.html.endsWith('<script>A</script><script>B</script>'), 'scripts are matched by file name before order: ' + byName.html);
+const short = MD.preview({lang: 'html', text: '<script src="a.js"></script><script src="b.js"></script>'}, [{lang: 'js', name: '', text: 'X'}]);
+assert.deepStrictEqual(short.missing, ['a.js', 'b.js'], 'with fewer blocks than links nothing is guessed');
+const mod = MD.preview({lang: 'html', text: '<script type="module" src="m.js"></script><p>after</p>'}, [{lang: 'js', name: 'm.js', text: 'M'}]);
+assert.ok(mod.html.endsWith('<script type="module">M</script><p>after</p>'), 'a module script stays where it was linked: ' + mod.html);
+assert.ok(MD.preview({lang: 'html', text: '<p>hi</p>'}, []).html.startsWith('<meta http-equiv="Content-Security-Policy"'), 'without a doctype the policy leads');
+const svg = MD.preview({lang: 'svg', text: '<svg><circle r="4"/></svg>'}, []).html;
+assert.ok(svg.startsWith('<!DOCTYPE html><html><head><meta http-equiv="Content-Security-Policy"') && svg.includes('<body><svg><circle r="4"/></svg></body>'), 'an svg is shown inside a page with the policy');
+// The page's first script: storage that an opaque origin lacks, and what it tells the dashboard.
+const runtime = /<script>([\s\S]*?)<\/script>/.exec(MD.preview({lang: 'html', text: '<p>x</p>'}, []).html)[1];
+assert.ok(!/<\/script|<!--/i.test(runtime), 'the runtime cannot end its own script element');
+assert.ok(page.html.indexOf(runtime) < page.html.indexOf('<html>'), 'the runtime runs before anything of the page');
+{
+  const sent = [], on = {};
+  const win = {addEventListener: (t, f) => { on[t] = f; }, parent: {postMessage: (d, to) => sent.push([d.type, d.text, d.ninferPreview, to])}, document: {}};
+  for (const n of ['localStorage', 'sessionStorage']) Object.defineProperty(win, n, {get() { throw new Error('SecurityError'); }, configurable: true});
+  Object.defineProperty(win.document, 'cookie', {get() { throw new Error('SecurityError'); }, configurable: true});
+  win.window = win;
+  require('vm').runInNewContext(runtime, win);
+  win.localStorage.setItem('best', 7);
+  assert.strictEqual(win.localStorage.getItem('best'), '7', 'a page can keep a value in localStorage');
+  assert.strictEqual(win.localStorage.getItem('none'), null);
+  assert.strictEqual(win.localStorage.length, 1);
+  win.localStorage.removeItem('best');
+  assert.strictEqual(win.localStorage.length, 0);
+  assert.strictEqual(win.sessionStorage.getItem('x'), null, 'sessionStorage is separate and empty');
+  assert.strictEqual(win.document.cookie, '', 'reading cookies does not throw');
+  on.error({message: 'boom'});
+  on.unhandledrejection({reason: new Error('late')});
+  win.alert('Game over');
+  on.keydown({key: 'Escape', defaultPrevented: false});
+  on.keydown({key: 'Escape', defaultPrevented: true});
+  on.keydown({key: 'a', defaultPrevented: false});
+  on.error({message: 'x'.repeat(5000)});
+  assert.deepStrictEqual(sent.slice(0, 4), [['error', 'boom', 1, '*'], ['error', 'late', 1, '*'], ['alert', 'Game over', 1, '*'], ['escape', '', 1, '*']],
+    'errors, alert text and an unused Escape reach the dashboard');
+  assert.strictEqual(sent.length, 5, 'an Escape the page used and other keys are not reported');
+  assert.strictEqual(sent[4][1].length, 300, 'a message is cut to 300 characters');
+  on.securitypolicyviolation({blockedURI: 'https://cdn.example/lib.js'});
+  on.securitypolicyviolation({blockedURI: 'inline'});
+  on.securitypolicyviolation({blockedURI: 'data'});
+  on.securitypolicyviolation({});
+  assert.deepStrictEqual(sent.slice(5), [['blocked', 'https://cdn.example/lib.js', 1, '*']], 'a network address the policy refused is reported; other violations are not');
+  for (let i = 0; i < 40; i++) on.securitypolicyviolation({blockedURI: 'wss://h' + i + '.example/'});
+  assert.strictEqual(sent.length, 21, 'at most 16 refused addresses are reported');
+}
+assert.strictEqual(MD.fileName('css', '', 'body{}', 'Create index.html, style.css and script.js.'), 'style.css', 'the name of the block\'s own kind is taken from the text before it');
+assert.strictEqual(MD.fileName('javascript', '', '// game.js\nlet a', ''), 'game.js', 'a first-line comment names its block');
+assert.strictEqual(MD.fileName('html', 'html index.html', '', ''), 'index.html', 'the info string names its block');
+assert.strictEqual(MD.fileName('', '', 'x', 'Save it as snake.html.'), 'snake.html', 'a full stop is not part of a name');
+assert.strictEqual(MD.fileName('css', '', '#game { color: red }', ''), '', 'a CSS id selector is not a comment');
+
 // Hostile input stays bounded: no stack overflow, and roughly linear time.
 const t0 = Date.now();
+MD.preview({lang: 'html', text: '<script src=a.js>'.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '<link href=x.css '.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '@import "'.repeat(20000) + 'url('.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '<script>'.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '<script type=module>' + 'import "//'.repeat(20000) + 'from' + ' '.repeat(20000) + 'import('.repeat(20000)}, []);
+MD.preview({lang: 'html', text: '<script type=importmap>' + '"//'.repeat(20000) + '"https://' + 'a'.repeat(100000)}, []);
+MD.fileName('js', 'js ' + 'a.'.repeat(20000), '// ' + 'a/'.repeat(20000), 'b-'.repeat(20000));
 html('$' + '{'.repeat(20000) + 'x' + '}'.repeat(20000) + '$');
 html('$5 '.repeat(20000));
 html('\\('.repeat(20000));
@@ -177,6 +265,147 @@ html('*a _b '.repeat(20000));
 const spent = Date.now() - t0;
 assert.ok(spent < 4000, 'pathological inputs took ' + spent + ' ms');
 console.log('chat markdown ok');
+"""
+
+SPEED_CHART_CHECKS = r"""
+const assert = require('assert');
+const S = window.NInferSpeedChart;
+
+// 1. Exact engine timings sampler: 4,436 tokens over ~8s with a bursty middle peak.
+{
+  const rec = S.createRecorder({windowMs: 300, sampleMs: 120});
+  let tok = 0;
+  for (let ms = 0; ms <= 8000; ms += 40) {
+    const rateNow = ms < 2000 ? 450 : ms < 4500 ? 700 : 500;
+    tok += Math.max(1, Math.round(rateNow * 0.04));
+    rec.record({wallMs: 1000 + ms, engineMs: ms, exactTokens: tok});
+  }
+  const live = rec.livePoints();
+  assert.ok(live.length >= 10 && live.length <= S.MAX_POINTS, 'live series stays bounded: ' + live.length);
+  const done = rec.finalize({totalTokens: tok, durationMs: 8000, avgTps: tok / 8});
+  assert.ok(done.length >= 10 && done.length <= S.MAX_POINTS, 'final series <= 80 points: ' + done.length);
+  assert.strictEqual(done[done.length - 1].tok, tok, 'final point carries exact completion_tokens');
+  const peak = Math.max(...done.map(p => p.tps));
+  assert.ok(peak > 620 && peak < 780, 'rolling window tracks peak burst speed accurately: ' + peak);
+}
+
+// 2. Fallback chunk counter rescales cleanly to exact usage.completion_tokens on finish.
+{
+  const rec = S.createRecorder({windowMs: 300, sampleMs: 100});
+  for (let i = 1; i <= 25; i++) {
+    rec.record({wallMs: 5000 + i * 50, deltaTokens: 1});
+  }
+  const rescaled = rec.finalize({totalTokens: 500, durationMs: 1250, avgTps: 400});
+  assert.ok(rescaled.length >= 3, 'rescaled fallback produces a multi-point series');
+  assert.strictEqual(rescaled[rescaled.length - 1].tok, 500, 'fallback rescales cumulative tokens to usage');
+  const mid = rescaled[Math.floor(rescaled.length / 2)];
+  assert.ok(mid.tps > 300 && mid.tps < 500, 'fallback rescales tok/s proportionally: ' + mid.tps);
+}
+
+// 3. Downsampler preserves first, last, and peak points while capping at <= 80 points.
+{
+  const dense = [];
+  for (let i = 0; i < 300; i++) {
+    const tps = i === 137 ? 912.4 : 420 + (i % 17) * 5;
+    dense.push({t: Math.round(i * 100) / 1000, tps, tok: (i + 1) * 40});
+  }
+  const slim = S.downsample(dense, 80);
+  assert.strictEqual(slim.length, 80, 'downsampler hits exact budget');
+  assert.strictEqual(slim[0].t, dense[0].t, 'preserves start point');
+  assert.strictEqual(slim[slim.length - 1].t, dense[dense.length - 1].t, 'preserves end point');
+  assert.ok(slim.some(p => p.tps === 912.4), 'preserves global peak point');
+  for (let i = 1; i < slim.length; i++) {
+    assert.ok(slim[i].t >= slim[i - 1].t, 'timestamps remain monotonic');
+  }
+}
+
+// 4. Inline SVG chart rendering, hover lookup, and JSON persistence round-trip.
+{
+  const series = [{t: 0.2, tps: 480.5, tok: 120}, {t: 1.4, tps: 642.0, tok: 900}, {t: 3.0, tps: 520.2, tok: 1750}];
+  const roundTripped = S.normalizeSeries(JSON.parse(JSON.stringify(series)));
+  assert.deepStrictEqual(roundTripped, series, 'series persists losslessly through sessionStorage JSON');
+  const html = S.renderHtml(roundTripped, {avgTps: 557.0});
+  assert.ok(html.includes('<svg class="chat-speed-svg"') && html.includes('Speed over response'), 'renders inline SVG chart');
+  assert.ok(html.includes('chat-speed-avg') && html.includes('avg 557'), 'renders dashed average speed reference line');
+  assert.ok(html.includes('Peak <b>642</b> tok/s'), 'renders peak speed in header');
+  assert.ok(html.includes('3.0s') && html.includes('0s'), 'renders X-axis duration labels');
+  assert.ok(html.includes('data-speed-guide') && html.includes('data-speed-dot'), 'renders hover crosshair primitives');
+  const hit = S.nearestPoint(roundTripped, 557.0, S.PAD_L + (S.VB_W - S.PAD_L - S.PAD_R) * 0.45);
+  assert.strictEqual(hit.point.tps, 642.0, 'nearestPoint resolves hovered middle peak');
+  const hoverText = S.hoverSummaryHtml(hit.point);
+  assert.ok(hoverText.includes('1.4s') && hoverText.includes('642') && hoverText.includes('900'), 'hover readout formats t, tok/s, and tok: ' + hoverText);
+}
+
+// 5. Ultra-short reply (< 2 points) edge case: omits by default, renders compact note when requested.
+{
+  const one = [{t: 0.05, tps: 200, tok: 1}];
+  assert.strictEqual(S.renderHtml([], {}), '', 'empty series omitted cleanly');
+  assert.strictEqual(S.renderHtml(one, {}), '', 'single-point series omitted while streaming');
+  const note = S.renderHtml(one, {showShortNote: true});
+  assert.ok(note.includes('reply too short for a timeline') && !note.includes('<svg'), 'completed short reply shows compact note without broken SVG');
+  assert.strictEqual(S.nearestPoint(one, 200, 100), null, 'hover returns null on < 2 points');
+}
+
+console.log('chat speed chart ok');
+"""
+
+RATE_CHART_CHECKS = r"""
+const assert = require('assert');
+const R = window.NInferRateChart;
+
+// 1. Compact tick formatting keeps 66px left tape legible up to tens of thousands tok/s.
+assert.strictEqual(R.compactTick(0), '0');
+assert.strictEqual(R.compactTick(400), '400');
+assert.strictEqual(R.compactTick(2000), '2k');
+assert.strictEqual(R.compactTick(2500), '2.5k');
+assert.strictEqual(R.compactTick(24000), '24k');
+
+// 2. Cadence inference + gap-aware burst splitting mirrors real 5s reporting with idle gaps.
+{
+  const t = [0, 5000, 10000, 15000, 20000, 40000, 45000, 390000];
+  const dec = [374.5, 386.0, 381.7, 380.3, 202.3, 223.3, 52.0, 20.4];
+  const {cadenceMs, gapMs} = R.inferCadence(t, 5);
+  assert.strictEqual(cadenceMs, 5000, 'median active interval is 5s: ' + cadenceMs);
+  assert.strictEqual(gapMs, 12000, 'idle gap threshold is 2.4x cadence: ' + gapMs);
+  const runs = R.splitBursts(t, dec, gapMs, cadenceMs);
+  assert.strictEqual(runs.length, 3, '20s and 345s idle gaps split into 3 distinct bursts');
+  assert.deepStrictEqual(runs.map(r => r.length), [5, 2, 1], 'burst lengths preserved exactly');
+  assert.strictEqual(runs[0][0].tStart, -5000, 'leading burst starts one cadence before first sample');
+  assert.strictEqual(runs[2][0].t, 390000, 'isolated sample stays its own 1-point burst');
+
+  // Zero-rate entries also break runs cleanly instead of drawing ramps to zero.
+  const zRuns = R.splitBursts([0, 5000, 10000, 15000], [300, 0, 0, 250], gapMs, cadenceMs);
+  assert.strictEqual(zRuns.length, 2, 'zero samples separate runs cleanly');
+
+  // Hovering in a 345s idle gap returns -1 (Idle) instead of snapping minutes away.
+  assert.strictEqual(R.cursorSample(t, 200000, gapMs, 600000), -1, 'idle gap hover reports idle');
+  assert.strictEqual(R.cursorSample(t, 10200, gapMs, 600000), 2, 'hover near sample snaps to exact index');
+}
+
+// 3. Twin-track lane geometry stays disjoint and bounded across desktop and compact heights.
+for (const H of [320, 220, 140, 96]) {
+  const L = R.laneGeometry(H, 8, 18);
+  assert.ok(L.genBot < L.readTop, 'top and bottom lanes have a clean separating gap at H=' + H);
+  assert.strictEqual(L.readBot, H - 18, 'bottom lane sits flush on the time axis at H=' + H);
+  assert.ok(L.genH >= L.readH, 'generating lane gets primary vertical share at H=' + H);
+}
+
+// 4. Prefill burst bar binning handles both sparse (non-overlapping) and dense (peak-preserving) series.
+{
+  const win = {t0: 0, t1: 600000};
+  const xOf = tt => 1 + 598 * ((tt - win.t0) / (win.t1 - win.t0));
+  const sparse = R.binBars([60000, 65000, 400000], [1200, 2400, 0], xOf, 5000, 600, win);
+  assert.strictEqual(sparse.length, 2, 'zero prefill samples produce no bar');
+  assert.ok(sparse[1].x0 >= sparse[0].x1, 'adjacent sparse bars never overlap');
+
+  const dt = [], dp = [];
+  for (let i = 0; i < 600; i++) { dt.push(i * 1000); dp.push(i === 250 ? 18500 : 1000); }
+  const dense = R.binBars(dt, dp, xOf, 1000, 600, win);
+  assert.ok(dense.length <= 205, 'dense series bins cleanly into 3px columns: ' + dense.length);
+  assert.ok(dense.some(b => b.v === 18500), 'dense binning preserves exact peak prefill spike');
+}
+
+console.log('monitor rate chart ok');
 """
 
 
@@ -190,6 +419,10 @@ def main():
     if not html.scripts:
         raise AssertionError("Supervisor resource contains no JavaScript")
     for index, (script, module, _) in enumerate(html.scripts):
+        # Inside an inline script a comment opener changes how the browser finds the script's
+        # end, so the page writes it as "<\!--"; a closing tag would end the script outright.
+        if "<!--" in script:
+            raise AssertionError(f"Supervisor script {index} contains a literal HTML comment opener")
         command = [args.node, "--check", "-"]
         if module:
             command.insert(1, "--input-type=module")
@@ -216,6 +449,24 @@ def main():
                             encoding="utf-8", capture_output=True, check=False)
     if result.returncode:
         raise AssertionError(f"Chat markdown failed:\n{result.stderr}")
+    print(result.stdout.strip())
+
+    speed = next((script for script, _, name in html.scripts if name == "chat-speed-chart"), None)
+    if speed is None:
+        raise AssertionError("Supervisor resource has no chat-speed-chart script")
+    result = subprocess.run([args.node, "-"], input="const window = {};\n" + speed + SPEED_CHART_CHECKS, text=True,
+                            encoding="utf-8", capture_output=True, check=False)
+    if result.returncode:
+        raise AssertionError(f"Chat speed chart failed:\n{result.stderr}")
+    print(result.stdout.strip())
+
+    rates = next((script for script, _, name in html.scripts if name == "monitor-rate-chart"), None)
+    if rates is None:
+        raise AssertionError("Supervisor resource has no monitor-rate-chart script")
+    result = subprocess.run([args.node, "-"], input="const window = {};\n" + rates + RATE_CHART_CHECKS, text=True,
+                            encoding="utf-8", capture_output=True, check=False)
+    if result.returncode:
+        raise AssertionError(f"Monitor rate chart failed:\n{result.stderr}")
     print(result.stdout.strip())
 
 

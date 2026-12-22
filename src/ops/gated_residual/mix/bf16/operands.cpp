@@ -45,10 +45,18 @@ std::array<common::operand::Range, 4> input_ranges(Weights weights, const Tensor
 }
 } // namespace
 
-void describe_weights(Weights weights) {
-    describe_matrix(weights.down, kRank, kResidualWidth);
-    if (weights.injection) describe_matrix(*weights.injection, kStreams, kResidualWidth);
-    describe_matrix(weights.up, kResidualWidth, kRank);
+Geometry describe_weights(Weights weights) {
+    Geometry g{};
+    if (weights.down.n == kH2560.rank && weights.down.k == kH2560.residual_width())
+        g = kH2560;
+    else if (weights.down.n == kH2048.rank && weights.down.k == kH2048.residual_width())
+        g = kH2048;
+    else
+        throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
+    describe_matrix(weights.down, g.rank, g.residual_width());
+    if (weights.injection) describe_matrix(*weights.injection, kStreams, g.residual_width());
+    describe_matrix(weights.up, g.residual_width(), g.rank);
+    return g;
 }
 
 void validate_interval(std::int32_t first, std::int32_t last) {
@@ -57,7 +65,7 @@ void validate_interval(std::int32_t first, std::int32_t last) {
 
 Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Tensor* injection,
                   CudaExecutionView execution) {
-    describe_weights(weights);
+    const auto g = describe_weights(weights);
     common::operand::device(weights.down.device, execution.device(), kOp, "down weight");
     common::operand::device(weights.up.device, execution.device(), kOp, "up weight");
     if (weights.injection) {
@@ -69,8 +77,8 @@ Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Ten
             "weights require aligned device backing");
     const int m = normalized.ne[2];
     require(m > 0, "columns must be positive");
-    (void)tensor(normalized, DType::BF16, kWidth, kStreams, m, execution.device());
-    const auto out    = tensor(output, DType::BF16, kWidth, m, 1, execution.device());
+    (void)tensor(normalized, DType::BF16, g.width, kStreams, m, execution.device());
+    const auto out    = tensor(output, DType::BF16, g.width, m, 1, execution.device());
     const auto inputs = input_ranges(weights, normalized);
     for (const auto input : inputs) common::operand::disjoint(out, input, kOp);
     if (injection) {
@@ -83,7 +91,9 @@ Operands validate(Weights weights, const Tensor& normalized, Tensor& output, Ten
             weights.up.qdata,
             output.data,
             injection ? static_cast<float*>(injection->data) : nullptr,
-            m, weights.injection && weights.kind == Kind::Final ? weights.injection->qdata : nullptr};
+            m,
+            weights.injection && weights.kind == Kind::Final ? weights.injection->qdata : nullptr,
+            g};
 }
 
 void validate_scratch(Weights weights, const Tensor& normalized, const Tensor& output,

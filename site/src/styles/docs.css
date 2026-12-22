@@ -1,0 +1,451 @@
+/* NInfer Workstation docs reader (Read mode, calm 65-74ch measure) */
+
+.docs-shell {
+  display: grid;
+  grid-template-columns: 268px minmax(0, 1fr) 220px;
+  min-height: calc(100vh - 64px);
+}
+
+/* Left sidebar */
+.docs-sidebar {
+  position: sticky;
+  top: 64px;
+  height: calc(100vh - 64px);
+  overflow-y: auto;
+  padding: 24px 16px 40px 24px;
+  border-right: 1px solid var(--s-line);
+  background: var(--s-bg);
+}
+
+.sidebar-group {
+  margin-bottom: 22px;
+}
+
+.sidebar-group-title {
+  margin: 0 0 8px;
+  padding: 0 8px;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--s-ink);
+}
+
+.sidebar-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.sidebar-link {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border-left: 2px solid transparent;
+  font-size: 13.5px;
+  line-height: 1.38;
+  color: var(--s-gray);
+  text-decoration: none;
+  transition: color 120ms ease, background-color 120ms ease;
+}
+
+.sidebar-link:hover {
+  color: var(--s-ink);
+  background: var(--s-wash);
+}
+
+.sidebar-link[aria-current="page"] {
+  color: var(--s-ink);
+  font-weight: 600;
+  border-left-color: var(--s-accent);
+  background: var(--s-soft);
+}
+
+.sidebar-backdrop {
+  display: none;
+}
+
+/* Main prose column */
+.docs-main {
+  min-width: 0;
+  padding: 36px clamp(20px, 4vw, 56px) 72px;
+}
+
+.docs-breadcrumb {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: var(--s-gray);
+}
+
+.docs-breadcrumb a {
+  text-decoration: none;
+  color: var(--s-gray);
+}
+
+.docs-breadcrumb a:hover {
+  color: var(--s-ink);
+}
+
+.prose {
+  max-width: 74ch;
+  margin: 0 auto;
+  color: var(--s-ink-2);
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+.prose > h1:first-child {
+  margin: 0 0 20px;
+  font-family: var(--font-display);
+  font-size: clamp(28px, 3.2vw, 38px);
+  line-height: 1.12;
+  font-weight: 600;
+  letter-spacing: -0.028em;
+  color: var(--s-ink);
+}
+
+.prose h2 {
+  margin: 40px 0 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--s-line);
+  font-family: var(--font-display);
+  font-size: 23px;
+  line-height: 1.24;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--s-ink);
+  scroll-margin-top: 84px;
+}
+
+.prose h3 {
+  margin: 28px 0 10px;
+  font-family: var(--font-display);
+  font-size: 18px;
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--s-ink);
+  scroll-margin-top: 84px;
+}
+
+.prose h4, .prose h5 {
+  margin: 22px 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--s-ink);
+  scroll-margin-top: 84px;
+}
+
+.heading-anchor {
+  margin-left: 8px;
+  color: var(--s-gray-3);
+  text-decoration: none;
+  font-weight: 400;
+  opacity: 0;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.prose h2:hover .heading-anchor,
+.prose h3:hover .heading-anchor,
+.prose h4:hover .heading-anchor,
+.heading-anchor:focus-visible {
+  opacity: 1;
+  color: var(--s-accent);
+}
+
+.prose p {
+  margin: 0 0 16px;
+}
+
+.prose ul, .prose ol {
+  margin: 0 0 16px;
+  padding-left: 22px;
+}
+
+.prose li {
+  margin-bottom: 6px;
+}
+
+.prose li > ul,
+.prose li > ol {
+  margin-top: 6px;
+  margin-bottom: 6px;
+}
+
+.prose strong {
+  color: var(--s-ink);
+  font-weight: 600;
+}
+
+.prose a {
+  color: var(--s-accent);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+  transition: border-color 120ms ease;
+}
+
+.prose a:hover {
+  border-bottom-color: var(--s-accent);
+}
+
+.prose :not(pre) > code {
+  font-family: var(--font-mono);
+  font-size: 0.87em;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: var(--s-soft);
+  border: 1px solid var(--s-line);
+  color: var(--s-ink);
+}
+
+.prose blockquote {
+  margin: 18px 0;
+  padding: 10px 16px;
+  border-left: 3px solid var(--s-accent);
+  background: var(--s-surface);
+  color: var(--s-ink-2);
+  border-radius: 0 6px 6px 0;
+}
+
+.prose blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.prose hr {
+  border: 0;
+  border-top: 1px solid var(--s-line);
+  margin: 32px 0;
+}
+
+.prose img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 20px 0;
+  border: 1px solid var(--s-line);
+  border-radius: var(--r-control);
+  background: #ffffff;
+  padding: 8px;
+}
+
+.prose .table-wrap {
+  margin: 20px 0;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border: 1px solid var(--s-line);
+  border-radius: var(--r-control);
+}
+
+.prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.prose th {
+  text-align: left;
+  padding: 10px 12px;
+  background: var(--s-soft);
+  border-bottom: 1px solid var(--s-line-strong);
+  font-weight: 600;
+  color: var(--s-ink);
+  white-space: nowrap;
+}
+
+.prose td {
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--s-line);
+  vertical-align: top;
+}
+
+.prose tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.prose .code-well {
+  max-width: 100%;
+}
+
+/* KaTeX math display blocks */
+.math-display {
+  margin: 20px 0;
+  padding: 12px 16px;
+  overflow-x: auto;
+  border: 1px solid var(--s-line);
+  border-radius: var(--r-control);
+  background: var(--s-surface);
+}
+
+/* Mermaid diagrams */
+.mermaid-wrap {
+  margin: 22px 0;
+  padding: 16px;
+  overflow-x: auto;
+  border: 1px solid var(--s-line);
+  border-radius: var(--r-control);
+  background: var(--s-surface);
+}
+
+.mermaid-wrap pre.mermaid {
+  margin: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--s-ink-2);
+}
+
+/* Prev / Next pagination */
+.docs-pager {
+  max-width: 74ch;
+  margin: 48px auto 0;
+  padding-top: 24px;
+  border-top: 1px solid var(--s-line);
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.pager-link {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px;
+  border: 1px solid var(--s-line);
+  border-radius: var(--r-control);
+  text-decoration: none;
+  background: var(--s-surface);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.pager-link:hover {
+  border-color: var(--s-line-strong);
+  background: var(--s-soft);
+}
+
+.pager-link.next {
+  text-align: right;
+  grid-column: 2;
+}
+
+.pager-dir {
+  font-size: 12px;
+  color: var(--s-gray);
+}
+
+.pager-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--s-ink);
+}
+
+/* Right on-page TOC */
+.docs-toc {
+  position: sticky;
+  top: 64px;
+  height: calc(100vh - 64px);
+  overflow-y: auto;
+  padding: 28px 20px 40px 12px;
+}
+
+.toc-title {
+  margin: 0 0 10px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--s-ink);
+}
+
+.toc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-left: 1px solid var(--s-line);
+}
+
+.toc-link {
+  display: block;
+  padding: 4px 0 4px 12px;
+  margin-left: -1px;
+  border-left: 2px solid transparent;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--s-gray);
+  text-decoration: none;
+  transition: color 120ms ease, border-color 120ms ease;
+}
+
+.toc-link.depth-3 {
+  padding-left: 24px;
+  font-size: 12px;
+}
+
+.toc-link:hover,
+.toc-link.active {
+  color: var(--s-ink);
+  border-left-color: var(--s-accent);
+}
+
+.docs-meta-source {
+  margin-top: 24px;
+  font-size: 12px;
+  color: var(--s-gray);
+}
+
+.docs-meta-source a {
+  color: var(--s-gray);
+  text-decoration: none;
+  border-bottom: 1px solid var(--s-line);
+}
+
+.docs-meta-source a:hover {
+  color: var(--s-accent);
+  border-bottom-color: var(--s-accent);
+}
+
+/* Wide desktop -> compact desktop */
+@media (max-width: 1240px) {
+  .docs-shell {
+    grid-template-columns: 256px minmax(0, 1fr);
+  }
+  .docs-toc {
+    display: none;
+  }
+}
+
+/* Mobile drawer */
+@media (max-width: 960px) {
+  .docs-shell {
+    grid-template-columns: 1fr;
+  }
+  .docs-sidebar {
+    position: fixed;
+    left: 0;
+    top: 64px;
+    bottom: 0;
+    height: auto;
+    width: min(300px, 84vw);
+    z-index: 90;
+    transform: translateX(-100%);
+    transition: transform 200ms ease;
+    box-shadow: 0 12px 48px rgba(0, 0, 0, 0.45);
+  }
+  body.drawer-open .docs-sidebar {
+    transform: translateX(0);
+  }
+  body.drawer-open .sidebar-backdrop {
+    display: block;
+    position: fixed;
+    inset: 64px 0 0 0;
+    z-index: 80;
+    background: var(--s-backdrop);
+  }
+  .docs-pager {
+    grid-template-columns: 1fr;
+  }
+  .pager-link.next {
+    grid-column: 1;
+    text-align: left;
+  }
+}

@@ -43,9 +43,11 @@ StopPolicy merge_stop_policy(const text::Tokenizer& tokenizer, std::span<const T
 } // namespace
 
 OutputResources::OutputResources(const TextResources& resources, std::size_t cache_bytes,
-                                 std::vector<TokenId> token_level_specials)
+                                 std::vector<TokenId> token_level_specials,
+                                 std::vector<TokenId> text_level_specials)
     : tokenizer(resources.tokenizer), defaults{.token_ids = resources.stop_token_ids},
-      cache_bytes_(cache_bytes), token_level_specials_(std::move(token_level_specials)) {
+      cache_bytes_(cache_bytes), token_level_specials_(std::move(token_level_specials)),
+      text_level_specials_(std::move(text_level_specials)) {
     if (!tokenizer) throw std::invalid_argument("output resources require a tokenizer");
 }
 
@@ -80,6 +82,19 @@ text::GrammarCompiler& OutputResources::grammars() const {
                 static_cast<char>((u >> 16) & 0xffU),
                 static_cast<char>((u >> 24) & 0xffU),
             };
+        }
+        // Retain literal UTF-8 bytes for explicitly declared protocol text specials (non-EOS)
+        // so text-level EBNF rules (e.g. Qwen4 </think>, <tool_call>, </tool_call>) match them
+        // while keeping chat-turn and media-pad specials excluded.
+        for (const TokenId id : text_level_specials_) {
+            if (!tokenizer->is_valid_token(id)) continue;
+            if (std::find(defaults.token_ids.begin(), defaults.token_ids.end(), id) !=
+                defaults.token_ids.end())
+                continue;
+            const auto decoded = tokenizer->decoded_token(id);
+            if (decoded.special && !decoded.bytes.empty()) {
+                vocab[static_cast<std::size_t>(id)] = decoded.bytes;
+            }
         }
         grammar_ = std::make_unique<text::GrammarCompiler>(std::move(vocab), defaults.token_ids,
                                                            cache_bytes_);

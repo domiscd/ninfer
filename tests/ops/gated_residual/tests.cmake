@@ -17,12 +17,20 @@ endforeach()
 ninfer_add_op_test(ninfer_hc_mix_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mix.cpp"
   LIBRARIES ninfer_hc_test_support)
+ninfer_add_op_test(ninfer_stream_mean_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stream_mean.cpp"
+  LIBRARIES ninfer_ops ninfer_op_suite)
 
 # Upstream's FP8 row-scaled mix catalogue; its only production route is RTX 5090.
 if(NINFER_TARGET STREQUAL "rtx5090")
   ninfer_add_op_test(ninfer_hc_mix_fp8_test
     SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mix_fp8.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/cases.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/fixtures.cpp"
+            "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/oracle.cpp"
+    LIBRARIES ninfer_ops ninfer_op_suite)
+  ninfer_add_op_test(ninfer_hc_combine_mix_fp8_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_combine_mix_fp8.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/fixtures.cpp"
             "${CMAKE_CURRENT_LIST_DIR}/mix/fp8/oracle.cpp"
     LIBRARIES ninfer_ops ninfer_op_suite)

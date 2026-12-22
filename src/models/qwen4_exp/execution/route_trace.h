@@ -22,14 +22,16 @@ inline constexpr std::int32_t kRouteTraceTopK = 10;
 // Pinned host ids the trace needs: every device slice, plus one MTP slice per proposal step.
 [[nodiscard]] std::size_t route_trace_host_ids(std::int32_t columns, std::uint32_t slices,
                                                std::int32_t proposal_steps,
-                                               std::int32_t proposal_columns);
+                                               std::int32_t proposal_columns,
+                                               std::int32_t top_k = kRouteTraceTopK);
 
 class RouteTrace {
 public:
-    // `device` is I32 [10 * columns, text_layers (+1 with MTP)]; `host` holds
-    // route_trace_host_ids(columns, slices, proposal_steps, proposal_columns) ids.
+    // `device` is I32 [top_k * columns, text_layers (+1 with MTP)]; `host` holds
+    // route_trace_host_ids(columns, slices, proposal_steps, proposal_columns, top_k) ids.
     RouteTrace(Tensor device, std::int32_t* host, std::uint32_t text_layers, bool mtp,
-               std::int32_t proposal_steps, std::int32_t proposal_columns);
+               std::int32_t proposal_steps, std::int32_t proposal_columns,
+               std::int32_t top_k = kRouteTraceTopK, std::int32_t routed_experts = 512);
 
     [[nodiscard]] std::uint32_t text_layers() const noexcept { return text_layers_; }
 
@@ -37,7 +39,9 @@ public:
 
     [[nodiscard]] std::int32_t columns() const noexcept { return columns_; }
 
-    // I32 [10, columns] device slice of one layer (the MTP layer is mtp_layer()).
+    [[nodiscard]] std::int32_t top_k() const noexcept { return top_k_; }
+
+    // I32 [top_k, columns] device slice of one layer (the MTP layer is mtp_layer()).
     [[nodiscard]] Tensor slice(std::uint32_t layer, std::int32_t columns) const;
 
     // Mirrors the text slices of a unit's `columns` columns into pinned host memory.
@@ -59,6 +63,8 @@ private:
     std::int32_t* host_;
     std::uint32_t text_layers_;
     std::uint32_t slices_;
+    std::int32_t top_k_;
+    std::int32_t routed_experts_;
     std::int32_t columns_;
     std::int32_t proposal_steps_;
     std::int32_t proposal_columns_;

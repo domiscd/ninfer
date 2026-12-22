@@ -16,6 +16,7 @@ max_context = 8192
 kv_dtype = "bf16" # bf16 / int8 / fp8 / nvfp4 / k8v4
 swa_kv_dtype = "bf16" # bf16 / fp8; sliding-window attention KV representation (Inkling2).
 linear_state_dtype = "fp32" # fp32 / bf16
+ple_placement = "auto" # auto / device / host / disk; auto tries Device -> Host (with 8GiB RAM reserve) -> Disk.
 context_capacity = "auto" # Per-rank shared Device KV/State capacity; auto, "8GiB", or positive integer bytes.
 memory_headroom = "1GiB" # Per-rank planning allowance; startup may consume it. 0B adds no headroom.
 prefill_chunk = "default" # default or a positive multiple of 128; no hardware performance estimation.
@@ -35,7 +36,7 @@ cost_presets = "" # Optional context-cost JSON path; empty uses existing default
 
 [speculative]
 backend = "none" # none / mtp / dflash / dflash2 / dspark
-draft_tokens = 0 # Draft window ceiling. None: 0, MTP: 1..5, DFlash/DFlash2: 1..15, DSpark: 1..7 (default 7).
+draft_tokens = 0 # Draft window ceiling. None: 0, MTP: 1..5 (Qwen4Exp: 1..7), DFlash/DFlash2: 1..15, DSpark: 1..7 (default 7).
 proposal_head = "full" # full / optimized; support depends on the model and artifact.
 length_policy = "default" # default / adaptive / fixed; CLI: fixed, serve: adaptive.
 
@@ -74,6 +75,9 @@ model_aliases = []
 cors = false
 max_request_size = "384MiB"
 idle_unload = "0ms" # Unload the model after this long without requests; the port stays up and the next request reloads it.
+overlays = [] # Pre-mount runtime overlays on model load, e.g. ["style=overlays/style.subspace.ninfer-overlay"].
+overlay_dir = "" # Directory of .ninfer-overlay files to scan and auto-mount when base_artifact_id matches.
+default_overlay = "" # Default overlay spec (id, id@scale, id1+id2) when requests specify none.
 
 [server.responses]
 max_records = 1024

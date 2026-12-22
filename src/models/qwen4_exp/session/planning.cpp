@@ -1,4 +1,5 @@
 #include "models/qwen4_exp/session/planning.h"
+#include "models/common/context/work.h"
 #include "models/qwen4_exp/program/planning.h"
 #include "models/qwen4_exp/session/internal.h"
 
@@ -47,6 +48,9 @@ SessionPlan plan_session(const ExecutionPlan& execution) {
         for (auto& pool : plan.context.pools)
             pool.histories = context::HistoryDirectory::capacity_for_metadata(
                 plan.context.metadata_budget_bytes);
+    if (execution.shape.speculative_backend == SpeculativeBackend::DFlash2 &&
+        execution.persistent.state.draft)
+        plan.draft_context = execution.persistent.state.draft->group;
     if (execution.workspace.vision)
         plan.vision_max_features = execution.workspace.vision->max_features;
     return plan;
@@ -77,6 +81,9 @@ runtime::ContextMetadataPlan session_metadata_plan(const ExecutionPlan& executio
         vision, vision ? qwen::kMinimumMediaSpanTokens : 0, qwen::kMinimumMediaSpanTokens};
     const auto concurrency =
         execution.shape.purpose == EnginePurpose::Generation ? execution.shape.max_concurrency : 0U;
+    if (rank == 0 && execution.shape.lookup_min_match)
+        metadata.fixed_bytes +=
+            concurrency * speculative::SuffixLookup::capacity_bytes(execution.shape.max_context);
     const auto checkpoint_cost =
         detail::Checkpoints::metadata_bytes(1) - detail::Checkpoints::metadata_bytes(0);
     const auto recovery_cost = context::RecoveryIndex<>::metadata_bytes(1) -

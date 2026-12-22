@@ -99,11 +99,14 @@ struct RowReader::Impl {
         bool ready = false, abandoned = false, indexed = false;
 
         void decode(std::span<std::uint16_t> output) const {
+            const auto k = output.size();
             switch (format) {
             case QType::NF4_G16_E4M3FN:
-                decode_nf4_row(std::span(bytes).first(kNf4RowBytes), *lut, output);
+                decode_nf4_row(std::span(bytes).first(k / 2 + k / 16), *lut, output);
                 break;
-            case QType::U4Z8_G16_FP16: decode_u4z8_row(bytes, output); break;
+            case QType::U4Z8_G16_FP16:
+                decode_u4z8_row(std::span(bytes).first(k / 2 + k / 8), output);
+                break;
             default: throw std::logic_error("unsupported PLE cached row representation");
             }
         }
@@ -129,7 +132,7 @@ struct RowReader::Impl {
     };
 
     const Table& table;
-    std::uint32_t owner_rows, part_capacity, read_bytes = 4096;
+    std::uint32_t row_elements, owner_rows, part_capacity, read_bytes = 4096;
     std::vector<Owner> owners;
     std::vector<Target> targets;
     std::vector<Row> rows;
@@ -191,7 +194,8 @@ struct RowReader::Impl {
         : Impl(table, describe(table.geometry(), count, per_owner, depth, cache_bytes)) {}
 
     Impl(const Table& table, const Layout& layout)
-        : table(table), owner_rows(layout.owner_rows), part_capacity(layout.parts),
+        : table(table), row_elements(table.parameters().row_elements),
+          owner_rows(layout.owner_rows), part_capacity(layout.parts),
           read_bytes(layout.read_bytes), owners(layout.owners), targets(layout.rows),
           rows(layout.rows), fragments(layout.fragments), pages(layout.fragments),
           inflight(layout.depth, none), ready_rows(layout.rows), row_index(layout.rows),
@@ -315,9 +319,10 @@ struct RowReader::Impl {
     void decode(std::uint32_t id) {
         auto& row = rows[id];
         std::array<std::uint16_t, kRowElements> decoded;
+        const auto decoded_row = std::span(decoded).first(row_elements);
         if (!row.abandoned && !row.error) {
             try {
-                row.decode(decoded);
+                row.decode(decoded_row);
                 cache_row(row);
             } catch (...) { row.error = std::current_exception(); }
         }
@@ -332,8 +337,8 @@ struct RowReader::Impl {
             else if (row.abandoned)
                 throw std::logic_error("active PLE row was abandoned");
             else
-                std::copy(decoded.begin(), decoded.end(),
-                          owner.output.begin() + std::size_t(t % owner_rows) * kRowElements);
+                std::copy(decoded_row.begin(), decoded_row.end(),
+                          owner.output.begin() + std::size_t(t % owner_rows) * row_elements);
             --owner.pending;
             target.active = false;
         }
@@ -391,7 +396,7 @@ RowReader::~RowReader() = default;
 void RowReader::begin(std::uint32_t id, std::span<std::uint16_t> output, bool required) {
     auto& p = *impl_;
     if (id >= p.owners.size() || p.owners[id].bound || output.empty() ||
-        output.size() % kRowElements || output.size() / kRowElements > p.owner_rows)
+        output.size() % p.row_elements || output.size() / p.row_elements > p.owner_rows)
         throw std::invalid_argument("invalid PLE row output");
     auto& o    = p.owners[id];
     o.output   = output;
@@ -403,7 +408,7 @@ void RowReader::begin(std::uint32_t id, std::span<std::uint16_t> output, bool re
 void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::uint32_t row_id) {
     auto& p     = *impl_;
     auto& owner = p.owner(owner_id);
-    if (destination >= owner.output.size() / kRowElements || row_id >= p.table.parameters().rows)
+    if (destination >= owner.output.size() / p.row_elements || row_id >= p.table.parameters().rows)
         throw std::invalid_argument("invalid PLE row request");
     const auto target_id = owner_id * p.owner_rows + destination;
     auto& target         = p.targets[target_id];
@@ -485,7 +490,7 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
     row.head = target_id;
     owner.targets.push_back(target_id);
     if (row.ready) {
-        row.decode(owner.output.subspan(std::size_t(destination) * kRowElements, kRowElements));
+        row.decode(owner.output.subspan(std::size_t(destination) * p.row_elements, p.row_elements));
     } else {
         ++row.active;
         ++owner.pending;
@@ -496,7 +501,7 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
 void RowReader::cancel(std::uint32_t id, std::uint32_t begin, std::uint32_t end) {
     auto& p     = *impl_;
     auto& owner = p.owner(id);
-    if (begin > end || end > owner.output.size() / kRowElements)
+    if (begin > end || end > owner.output.size() / p.row_elements)
         throw std::invalid_argument("invalid PLE cancellation range");
     if (begin == end) return;
     for (auto t : owner.targets) {

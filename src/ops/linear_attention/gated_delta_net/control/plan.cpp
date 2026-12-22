@@ -20,9 +20,12 @@ constexpr std::array kN96K5120{
     Route{9, 1024, mma(128, 8)},    Route{1025, 2048, mma(128, 4)},
     Route{2049, 4096, mma(128, 2)}, Route{4097, kLast, mma(128, 1)},
 };
+// From 128 columns the split is constant. The FP32 partial sums of a row must not depend on
+// the launch width, or a prompt's prefill chunking changes its scores; a launch beyond the
+// cooperative capacity is sliced by columns instead of narrowing the split.
 constexpr std::array kN64K2048{
-    Route{1, 127, mma(64, 16)},    Route{128, 1024, mma(64, 8)},   Route{1025, 2048, mma(64, 4)},
-    Route{2049, 4096, mma(64, 2)}, Route{4097, kLast, mma(64, 1)},
+    Route{1, 16, {Kernel::TiledGemv, 1, 1}}, Route{17, 127, mma(64, 16)},
+    Route{128, kLast, mma(64, 8)},
 };
 
 // Materialized norm+control owns its tuning independently of control projection.
@@ -32,8 +35,10 @@ constexpr std::array kNormN96K5120{
     Route{2049, 4096, mma(128, 2)}, Route{4097, kLast, mma(128, 1)},
 };
 constexpr std::array kNormN64K2048{
-    Route{1, 127, mma(64, 16)},    Route{128, 1024, mma(64, 8)},   Route{1025, 2048, mma(64, 4)},
-    Route{2049, 4096, mma(64, 2)}, Route{4097, kLast, mma(64, 1)},
+    Route{1, 1, {Kernel::Gemv}},   Route{2, 16, {Kernel::TiledGemv, 4, 1}},
+    Route{17, 127, mma(64, 16)},   Route{128, 1024, mma(64, 8)},
+    Route{1025, 2048, mma(64, 4)}, Route{2049, 4096, mma(64, 2)},
+    Route{4097, kLast, mma(64, 1)},
 };
 
 
@@ -41,6 +46,10 @@ static_assert(closed(kN96K5120) && closed(kN64K2048) && closed(kNormN96K5120) &&
               closed(kNormN64K2048));
 
 std::span<const Route> routes(Geometry geometry, bool norm = false) {
+    if (geometry.heads == 16 && geometry.input_rows == 1024) {
+        static constexpr std::array compact{Route{1, kLast, {Kernel::Gemv}}};
+        return compact;
+    }
     if (norm) {
         if (geometry.heads == 48 && geometry.input_rows == 5120) return kNormN96K5120;
         if (geometry.heads == 32 && geometry.input_rows == 2048) return kNormN64K2048;

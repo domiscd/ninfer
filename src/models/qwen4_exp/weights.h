@@ -1,5 +1,6 @@
 #pragma once
 
+#include "models/common/dflash/weights.h"
 #include "models/common/weights.h"
 #include "models/common/qwen/vision/parameters.h"
 #include "core/weight_bank.h"
@@ -48,6 +49,10 @@ struct TextWeights {
 
 struct MtpWeights {
     WeightId embedding, head, embedding_norm, hidden_norm, fc_embedding, fc_hidden;
+    std::optional<WeightId> proposal_token_ids;
+    std::uint32_t proposal_rows = 0;
+    // Runtime 32,768-row gather over the shared dense head. No packed proposal tensor.
+    bool runtime_shortlist = false;
     BlockWeights layer;
     HcWeights final_hc;
 };
@@ -55,6 +60,8 @@ struct MtpWeights {
 struct ModelWeights {
     TextWeights text;
     std::optional<MtpWeights> mtp;
+    std::optional<dflash::Weights> draft;
+    bool draft_runtime_shortlist = false;
     std::optional<qwen::VisionWeights> vision;
 };
 

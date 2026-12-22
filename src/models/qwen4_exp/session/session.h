@@ -51,6 +51,7 @@ public:
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
     [[nodiscard]] const models::frontend::PreparedContextCache& context_cache() const noexcept;
     [[nodiscard]] std::optional<PrefixKey> prefix_key(std::uint32_t) const;
+    [[nodiscard]] std::uint32_t common_prefix_frontier(const RequestBasePlan& other) const;
 private:
     std::shared_ptr<const detail::RequestPlan> plan_;
 
@@ -305,7 +306,9 @@ public:
     recovery_target(const RequestBasePlan&, std::uint32_t, runtime::PlacementId,
                     runtime::CaptureStorage = runtime::CaptureStorage::Device) const;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
-    demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {}) const;
+    demotion_work(const ContextDemotion&, std::span<const CheckpointHandle> victims = {},
+                  bool host_ready_no_maintenance       = false,
+                  const ContextReleaseSet* host_released = nullptr) const;
     [[nodiscard]] runtime::PrefillBudgetPolicy prefill_budget_policy() const noexcept;
     [[nodiscard]] runtime::PrefillCandidateInfo prefill_candidate(SequenceHandle) const;
     [[nodiscard]] std::optional<SequenceHandle> prefill_continuation() const;
@@ -326,6 +329,10 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> release_limits(const ContextAssessment&) const;
     [[nodiscard]] runtime::ContextReleaseMeasure release_measure(const ContextReleaseSet&,
                                                                  const ContextAssessment&) const;
+    [[nodiscard]] context::HostReleaseMeasureTable build_host_release_measure_table(
+        const context::ReleaseInventory<ContextReleaseSet>&) const;
+    [[nodiscard]] std::vector<runtime::ContextReleaseMeasure>
+    release_measures(const context::HostReleaseMeasureTable&, const ContextAssessment&) const;
     // Deferred/Stale schedule no work; the caller owns retry and its cost receipt.
     [[nodiscard]] runtime::ContextStart start_maintenance(const ContextAssessment&);
 
@@ -362,6 +369,9 @@ public:
         evaluate_recovery(std::span<const CheckpointHandle>) const;
     [[nodiscard]] std::size_t checkpoint_extent() const noexcept;
     [[nodiscard]] std::uint64_t checkpoint_catalog_revision() const noexcept;
+    [[nodiscard]] std::uint64_t context_residency_revision() const noexcept;
+    [[nodiscard]] bool has_host_context() const noexcept;
+    [[nodiscard]] bool device_needs_proactive_demote() const noexcept;
     [[nodiscard]] std::vector<runtime::ContextTransferRequirement>
         checkpoint_restore_requirements(CheckpointHandle) const;
     [[nodiscard]] bool valid_checkpoint(CheckpointHandle) const noexcept;
@@ -380,6 +390,11 @@ public:
     [[nodiscard]] HostRequirement demotion_host_requirements(const ContextDemotion&) const;
     // Combine disjoint quotes from one synchronous reclaim plan; start_demote revalidates them.
     [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
+    [[nodiscard]] ContextDemotion
+    expand_demotion_for_headroom(const ContextDemotion&, std::uint32_t target_pages,
+                                 const ContextReleaseSet& host_released = {},
+                                 bool allow_extra_host = false) const;
+    [[nodiscard]] std::uint32_t demotion_kv_pages(const ContextDemotion&) const;
     [[nodiscard]] std::size_t host_write_bytes(const HostRequirement&) const;
     [[nodiscard]] ContextDemand host_demand(const HostRequirement&) const;
     [[nodiscard]] bool can_place_host(const HostRequirement&, const ContextReleaseSet& = {}) const;
@@ -388,12 +403,19 @@ public:
     [[nodiscard]] ResourceReservation reserve_units(std::span<const ExecutionUnit>);
     [[nodiscard]] bool reclaim_capture_reservation(const ContextAssessment&);
     [[nodiscard]] bool capture_is_discovered_prefix(SequenceHandle) const;
+    [[nodiscard]] std::optional<std::uint32_t> discovered_shared_frontier(SequenceHandle) const;
+    [[nodiscard]] std::vector<std::uint32_t> upcoming_shared_captures(SequenceHandle) const;
+    bool add_shared_capture(SequenceHandle, std::uint32_t frontier);
     [[nodiscard]] std::optional<ExpertRouteGeometry> expert_route_geometry() const noexcept;
     [[nodiscard]] std::vector<execution::RouteTraceRecord> take_route_trace() noexcept;
     [[nodiscard]] std::span<const TokenLogprobs> round_token_logprobs(std::uint32_t lane) const;
     [[nodiscard]] std::span<const TokenLogprobs> prompt_token_logprobs(std::uint32_t lane) const;
     [[nodiscard]] std::span<const float> reasoning_features(std::uint32_t lane) const;
     [[nodiscard]] std::uint32_t prompt_hidden_layer_count() const noexcept;
+    // Throws std::invalid_argument for taps this architecture cannot return in one frame.
+    void validate_prompt_hidden_layers(
+        std::span<const std::int32_t> layers,
+        HiddenStateTapPoint tap_point = HiddenStateTapPoint::PostLayer) const;
     [[nodiscard]] std::uint32_t prompt_hidden_size(std::uint32_t lane) const;
     [[nodiscard]] std::span<const std::uint16_t> prompt_hidden_rows(std::uint32_t lane) const;
     [[nodiscard]] std::vector<std::uint16_t> take_prompt_hidden_rows(std::uint32_t lane);
@@ -423,10 +445,11 @@ public:
                       runtime::CaptureSkip reason = runtime::CaptureSkip::Unavailable);
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&,
+                                                  bool materialize_releases = true) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
-                  const ContextDemand&) const;
+                  const ContextDemand&, bool materialize_releases = true) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> victims = {});
     [[nodiscard]] bool start_pause(SequenceHandle, runtime::PauseAction);

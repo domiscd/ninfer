@@ -55,6 +55,20 @@ void hc_combine(const Tensor& residual, const Tensor& block_output, const Tensor
                 Tensor& updated_residual, CudaExecutionView execution);
 
 /**
+ * output[d,m] = BF16_RNE((residual[d,0,m] + residual[d,1,m] +
+ *                         residual[d,2,m] + residual[d,3,m]) * 0.25f).
+ * Accumulates in FP32 and rounds once to BF16.
+ *
+ * Residual is contiguous BF16 [H,4,M], with H a positive multiple of 8 and M>=1.
+ * Output is BF16 [H,M] with nb[0]=2 and nb[1]>=2*H a multiple of 16 bytes.
+ * Both bases are 16-byte aligned and belong to execution.device(). The residual is
+ * disjoint from the output's bounding byte extent (M-1)*nb[1]+2*H. Writes every output
+ * element, preserving both the residual and any column padding. Uses no workspace
+ * and supports Graph capture/replay with current contents at the bound addresses.
+ */
+void hc_stream_mean(const Tensor& residual, Tensor& output, CudaExecutionView execution);
+
+/**
  * hc_combine followed by hc_grouped_rmsnorm. Normalization consumes the actual BF16
  * updated_residual words. The offset gain 1+next_norm_weight is not rounded to BF16.
  *
@@ -193,5 +207,45 @@ void hc_mix(const Tensor& normalized, const HcFp8FinalMixWeights& weights, Memor
 [[nodiscard]] std::size_t hc_mix_workspace_capacity_bytes(const HcBf16FinalMixProfile& profile,
                                                           std::int32_t min_tokens,
                                                           std::int32_t max_tokens);
+
+/**
+ * Fused hc_combine_norm followed by FP8 hc_mix without materializing the public
+ * normalized four-stream intermediate.
+ *
+ * Computes exact BF16 updated_residual[d,s,m] = residual[d,s,m] + prev[s,m]*block_output[d,m]
+ * (with prev=1 for the unit-weight overloads), then applies stream-wise offset RMSNorm
+ * consuming the actual BF16 updated_residual words and mixes through FP8 down/up (and BF16
+ * injection for block forms). updated_residual may exactly alias residual or be disjoint;
+ * all other input/output/workspace overlap rules match hc_combine_norm and hc_mix.
+ */
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block_output,
+                         const Tensor& previous_injection, const Tensor& next_norm_weight,
+                         float epsilon, const HcFp8MixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated_residual, Tensor& block_input, Tensor& next_injection,
+                         CudaExecutionView execution);
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block_output,
+                         const Tensor& next_norm_weight, float epsilon,
+                         const HcFp8MixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated_residual, Tensor& block_input, Tensor& next_injection,
+                         CudaExecutionView execution);
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block_output,
+                         const Tensor& previous_injection, const Tensor& next_norm_weight,
+                         float epsilon, const HcFp8FinalMixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated_residual, Tensor& sample_hidden,
+                         CudaExecutionView execution);
+void hc_combine_norm_mix(const Tensor& residual, const Tensor& block_output,
+                         const Tensor& next_norm_weight, float epsilon,
+                         const HcFp8FinalMixWeights& weights, MemoryArena& workspace,
+                         Tensor& updated_residual, Tensor& sample_hidden,
+                         CudaExecutionView execution);
+
+[[nodiscard]] std::size_t hc_combine_norm_mix_workspace_capacity_bytes(
+    const HcFp8MixWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
+[[nodiscard]] std::size_t hc_combine_norm_mix_workspace_capacity_bytes(
+    const HcFp8FinalMixWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
+[[nodiscard]] std::size_t hc_combine_norm_mix_workspace_capacity_bytes(
+    const HcFp8MixProfile& profile, std::int32_t min_tokens, std::int32_t max_tokens);
+[[nodiscard]] std::size_t hc_combine_norm_mix_workspace_capacity_bytes(
+    const HcFp8FinalMixProfile& profile, std::int32_t min_tokens, std::int32_t max_tokens);
 
 } // namespace ninfer::ops

@@ -31,7 +31,7 @@ about 63.3 GiB of Host expert backing plus runtime and system memory. On RTX PRO
 selected weights stay resident on the GPU when the startup budget permits. Spark product activation
 is deferred in this fork; see [upstream ports](maintainer/upstream-ports.md). PLE reads its
 NF4 rows from the artifact on disk. Add `--vision` for image/video messages. Native MTP supports
-`--spec mtp --draft-tokens 1..5` with either Text or Vision. The default shares the main BF16 head;
+`--spec mtp --draft-tokens 1..7` with either Text or Vision. The default shares the main BF16 head;
 `--proposal-head optimized` selects the additional full-vocabulary Q4 head when included during
 [conversion](weight-conversion.md). MTP's own experts remain on GPU. Serving uses the same execution path;
 offline causal scoring remains text-only without speculative decoding. Use `--no-cuda-graph`
@@ -51,6 +51,24 @@ scope, state handling and resource limits.
   --vision --max-context 32768 --prefill-chunk 4096 --kv-dtype fp8 \
   --messages examples/cli/messages/image_chart.json --no-thinking --temperature 0 --max-tokens 64
 ```
+
+## Muse Glimmer 1.5 30B
+
+After [conversion](weight-conversion.md#muse-glimmer-15-30b), select the draft component
+with `--spec dflash2 --draft-tokens 1..15 --proposal-head full`. Omit those flags for the
+target alone. Select `--vision` for images and videos. Both KV stores require `bf16`.
+
+```bash
+build/apps/ninfer out/muse-full.ninfer \
+  --max-context 4096 --prefill-chunk 256 --context-capacity 1GiB \
+  --kv-dtype bf16 --swa-kv-dtype bf16 \
+  --spec dflash2 --draft-tokens 7 --proposal-head full \
+  --no-thinking --temperature 0 --max-tokens 24 \
+  --prompt "What is 6 times 7? Reply with digits only."
+```
+
+`--no-thinking` starts a direct answer when no tools are present. The
+[frontend guide](maintainer/muse-glimmer.md) describes reasoning levels and tool routing.
 
 ## Text input
 
@@ -195,7 +213,7 @@ output capacity for the inserted suffix and the answer:
 GPU residency is frozen when the Engine starts:
 
 - no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head;
-- `--spec mtp`, `--spec dflash` (35B-A3B), `--spec dflash2` (Qwen3.8-27B) and `--spec dspark`
+- `--spec mtp`, `--spec dflash` (35B-A3B), `--spec dflash2` (Qwen3.8-27B and Muse Glimmer 1.5) and `--spec dspark`
   (Inkling-2-Mini, 1..7 drafts, full proposal head) load only
   the selected speculative backend;
 - a speculative backend with the full proposal head omits the optimized proposal head;
@@ -273,14 +291,34 @@ long-decode, and long-context inputs.
 
 ## Speculative decoding
 
-Speculative decoding is disabled by default. Select MTP with one to five draft positions, or the
+Speculative decoding is disabled by default. Select MTP with one to five draft positions (up to seven on Qwen4Exp), or the
 35B-A3B DFlash or Qwen3.8-27B DFlash2 backend with one to fifteen. Both masked-draft backends
 may be combined with `--vision`.
 `--proposal-head optimized` selects the optimized proposal head when the architecture and artifact provide it,
 and requires a selected backend.
 
 Flash Next supports native MTP with the shared BF16 head or an optimized full-vocabulary Q4 head.
-It does not support DFlash or DFlash2.
+Its supported speculative backend is MTP.
+
+For Qwen4-35B-A3B artifacts with the 2048-wide BF16 head and no separate proposal weights,
+`--proposal-head optimized` scores 32,768 candidate IDs per lane. These include the first 28,672
+ordinary token IDs, 33 control IDs and up to 4,063 distinct IDs from the
+prompt and committed output. The oldest dynamic ID is replaced when the tail fills. Target
+verification uses the full vocabulary.
+
+For workloads that quote their input, Qwen4-35B-A3B can also propose tokens from the
+current request's prompt and committed output. On a single GPU with resident experts, device
+PLE and CUDA Graphs, use `--spec mtp --draft-tokens 7 --proposal-head optimized --lookup-draft 8`.
+After at least eight matching suffix tokens, the engine can verify up to
+seven following tokens in one target pass. Otherwise it runs its neural drafter at up to
+two positions. Batched requests use the longer path when every row with a draft budget has a
+match. The target applies its usual vocabulary, penalties, constraints and stop handling.
+`--lookup-draft 0` is the default. Copying, editing and free generation have different
+acceptance rates. See the [PRO 6000 measurements](performance/rtx-pro-6000.md#qwen4-35b-a3b-prompt-copy-verification).
+
+The 35B-A3B NVFP4 expert geometry runs on the GPU. With a smaller card, Disk PLE and a
+bounded context pool leave more device memory for those weights. Startup offers HostExperts
+placement for profiles supported by the CPU routed-SwiGLU kernel.
 
 ```bash
 ./build/rtx5090-release/apps/ninfer models/qwen3_6_35b_a3b.ninfer \

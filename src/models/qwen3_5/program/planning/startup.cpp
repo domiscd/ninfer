@@ -444,6 +444,7 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
                                             text_buckets, batch, width, width));
                         scratch(layout,
                                 ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                    dimension(config.hidden_size),
                                     dimension(draft->attention.query_width()), width, width, batch,
                                     batch));
                     }
@@ -459,6 +460,7 @@ WorkspaceSpec build_workspace_plan(const SequencePlanImpl& plan) {
                         scratch(
                             layout,
                             ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
+                                dimension(config.hidden_size),
                                 dimension(draft->intermediate_size), width, width, batch, batch));
                     }
                     const auto mask_columns = drafts * batch;

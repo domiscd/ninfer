@@ -267,6 +267,62 @@ bool Session::capture_is_discovered_prefix(SequenceHandle h) const {
            point.evidence == SharedCandidateEvidence::EngineStructural;
 }
 
+std::optional<std::uint32_t> Session::discovered_shared_frontier(SequenceHandle h) const {
+    return impl_->sequence(h).discovered_shared_frontier;
+}
+
+std::vector<std::uint32_t> Session::upcoming_shared_captures(SequenceHandle h) const {
+    const auto& s = impl_->sequence(h);
+    std::vector<std::uint32_t> out;
+    if (!s.request->summary.publish_continuation) return out;
+    const auto current = s.continuation.metadata.main_frontier;
+    for (std::size_t i = s.next_capture; i < s.captures.size(); ++i) {
+        const auto& point = s.captures[i];
+        if (point.frontier < current || (point.frontier == current && !s.capture_pending))
+            continue;
+        if (std::find(point.roles.begin(), point.roles.end(),
+                      runtime::CheckpointRole::SharedPrefix) != point.roles.end()) {
+            out.push_back(point.frontier);
+        }
+    }
+    return out;
+}
+
+bool Session::add_shared_capture(SequenceHandle h, std::uint32_t frontier) {
+    auto& s = impl_->sequence(h);
+    if (!s.request->reuse || !s.request->summary.publish_continuation ||
+        !s.request->prompt.context_cache.automatic_checkpoints)
+        return false;
+    const auto current = s.continuation.metadata.main_frontier;
+    if (frontier <= current || frontier > s.request->summary.prompt_tokens ||
+        frontier > s.request->maximum_reuse || !s.request->can_checkpoint(frontier))
+        return false;
+    if (s.capture && s.next_capture < s.captures.size() &&
+        frontier < s.captures[s.next_capture].frontier)
+        return false;
+    auto begin = s.captures.begin() + static_cast<std::ptrdiff_t>(s.next_capture);
+    if (std::any_of(s.captures.begin(), begin,
+                    [frontier](const detail::CapturePoint& c) { return c.frontier == frontier; }))
+        return false;
+    auto it    = std::lower_bound(
+        begin, s.captures.end(), frontier,
+        [](const detail::CapturePoint& c, std::uint32_t f) { return c.frontier < f; });
+    if (it != s.captures.end() && it->frontier == frontier) {
+        const bool has_shared =
+            std::find(it->roles.begin(), it->roles.end(), runtime::CheckpointRole::SharedPrefix) !=
+            it->roles.end();
+        if (s.capture && it == begin) return has_shared;
+        it->evidence |= SharedCandidateEvidence::DefaultAutomatic;
+        if (!has_shared) it->roles.push_back(runtime::CheckpointRole::SharedPrefix);
+        return true;
+    }
+    s.captures.insert(it, {frontier,
+                           {runtime::CheckpointRole::SharedPrefix},
+                           runtime::CheckpointOrigin::Semantic,
+                           SharedCandidateEvidence::DefaultAutomatic});
+    return true;
+}
+
 bool Session::reclaim_capture_reservation(const ContextAssessment& assessment) {
     if (assessment.ready()) return false;
     for (auto& sequence : impl_->sequences) {
@@ -307,6 +363,9 @@ runtime::ContextStart Session::start_capture(SequenceHandle h) {
                                                 : s.continuation.metadata.mtp_frontier.value()));
         context::prepare_capture_state(migration, p.directory.states(), s.continuation.image,
                                        reservation.host);
+        if (const auto& group = p.plan.draft_context;
+            group && p.directory.states().device_resident(migration.state_destination().image()))
+            migration.add_state_group(s.continuation.image, group->offset, group->bytes);
         tx.snapshot.emplace(p.directory.states(), s.continuation, std::move(prefixes),
                             std::move(reservation.identity));
         p.submit_context();
@@ -353,7 +412,7 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
             write.kv_pages.resize(p.pool_count());
             ContextReleaseSet released = preparation_release;
             if (states.source_pins(image) == static_cast<std::uint32_t>(abort_writer))
-                released.merge(
+                released.append(
                     p.directory.state_release(image).replicas(context::ContextMemory::Device));
             for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
                 const auto& storage = p.directory.pool(pool);
@@ -365,10 +424,11 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
                     if (storage.pages().active_history_references(page) > 1) continue;
                     if (!storage.pages().host_replica_current(page)) ++write.kv_pages[pool];
                     if (!storage.pages().source_pins(page) && storage.pages().can_pin_source(page))
-                        released.merge(p.directory.page_release(page).replicas(
+                        released.append(p.directory.page_release(page).replicas(
                             context::ContextMemory::Device));
                 }
             }
+            released.normalize();
             checkpoint_demand.add_host(write);
             result.push_back({.action     = {runtime::PauseKind::HostSnapshot, {}},
                               .demand     = std::move(checkpoint_demand),
@@ -380,12 +440,12 @@ std::vector<PauseOption> Session::pause_options(SequenceHandle h) const {
     ContextReleaseSet released = std::move(preparation_release);
     if (states.can_release(image) ||
         (abort_writer && !states.checkpoint_references(image) && states.source_pins(image) == 1))
-        released.merge(p.directory.state_release(image));
+        released.append(p.directory.state_release(image));
     for (std::uint32_t pool = 0; pool < p.pool_count(); ++pool) {
         const auto& histories = p.directory.pool(pool).histories();
         const auto history    = s.histories[pool].handle();
         for (const auto page : histories.released_pages(history))
-            released.merge(p.directory.page_release(page));
+            released.append(p.directory.page_release(page));
         const auto retired = histories.released_histories(history);
         released.histories.insert(released.histories.end(), retired.begin(), retired.end());
     }

@@ -23,6 +23,20 @@ ConfigurationValue optional_value(const std::optional<T>& value, const char* fal
 
 const char* kv_name(KvCacheStorage storage) { return kv_cache_profile_info(storage).name; }
 
+const char* ple_placement_name(PlePlacement placement) {
+    switch (placement) {
+    case PlePlacement::Auto:
+        return "auto";
+    case PlePlacement::Device:
+        return "device";
+    case PlePlacement::Host:
+        return "host";
+    case PlePlacement::Disk:
+        return "disk";
+    }
+    return "unknown";
+}
+
 const char* effort_name(ReasoningEffort effort) {
     switch (effort) {
     case ReasoningEffort::None:
@@ -103,6 +117,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::Vision:
             value = e.enable_vision;
             break;
+        case Field::Audio:
+            value = e.embedding.enable_audio.value_or(false);
+            break;
         case Field::VisionMemoryBudget:
             value = std::uint64_t{e.vision_memory_budget_bytes};
             break;
@@ -124,6 +141,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::LinearStateDtype:
             value = std::string(linear_state_dtype_name(e.linear_state_dtype));
             break;
+        case Field::PlePlacement:
+            value = std::string(ple_placement_name(e.ple_placement));
+            break;
         case Field::ContextCapacity:
             if (e.context_capacity.mode == ContextCapacityMode::Automatic)
                 value = std::string("auto");
@@ -138,6 +158,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
                 value = std::string("default (model/placement)");
             else
                 value = std::uint64_t{e.prefill_chunk};
+            break;
+        case Field::MaxBatchTokens:
+            value = std::uint64_t{e.embedding.max_batch_tokens};
             break;
         case Field::GpuTiming:
             value = e.observability.gpu_timing;
@@ -172,6 +195,10 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::DraftTokens:
             if (e.speculative.backend == SpeculativeBackend::None) continue;
             value = std::uint64_t{e.speculative.draft_tokens};
+            break;
+        case Field::DraftModel:
+            if (e.speculative.backend == SpeculativeBackend::None) continue;
+            value = e.speculative.draft_model_path.string();
             break;
         case Field::ProposalHead:
             if (e.speculative.backend == SpeculativeBackend::None) continue;
@@ -372,6 +399,15 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
             break;
         case Field::RerankModelId:
             value = server->rerank_model_id;
+            break;
+        case Field::Overlays:
+            value = server->overlays;
+            break;
+        case Field::OverlayDir:
+            value = server->overlay_dir.string();
+            break;
+        case Field::DefaultOverlay:
+            value = server->default_overlay;
             break;
         case Field::Count:
             continue;

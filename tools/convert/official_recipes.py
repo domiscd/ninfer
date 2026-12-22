@@ -16,17 +16,23 @@ from .methods import (
     import_encoded,
     nvfp4_maxabs,
     nvfp4_batched_maxabs,
+    nvfp4_batched_mse,
     stored_scale_mse,
     u4z8_maxabs,
 )
+from .proposal import add_official_proposal
 from .recipe import AuxiliaryReference
+from .qwen4_calibrate import load_qwen4_expert_divisors
 from .sources.fp8_block import fp8_block_source
 from .sources.modelopt_nvfp4 import ModelOptNvfp4
+from .muse_glimmer import configure as muse_glimmer
 from .sources.safetensors import tensor_source
-from .sources.logical import LogicalSource
+from .sources.logical import LogicalSource, select_rows
 
 FP8_FP32 = "fp8_e4m3fn_row_fp32"
+FP8_BLOCK128 = "fp8_e4m3fn_block128x128_bf16"
 U4Z8 = "u4z8_g16_fp16"
+NF4 = "nf4_g16_e4m3fn"
 _QWEN4_ROLES = {
     "mixer": ("text/layers/*/attention/query", "text/layers/*/attention/key", "text/layers/*/attention/output_gate", "text/layers/*/attention/value", "text/layers/*/attention/output", "text/layers/*/gdn/query", "text/layers/*/gdn/key", "text/layers/*/gdn/value", "text/layers/*/gdn/z", "text/layers/*/gdn/output"),
     "experts": ("text/layers/*/moe/experts/gate", "text/layers/*/moe/experts/up", "text/layers/*/moe/experts/down"),
@@ -47,7 +53,7 @@ def _assign(recipe, name, format, *, source=None, grouped=grouped_mse):
     recipe.assign(name, format=format, method=method, source=source)
 
 
-def _optional(model, recipe, grouped=grouped_mse):
+def _optional(model, recipe, grouped=grouped_mse, *, drafts=True):
     for name, parameter in model.parameters.items():
         if not parameter.projection:
             continue
@@ -63,7 +69,7 @@ def _optional(model, recipe, grouped=grouped_mse):
             else:
                 format = Q5
             _assign(recipe, name, format, grouped=grouped)
-        elif name.startswith(("mtp/", "dflash/", "dflash2/")):
+        elif drafts and name.startswith(("mtp/", "dflash/", "dflash2/")):
             if name.endswith(
                 (
                     "/moe/router",
@@ -76,7 +82,7 @@ def _optional(model, recipe, grouped=grouped_mse):
                 continue
             _assign(recipe, name, Q8, grouped=grouped)
     for backend in ("dflash", "dflash2"):
-        if backend not in model.components:
+        if not drafts or backend not in model.components:
             continue
         layers = model.components[backend]["config"]["num_hidden_layers"]
         for layer in range(layers):
@@ -111,6 +117,15 @@ def _dense_groupwise(model, recipe, vocabulary):
         else:
             format = Q5
         _assign(recipe, name, format)
+
+
+def lightonocr_3_0_8b(model, recipe, sources):
+    """Keep the dense Qwen3.5 OCR checkpoint in native precision, including Vision."""
+    if "vision" not in model.components or not model.config.get("tie_word_embeddings"):
+        raise ValueError("LightOnOCR requires Vision and tied vocabulary weights")
+    if "num_experts" in model.config or model.config["hidden_size"] != 1024:
+        raise ValueError("LightOnOCR-3-0.8B requires the 1024-wide dense decoder")
+    recipe.share("text/output_head", "text/token_embedding")
 
 
 def qwen3_6_27b(model, recipe, sources):
@@ -532,9 +547,10 @@ def _require_qwen4(model, *, moe: bool | None = None):
 def qwen4_allocation(model, recipe, **formats):
     """Assign formats to Qwen4 parameter roles; a recipe for a new checkpoint is one call.
 
-    ``mixer`` selects Text projections, ``experts`` and ``mtp_experts`` select native
-    batched NVFP4 banks, and ``ple`` selects the U4Z8 table. NVFP4 Uses store an explicit
-    unit global activation divisor; their K16 UE4M3 scales remain dynamic.
+    ``mixer`` selects Text projections, ``experts`` and ``mtp_experts`` select batched
+    NVFP4 or block-128x128 FP8 banks, and ``ple`` selects U4Z8 or paged NF4 tables. NVFP4
+    Uses store an explicit unit global activation divisor; their K16 UE4M3 scales remain
+    dynamic.
     """
     _require_qwen4(model)
     for role, format in formats.items():
@@ -549,8 +565,14 @@ def qwen4_allocation(model, recipe, **formats):
         if format is None or not names:
             continue
         if role == "ple":
-            if format != U4Z8:
-                raise ValueError("PLE tables use u4z8_g16_fp16")
+            if format == U4Z8:
+                ple_method = u4z8_maxabs
+            elif format == NF4:
+                ple_method = stored_scale_mse
+            else:
+                raise ValueError(
+                    f"PLE tables use {U4Z8!r} or {NF4!r}, got {format!r}"
+                )
             shape = tuple(model.config["ple_shard_shape"])
             size = prod(shape)
             for name in names:
@@ -561,10 +583,12 @@ def qwen4_allocation(model, recipe, **formats):
                         lambda a, b, parent=source, origin=origin:
                             parent.values(origin + a, origin + b))
                     recipe.parent([(name, origin, origin + size, fragment)], shape=shape,
-                                  format=U4Z8, method=u4z8_maxabs, order=(4, shard))
+                                  format=format, method=ple_method, order=(4, shard))
         elif role.endswith("experts"):
-            if format != "nvfp4":
-                raise ValueError("expert banks use nvfp4")
+            if format not in ("nvfp4", FP8_BLOCK128):
+                raise ValueError(
+                    f"expert banks use 'nvfp4' or {FP8_BLOCK128!r}, got {format!r}"
+                )
             roots = sorted({name.rsplit("/", 1)[0] + "/" for name in names})
             e, h, i = (model.config[key] for key in
                        ("num_experts", "hidden_size", "moe_intermediate_size"))
@@ -583,15 +607,22 @@ def qwen4_allocation(model, recipe, **formats):
                         (down if part == "down" else gate_up).append(
                             (name, first, last, fragment))
                 for parts, shape in ((gate_up, (e, 2 * i, h)), (down, (e, h, i))):
-                    recipe.parent(parts, shape=shape, format="nvfp4",
-                                  method=nvfp4_batched_maxabs,
-                                  layout="batched_block_scale_k16_m128x4_v1")
+                    if format == "nvfp4":
+                        recipe.parent(parts, shape=shape, format="nvfp4",
+                                      method=nvfp4_batched_maxabs,
+                                      layout="batched_block_scale_k16_m128x4_v1")
+                    else:
+                        recipe.parent(parts, shape=shape, format=FP8_BLOCK128,
+                                      method=fp8_block_maxabs)
                 for part in ("gate", "up", "down"):
                     name = root + part
                     for input_name in model.parameters[name].inputs:
-                        recipe.use(name, input_name, activation_policy="AllowA4",
-                            auxiliaries={"activation_input_divisor":
-                                         AuxiliaryValue.activation_scale(1.0)})
+                        if format == "nvfp4":
+                            recipe.use(name, input_name, activation_policy="AllowA4",
+                                auxiliaries={"activation_input_divisor":
+                                             AuxiliaryValue.activation_scale(1.0)})
+                        else:
+                            recipe.use(name, input_name, activation_policy="AllowA8")
         elif format in (FP8, FP8_FP32):
             recipe.assign(names, format=format, method=fp8_row_maxabs, activation_policy="AllowA8")
             if role == "mixer":
@@ -635,6 +666,738 @@ def qwen3_8_flash_next_mixed(model, recipe, sources):
     if "mtp" in model.components:
         recipe.share("mtp/token_embedding", "text/token_embedding")
         recipe.share("mtp/output_head", "text/output_head")
+
+
+def _qwen4_35b_a3b(model, recipe, *, experts: str, ple: str):
+    _require_qwen4(model, moe=True)
+    recipe.place("text/*", (0,))
+    for component in ("vision", "mtp"):
+        if component in model.components:
+            recipe.place(component + "/*", (1 if component == "vision" else 2, 0))
+    qwen4_allocation(
+        model,
+        recipe,
+        mixer=FP8_FP32,
+        experts=experts,
+        mtp_experts=experts,
+        ple=ple,
+    )
+    if "mtp" in model.components:
+        recipe.share("mtp/token_embedding", "text/token_embedding")
+        recipe.share("mtp/output_head", "text/output_head")
+
+
+def qwen4_35b_a3b_pro6000_fp8(model, recipe, sources):
+    """Qwen4-35B-A3B for 96 GB RTX PRO 6000: block-128x128 FP8 experts, FP8 mixers, paged NF4 PLE."""
+    _qwen4_35b_a3b(model, recipe, experts=FP8_BLOCK128, ple=NF4)
+
+
+def qwen4_35b_a3b_pro6000_nvfp4(model, recipe, sources):
+    """Qwen4-35B-A3B for RTX PRO 6000 / RTX 5090: NVFP4 experts, FP8 mixers, paged NF4 PLE."""
+    _qwen4_35b_a3b(model, recipe, experts="nvfp4", ple=NF4)
+
+
+def qwen4_35b_a3b_rtx5090_nvfp4(model, recipe, sources):
+    """Qwen4-35B-A3B for 32 GB RTX 5090: NVFP4 experts, FP8 mixers, U4Z8 G16 disk PLE."""
+    _qwen4_35b_a3b(model, recipe, experts="nvfp4", ple=U4Z8)
+
+
+def _qwen4_dflash2(model, recipe):
+    """Configure optional DFlash2 companion for Qwen4-35B-A3B with shared FP8 vocabulary."""
+    if "dflash2" not in model.components:
+        return
+    recipe.place("dflash2/*", (2, 3))
+    for name, parameter in model.parameters.items():
+        if not name.startswith("dflash2/"):
+            continue
+        if name in (
+            "dflash2/candidate_selector/predecessor_codebook",
+            "dflash2/candidate_selector/successor_codebook",
+        ):
+            _assign(recipe, name, Q8)
+            continue
+        if not parameter.projection:
+            continue
+        if name in ("dflash2/token_embedding", "dflash2/output_head") or name.endswith(
+            (
+                "/attention/context_key",
+                "/attention/context_value",
+                "/attention_conv/kernel_projection",
+                "/mlp_conv/kernel_projection",
+                "/candidate_selector/hidden_projection",
+            )
+        ):
+            continue
+        _assign(recipe, name, Q8)
+    for role in ("token_embedding", "output_head"):
+        recipe.share("dflash2/" + role, "text/" + role)
+    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+    for layer in range(layers):
+        prefix = f"dflash2/layers/{layer}/attention/"
+        for role in ("key", "value"):
+            recipe.share(prefix + "context_" + role, prefix + role)
+
+
+def qwen4_35b_a3b_pro6000_turbo_nvfp4(model, recipe, sources):
+    """Qwen4-35B-A3B PRO 6000 Turbo FP8 + Calibrated W4A4 NVFP4 recipe.
+
+    Eliminates BF16 decode bandwidth bottlenecks on 96 GB RTX PRO 6000 (188 SMs):
+      - Calibrated W4A4 NVFP4 routed experts (AllowA4; offline divisors from --source
+        calibration=PATH when supplied, or explicit unit 1.0 fallback when omitted).
+      - Row-scaled FP8 (fp8_e4m3fn_row_bf16) for lm_head, token_embedding, all 81 HC
+        down/up mixers, 40L shared experts (gate/up/down), and MTP dense projections.
+      - Row-scaled FP8 (fp8_e4m3fn_row_fp32) for GDN/QSA mixers including QSA index_q/k.
+      - Quantized 27-layer Vision encoder (Q6 patch_embedding, Q4 QKV/fc1, Q5 attn
+        output/fc2, Q8 merger; ~0.26 GiB vs ~0.83 GiB BF16, matching upstream).
+      - Precision-critical BF16/FP32 retained for all RMSNorms, Vision norms/biases/
+        position_embedding, HC inject weights, MoE router/shared_score, GDN a/b
+        projections & conv1d/a_log/dt_bias, and PLE projections & conv1d.
+      - Paged NF4 PLE (Device resident on 96 GB PRO 6000; Host RAM on 32 GB RTX 5090).
+      - Optional MTP and DFlash2 companions sharing the FP8 token_embedding & lm_head.
+    """
+    _require_qwen4(model, moe=True)
+    cfg = model.config
+    num_layers = cfg["num_hidden_layers"]
+    e, h, i = (
+        cfg["num_experts"],
+        cfg["hidden_size"],
+        cfg["moe_intermediate_size"],
+    )
+
+    recipe.provenance.update(
+        mapping="qwen4_pro6000_turbo_v1",
+        stored_scale_mse="g16_fp64_exhaustive_e4m3fn_v1",
+        nvfp4_matrix_divisor="per-expert RN_FP32(2688 / amax), 1 for a zero matrix",
+        q_gate_order="all_query_heads_then_all_gate_heads",
+        convolution_order="tap_channel",
+    )
+
+    _optional(model, recipe, drafts=False)
+    recipe.place("text/*", (0,))
+    for component, order in (("vision", (1, 0)), ("mtp", (2, 0))):
+        if component in model.components:
+            recipe.place(component + "/*", order)
+    _qwen4_dflash2(model, recipe)
+
+    # 1. Row-scaled FP8 vocabulary (cuts lm_head DRAM 1,017 MB -> 509 MB).
+    recipe.assign("text/token_embedding", format=FP8, method=fp8_row_maxabs)
+    recipe.assign(
+        "text/output_head",
+        format=FP8,
+        method=fp8_row_maxabs,
+        activation_policy="AllowA8",
+    )
+
+    # 2. Row-scaled FP8 (BF16 row scale) for 81 HC down/up, 40L shared experts, and MTP dense.
+    #    Keep HC inject, MoE router, and MoE shared_score in precision-critical BF16.
+    for name, parameter in model.parameters.items():
+        if not name.startswith(("text/", "mtp/")) or not parameter.projection:
+            continue
+        if name.endswith(("_hc/down", "_hc/up")):
+            recipe.assign(
+                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+            )
+            if name.endswith("_hc/down"):
+                recipe.separate(name)
+        elif name.endswith("_hc/inject"):
+            recipe.separate(name)
+        elif "/moe/shared/" in name:
+            recipe.assign(
+                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+            )
+        elif name.endswith(("/fc_embedding", "/fc_hidden")):
+            recipe.assign(
+                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+            )
+
+    # Pack MoE BF16 (router, shared_score) and FP8 (shared/gate, shared/up) cleanly per layer.
+    moe_prefixes = [f"text/layers/{l}/moe/" for l in range(num_layers)]
+    if "mtp" in model.components:
+        moe_prefixes.append("mtp/layers/0/moe/")
+    for prefix in moe_prefixes:
+        if prefix + "router" in model.parameters and prefix + "shared_score" in model.parameters:
+            recipe.group((prefix + "router", prefix + "shared_score"))
+        if prefix + "shared/gate" in model.parameters and prefix + "shared/up" in model.parameters:
+            recipe.group((prefix + "shared/gate", prefix + "shared/up"))
+
+    # 3. Row-scaled FP8 (FP32 row scale) for GDN & QSA mixers, INCLUDING QSA index_q/k.
+    #    GDN a_projection & b_projection remain precision-critical BF16.
+    mixer_roles = (
+        "/gdn/query",
+        "/gdn/key",
+        "/gdn/value",
+        "/gdn/z",
+        "/gdn/output",
+        "/attention/query",
+        "/attention/output_gate",
+        "/attention/key",
+        "/attention/value",
+        "/attention/index_query",
+        "/attention/index_key",
+        "/attention/output",
+    )
+    mixer_names = [
+        name
+        for name, parameter in model.parameters.items()
+        if name.startswith(("text/layers/", "mtp/layers/"))
+        and parameter.projection
+        and name.endswith(mixer_roles)
+    ]
+    if mixer_names:
+        recipe.assign(
+            mixer_names,
+            format=FP8_FP32,
+            method=fp8_row_maxabs,
+            activation_policy="AllowA8",
+        )
+    for name in mixer_names:
+        if not name.endswith("/attention/query"):
+            continue
+        root = name.removesuffix("query")
+        if root.startswith(("text/", "mtp/")):
+            # Pack QSA (query, output_gate, key, value) and FP8 (index_query, index_key).
+            for roles in (
+                ("query", "output_gate", "key", "value"),
+                ("index_query", "index_key"),
+            ):
+                params = [model.parameters[root + part] for part in roles]
+                recipe.parent(
+                    [(p.name, 0, prod(p.shape), p.source) for p in params],
+                    shape=(sum(p.shape[0] for p in params), params[0].shape[1]),
+                    format=FP8_FP32,
+                    method=fp8_row_maxabs,
+                )
+
+    # 4. Batched NVFP4 routed experts (AllowA4) with offline W4A4 activation calibration.
+    cal_path = None
+    if sources is not None:
+        if hasattr(sources, "path") and "calibration" in sources:
+            cal_path = sources.path("calibration")
+        elif isinstance(sources, dict) and "calibration" in sources:
+            cal_path = sources["calibration"]
+
+    has_mtp = "mtp" in model.components
+    text_div_bytes = None
+    mtp_div_bytes = None
+    if cal_path is not None:
+        text_div_bytes, mtp_div_bytes, cal_meta = load_qwen4_expert_divisors(
+            cal_path, num_layers, include_mtp=has_mtp
+        )
+        recipe.auxiliary_tensor(
+            "expert_activation_divisors",
+            AuxiliaryValue("fp32", (num_layers, 2), text_div_bytes),
+        )
+        if mtp_div_bytes is not None:
+            recipe.auxiliary_tensor(
+                "mtp_expert_activation_divisors",
+                AuxiliaryValue("fp32", (1, 2), mtp_div_bytes),
+            )
+        recipe.provenance["expert_activation_calibration"] = cal_meta
+    else:
+        recipe.provenance["expert_activation_calibration"] = "uncalibrated_unit_divisor"
+
+    width = i * h
+    expert_roots = [f"text/layers/{l}/moe/experts/" for l in range(num_layers)]
+    if has_mtp:
+        expert_roots.append("mtp/layers/0/moe/experts/")
+
+    for root in expert_roots:
+        gate_up, down = [], []
+        for expert in range(e):
+            first, last = expert * width, (expert + 1) * width
+            for part in ("gate", "up", "down"):
+                name = root + part
+                source = model.parameters[name].source
+                shape = (h, i) if part == "down" else (i, h)
+                fragment = LogicalSource(
+                    shape,
+                    source.label + f"/expert/{expert}",
+                    lambda a, b, parent=source, origin=first: parent.values(
+                        origin + a, origin + b
+                    ),
+                )
+                (down if part == "down" else gate_up).append((name, first, last, fragment))
+        is_text = root.startswith("text/")
+        layer_idx = int(root.split("/")[2]) if is_text else 0
+        for order_idx, (parts, shape) in enumerate(((gate_up, (e, 2 * i, h)), (down, (e, h, i)))):
+            recipe.parent(
+                parts,
+                shape=shape,
+                format="nvfp4",
+                method=nvfp4_batched_maxabs,
+                layout="batched_block_scale_k16_m128x4_v1",
+                order=(3, layer_idx, order_idx) if is_text else (2, 1, order_idx),
+            )
+        for part in ("gate", "up", "down"):
+            name = root + part
+            role_idx = int(part == "down")
+            if is_text and text_div_bytes is not None:
+                aux = AuxiliaryReference(
+                    "expert_activation_divisors",
+                    2 * layer_idx + role_idx,
+                    2 * layer_idx + role_idx + 1,
+                )
+            elif not is_text and mtp_div_bytes is not None:
+                aux = AuxiliaryReference(
+                    "mtp_expert_activation_divisors", role_idx, role_idx + 1
+                )
+            else:
+                aux = AuxiliaryValue.activation_scale(1.0)
+            for input_name in model.parameters[name].inputs:
+                recipe.use(
+                    name,
+                    input_name,
+                    activation_policy="AllowA4",
+                    auxiliaries={"activation_input_divisor": aux},
+                )
+
+    # 5. Resident Device Paged NF4 PLE for 96 GB RTX PRO 6000.
+    qwen4_allocation(model, recipe, ple=NF4)
+
+    # 6. Share FP8 vocabulary with MTP when present.
+    if has_mtp:
+        recipe.share("mtp/token_embedding", "text/token_embedding")
+        recipe.share("mtp/output_head", "text/output_head")
+
+
+# GSQ-RCO sensitivity partitions for Qwen4-35B-A3B (40 layers: 30 GDN, 10 QSA at l % 4 == 3).
+_QWEN4_RCO_BALANCED_FP8_MOE_LAYERS = frozenset(
+    {15, 16, 19, 20, 21, 24, 25, 27, 29, 30, 32, 33, 35, 36, 38, 39}
+)
+_QWEN4_RCO_BALANCED_NVFP4_A16_LAYERS = frozenset({7, 10, 17, 23, 26, 31, 34, 37})
+_QWEN4_RCO_BALANCED_QSA_QGKV_BF16_LAYERS = frozenset({11, 15, 19, 23})
+_QWEN4_RCO_BALANCED_QSA_OUT_BF16_LAYERS = frozenset({3, 7, 11, 15, 19, 23})
+_QWEN4_RCO_BALANCED_GDN_IN_Q8_LAYERS = frozenset(
+    {5, 10, 12, 13, 14, 16, 17, 18, 20, 21, 22, 24, 25, 28}
+)
+_QWEN4_RCO_BALANCED_GDN_OUT_BF16_LAYERS = frozenset({9, 12, 14, 16, 17, 22, 24, 25, 37})
+_QWEN4_RCO_BALANCED_GDN_OUT_Q8_LAYERS = frozenset(
+    {0, 5, 6, 13, 18, 20, 21, 26, 29, 36, 38}
+)
+
+_QWEN4_RCO_QUALITY_FP8_MOE_LAYERS = frozenset(
+    {
+        7, 10, 15, 16, 17, 19, 20, 21, 23, 24, 25, 26,
+        27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+    }
+)
+
+_QWEN4_RCO_ASYM_Q4_Q6_MOE_LAYERS = frozenset(
+    {8, 10, 14, 15, 16, 17, 18, 19, 20, 23, 24, 25, 26, 29, 30, 31, 32, 33, 35, 39}
+)
+_QWEN4_RCO_ASYM_QSA_QGKV_BF16_LAYERS = frozenset({15, 19, 23})
+_QWEN4_RCO_ASYM_QSA_OUT_BF16_LAYERS = frozenset({3, 11, 15, 19, 23})
+_QWEN4_RCO_ASYM_GDN_IN_Q8_LAYERS = frozenset({12, 14, 16, 17, 18, 21, 22, 24, 25})
+_QWEN4_RCO_ASYM_GDN_OUT_BF16_LAYERS = frozenset({9, 14, 16, 22, 24, 25})
+
+
+def _qwen4_35b_a3b_rco(
+    model,
+    recipe,
+    sources,
+    *,
+    mapping: str,
+    moe_mode_for_layer,
+    mtp_moe_mode: str,
+    qsa_qgkv_bf16_layers,
+    qsa_out_bf16_layers,
+    gdn_in_q8_layers,
+    gdn_out_bf16_layers,
+    gdn_out_q8_layers,
+    mtp_bf16_dense: bool,
+):
+    """Shared builder for GSQ-RCO-guided Blackwell mixed-precision Qwen4-35B-A3B recipes."""
+    _require_qwen4(model, moe=True)
+    cfg = model.config
+    num_layers = cfg["num_hidden_layers"]
+    layer_types = cfg["layer_types"]
+    e, h, i = (
+        cfg["num_experts"],
+        cfg["hidden_size"],
+        cfg["moe_intermediate_size"],
+    )
+    has_mtp = "mtp" in model.components
+
+    recipe.provenance.update(
+        mapping=mapping,
+        stored_scale_mse="g16_fp64_exhaustive_e4m3fn_v1",
+        nvfp4_matrix_divisor="per-expert RN_FP32(2688 / amax), 1 for a zero matrix",
+        nvfp4_batched_method="nvfp4_batched_mse",
+        q_gate_order="all_query_heads_then_all_gate_heads",
+        convolution_order="tap_channel",
+    )
+
+    _optional(model, recipe, drafts=False)
+    recipe.place("text/*", (0,))
+    for component, order in (("vision", (1, 0)), ("mtp", (2, 0))):
+        if component in model.components:
+            recipe.place(component + "/*", order)
+    _qwen4_dflash2(model, recipe)
+
+    # 1. Precision spine: BF16 token_embedding (exact input, zero decode BW cost) and
+    #    FP8_E4M3FN_ROW_BF16 output_head (preserves DFlash2 ProposalHead::Optimized shortlist
+    #    and MTP linear_topk while halving lm_head decode bandwidth).
+    recipe.assign(
+        "text/output_head",
+        format=FP8,
+        method=fp8_row_maxabs,
+        activation_policy="AllowA8",
+    )
+
+    # 2. Hyper-Connections: keep text/final_hc and mtp/final_hc in BF16 (exact final combine);
+    #    quantize the 80 text layer HCs (and optionally MTP layer HCs/fc) to FP8_E4M3FN_ROW_BF16
+    #    so fused hc_combine_norm_mix stays active while HC inject weights remain BF16.
+    hc_layer_prefixes = [f"text/layers/{layer}/" for layer in range(num_layers)]
+    if has_mtp and not mtp_bf16_dense:
+        hc_layer_prefixes.append("mtp/layers/0/")
+        for dense_name in ("mtp/fc_embedding", "mtp/fc_hidden"):
+            if dense_name in model.parameters:
+                recipe.assign(
+                    dense_name,
+                    format=FP8,
+                    method=fp8_row_maxabs,
+                    activation_policy="AllowA8",
+                )
+    for prefix in hc_layer_prefixes:
+        for block in ("attention_hc/", "moe_hc/"):
+            root = prefix + block
+            recipe.assign(
+                (root + "down", root + "up"),
+                format=FP8,
+                method=fp8_row_maxabs,
+                activation_policy="AllowA8",
+            )
+            recipe.separate((root + "down", root + "inject"))
+
+    # 3. Per-layer dense mixers (GDN & QSA).
+    #    GDN input (12288x2048) supports Q8_G32_FP16 or FP8_E4M3FN_ROW_FP32 (no BF16 kernel).
+    #    Main QSA always uses PackedQsaProjectionProfile: (query, output_gate, key, value)
+    #    [9216x2048] + separate (index_query, index_key) [640x2048] in BF16.
+    def _pack_qsa_layer(root: str, *, qgkv_bf16: bool, out_bf16: bool):
+        qgkv_fmt = "bf16" if qgkv_bf16 else FP8_FP32
+        qgkv_method = cast_direct if qgkv_bf16 else fp8_row_maxabs
+        qgkv_policy = "A16Only" if qgkv_bf16 else "AllowA8"
+        for roles, stored, method, policy in (
+            (("query", "output_gate", "key", "value"), qgkv_fmt, qgkv_method, qgkv_policy),
+            (("index_query", "index_key"), "bf16", cast_direct, "A16Only"),
+        ):
+            params = [model.parameters[root + part] for part in roles]
+            recipe.parent(
+                [(p.name, 0, prod(p.shape), p.source) for p in params],
+                shape=(sum(p.shape[0] for p in params), params[0].shape[1]),
+                format=stored,
+                method=method,
+            )
+            for p in params:
+                for inp in p.inputs:
+                    recipe.use(p.name, inp, activation_policy=policy)
+        out_name = root + "output"
+        if not out_bf16:
+            recipe.assign(
+                out_name,
+                format=FP8_FP32,
+                method=fp8_row_maxabs,
+                activation_policy="AllowA8",
+            )
+
+    for layer, kind in enumerate(layer_types):
+        prefix = f"text/layers/{layer}/"
+        if kind == "linear_attention":
+            gdn_in = tuple(prefix + "gdn/" + r for r in ("query", "key", "value", "z"))
+            if layer in gdn_in_q8_layers:
+                recipe.assign(gdn_in, format=Q8, method=grouped_mse, activation_policy="A16Only")
+            else:
+                recipe.assign(
+                    gdn_in,
+                    format=FP8_FP32,
+                    method=fp8_row_maxabs,
+                    activation_policy="AllowA8",
+                )
+            gdn_out = prefix + "gdn/output"
+            if layer in gdn_out_bf16_layers:
+                pass
+            elif layer in gdn_out_q8_layers:
+                recipe.assign(gdn_out, format=Q8, method=grouped_mse, activation_policy="A16Only")
+            else:
+                recipe.assign(
+                    gdn_out,
+                    format=FP8_FP32,
+                    method=fp8_row_maxabs,
+                    activation_policy="AllowA8",
+                )
+        else:
+            _pack_qsa_layer(
+                prefix + "attention/",
+                qgkv_bf16=layer in qsa_qgkv_bf16_layers,
+                out_bf16=layer in qsa_out_bf16_layers,
+            )
+
+    if has_mtp and not mtp_bf16_dense:
+        _pack_qsa_layer("mtp/layers/0/attention/", qgkv_bf16=False, out_bf16=False)
+
+    # 4. Per-layer MoE routed + coupled shared experts.
+    #    - fp8_block128: FP8_E4M3FN_BLOCK128X128_BF16 (AllowA8) + mandatory BF16 shared.
+    #    - nvfp4_a16:    NVFP4 nvfp4_batched_mse (A16Only) + BF16 shared.
+    #    - nvfp4_a4:     NVFP4 nvfp4_batched_mse (AllowA4) + BF16 shared.
+    #    - q4_q6:        Q4_G64_FP16 gate/up + Q6_G64_FP16 down (grouped_mse, A16Only)
+    #                    + mandatory Q8_G32_FP16 shared.
+    layer_modes = [moe_mode_for_layer(layer) for layer in range(num_layers)]
+    any_text_a4 = any(mode == "nvfp4_a4" for mode in layer_modes)
+    any_mtp_a4 = has_mtp and mtp_moe_mode == "nvfp4_a4"
+
+    cal_path = None
+    if (any_text_a4 or any_mtp_a4) and sources is not None:
+        if hasattr(sources, "path") and "calibration" in sources:
+            cal_path = sources.path("calibration")
+        elif isinstance(sources, dict) and "calibration" in sources:
+            cal_path = sources["calibration"]
+
+    text_div_bytes = None
+    mtp_div_bytes = None
+    if cal_path is not None:
+        text_div_bytes, mtp_div_bytes, cal_meta = load_qwen4_expert_divisors(
+            cal_path, num_layers, include_mtp=has_mtp
+        )
+        if any_text_a4:
+            recipe.auxiliary_tensor(
+                "expert_activation_divisors",
+                AuxiliaryValue("fp32", (num_layers, 2), text_div_bytes),
+            )
+        if any_mtp_a4 and mtp_div_bytes is not None:
+            recipe.auxiliary_tensor(
+                "mtp_expert_activation_divisors",
+                AuxiliaryValue("fp32", (1, 2), mtp_div_bytes),
+            )
+        recipe.provenance["expert_activation_calibration"] = cal_meta
+    elif any_text_a4 or any_mtp_a4:
+        recipe.provenance["expert_activation_calibration"] = "uncalibrated_unit_divisor"
+    else:
+        recipe.provenance["expert_activation_calibration"] = "not_required_a16_fp8"
+
+    width = i * h
+    moe_entries = [
+        (f"text/layers/{layer}/moe/", True, layer, layer_modes[layer])
+        for layer in range(num_layers)
+    ]
+    if has_mtp:
+        moe_entries.append(("mtp/layers/0/moe/", False, 0, mtp_moe_mode))
+
+    for moe_prefix, is_text, layer_idx, mode in moe_entries:
+        if mode not in ("fp8_block128", "nvfp4_a16", "nvfp4_a4", "q4_q6"):
+            raise ValueError(f"{moe_prefix}: unsupported RCO MoE mode {mode!r}")
+
+        # Always keep BF16 (router, shared_score) and (shared/gate, shared/up) cleanly packed.
+        if moe_prefix + "router" in model.parameters and moe_prefix + "shared_score" in model.parameters:
+            recipe.group((moe_prefix + "router", moe_prefix + "shared_score"))
+        if mode == "q4_q6":
+            for role in ("shared/gate", "shared/up", "shared/down"):
+                recipe.assign(
+                    moe_prefix + role,
+                    format=Q8,
+                    method=grouped_mse,
+                    activation_policy="A16Only",
+                )
+        if moe_prefix + "shared/gate" in model.parameters and moe_prefix + "shared/up" in model.parameters:
+            recipe.group((moe_prefix + "shared/gate", moe_prefix + "shared/up"))
+
+        root = moe_prefix + "experts/"
+        gate_up, down = [], []
+        for expert in range(e):
+            first, last = expert * width, (expert + 1) * width
+            for part in ("gate", "up", "down"):
+                name = root + part
+                source = model.parameters[name].source
+                shape = (h, i) if part == "down" else (i, h)
+                fragment = LogicalSource(
+                    shape,
+                    source.label + f"/expert/{expert}",
+                    lambda a, b, parent=source, origin=first: parent.values(
+                        origin + a, origin + b
+                    ),
+                )
+                (down if part == "down" else gate_up).append((name, first, last, fragment))
+
+        order_prefix = (3, layer_idx) if is_text else (2, 1)
+        if mode == "fp8_block128":
+            for order_idx, (parts, shape) in enumerate(
+                ((gate_up, (e, 2 * i, h)), (down, (e, h, i)))
+            ):
+                recipe.parent(
+                    parts,
+                    shape=shape,
+                    format=FP8_BLOCK128,
+                    method=fp8_block_maxabs,
+                    order=(*order_prefix, order_idx),
+                )
+            for part in ("gate", "up", "down"):
+                name = root + part
+                for inp in model.parameters[name].inputs:
+                    recipe.use(name, inp, activation_policy="AllowA8")
+        elif mode in ("nvfp4_a16", "nvfp4_a4"):
+            for order_idx, (parts, shape) in enumerate(
+                ((gate_up, (e, 2 * i, h)), (down, (e, h, i)))
+            ):
+                recipe.parent(
+                    parts,
+                    shape=shape,
+                    format="nvfp4",
+                    method=nvfp4_batched_mse,
+                    layout="batched_block_scale_k16_m128x4_v1",
+                    order=(*order_prefix, order_idx),
+                )
+            policy = "AllowA4" if mode == "nvfp4_a4" else "A16Only"
+            for part in ("gate", "up", "down"):
+                name = root + part
+                aux_dict = None
+                if mode == "nvfp4_a4":
+                    role_idx = int(part == "down")
+                    if is_text and text_div_bytes is not None:
+                        aux = AuxiliaryReference(
+                            "expert_activation_divisors",
+                            2 * layer_idx + role_idx,
+                            2 * layer_idx + role_idx + 1,
+                        )
+                    elif not is_text and mtp_div_bytes is not None:
+                        aux = AuxiliaryReference(
+                            "mtp_expert_activation_divisors", role_idx, role_idx + 1
+                        )
+                    else:
+                        aux = AuxiliaryValue.activation_scale(1.0)
+                    aux_dict = {"activation_input_divisor": aux}
+                for inp in model.parameters[name].inputs:
+                    recipe.use(name, inp, activation_policy=policy, auxiliaries=aux_dict)
+        else:
+            # Asymmetric Q4_G64 gate/up + Q6_G64 down (RowSplit rank-2 banks via grouped_mse).
+            for order_idx, (parts, shape, fmt) in enumerate(
+                ((gate_up, (e * 2 * i, h), Q4), (down, (e * h, i), Q6))
+            ):
+                recipe.parent(
+                    parts,
+                    shape=shape,
+                    format=fmt,
+                    method=grouped_mse,
+                    layout="row_split_k128_v1",
+                    order=(*order_prefix, order_idx),
+                )
+            for part in ("gate", "up", "down"):
+                name = root + part
+                for inp in model.parameters[name].inputs:
+                    recipe.use(name, inp, activation_policy="A16Only")
+
+    # 5. Paged NF4 PLE (Device resident on 96 GB PRO 6000; Host RAM / Disk on 32 GB RTX 5090).
+    qwen4_allocation(model, recipe, ple=NF4)
+
+    # 6. Share vocabulary with MTP when present.
+    if has_mtp:
+        recipe.share("mtp/token_embedding", "text/token_embedding")
+        recipe.share("mtp/output_head", "text/output_head")
+
+
+def qwen4_35b_a3b_pro6000_rco_balanced(model, recipe, sources):
+    """Qwen4-35B-A3B PRO 6000 RCO-Balanced mixed precision (~37.3 GiB incl. Device NF4 PLE).
+
+    GSQ-RCO sensitivity-guided speed/quality sweet spot for 96 GB RTX PRO 6000:
+      - Routed MoE: Top-16 hottest layers in FP8_E4M3FN_BLOCK128X128_BF16 (AllowA8),
+        next-8 warm layers in NVFP4 MSE (A16Only), bottom-16 cool layers in NVFP4 MSE
+        (AllowA4; optional --source calibration=PATH, else unit 1.0 divisor).
+      - Shared experts: BF16 on all 40 layers (required on FP8 layers, exact spine on NVFP4).
+      - Dense mixers: all 10 QSA indexers BF16; Top-4 QSA qgkv & Top-6 QSA out BF16;
+        Top-14 GDN in Q8_G32_FP16; Top-9 GDN out BF16 & next-11 Q8_G32_FP16; rest FP8_ROW_FP32.
+      - Spine: BF16 token_embedding & final_hc; FP8_E4M3FN_ROW_BF16 output_head (preserves
+        DFlash2 ProposalHead::Optimized shortlist) and 80 layer HCs (retains fused HC mix).
+      - Quantized Vision (Q4/Q5/Q6/Q8), paged NF4 PLE, optional MTP & DFlash2.
+    """
+    def _moe_mode(layer: int) -> str:
+        if layer in _QWEN4_RCO_BALANCED_FP8_MOE_LAYERS:
+            return "fp8_block128"
+        if layer in _QWEN4_RCO_BALANCED_NVFP4_A16_LAYERS:
+            return "nvfp4_a16"
+        return "nvfp4_a4"
+
+    _qwen4_35b_a3b_rco(
+        model,
+        recipe,
+        sources,
+        mapping="qwen4_pro6000_rco_balanced_v1",
+        moe_mode_for_layer=_moe_mode,
+        mtp_moe_mode="nvfp4_a4",
+        qsa_qgkv_bf16_layers=_QWEN4_RCO_BALANCED_QSA_QGKV_BF16_LAYERS,
+        qsa_out_bf16_layers=_QWEN4_RCO_BALANCED_QSA_OUT_BF16_LAYERS,
+        gdn_in_q8_layers=_QWEN4_RCO_BALANCED_GDN_IN_Q8_LAYERS,
+        gdn_out_bf16_layers=_QWEN4_RCO_BALANCED_GDN_OUT_BF16_LAYERS,
+        gdn_out_q8_layers=_QWEN4_RCO_BALANCED_GDN_OUT_Q8_LAYERS,
+        mtp_bf16_dense=False,
+    )
+
+
+def qwen4_35b_a3b_pro6000_rco_quality(model, recipe, sources):
+    """Qwen4-35B-A3B PRO 6000 RCO-Quality mixed precision (~40.6 GiB incl. Device NF4 PLE).
+
+    Maximum quality on 96 GB RTX PRO 6000 with zero W4A4 activation quantization:
+      - Routed MoE: Top-24 RCO-sensitive layers (Tier 1 + Tier 2) + MTP in
+        FP8_E4M3FN_BLOCK128X128_BF16 (AllowA8); bottom-16 cool layers (Tier 3) in NVFP4 MSE
+        (A16Only, exact FP32/BF16 intermediates, no activation calibration required).
+      - Shared experts: BF16 on all 40 layers + MTP.
+      - Dense mixers: all 30 GDN in Q8_G32_FP16; all 30 GDN out and all 10 QSA qgkv/index/out
+        in BF16.
+      - Spine: BF16 token_embedding & final_hc; FP8_E4M3FN_ROW_BF16 output_head & 80 layer HCs
+        (trade-off: retains DFlash2 ProposalHead::Optimized shortlist and MTP linear_topk while
+        saving ~0.85 GB/tok decode traffic vs BF16 head/HCs; RCO itself quantizes lm_head to Q6_K).
+      - Quantized Vision (Q4/Q5/Q6/Q8), paged NF4 PLE, optional MTP & DFlash2.
+    """
+    all_layers = frozenset(range(model.config["num_hidden_layers"]))
+
+    def _moe_mode(layer: int) -> str:
+        return "fp8_block128" if layer in _QWEN4_RCO_QUALITY_FP8_MOE_LAYERS else "nvfp4_a16"
+
+    _qwen4_35b_a3b_rco(
+        model,
+        recipe,
+        sources,
+        mapping="qwen4_pro6000_rco_quality_v1",
+        moe_mode_for_layer=_moe_mode,
+        mtp_moe_mode="fp8_block128",
+        qsa_qgkv_bf16_layers=all_layers,
+        qsa_out_bf16_layers=all_layers,
+        gdn_in_q8_layers=all_layers,
+        gdn_out_bf16_layers=all_layers,
+        gdn_out_q8_layers=frozenset(),
+        mtp_bf16_dense=True,
+    )
+
+
+def qwen4_35b_a3b_rtx5090_rco_asym(model, recipe, sources):
+    """Qwen4-35B-A3B RTX 5090 RCO-Asymmetric mixed precision (~21.8 GiB non-PLE; Host/Disk PLE).
+
+    Best quality-per-GiB for 32 GB RTX 5090 / RTX PRO 4500 using native asymmetric Q4/Q6 MoE:
+      - Routed MoE: Top-20 down-sensitive layers in Q4_G64_FP16 gate/up + Q6_G64_FP16 down
+        (grouped_mse, A16Only) with mandatory Q8_G32_FP16 shared experts; remaining 20 layers
+        + MTP in NVFP4 MSE (AllowA4; optional --source calibration=PATH, else unit 1.0 divisor)
+        with BF16 shared experts. Preserves CPU expert offload across all 40 layers.
+      - Dense mixers: all 10 QSA indexers BF16; Top-3 QSA qgkv & Top-5 QSA out BF16;
+        Top-9 GDN in Q8_G32_FP16; Top-6 GDN out BF16; rest FP8_ROW_FP32.
+      - Spine: BF16 token_embedding & final_hc; FP8_E4M3FN_ROW_BF16 output_head (preserves
+        DFlash2 ProposalHead::Optimized shortlist) and 80 layer HCs.
+      - Quantized Vision (Q4/Q5/Q6/Q8), paged NF4 PLE (Host RAM or Disk -> 0 GiB PLE VRAM),
+        optional MTP & DFlash2.
+    """
+    def _moe_mode(layer: int) -> str:
+        return "q4_q6" if layer in _QWEN4_RCO_ASYM_Q4_Q6_MOE_LAYERS else "nvfp4_a4"
+
+    _qwen4_35b_a3b_rco(
+        model,
+        recipe,
+        sources,
+        mapping="qwen4_rtx5090_rco_asym_v1",
+        moe_mode_for_layer=_moe_mode,
+        mtp_moe_mode="nvfp4_a4",
+        qsa_qgkv_bf16_layers=_QWEN4_RCO_ASYM_QSA_QGKV_BF16_LAYERS,
+        qsa_out_bf16_layers=_QWEN4_RCO_ASYM_QSA_OUT_BF16_LAYERS,
+        gdn_in_q8_layers=_QWEN4_RCO_ASYM_GDN_IN_Q8_LAYERS,
+        gdn_out_bf16_layers=_QWEN4_RCO_ASYM_GDN_OUT_BF16_LAYERS,
+        gdn_out_q8_layers=frozenset(),
+        mtp_bf16_dense=False,
+    )
 
 
 def _glm_dflash2(model, recipe):
@@ -996,12 +1759,174 @@ def inkling2(model, recipe, sources):
                 recipe.use(name, input_name, activation_policy=policy)
 
 
+def _qwen4_35b_a3b_upstream(model, recipe, expert_policy):
+    """Upstream 1-parent QSA + FP8_E4M3FN_ROW_BF16 mixers + NVFP4 experts + Q4 proposal."""
+    cfg = model.config
+    if cfg.get("architectures") not in (
+        ["Qwen4MoeForCausalLM"],
+        ["Qwen4ExpForCausalLM"],
+    ):
+        raise ValueError("qwen4_35b_a3b requires Qwen4MoE mathematics")
+    recipe.provenance.update(
+        mapping="qwen4_moe_v1",
+        stored_scale_mse="g16_fp64_exhaustive_e4m3fn_v1",
+        nvfp4_matrix_divisor="per-expert RN_FP32(2688 / amax), 1 for a zero matrix",
+        qsa_input_order="key_value_index_key_query_output_gate_index_query",
+        q_gate_order="all_query_heads_then_all_gate_heads",
+        convolution_order="tap_channel",
+    )
+    _optional(model, recipe, drafts=False)
+    recipe.place("text/*", (0,))
+    if "vision" in model.components:
+        recipe.place("vision/*", (1,))
+    if "mtp" in model.components:
+        recipe.place("mtp/*", (2, 0))
+    _qwen4_dflash2(model, recipe)
+    for name, parameter in model.parameters.items():
+        if name in ("text/token_embedding", "text/output_head"):
+            recipe.assign(name, format=FP8, method=fp8_row_maxabs)
+        elif name.endswith("_hc/inject"):
+            recipe.separate(name)
+        elif (
+            name.startswith(("text/", "mtp/"))
+            and parameter.projection
+            and (
+                name.endswith(("_hc/down", "_hc/up", "/fc_embedding", "/fc_hidden"))
+                or any(
+                    part in name for part in ("/attention/", "/gdn/", "/moe/shared/")
+                )
+            )
+            and not name.endswith(("/gdn/a_projection", "/gdn/b_projection"))
+        ):
+            recipe.assign(
+                name, format=FP8, method=fp8_row_maxabs, activation_policy="AllowA8"
+            )
+            if name.endswith("_hc/down"):
+                recipe.separate(name)
+    if "mtp" in model.components:
+        for role in ("token_embedding", "output_head"):
+            recipe.share("mtp/" + role, "text/" + role)
+
+    for component in ("text", "mtp"):
+        if component not in model.components:
+            continue
+        layers = model.components[component]["config"]["num_hidden_layers"]
+        for layer in range(layers):
+            moe_prefix = f"{component}/layers/{layer}/moe/"
+            if (
+                moe_prefix + "router" in model.parameters
+                and moe_prefix + "shared_score" in model.parameters
+            ):
+                recipe.group((moe_prefix + "router", moe_prefix + "shared_score"))
+            if (
+                moe_prefix + "shared/gate" in model.parameters
+                and moe_prefix + "shared/up" in model.parameters
+            ):
+                recipe.group((moe_prefix + "shared/gate", moe_prefix + "shared/up"))
+            qsa_prefix = f"{component}/layers/{layer}/attention/"
+            if qsa_prefix + "query" in model.parameters:
+                recipe.group(
+                    tuple(
+                        qsa_prefix + role
+                        for role in (
+                            "key",
+                            "value",
+                            "index_key",
+                            "query",
+                            "output_gate",
+                            "index_query",
+                        )
+                    )
+                )
+
+    h, e, i = (
+        cfg[key] for key in ("hidden_size", "num_experts", "moe_intermediate_size")
+    )
+    bank = dict(
+        format="nvfp4",
+        method=nvfp4_batched_mse,
+        layout="batched_block_scale_k16_m128x4_v1",
+    )
+    for component in ("text", "mtp"):
+        if component not in model.components:
+            continue
+        layers = model.components[component]["config"]["num_hidden_layers"]
+        for layer in range(layers):
+            prefix = f"{component}/layers/{layer}/moe/experts/"
+            gate, up, down = (prefix + role for role in ("gate", "up", "down"))
+            sources = {
+                name: model.parameters[name].source.reshape((e * i, h))
+                for name in (gate, up)
+            }
+            gate_up_parts = []
+            for expert in range(e):
+                begin, end = expert * i, (expert + 1) * i
+                for name in (gate, up):
+                    source = select_rows(sources[name], ((begin, end),))
+                    gate_up_parts.append((name, begin * h, end * h, source))
+            order = (3, layer) if component == "text" else (2, 1, layer)
+            recipe.parent(gate_up_parts, shape=(e, 2 * i, h), order=(*order, 0), **bank)
+            recipe.parent(
+                [(down, 0, e * h * i, model.parameters[down].source)],
+                shape=(e, h, i),
+                order=(*order, 1),
+                **bank,
+            )
+            recipe.assign((gate, up, down), activation_policy=expert_policy)
+
+    rows, width = cfg["ple_shard_shape"]
+    for layer in cfg["ple_layer_ids"]:
+        name = f"text/layers/{layer}/ple/table"
+        source = model.parameters[name].source
+        for shard in range(cfg["split_ngram_parts"]):
+            begin, end = shard * rows, (shard + 1) * rows
+            recipe.parent(
+                [
+                    (
+                        name,
+                        begin * width,
+                        end * width,
+                        select_rows(source, ((begin, end),)),
+                    )
+                ],
+                shape=(rows, width),
+                format=NF4,
+                method=stored_scale_mse,
+                layout="row_paged_g16_4k_v1",
+                order=(4, layer, shard),
+            )
+    if "mtp" in model.components or "dflash2" in model.components:
+        add_official_proposal(recipe)
+        recipe.place("proposal/*", (2, 2))
+
+
+def qwen4_35b_a3b(model, recipe, sources):
+    """Qwen4-35B-A3B with calibrated A4 routed experts and 1-parent FP8 ROW_BF16 mixers."""
+    _qwen4_35b_a3b_upstream(model, recipe, "AllowA4")
+
+
+def qwen4_35b_a3b_a16(model, recipe, sources):
+    """Qwen4-35B-A3B with uncalibrated A16 routed experts and 1-parent FP8 ROW_BF16 mixers."""
+    _qwen4_35b_a3b_upstream(model, recipe, "A16Only")
+
+
 RECIPES = {
+    "muse_glimmer_1_5_30b": muse_glimmer,
+    "lightonocr_3_0_8b": lightonocr_3_0_8b,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b_orcarouter_nvfp4": qwen3_8_27b_orcarouter_nvfp4,
     "qwen3_8_27b_nvfp4full": qwen3_8_27b_nvfp4full,
     "qwen3_8_flash_next_mixed": qwen3_8_flash_next_mixed,
+    "qwen4_35b_a3b": qwen4_35b_a3b,
+    "qwen4_35b_a3b_a16": qwen4_35b_a3b_a16,
+    "qwen4_35b_a3b_pro6000_fp8": qwen4_35b_a3b_pro6000_fp8,
+    "qwen4_35b_a3b_pro6000_nvfp4": qwen4_35b_a3b_pro6000_nvfp4,
+    "qwen4_35b_a3b_pro6000_turbo_nvfp4": qwen4_35b_a3b_pro6000_turbo_nvfp4,
+    "qwen4_35b_a3b_pro6000_rco_balanced": qwen4_35b_a3b_pro6000_rco_balanced,
+    "qwen4_35b_a3b_pro6000_rco_quality": qwen4_35b_a3b_pro6000_rco_quality,
+    "qwen4_35b_a3b_rtx5090_nvfp4": qwen4_35b_a3b_rtx5090_nvfp4,
+    "qwen4_35b_a3b_rtx5090_rco_asym": qwen4_35b_a3b_rtx5090_rco_asym,
     "qwen3_8_27b": qwen3_8_27b,
     "qwen3_8_27b_nvfp4": qwen3_8_27b_nvfp4,
     "qwen3_6_35b_a3b": qwen3_6_35b_a3b,

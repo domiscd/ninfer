@@ -6,6 +6,7 @@
 #include "ops/embedding/kernel.cuh"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -149,8 +150,8 @@ void require_q8_metadata(const Weight& table, const Tensor& out) {
 
 void require_fp8_metadata(const Weight& table, const Tensor& out) {
     constexpr std::int32_t kVocabulary = 248320;
-    constexpr std::int32_t kHidden     = 5120;
-    if (table.n != kVocabulary || table.k != kHidden || out.ne[0] != kHidden) {
+    const bool valid_hidden            = table.k == 5120 || table.k == 2048;
+    if (table.n != kVocabulary || !valid_hidden || out.ne[0] != table.k) {
         throw std::invalid_argument("embedding: unsupported FP8 table shape");
     }
     if ((reinterpret_cast<std::uintptr_t>(out.data) &
@@ -296,16 +297,37 @@ EmbeddingLaunch select_q8(const Weight& table, const Tensor& out) {
     return launch_q8_scalar;
 }
 
-template <int Blocks>
+template <int D, int Blocks>
 void launch_fp8(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream) {
     constexpr int threads = 128;
-    kernels::embed_gather_fp8_kernel<Blocks, threads><<<ids.ne[0] * Blocks, threads, 0, stream>>>(
-        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint8_t*>(table.qdata),
-        static_cast<const __nv_bfloat16*>(table.scales), static_cast<__nv_bfloat16*>(out.data));
+    kernels::embed_gather_fp8_kernel<D, Blocks, threads>
+        <<<ids.ne[0] * Blocks, threads, 0, stream>>>(
+            static_cast<const std::int32_t*>(ids.data),
+            static_cast<const std::uint8_t*>(table.qdata),
+            static_cast<const __nv_bfloat16*>(table.scales),
+            static_cast<__nv_bfloat16*>(out.data));
+}
+
+void gather_nvfp4_mul(const Tensor& ids, const Weight& table, float scale, Tensor& out,
+                       cudaStream_t stream) {
+    (void)common::validate_nvfp4_mul_weight(table, "embedding");
+    if (table.k != out.ne[0])
+        throw std::invalid_argument("embedding: NVFP4 table width must match output");
+    if (is_empty_T(ids, out)) return;
+    require_non_empty_tensors(ids, out);
+    const auto dst = common::operand::range(out, "embedding");
+    common::operand::disjoint(dst, common::operand::range(ids, "embedding"), "embedding");
+    common::operand::disjoint(dst, common::operand::range(table.payload, table.payload_bytes,
+                                                          "embedding"), "embedding");
+    kernels::embed_gather_nvfp4_kernel<<<ids.ne[0], 256, 0, stream>>>(
+        static_cast<const std::int32_t*>(ids.data), static_cast<const std::uint32_t*>(table.qdata),
+        static_cast<const std::uint8_t*>(table.scales), static_cast<__nv_bfloat16*>(out.data),
+        table.k, table.weight_scale, scale);
 }
 
 EmbeddingLaunch select_fp8(const Tensor& out) {
-    return out.ne[1] <= 176 ? launch_fp8<10> : launch_fp8<5>;
+    if (out.ne[0] == 2048) return out.ne[1] <= 176 ? launch_fp8<2048, 4> : launch_fp8<2048, 2>;
+    return out.ne[1] <= 176 ? launch_fp8<5120, 10> : launch_fp8<5120, 5>;
 }
 
 } // namespace
@@ -325,6 +347,9 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, CudaExecutio
     require_out_shape(ids, out);
 
     switch (table.qtype) {
+    case QType::NVFP4_MUL:
+        gather_nvfp4_mul(ids, table, 1.f, out, stream);
+        break;
     case QType::BF16: {
         require_dense_metadata(table, out);
         if (is_empty_T(ids, out)) { return; }
@@ -352,6 +377,143 @@ void embedding(const Tensor& ids, const Weight& table, Tensor& out, CudaExecutio
         require_non_empty_tensors(ids, out);
         select_fp8(out)(ids, table, out, stream);
         break;
+    default:
+        throw std::invalid_argument("embedding: unsupported table qtype");
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void embedding(const Tensor& ids, const Weight& table, float scale, Tensor& out,
+               CudaExecutionView execution) {
+    if (!std::isfinite(scale)) {
+        throw std::invalid_argument("embedding: scale must be finite");
+    }
+    if (ids.device != execution.device() || table.device != execution.device() ||
+        out.device != execution.device()) {
+        throw std::invalid_argument("embedding: operands must belong to the execution device");
+    }
+    const auto stream = execution.stream();
+    if (ids.dtype != DType::I32) { throw std::invalid_argument("embedding: ids must be I32"); }
+    if (out.dtype != DType::BF16) { throw std::invalid_argument("embedding: out must be BF16"); }
+
+    (void)common::operand::numel(ids, "embedding");
+    (void)common::operand::numel(out, "embedding");
+    require_ids_shape(ids);
+    require_out_shape(ids, out);
+
+    auto check_non_overlap = [&]() {
+        const auto out_r = common::operand::range(out, "embedding");
+        common::operand::disjoint(out_r, common::operand::range(ids, "embedding"), "embedding");
+        if (table.payload != nullptr && table.payload_bytes > 0) {
+            common::operand::disjoint(
+                out_r, common::operand::range(table.payload, table.payload_bytes, "embedding"),
+                "embedding");
+        } else if (table.qtype == QType::BF16 && table.qdata != nullptr) {
+            const std::size_t dense_bytes = common::operand::bytes(
+                common::operand::bytes(static_cast<std::uint64_t>(table.shape[0]),
+                                       static_cast<std::uint64_t>(table.shape[1]), "embedding"),
+                2, "embedding");
+            common::operand::disjoint(
+                out_r, common::operand::range(table.qdata, dense_bytes, "embedding"), "embedding");
+        }
+    };
+
+    switch (table.qtype) {
+    case QType::NVFP4_MUL:
+        gather_nvfp4_mul(ids, table, scale, out, stream);
+        break;
+    case QType::BF16: {
+        require_dense_metadata(table, out);
+        if (is_empty_T(ids, out)) { return; }
+        require_non_empty_tensors(ids, out);
+        if (table.qdata == nullptr) {
+            throw std::invalid_argument("embedding: dense table data must be non-null");
+        }
+        check_non_overlap();
+        const std::int32_t d = out.ne[0];
+        const std::int32_t t = ids.ne[0];
+        if ((d % 8) == 0 && common::operand::aligned(table.qdata, 16) &&
+            common::operand::aligned(out.data, 16)) {
+            constexpr int kVecBlock      = 128;
+            constexpr int kWarpsPerBlock = kVecBlock / 32;
+            const auto grid = static_cast<unsigned>(
+                common::div_up(static_cast<std::int64_t>(t), std::int64_t{kWarpsPerBlock}));
+            kernels::embed_gather_dense_scaled_vec8_kernel<kVecBlock>
+                <<<grid, kVecBlock, 0, stream>>>(
+                    static_cast<const std::int32_t*>(ids.data),
+                    static_cast<const uint4*>(table.qdata), scale, static_cast<uint4*>(out.data),
+                    d / 8, t);
+        } else {
+            kernels::embed_gather_dense_scaled_kernel<<<linear_grid(out.numel()), kBlock, 0,
+                                                        stream>>>(
+                static_cast<const std::int32_t*>(ids.data),
+                static_cast<const __nv_bfloat16*>(table.qdata), scale,
+                static_cast<__nv_bfloat16*>(out.data), d, t);
+        }
+    } break;
+    case QType::Q6_G64_FP16:
+        require_q6_metadata(table, out);
+        if (is_empty_T(ids, out)) { return; }
+        require_non_empty_tensors(ids, out);
+        check_non_overlap();
+        kernels::embed_gather_q6_scaled_kernel<<<linear_grid(out.numel()), kBlock, 0, stream>>>(
+            static_cast<const std::int32_t*>(ids.data),
+            static_cast<const std::uint8_t*>(table.qdata),
+            static_cast<const std::uint8_t*>(table.qhigh),
+            static_cast<const std::uint8_t*>(table.scales), scale,
+            static_cast<__nv_bfloat16*>(out.data), out.ne[0], ids.ne[0], table.padded_shape[1]);
+        break;
+    case QType::Q8_G32_FP16:
+        require_q8_metadata(table, out);
+        if (is_empty_T(ids, out)) { return; }
+        require_non_empty_tensors(ids, out);
+        check_non_overlap();
+        kernels::embed_gather_q8_scaled_kernel<<<linear_grid(out.numel()), kBlock, 0, stream>>>(
+            static_cast<const std::int32_t*>(ids.data),
+            static_cast<const std::uint8_t*>(table.qdata),
+            static_cast<const std::uint8_t*>(table.scales), scale,
+            static_cast<__nv_bfloat16*>(out.data), out.ne[0], ids.ne[0], table.padded_shape[1]);
+        break;
+    case QType::FP8_E4M3FN_ROW_BF16: {
+        require_fp8_metadata(table, out);
+        if (is_empty_T(ids, out)) { return; }
+        require_non_empty_tensors(ids, out);
+        check_non_overlap();
+        constexpr int threads = 128;
+        if (out.ne[0] == 2048) {
+            if (out.ne[1] <= 176) {
+                kernels::embed_gather_fp8_scaled_kernel<2048, 4, threads>
+                    <<<ids.ne[0] * 4, threads, 0, stream>>>(
+                        static_cast<const std::int32_t*>(ids.data),
+                        static_cast<const std::uint8_t*>(table.qdata),
+                        static_cast<const __nv_bfloat16*>(table.scales), scale,
+                        static_cast<__nv_bfloat16*>(out.data));
+            } else {
+                kernels::embed_gather_fp8_scaled_kernel<2048, 2, threads>
+                    <<<ids.ne[0] * 2, threads, 0, stream>>>(
+                        static_cast<const std::int32_t*>(ids.data),
+                        static_cast<const std::uint8_t*>(table.qdata),
+                        static_cast<const __nv_bfloat16*>(table.scales), scale,
+                        static_cast<__nv_bfloat16*>(out.data));
+            }
+        } else {
+            if (out.ne[1] <= 176) {
+                kernels::embed_gather_fp8_scaled_kernel<5120, 10, threads>
+                    <<<ids.ne[0] * 10, threads, 0, stream>>>(
+                        static_cast<const std::int32_t*>(ids.data),
+                        static_cast<const std::uint8_t*>(table.qdata),
+                        static_cast<const __nv_bfloat16*>(table.scales), scale,
+                        static_cast<__nv_bfloat16*>(out.data));
+            } else {
+                kernels::embed_gather_fp8_scaled_kernel<5120, 5, threads>
+                    <<<ids.ne[0] * 5, threads, 0, stream>>>(
+                        static_cast<const std::int32_t*>(ids.data),
+                        static_cast<const std::uint8_t*>(table.qdata),
+                        static_cast<const __nv_bfloat16*>(table.scales), scale,
+                        static_cast<__nv_bfloat16*>(out.data));
+            }
+        }
+    } break;
     default:
         throw std::invalid_argument("embedding: unsupported table qtype");
     }

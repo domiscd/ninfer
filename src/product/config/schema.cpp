@@ -14,7 +14,11 @@ constexpr FieldSpec kFields[] = {
     {Field::ModelPath, "model.path", "", "", "FILE", "Model artifact (.ninfer).", Scope::Common},
     {Field::ChatTemplate, "model.chat_template", "--chat-template", "", "FILE",
      "Chat template override; empty uses the artifact."},
-    {Field::Vision, "model.vision", "--vision", "--no-vision", "", "Load Vision resources."},
+    {Field::Vision, "model.vision", "--vision", "--no-vision", "",
+     "Load Vision resources (auto-loaded on multimodal embedding models unless --no-vision).",
+     Scope::Generation},
+    {Field::Audio, "model.audio", "--audio", "--no-audio", "",
+     "Load Audio encoder resources when present in the artifact.", Scope::Generation},
     {Field::DesktopReserve, "engine.desktop_reserve", "--desktop-reserve", "", "SIZE",
      "Device memory kept free for the desktop (8GiB).", Scope::Common, ConfigurationUnit::Bytes},
     {Field::ClampConcurrency, "engine.clamp_concurrency_to_pool", "--clamp-concurrency-to-pool",
@@ -38,6 +42,8 @@ constexpr FieldSpec kFields[] = {
      "Sliding-window attention KV representation (bf16).", Scope::Common},
     {Field::LinearStateDtype, "engine.linear_state_dtype", "--linear-state-dtype", "", "fp32|bf16",
      "Linear attention recurrent state representation (fp32).", Scope::Common},
+    {Field::PlePlacement, "engine.ple_placement", "--ple-placement", "", "auto|device|host|disk",
+     "PLE table placement (auto: Device -> Host -> Disk).", Scope::Common},
     {Field::ContextCapacity, "engine.context_capacity", "--context-capacity", "", "SIZE|auto",
      "Per-rank Device capacity shared by KV and State; auto uses the startup budget.",
      Scope::Common, ConfigurationUnit::Bytes},
@@ -46,13 +52,15 @@ constexpr FieldSpec kFields[] = {
      Scope::Common, ConfigurationUnit::Bytes},
     {Field::PrefillChunk, "engine.prefill_chunk", "--prefill-chunk", "", "N|default",
      "Positive multiple of 128; default is resolved by the model.", Scope::Common},
+    {Field::MaxBatchTokens, "embedding.max_batch_tokens", "--max-batch-tokens", "", "N",
+     "Maximum packed tokens per embedding micro-batch / CUDA Graph bucket (8192).", Scope::Common},
     {Field::CudaGraph, "engine.cuda_graph", "--cuda-graph", "--no-cuda-graph", "",
      "Enable CUDA Graph execution."},
     {Field::GpuTiming, "observability.gpu_timing", "--gpu-timing", "--no-gpu-timing", "",
      "Collect result/commit CUDA stream intervals at existing completion boundaries.",
      Scope::Common},
     {Field::MaxConcurrency, "engine.max_concurrency", "--max-concurrency", "", "N",
-     "Resident execution lane capacity (1..8)."},
+     "Resident lanes (1..8, up to 12 for compact BF16 Qwen3.5, up to 32 for Qwen4)."},
     {Field::MaxPendingRequests, "engine.max_pending_requests", "--max-pending-requests", "", "N",
      "Pending request capacity (16)."},
     {Field::PendingTimeout, "engine.pending_timeout", "--pending-timeout", "", "DURATION",
@@ -69,7 +77,9 @@ constexpr FieldSpec kFields[] = {
     {Field::SpecBackend, "speculative.backend", "--spec", "", "none|mtp|dflash|dflash2|dspark",
      "Speculative backend; none resets drafts, proposal head, and length policy."},
     {Field::DraftTokens, "speculative.draft_tokens", "--draft-tokens", "", "N",
-     "MTP: 1..5; DFlash/DFlash2: 1..15; DSpark: 1..7 (default 7); none: 0."},
+     "MTP: 1..5 (Qwen4Exp: 1..7); DFlash/DFlash2: 1..15 (default 7 for DFlash2); DSpark: 1..7 (default 7); none: 0."},
+    {Field::DraftModel, "speculative.draft_model", "--draft-model", "", "FILE",
+     "Companion draft model artifact (.ninfer) for external speculative drafters (e.g. DFlash2)."},
     {Field::ProposalHead, "speculative.proposal_head", "--proposal-head", "", "full|optimized",
      "Proposal head representation."},
     {Field::SpecLengthPolicy, "speculative.length_policy", "--spec-length-policy", "",
@@ -161,6 +171,15 @@ constexpr FieldSpec kFields[] = {
      "Maximum documents per rerank request (1..8192).", Scope::Serve, ConfigurationUnit::None},
     {Field::RerankModelId, "rerank.model_id", "--rerank-model-id", "", "ID",
      "Advertised rerank model id.", Scope::Serve, ConfigurationUnit::None},
+    {Field::Overlays, "server.overlays", "--overlay", "", "ID=PATH|PATH",
+     "Pre-mount a runtime overlay on model load; repeat to append.", Scope::Serve,
+     ConfigurationUnit::None},
+    {Field::OverlayDir, "server.overlay_dir", "--overlay-dir", "", "DIR",
+     "Directory of .ninfer-overlay files to scan and auto-mount when compatible.", Scope::Serve,
+     ConfigurationUnit::None},
+    {Field::DefaultOverlay, "server.default_overlay", "--default-overlay", "", "SPEC",
+     "Default overlay spec (id, id@scale, id1+id2) when requests specify none.", Scope::Serve,
+     ConfigurationUnit::None},
     {Field::LogLevel, "logging.level", "--log-level", "", "LEVEL",
      "trace/debug/info/warning/error/critical/off.", Scope::Common},
     {Field::StatsInterval, "logging.stats_interval", "--stats-interval", "", "DURATION",
@@ -168,9 +187,9 @@ constexpr FieldSpec kFields[] = {
      ConfigurationUnit::Milliseconds},
     {Field::RequestJsonl, "logging.request_jsonl", "--request-log-jsonl", "", "FILE",
      "Structured startup/request log; empty disables it.", Scope::Serve},
-    {Field::RequestJsonlMaxSize, "logging.request_jsonl_max_size", "--request-log-max-size", "", "SIZE",
-     "Prune the structured request log at this size; 0B keeps the full history.", Scope::Serve,
-     ConfigurationUnit::Bytes},
+    {Field::RequestJsonlMaxSize, "logging.request_jsonl_max_size", "--request-log-max-size", "",
+     "SIZE", "Prune the structured request log at this size; 0B keeps the full history.",
+     Scope::Serve, ConfigurationUnit::Bytes},
     {Field::Prompt, "cli.prompt", "--prompt", "", "TEXT",
      "Prompt text, mutually exclusive with --messages.", Scope::Cli},
     {Field::Messages, "cli.messages", "--messages", "", "FILE",
@@ -366,6 +385,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     }
     switch (field) {
     case Field::Vision:
+    case Field::Audio:
     case Field::GpuTiming:
     case Field::CudaGraph:
     case Field::PrefixReuse:
@@ -380,6 +400,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::Device:
         return integer(value, command_line, 0, std::numeric_limits<int>::max());
     case Field::MaxContext:
+    case Field::MaxBatchTokens:
     case Field::CheckpointInterval:
     case Field::MaxPendingRequests:
     case Field::MaxTokens:
@@ -445,6 +466,8 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return enumeration(value, {"bf16", "fp8"});
     case Field::LinearStateDtype:
         return enumeration(value, {"fp32", "bf16"});
+    case Field::PlePlacement:
+        return enumeration(value, {"auto", "device", "host", "disk"});
     case Field::SpecBackend:
         return enumeration(value, {"none", "mtp", "dflash", "dflash2", "dspark"});
     case Field::ProposalHead:
@@ -469,6 +492,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return text(value, true);
     case Field::ChatTemplate:
     case Field::CostPresets:
+    case Field::DraftModel:
     case Field::ApiKey:
     case Field::ModelId:
     case Field::RequestJsonl:
@@ -567,6 +591,20 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
         return integer(value, command_line, 1, 8192);
     case Field::RerankModelId:
         return text(value, true);
+    case Field::Overlays:
+        return [&]() -> FieldValue {
+            if (command_line) return std::vector<std::string>{text(value, true)};
+            const auto* values = std::get_if<std::vector<std::string>>(&value);
+            if (!values) invalid("expected an array of overlay specifications");
+            if (std::any_of(values->begin(), values->end(),
+                            [](const auto& entry) { return entry.empty(); }))
+                invalid("overlay specifications must be nonempty");
+            return *values;
+        }();
+    case Field::OverlayDir:
+        return text(value);
+    case Field::DefaultOverlay:
+        return text(value);
     case Field::Count:
         break;
     }

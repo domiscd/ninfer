@@ -2,13 +2,23 @@
 #include "client_activity.hpp"
 #include "config.hpp"
 #include "engine_proxy.hpp"
+#include "embeddings_proxy.hpp"
 #include "frontend_server.hpp"
+#include "sidecar_manager.hpp"
 #include "insights.hpp"
 #include "request_log_tail.hpp"
 #include "tray_prefs.hpp"
 #include "reserve_budget.hpp"
 
 #include <httplib.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -151,11 +161,17 @@ int test_settings_flags_are_engine_flags() {
     using namespace ninfer::supervisor;
     int f = 0;
     for (const auto& spec : engine_param_specs()) {
-        std::vector<std::string> args{"model.ninfer", std::string(spec.flag)};
+        std::vector<std::string> args{"model.ninfer"};
+        if (spec.key == "draft_model") {
+            args.emplace_back("--spec");
+            args.emplace_back("dflash2");
+        }
+        args.emplace_back(spec.flag);
         switch (spec.kind) {
         case ParamKind::Flag: args.pop_back(); args.emplace_back(spec.flag); break;
         case ParamKind::Int: args.push_back(std::to_string(spec.min_value)); break;
         case ParamKind::Text: args.emplace_back("served-name"); break;
+        case ParamKind::Decimal: args.emplace_back("0.5"); break;
         case ParamKind::Enum: args.emplace_back(spec.choices[0]); break;
         case ParamKind::CapacityOrAuto: args.emplace_back("auto"); break;
         case ParamKind::Capacity: args.emplace_back("1GiB"); break;
@@ -1076,13 +1092,13 @@ int test_request_log_tail() {
 
     RequestLogTail tail;
     RecordingSink sink;
-    auto p = tail.poll(log.wstring(), 1u << 20, sink);
+    auto p = tail.poll(log, 1u << 20, sink);
     f += check(p.status == RequestLogStatus::Missing && sink.begins.empty() && sink.gones == 0,
                "a log that does not exist yet is missing, not an error");
 
     // An unfinished last line is a record still being written: not handed over yet.
     write_bytes(log, "a\nb\r\nc", false);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(p.status == RequestLogStatus::Ok && sink.begins.size() == 1 &&
                    sink.begins[0].number == 1 && sink.begins[0].seed_begin == 0 &&
                    sink.begins[0].seed_end == 5,
@@ -1095,19 +1111,19 @@ int test_request_log_tail() {
 
     sink.clear_lines();
     write_bytes(log, "x\nd\n", true);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.lives == Lines{"cx", "d"} && sink.histories == Lines{"cx", "d"} &&
                    sink.history_begins == std::vector<std::uint64_t>{5, 8} &&
                    sink.begins.size() == 1,
                "the finished line and the next one reach both readers once");
     sink.clear_lines();
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.lives.empty() && sink.histories.empty() && p.history_offset == 10,
                "nothing appended, nothing handed over");
 
     // Truncated below what was read: a new file, read from its start.
     write_bytes(log, "e\n", false);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.begins.size() == 2 && sink.begins[1].number == 2 && sink.seeds == Lines{"e"} &&
                    sink.histories == Lines{"e"} && sink.lives.empty(),
                "truncation starts a new generation");
@@ -1116,24 +1132,28 @@ int test_request_log_tail() {
     sink.clear_lines();
     const fs::path next = dir / "next.jsonl";
     write_bytes(next, "f\ng\nhhhhhhhhhh\n", false);
+#ifdef _WIN32
     f += check(
         MoveFileExW(next.wstring().c_str(), log.wstring().c_str(), MOVEFILE_REPLACE_EXISTING) != 0,
         "replace the log");
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+#else
+    f += check(::rename(next.c_str(), log.c_str()) == 0, "replace the log");
+#endif
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.begins.size() == 3 && sink.histories == Lines{"f", "g", "hhhhhhhhhh"},
                "a replaced file is a new generation even when it is longer");
 
     // Removed, then created again.
     fs::remove(log, ec);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f +=
         check(p.status == RequestLogStatus::Missing && sink.gones == 1, "removal is reported once");
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f +=
         check(p.status == RequestLogStatus::Missing && sink.gones == 1, "still missing, no repeat");
     sink.clear_lines();
     write_bytes(log, "i\n", false);
-    p = tail.poll(log.wstring(), 1u << 20, sink);
+    p = tail.poll(log, 1u << 20, sink);
     f += check(sink.begins.size() == 4 && sink.histories == Lines{"i"}, "a recreated log is read");
 
     fs::remove_all(dir, ec);
@@ -1156,7 +1176,7 @@ int test_request_log_tail_window_and_budget() {
     write_bytes(log, body, false);
     RequestLogTail tail(35, 1024, 3); // 3-byte blocks: every line crosses a block boundary
     RecordingSink sink;
-    auto p = tail.poll(log.wstring(), 1, sink); // one line of history per poll
+    auto p = tail.poll(log, 1, sink); // one line of history per poll
     f += check(sink.begins.size() == 1 && sink.begins[0].seed_begin == 70 &&
                    sink.begins[0].seed_end == 100 &&
                    sink.seeds == Lines{"line7....", "line8....", "line9...."},
@@ -1165,7 +1185,7 @@ int test_request_log_tail_window_and_budget() {
                "history advances a bounded amount per poll");
     int polls = 1;
     while (!p.history_at_end && polls < 100) {
-        p = tail.poll(log.wstring(), 1, sink);
+        p = tail.poll(log, 1, sink);
         ++polls;
     }
     f += check(sink.histories.size() == 10 && sink.histories[9] == "line9...." && polls == 10,
@@ -1177,7 +1197,7 @@ int test_request_log_tail_window_and_budget() {
     RequestLogTail strict(1 << 20, 8, 4);
     RecordingSink strict_sink;
     write_bytes(log, "short\n" + std::string(20, 'x') + "\nafter\n", false);
-    strict.poll(log.wstring(), 1u << 20, strict_sink);
+    strict.poll(log, 1u << 20, strict_sink);
     f += check(strict_sink.histories == Lines{"short", "after"} && strict.oversized_lines() == 1,
                "an oversized line is skipped without buffering it");
 
@@ -1285,9 +1305,9 @@ int test_request_log_fold_follows_growth() {
         const std::size_t n = std::min(piece, jsonl.size() - written);
         write_bytes(log, jsonl.substr(written, n), written != 0);
         written += n;
-        tail.poll(log.wstring(), 97, sink);
+        tail.poll(log, 97, sink);
     }
-    for (int i = 0; i < 1000 && !tail.poll(log.wstring(), 97, sink).history_at_end; ++i) {}
+    for (int i = 0; i < 1000 && !tail.poll(log, 97, sink).history_at_end; ++i) {}
     f += check(folded.report("mem") == whole,
                "the followed log reports what the whole file reports");
     fs::remove_all(dir, ec);
@@ -1314,6 +1334,15 @@ int test_series_persist() {
         parse_series_sample_line(R"({"t_ms":10,"budget_bytes":20,"nvidia_used_bytes":30})", s) &&
             s.t_ms == 10 && s.budget_bytes == 20 && s.nvidia_used_bytes == 30,
         "parse sample");
+    VramSample nullable{};
+    f += check(
+        parse_series_sample_line(R"({"t_ms":12,"budget_bytes":null,"nvidia_used_bytes":null})",
+                                 nullable) &&
+            nullable.t_ms == 12 && !nullable.budget_bytes.has_value() &&
+            !nullable.nvidia_used_bytes.has_value() &&
+            format_series_sample_line(nullable) ==
+                R"({"t_ms":12,"budget_bytes":null,"nvidia_used_bytes":null})",
+        "parse and format sample with unavailable readings");
     VramSeriesEvent e{};
     f += check(parse_series_event_line(
                    R"({"t_ms":11,"kind":"vram_release","label":"seed store released"})", e) &&
@@ -1538,7 +1567,11 @@ int test_single_instance_name() {
     int f        = 0;
     const auto a = single_instance_name("C:/NInfer/supervisor.json");
     const auto b = single_instance_name("c:\\ninfer\\SUPERVISOR.json");
+#ifdef _WIN32
     f += check(a == b, "case and separator differences are the same instance");
+#else
+    f += check(a != b, "POSIX config paths are case-sensitive");
+#endif
     f += check(a != single_instance_name("C:/NInfer/other.json"), "different configs differ");
     f += check(a.rfind("Local\\", 0) == 0, "namespaced Local");
     f += check(a.find('\\', 6) == std::string::npos, "no backslash after the namespace prefix");
@@ -1705,6 +1738,50 @@ int test_artifact_headers() {
         R"({"components":{"text":{"config":{"architectures":["Inkling2ForCausalLM"],)"
         R"("max_position_embeddings":327680}}},"files":[]})");
     const auto inkling_limits = artifact_position_limits(inkling);
+    nlohmann::json compact{{"architectures", {"Qwen3_5ForCausalLM"}}, {"hidden_size", 1024},
+        {"intermediate_size", 3584}, {"num_attention_heads", 8}, {"num_key_value_heads", 2},
+        {"head_dim", 256}, {"linear_num_key_heads", 16}, {"linear_key_head_dim", 128},
+        {"linear_num_value_heads", 16}, {"linear_value_head_dim", 128},
+        {"linear_conv_kernel_dim", 4}};
+    const auto compact_limits = [&] {
+        nlohmann::json directory;
+        directory["components"]["text"]["config"] = compact;
+        return artifact_position_limits(write("compact.ninfer", kNinferV3Magic, directory.dump()));
+    };
+    const auto ocr = compact_limits();
+    f += check(ocr.max_concurrency == 12 && inkling_limits.max_concurrency == 8 &&
+                   validate_engine_param_combination({{"max_concurrency", "12"}, {"kv_dtype", "bf16"}},
+                                                     {}, ocr).empty(),
+               "compact BF16 decoder allows twelve resident requests without relying on a name");
+    f += check(!validate_engine_param_combination({{"max_concurrency", "9"}, {"kv_dtype", "fp8"}},
+                                                      {}, ocr).empty() &&
+                   !validate_engine_param_combination({{"max_concurrency", "9"}, {"spec", "mtp"}},
+                                                      {}, ocr).empty(),
+               "extended lanes exclude quantized KV and speculative decoding");
+    compact["linear_value_head_dim"] = 64;
+    f += check(compact_limits().max_concurrency == 8 &&
+                   !validate_engine_param_combination({{"max_concurrency", "9"}}, "lighton-ocr-3-0.8b",
+                                                      compact_limits()).empty(),
+               "a model name cannot raise the eight-lane limit on a different geometry");
+    f += check(!validate_engine_param_combination({{"max_concurrency", "13"}, {"kv_dtype", "bf16"}},
+                                                  {}, ocr).empty(),
+               "compact Qwen3.5 remains capped at twelve resident requests");
+    const std::string qwen4 = write(
+        "qwen4.ninfer", kNinferV3Magic,
+        R"({"components":{"text":{"config":{"architectures":["Qwen4MoeForCausalLM"],)"
+        R"("max_position_embeddings":262144}}},"files":[]})");
+    const auto qwen4_limits = artifact_position_limits(qwen4);
+    f += check(qwen4_limits.max_concurrency == 32 &&
+                   validate_engine_param_combination(
+                       {{"max_concurrency", "32"}, {"kv_dtype", "fp8"}, {"spec", "dflash2"},
+                        {"draft_tokens", "7"}},
+                       "qwen4-35b-a3b", qwen4_limits)
+                       .empty(),
+               "Qwen4 allows up to thirty-two resident requests with FP8 KV and DFlash2");
+    f += check(!validate_engine_param_combination(
+                    {{"max_concurrency", "33"}, {"kv_dtype", "fp8"}}, "qwen4-35b-a3b", qwen4_limits)
+                    .empty(),
+               "Qwen4 enforces its thirty-two-lane resident limit");
     f += check(inkling_limits.architecture == "Inkling2ForCausalLM" &&
                    inkling_limits.text == 327680,
                "the Text architecture is read from an unnamed artifact");
@@ -1717,6 +1794,39 @@ int test_artifact_headers() {
 
 // Inkling-2-Mini drafts only with DSpark (1..7, full head), keeps its context on the GPU and has
 // no YaRN; the sliding-window KV format and DSpark belong to it alone.
+int test_muse_glimmer_rules() {
+    using namespace ninfer::supervisor;
+    const ArtifactPositionLimits full{1048576, 1048576, "MuseGlimmerForConditionalGeneration",
+                                      8, true};
+    const ArtifactPositionLimits text{1048576, 0, full.architecture};
+    const auto valid = [&](const ArtifactPositionLimits& artifact,
+                           const std::vector<EngineParam>& params) {
+        return validate_engine_params(params).empty() &&
+               validate_engine_param_combination(params, "custom-name", artifact).empty();
+    };
+    int f = 0;
+    f += check(valid(full, {{"spec", "dflash2"}, {"draft_tokens", "15"},
+                            {"proposal_head", "full"}, {"kv_dtype", "bf16"},
+                            {"swa_kv_dtype", "bf16"}, {"vision", "true"},
+                            {"host_cache_capacity", "0"}, {"max_concurrency", "8"}}),
+               "full Muse Glimmer supports Vision, DFlash2 and eight lanes together");
+    f += check(valid(text, {{"spec", "none"}, {"max_context", "1048576"}}) &&
+                   !valid(text, {{"spec", "dflash2"}}) && !valid(text, {{"vision", "true"}}),
+               "text artifacts must not offer absent components");
+    f += check(!valid(full, {{"spec", "dflash2"}, {"proposal_head", "optimized"}}) &&
+                   !valid(full, {{"spec", "dflash2"}, {"draft_model", "other.ninfer"}}) &&
+                   !valid(full, {{"spec", "dflash2"}, {"lookup_draft", "2"}}) &&
+                   lookup_draft_backend({}, full.architecture).empty(),
+               "Muse Glimmer supports only its own full-head drafter");
+    for (const auto* backend : {"dspark", "mtp", "dflash"})
+        f += check(!valid(full, {{"spec", backend}}), "unrelated speculative backend accepted");
+    for (const auto& param : std::vector<EngineParam>{{"swa_kv_dtype", "fp8"},
+                {"kv_dtype", "int8"}, {"host_cache_capacity", "8GiB"}, {"yarn_factor", "2"},
+                {"max_concurrency", "9"}, {"max_context", "1048577"}})
+        f += check(!valid(full, {param}), "unsupported Muse Glimmer context option accepted");
+    return f;
+}
+
 int test_inkling_rules() {
     using namespace ninfer::supervisor;
     int f = 0;
@@ -1760,7 +1870,7 @@ int test_inkling_rules() {
     f += check(has(validate_engine_param_combination({{"swa_kv_dtype", "fp8"}}, "qwen3.8-27b",
                                                      dense),
                    "Sliding-window KV format"),
-               "the sliding-window KV format is Inkling-only");
+               "the sliding-window KV format does not apply to dense Qwen3.5");
     f += check(validate_engine_params({{"spec", "dspark"}, {"spec_length_policy", "adaptive"},
                                        {"swa_kv_dtype", "bf16"}})
                    .empty() &&
@@ -1864,6 +1974,12 @@ int test_engine_param_validation() {
         "Flash rejects DFlash2");
     f += check(!validate_engine_param_combination({{"proposal_head", "optimized"}}).empty(),
                "draft head requires speculation");
+    for (const auto* depth : {"6", "7", "8"}) {
+        const auto errors = validate_engine_param_combination({{"spec", "mtp"}, {"draft_tokens", depth}},
+                                                               "qwen4-35b-a3b",
+                                                               {.architecture = "Qwen4ExpForCausalLM"});
+        f += check(errors.empty() == (std::string_view(depth) != "8"), "Qwen4Exp draft ceiling");
+    }
     const auto head = parse_engine_args({"model.ninfer", "--spec", "dflash2", "--proposal-head", "optimized"});
     f += check(head.passthrough.empty() && find_param_value(head.params, "proposal_head"),
                "draft head is editable instead of passthrough");
@@ -1888,13 +2004,73 @@ int test_engine_param_validation() {
                     {{"spec", "mtp"}, {"draft_tokens", "3"}, {"lookup_draft", "3"}}, "qwen3.8-27b")
                     .empty() &&
                    !validate_engine_param_combination({{"lookup_draft", "3"}}, "qwen3.8-27b").empty(),
-               "lookup drafts need the DFlash2 backend");
+               "Qwen3.8-27B lookup drafts need the DFlash2 backend");
+    const ArtifactPositionLimits qwen4_positions{.architecture = "Qwen4ExpForCausalLM"};
+    f += check(!validate_engine_param_combination({{"yarn_factor", "2"}}, {}, qwen4_positions).empty(),
+               "Qwen4 rejects YaRN when the artifact has no public model name");
+    f += check(validate_engine_params({{"systemone_readout","averaged"},{"systemone_escalate_entropy","0.75"},
+                                        {"rerank_weight_substitute","-0.5"},{"rerank_max_documents","3"}}).empty() &&
+                   !validate_engine_params({{"systemone_escalate_entropy","1.01"}}).empty() &&
+                   !validate_engine_params({{"rerank_weight_exact","nan"}}).empty(),
+               "Dashboard policy and ranking settings use the server's numeric ranges");
+    for (const auto* backend : {"none", "mtp", "dflash", "dflash2", "dspark"}) {
+        const bool supported = std::string_view(backend) == "none" ||
+                               std::string_view(backend) == "mtp" ||
+                               std::string_view(backend) == "dflash2";
+        f += check(validate_engine_param_combination({{"spec", backend}}, {}, qwen4_positions).empty() == supported,
+                   "Qwen4 uses its artifact architecture to select native MTP, DFlash2, or ordinary decoding");
+    }
+    const std::vector<EngineParam> qwen4_lookup{
+        {"spec", "mtp"}, {"draft_tokens", "7"}, {"proposal_head", "optimized"}, {"lookup_draft", "8"}};
+    f += check(validate_engine_param_combination(qwen4_lookup, "qwen4-35b-a3b", qwen4_positions).empty(),
+               "Qwen4 MTP preset accepts lookup drafts");
+    const ArtifactPositionLimits qwen4_moe_positions{.architecture = "Qwen4MoeForCausalLM"};
+    f += check(validate_engine_param_combination(qwen4_lookup, "qwen4-35b-a3b", qwen4_moe_positions).empty() &&
+                   !validate_engine_param_combination({{"yarn_factor", "2"}}, {}, qwen4_moe_positions).empty(),
+               "Qwen4MoeForCausalLM shares Qwen4 supervisor rules");
+    const std::vector<EngineParam> qwen4_dflash2{{"spec", "dflash2"},
+                                                 {"draft_model", "dflash2_draft.ninfer"},
+                                                 {"draft_tokens", "7"},
+                                                 {"lookup_draft", "8"}};
+    f += check(validate_engine_param_combination(qwen4_dflash2, "qwen4-35b-a3b", qwen4_positions).empty(),
+               "Qwen4 DFlash2 preset accepts companion draft model and lookup drafts");
+    auto eager_dflash2 = qwen4_dflash2;
+    eager_dflash2.push_back({"no_cuda_graph", "true"});
+    f += check(!validate_engine_param_combination(eager_dflash2, "qwen4-35b-a3b", qwen4_positions).empty(),
+               "Qwen4 DFlash2 lookup drafts require graph execution");
+    f += check(!validate_engine_param_combination(
+                   {{"spec", "mtp"}, {"draft_model", "dflash2_draft.ninfer"}}, "qwen4-35b-a3b",
+                   qwen4_positions)
+                    .empty() &&
+                   !validate_engine_param_combination({{"draft_model", "dflash2_draft.ninfer"}},
+                                                      "qwen4-35b-a3b", qwen4_positions)
+                        .empty(),
+               "Draft model artifact requires a DFlash or DFlash2 backend");
+    const auto draft_parsed = parse_engine_args(
+        {"model.ninfer", "--spec", "dflash2", "--draft-model", "companion.ninfer",
+         "--draft-tokens", "7", "--lookup-draft", "8"});
+    f += check(draft_parsed.passthrough.empty() &&
+                   find_param_value(draft_parsed.params, "draft_model") &&
+                   *find_param_value(draft_parsed.params, "draft_model") == "companion.ninfer" &&
+                   render_engine_args(draft_parsed) ==
+                       std::vector<std::string>{"model.ninfer", "--spec", "dflash2",
+                                                "--draft-model", "companion.ninfer",
+                                                "--draft-tokens", "7", "--lookup-draft", "8"},
+               "draft_model round-trips cleanly through Supervisor arg parsing");
+    auto eager_lookup = qwen4_lookup;
+    eager_lookup.push_back({"no_cuda_graph", "true"});
+    f += check(!validate_engine_param_combination(eager_lookup, "qwen4-35b-a3b", qwen4_positions).empty(),
+               "Qwen4 lookup drafts require graph execution");
     f += check(validate_engine_param_combination(
                    {{"spec", "mtp"}, {"draft_tokens", "3"}, {"lookup_draft", "0"}}, "qwen3.8-27b")
                    .empty(),
                "zero lookup drafts is off under any backend");
     f += check(validate_engine_params({{"max_concurrency", "8"}}).empty(), "in-range value passes");
-    f += check(!validate_engine_params({{"max_concurrency", "16"}}).empty(),
+    f += check(validate_engine_params({{"max_concurrency", "12"}}).empty(),
+               "compact OCR concurrency reaches model validation");
+    f += check(validate_engine_params({{"max_concurrency", "32"}}).empty(),
+               "Qwen4 concurrency reaches model validation");
+    f += check(!validate_engine_params({{"max_concurrency", "33"}}).empty(),
                "the engine's own concurrency limit is enforced");
     f += check(!validate_engine_params({{"max_context", "not-a-number"}}).empty(),
                "non-numeric int is rejected");
@@ -2016,6 +2192,12 @@ int test_frontend_config() {
     const auto none = load_config_json(R"({"engine":{"executable":"x.exe"}})");
     f += check(none.frontends.empty() && !config_to_json(none).contains("frontends"),
                "a config without frontends is not rewritten with an empty list");
+    f += check(none.engine.auto_start, "engine auto_start defaults to true");
+    const auto no_engine_start = load_config_json(
+        R"({"engine":{"executable":"x.exe","auto_start":false}})");
+    const auto no_engine_round = load_config_json(config_to_json(no_engine_start).dump());
+    f += check(!no_engine_start.engine.auto_start && !no_engine_round.engine.auto_start,
+               "engine auto_start false survives a configuration save");
     const auto rejects = [&](const std::string& frontends, const std::string& label) {
         try {
             (void)load_config_json(base + R"("frontends":)" + frontends + "}");
@@ -2548,11 +2730,107 @@ int test_client_activity_causes() {
     for (const auto& r : rows) unidentified = unidentified || r.at("name").get<std::string>().empty();
     f += check(by_name("Copilot").at("failed") == 1 && !unidentified,
                "a rejected request counts against the app that sent it");
+
+    // System One multi-branch telemetry: deduplicated warm + cold requests stay within
+    // hit <= prompt so Calling apps retains them in cache_samples with honest reuse_percent, and
+    // cancelled System One requests count as cancelled rather than failed.
+    log.fold(R"({"event":"request_start","server_instance_id":"c","timestamp_unix_ms":11,"request":{"request_id":2,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2,"tool_count":0}})");
+    log.fold(R"({"event":"request_done","server_instance_id":"c","timestamp_unix_ms":12,"request":{"request_id":2,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2},"result":{"finish_reason":"output_limit","prompt_tokens":2553,"prefix_cache_hit_tokens":2489,"computed_prefill_tokens":64,"prefix_reuse_path":"checkpoint"},"timings_seconds":{"ttft":0.02,"prefill":0.01,"total":0.03}})");
+    log.fold(R"({"event":"request_start","server_instance_id":"c","timestamp_unix_ms":13,"request":{"request_id":3,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2,"tool_count":0}})");
+    log.fold(R"({"event":"request_done","server_instance_id":"c","timestamp_unix_ms":14,"request":{"request_id":3,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2},"result":{"finish_reason":"output_limit","prompt_tokens":1253,"prefix_cache_hit_tokens":0,"computed_prefill_tokens":1253,"prefix_reuse_path":"root"},"timings_seconds":{"ttft":0.05,"prefill":0.04,"total":0.06}})");
+    log.fold(R"({"event":"request_start","server_instance_id":"c","timestamp_unix_ms":15,"request":{"request_id":4,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2,"tool_count":0}})");
+    log.fold(R"({"event":"request_done","server_instance_id":"c","timestamp_unix_ms":16,"request":{"request_id":4,"protocol":"typesafe_systemone","client":"BentoKit","message_count":2},"result":{"finish_reason":"cancelled","prompt_tokens":1250,"prefix_cache_hit_tokens":0,"computed_prefill_tokens":256,"prefix_reuse_path":"root"},"timings_seconds":{"ttft":null,"prefill":0.02,"total":0.02}})");
+    rows = log.summary().at("clients");
+    const auto bento = by_name("BentoKit");
+    const double expected_reuse = 100.0 * 2489.0 / (2553.0 + 1253.0 + 1250.0);
+    f += check(bento.at("completed") == 2 && bento.at("cancelled") == 1 && bento.at("failed") == 0 &&
+                   bento.at("cache_samples") == 3 && bento.at("hit_tokens") == 2489 &&
+                   bento.at("prompt_tokens") == 5056 && bento.at("computed_tokens") == 1573 &&
+                   std::abs(bento.at("reuse_percent").get<double>() - expected_reuse) < 1e-6 &&
+                   bento.at("reuse_percent").get<double>() <= 100.0,
+               "System One warm/cold/cancelled records produce honest supervisor reuse and cancellation counts");
     return f;
 }
 
 // The dashboard's API bench in front of the fake engine: local callers with the control header
 // reach engine routes with the supervisor's key, streams arrive as written, admin writes pass.
+int test_embeddings_playground() {
+    using namespace ninfer::supervisor;
+    using json = nlohmann::json;
+    int f = 0;
+    const auto request = embeddings::batch(R"({"input":["query","a","b"],"dimensions":256})");
+    f += check(request && json::parse(*request) == json{{"model", "embeddinggemma-2"},
+                       {"encoding_format", "float"}, {"input", {"query", "a", "b"}}, {"dimensions", 256}},
+               "embeddings preserves text order and fixes the model and encoding");
+    const auto full = embeddings::batch(R"({"input":["q","text"]})");
+    f += check(full && !json::parse(*full).contains("dimensions"), "native size is model-defined");
+    for (const auto& invalid : {"{", "null", R"({"input":["q"]})", R"({"input":["q","  "]})",
+             R"({"input":["q",[42]]})", R"({"input":["q","b"],"model":"other"})",
+             R"({"input":["q","b"],"dimensions":256.5})", R"({"input":["q","b"],"dimensions":0})"}) {
+        f += check(!embeddings::batch(invalid), "embeddings rejects invalid or extra fields");
+    }
+    json batch{{"input", std::vector<std::string>(33, "line")}};
+    f += check(embeddings::batch(batch.dump()).has_value(), "query and 32 passages fit");
+    batch["input"].push_back("one too many");
+    f += check(!embeddings::batch(batch.dump()), "33 passages exceed the playground limit");
+
+    // Multimodal content-parts batches (image, video, audio data URIs + input_audio + mixed text).
+    const json mm_req = {
+        {"input",
+         json::array(
+             {json::array({{{"type", "text"}, {"text", "Find the matching clip"}},
+                           {{"type", "image_url"},
+                            {"image_url", {{"url", "data:image/png;base64,iVBORw0="}}}}}),
+              "plain text passage",
+              json::array({{{"type", "video_url"},
+                            {"video_url",
+                             {{"url", "data:video/mp4;base64,AAAA"}, {"fps", 1.0}, {"max_frames", 8}}}}}),
+              json::array({{{"type", "audio_url"},
+                            {"audio_url", {{"url", "data:audio/wav;base64,UklGRg=="}}}}}),
+              json::array({{{"type", "input_audio"},
+                            {"input_audio", {{"data", "UklGRg=="}, {"format", "wav"}}}}})})},
+        {"dimensions", 512},
+    };
+    const auto mm_out = embeddings::batch(mm_req.dump());
+    f += check(mm_out.has_value() && json::parse(*mm_out).at("model") == "embeddinggemma-2" &&
+                   json::parse(*mm_out).at("encoding_format") == "float" &&
+                   json::parse(*mm_out).at("input").size() == 5u,
+               "embeddings accepts multimodal inline-data content-parts batches");
+
+    // Playground proxy rejects remote URLs, file:// URIs, wrong MIME families, and malformed parts.
+    for (const auto& bad_mm : {
+             R"({"input":[[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}],"b"]})",
+             R"({"input":[[{"type":"image_url","image_url":{"url":"file:///C:/secret.png"}}],"b"]})",
+             R"({"input":[[{"type":"audio_url","audio_url":{"url":"data:text/html;base64,AAAA"}}],"b"]})",
+             R"({"input":[[{"type":"image_url","image_url":{"url":"data:audio/wav;base64,AAAA"}}],"b"]})",
+             R"({"input":[[{"type":"video_url","video_url":{"url":"data:video/mp4;base64,AA==","fps":999}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":""}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":"UklGRg==","format":"exe"}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":"AAAA","url":"file:///C:/Windows/win.ini"}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":"data:image/png;base64,AAAA"}}],"b"]})",
+             R"({"input":[[{"type":"input_audio","input_audio":{"data":"http://127.0.0.1/a.wav"}}],"b"]})",
+             R"({"input":[[{"type":"text","text":"   "}],"b"]})",
+             R"({"input":[[],"b"]})",
+         }) {
+        f += check(!embeddings::batch(bad_mm), "embeddings rejects unsafe or invalid multimodal parts");
+    }
+
+    SupervisorConfig cfg;
+    auto& sc = cfg.sidecars.emplace_back();
+    sc.id = embeddings::kSidecar;
+    sc.engine_host = "0.0.0.0";
+    sc.engine_port = 18231;
+    const auto local = playground::local_engine(cfg, embeddings::kSidecar);
+    f += check(local && local->engine_port == sc.engine_port &&
+                   engine_connect_host(*local) == "127.0.0.1", "wildcard maps to loopback");
+    sc.enabled = false;
+    f += check(!playground::local_engine(cfg, embeddings::kSidecar), "reject disabled sidecars");
+    sc.enabled = true;
+    sc.engine_host = "192.0.2.1";
+    f += check(!playground::local_engine(cfg, embeddings::kSidecar), "reject non-local sidecars");
+    return f;
+}
+
 int test_engine_bench() {
     using namespace ninfer::supervisor;
     namespace fs       = std::filesystem;
@@ -2800,8 +3078,584 @@ int test_handler_exception_answers_error() {
     return f;
 }
 
-int main() {
+int test_vram_auto_ple_policy() {
+    using namespace ninfer::supervisor;
+    int f = 0;
+
+    // Default config omits vram_policy.
+    SupervisorConfig def;
+    def.engine.executable = "ninfer-serve.exe";
+    f += check(!config_to_json(def).contains("vram_policy"),
+               "default vram_policy is omitted from config_to_json");
+
+    // Non-default vram_policy round-trips through JSON.
+    def.vram_policy.enabled            = true;
+    def.vram_policy.release_debounce_s = 7;
+    def.vram_policy.reclaim_cooldown_s = 90;
+    def.vram_policy.reclaim_margin_gib = 3.5;
+    const auto reloaded = load_config_json(config_to_json(def).dump());
+    f += check(reloaded.vram_policy.enabled && reloaded.vram_policy.release_debounce_s == 7 &&
+                   reloaded.vram_policy.reclaim_cooldown_s == 90 &&
+                   reloaded.vram_policy.reclaim_margin_gib == 3.5,
+               "vram_policy round-trips through config JSON");
+
+    // State machine: disabled never acts.
+    constexpr std::uint64_t GiB = 1024ULL * 1024ULL * 1024ULL;
+    AutoPleEvictionController ctl;
+    AutoPleObservation obs;
+    obs.engine_ready   = true;
+    obs.supported      = true;
+    obs.ple_released   = false;
+    obs.ple_held_bytes = 11 * GiB;
+    obs.ple_max_bytes  = 11 * GiB;
+    obs.reserve_bytes  = 8 * GiB;
+    obs.free_bytes     = 4 * GiB;
+    f += check(ctl.tick(obs, 1000) == AutoPleAction::None && ctl.state == "disabled",
+               "disabled auto-PLE controller does not act");
+
+    // Enabled: requires consecutive ticks >= release_debounce_s.
+    VramAutoPlePolicy pol;
+    pol.enabled            = true;
+    pol.release_debounce_s = 3;
+    pol.reclaim_cooldown_s = 2;
+    pol.reclaim_margin_gib = 2.0;
+    pol.failure_backoff_s  = 10;
+    ctl.set_policy(pol);
+    f += check(ctl.tick(obs, 2000) == AutoPleAction::None && ctl.pressure_seconds == 1,
+               "pressure tick 1 debounces");
+    f += check(ctl.tick(obs, 3000) == AutoPleAction::None && ctl.pressure_seconds == 2,
+               "pressure tick 2 debounces");
+    // Transient relief resets counter.
+    obs.free_bytes = 10 * GiB;
+    f += check(ctl.tick(obs, 4000) == AutoPleAction::None && ctl.pressure_seconds == 0 &&
+                   ctl.state == "idle",
+               "transient headroom relief resets pressure debounce");
+    // Three consecutive ticks trigger Release.
+    obs.free_bytes = 5 * GiB;
+    f += check(ctl.tick(obs, 5000) == AutoPleAction::None, "debounce 1/3");
+    f += check(ctl.tick(obs, 6000) == AutoPleAction::None, "debounce 2/3");
+    f += check(ctl.tick(obs, 7000) == AutoPleAction::Release, "debounce 3/3 triggers Release");
+
+    // Failure enters backoff and suppresses retries until retry_after_ms.
+    ctl.record_result(false, "host ram reserve", 7000);
+    f += check(ctl.tick(obs, 12000) == AutoPleAction::None && ctl.state == "backoff",
+               "failure enters backoff window");
+    f += check(ctl.tick(obs, 18000) == AutoPleAction::None && ctl.pressure_seconds == 1,
+               "pressure resumes after backoff expires");
+
+    // Manual release is NEVER overridden by auto-reclaim.
+    ctl.record_result(true, "", 19000);
+    obs.ple_released   = true;
+    obs.ple_held_bytes = 0;
+    obs.last_reason    = "manual_release";
+    obs.free_bytes     = 40 * GiB;
+    f += check(ctl.tick(obs, 20000) == AutoPleAction::None && ctl.state == "released_manual",
+               "manual release is preserved");
+    f += check(ctl.tick(obs, 21000) == AutoPleAction::None && ctl.state == "released_manual",
+               "manual release stays preserved across ticks");
+
+    // Auto release waits for ple_max + reserve + margin (11 + 8 + 2 = 21 GiB).
+    obs.last_reason = "auto_pressure";
+    obs.free_bytes  = 20 * GiB;
+    f += check(ctl.tick(obs, 22000) == AutoPleAction::None && ctl.state == "released_auto",
+               "auto release does not reclaim below margin");
+    obs.free_bytes = 22 * GiB;
+    f += check(ctl.tick(obs, 23000) == AutoPleAction::None && ctl.state == "reclaiming_wait",
+               "auto reclaim cooldown 1/2");
+    f += check(ctl.tick(obs, 24000) == AutoPleAction::Reclaim,
+               "auto reclaim cooldown 2/2 triggers Reclaim");
+
+    // HTTP proxy round-trip for /admin/vram/release and /admin/vram/reclaim.
+    httplib::Server server;
+    std::string seen_path;
+    nlohmann::json seen_body;
+    server.Post("/admin/vram/release", [&](const httplib::Request& req, httplib::Response& res) {
+        seen_path = req.path;
+        seen_body = nlohmann::json::parse(req.body, nullptr, false);
+        res.set_content(nlohmann::json{{"ok", true}, {"current", "host"}}.dump(), "application/json");
+    });
+    server.Post("/admin/vram/reclaim", [&](const httplib::Request& req, httplib::Response& res) {
+        seen_path = req.path;
+        seen_body = nlohmann::json::parse(req.body, nullptr, false);
+        res.set_content(nlohmann::json{{"ok", true}, {"current", "device"}}.dump(),
+                        "application/json");
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    std::thread th([&server] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    EngineSpec eng;
+    eng.engine_host = "127.0.0.1";
+    eng.engine_port = port;
+    auto r1 = post_engine_vram_transition(eng, true, "auto_pressure");
+    f += check(r1.reachable && r1.status == 200 && seen_path == "/admin/vram/release" &&
+                   seen_body.value("tier", "") == "ple" &&
+                   seen_body.value("reason", "") == "auto_pressure",
+               "post_engine_vram_transition release posts /admin/vram/release");
+    auto r2 = post_engine_vram_transition(eng, false, "manual_reclaim");
+    f += check(r2.reachable && r2.status == 200 && seen_path == "/admin/vram/reclaim" &&
+                   seen_body.value("tier", "") == "ple" &&
+                   seen_body.value("reason", "") == "manual_reclaim",
+               "post_engine_vram_transition reclaim posts /admin/vram/reclaim");
+    server.stop();
+    th.join();
+    return f;
+}
+
+int test_sidecars_config_and_lifecycle() {
+    using namespace ninfer::supervisor;
+    int f = 0;
+
+    // 1. Existing configs without sidecars omit "sidecars" from config_to_json().
+    {
+        const std::string raw = R"({
+            "engine": {"executable": "C:/ninfer/ninfer-serve.exe", "engine_port": 8010},
+            "supervisor": {"host": "127.0.0.1", "port": 8099}
+        })";
+        const auto cfg = load_config_json(raw);
+        f += check(cfg.sidecars.empty(), "default config has empty sidecars");
+        const auto j = config_to_json(cfg);
+        f += check(!j.contains("sidecars"), "empty sidecars omitted from serialized JSON");
+    }
+
+    // 2. Full sidecars[] round-trip with all 10 fields.
+    {
+        const std::string raw = R"({
+            "engine": {"executable": "C:/ninfer/ninfer-serve.exe", "engine_port": 8010},
+            "supervisor": {"host": "127.0.0.1", "port": 8099, "logs_dir": ""},
+            "sidecars": [
+                {
+                    "id": "embed",
+                    "name": "EmbeddingGemma-2",
+                    "executable": "C:/ninfer/ninfer-serve.exe",
+                    "args": ["C:/models/embeddinggemma2.ninfer", "--port", "8011", "--max-batch-tokens", "8192"],
+                    "workdir": "C:/ninfer",
+                    "engine_host": "127.0.0.1",
+                    "engine_port": 8011,
+                    "api_key_file": "C:/ninfer/embed.key",
+                    "enabled": true,
+                    "auto_start": false
+                },
+                {
+                    "id": "disabled-sidecar",
+                    "name": "Disabled Helper",
+                    "executable": "",
+                    "args": [],
+                    "workdir": "",
+                    "engine_host": "127.0.0.1",
+                    "engine_port": 8012,
+                    "api_key_file": "",
+                    "enabled": false,
+                    "auto_start": false
+                }
+            ]
+        })";
+        const auto cfg = load_config_json(raw);
+        f += check(cfg.sidecars.size() == 2, "parsed 2 sidecars");
+        const auto& s0 = cfg.sidecars[0];
+        f += check(s0.id == "embed" && s0.name == "EmbeddingGemma-2" &&
+                       s0.executable == "C:/ninfer/ninfer-serve.exe" &&
+                       s0.args.size() == 5 && s0.workdir == "C:/ninfer" &&
+                       s0.engine_host == "127.0.0.1" && s0.engine_port == 8011 &&
+                       s0.api_key_file == "C:/ninfer/embed.key" &&
+                       s0.enabled && !s0.auto_start,
+                   "sidecar[0] fields parsed faithfully");
+        const auto j  = config_to_json(cfg);
+        f += check(j.contains("sidecars") && j.at("sidecars").size() == 2,
+                   "non-empty sidecars written to JSON");
+        const auto rt = load_config_json(j.dump());
+        f += check(rt.sidecars.size() == 2 && rt.sidecars[0].id == "embed" &&
+                       rt.sidecars[0].engine_port == 8011 && !rt.sidecars[0].auto_start &&
+                       !rt.sidecars[1].enabled,
+                   "sidecars[] round-trips through config_to_json / load_config_json");
+
+        // Sub-config derivation
+        const auto sub = make_sidecar_supervisor_config(cfg, s0);
+        f += check(sub.engine.engine_port == 8011 && sub.engine.executable == s0.executable &&
+                       !sub.engine.unmanaged,
+                   "make_sidecar_supervisor_config maps enabled sidecar");
+        const auto sub_disabled = make_sidecar_supervisor_config(cfg, cfg.sidecars[1]);
+        f += check(sub_disabled.engine.unmanaged,
+                   "disabled sidecar maps to unmanaged EngineChild");
+
+        // SidecarManager lifecycle & control logic (auto_start=false does not spawn a process)
+        namespace fs       = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "ninfer_sidecar_test_logs";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        auto mgr_cfg     = cfg;
+        mgr_cfg.logs_dir = dir.string();
+        {
+            SidecarManager mgr(mgr_cfg);
+            f += check(!mgr.empty(), "SidecarManager reports non-empty");
+            const auto st = mgr.status_json();
+            f += check(st.is_array() && st.size() == 2 &&
+                           st[0].at("id") == "embed" && st[0].at("state") == "Stopped" &&
+                           st[0].at("port") == 8011 && st[1].at("state") == "Disabled",
+                       "SidecarManager status_json reflects Stopped & Disabled states");
+            f += check(mgr.control("missing", "start").status == 404,
+                       "unknown sidecar id returns 404");
+            f += check(mgr.control("embed", "bogus").status == 400,
+                       "unknown sidecar action returns 400");
+            f += check(mgr.control("disabled-sidecar", "start").status == 409,
+                       "disabled sidecar rejects start with 409");
+            f += check(mgr.control("embed", "stop").status == 200,
+                       "stop on stopped enabled sidecar succeeds");
+            mgr.start_all();
+            mgr.stop_all();
+        }
+        fs::remove_all(dir, ec);
+    }
+
+    // 3. Validation failures: duplicate id, port conflict, missing executable on enabled sidecar.
+    auto expect_invalid = [&](const std::string& json, const char* label) {
+        bool threw = false;
+        try {
+            (void)load_config_json(json);
+        } catch (const std::invalid_argument&) { threw = true; }
+        f += check(threw, label);
+    };
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "a", "executable": "e.exe", "engine_port": 8010}]
+    })",
+                   "sidecar colliding with main engine_port rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [
+            {"id": "dup", "executable": "e.exe", "engine_port": 8011},
+            {"id": "dup", "executable": "e.exe", "engine_port": 8012}
+        ]
+    })",
+                   "duplicate sidecar id rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "no-exe", "executable": "", "engine_port": 8011, "enabled": true}]
+    })",
+                   "enabled managed sidecar without executable rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": ".", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '.' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "..", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '..' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "../escape", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id '../escape' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "a..b", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar id containing '..' rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "sidecars": [{"id": "embed", "executable": "e.exe", "engine_port": 8099}]
+    })",
+                   "sidecar colliding with supervisor port rejected");
+    expect_invalid(R"({
+        "engine": {"executable": "e.exe", "engine_port": 8010},
+        "supervisor": {"port": 8099},
+        "frontends": [{"name": "UI", "dir": "C:/ui", "port": 8011}],
+        "sidecars": [{"id": "embed", "executable": "e.exe", "engine_port": 8011}]
+    })",
+                   "sidecar colliding with frontend port rejected");
+
+    // Direct validate_sidecars check matching DashboardServer::apply_config & apply_frontends
+    {
+        SidecarSpec sc;
+        sc.id          = "embed";
+        sc.executable  = "e.exe";
+        sc.engine_port = 8011;
+        sc.enabled     = true;
+        FrontendSpec fe{.name = "UI", .dir = "C:/ui", .port = 8011};
+        bool fe_conflict = false;
+        try {
+            validate_sidecars({sc}, 8099, 8010, {fe}, false);
+        } catch (const std::invalid_argument&) { fe_conflict = true; }
+        f += check(fe_conflict, "validate_sidecars rejects frontend port collision");
+
+        bool eng_conflict = false;
+        try {
+            validate_sidecars({sc}, 8099, 8011, {}, false);
+        } catch (const std::invalid_argument&) { eng_conflict = true; }
+        f += check(eng_conflict, "validate_sidecars rejects edited engine port collision");
+
+        bool sup_conflict = false;
+        try {
+            validate_sidecars({sc}, 8011, 8010, {}, false);
+        } catch (const std::invalid_argument&) { sup_conflict = true; }
+        f += check(sup_conflict, "validate_sidecars rejects edited supervisor port collision");
+    }
+
+    // 4. Tray command IDs for sidecars
+    {
+        const auto d_start   = decode_tray_command(tray_cmd_sidecar_start(2));
+        const auto d_stop    = decode_tray_command(tray_cmd_sidecar_stop(2));
+        const auto d_restart = decode_tray_command(tray_cmd_sidecar_restart(2));
+        f += check(d_start.action == TrayAction::SidecarStart && d_start.value == 2 &&
+                       d_stop.action == TrayAction::SidecarStop && d_stop.value == 2 &&
+                       d_restart.action == TrayAction::SidecarRestart && d_restart.value == 2,
+                   "sidecar tray command IDs round-trip cleanly");
+    }
+
+    return f;
+}
+
+int test_sidecar_metrics_parsing_and_rates() {
+    using namespace ninfer::supervisor;
+    int f = 0;
+
+    // 1. Parse real embeddinggemma-2 Prometheus exposition.
+    const std::string sample_prom =
+        "# HELP ninfer_engine_ready Whether Engine can accept work.\n"
+        "# TYPE ninfer_engine_ready gauge\n"
+        "ninfer_engine_ready 1\n"
+        "ninfer_server_start_time_seconds 1796945657.5\n"
+        "ninfer_model_info{model_name=\"embeddinggemma-2\",speculative_backend=\"none\"} 1\n"
+        "ninfer_max_context_tokens 8192\n"
+        "ninfer_prompt_tokens_total 384\n"
+        "ninfer_generation_tokens_total 0\n"
+        "ninfer_requests_running 2\n"
+        "ninfer_requests_waiting 1\n"
+        "ninfer_rank_compute_units_total{rank=\"0\",node=\"0\",path=\"graph\"} 18\n"
+        "ninfer_rank_compute_units_total{rank=\"0\",node=\"0\",path=\"eager\"} 2\n"
+        "ninfer_memory_allocation_bytes{rank=\"0\",node=\"0\",resource=\"weights\",location=\"device\"} 542011140\n"
+        "ninfer_memory_allocation_bytes{rank=\"0\",node=\"0\",resource=\"workspace\",location=\"device\"} 328681216\n"
+        "ninfer_memory_allocation_bytes{rank=\"0\",node=\"0\",resource=\"io\",location=\"host_pinned\"} 1246220\n"
+        "ninfer_engine_requests_total{outcome=\"submitted\"} 20\n"
+        "ninfer_engine_requests_total{outcome=\"completed\"} 18\n"
+        "ninfer_engine_requests_total{outcome=\"failed\"} 1\n"
+        "ninfer_engine_requests_total{outcome=\"cancelled\"} 1\n";
+
+    const auto s0 = parse_sidecar_metrics(sample_prom);
+    f += check(s0.valid, "sidecar metrics parsed as valid");
+    f += check(s0.model_id == "embeddinggemma-2", "sidecar model_id parsed");
+    f += check(s0.max_context_tokens == 8192, "sidecar max_context_tokens parsed");
+    f += check(s0.prompt_tokens_total == 384 && s0.generation_tokens_total == 0,
+               "sidecar prompt/gen tokens parsed");
+    f += check(s0.requests_submitted == 20 && s0.requests_completed == 18 &&
+                   s0.requests_failed == 1 && s0.requests_cancelled == 1,
+               "sidecar request outcomes parsed");
+    f += check(s0.requests_running == 2 && s0.requests_waiting == 1,
+               "sidecar running/waiting gauges parsed");
+    f += check(s0.compute_units_graph == 18 && s0.compute_units_eager == 2,
+               "sidecar graph/eager compute units parsed");
+    f += check(s0.weights_bytes == 542011140 && s0.workspace_bytes == 328681216 &&
+                   s0.device_bytes == 542011140ULL + 328681216ULL,
+               "sidecar device_bytes sums only location=device allocations");
+
+    // 2. Rate tracker: baseline -> burst -> idle -> restart safety -> window prune -> unreachable.
+    SidecarStatsTracker tracker;
+    const std::int64_t t0 = 1'000'000;
+    tracker.observe(t0, s0);
+    f += check(tracker.available() && tracker.tok_s() == 0.0 && tracker.series_size() == 0,
+               "first observation sets baseline without emitting a rate point");
+
+    auto s1 = s0;
+    s1.prompt_tokens_total += 2500;
+    s1.requests_completed += 5;
+    tracker.observe(t0 + 1000, s1);
+    f += check(std::fabs(tracker.tok_s() - 2500.0) < 1e-6 &&
+                   std::fabs(tracker.req_s() - 5.0) < 1e-6 && tracker.series_size() == 1,
+               "1s delta computes exact tok/s and req/s and appends burst point");
+
+    // Idle poll: live rate returns to 0 without pushing zero into sparse series.
+    tracker.observe(t0 + 2000, s1);
+    f += check(tracker.tok_s() == 0.0 && tracker.req_s() == 0.0 && tracker.series_size() == 1,
+               "idle poll zeroes live rates without polluting sparse series");
+
+    // Sidecar restart with lower counters & new start timestamp must not emit bogus spikes.
+    auto s_restart = s0;
+    s_restart.server_start_time_s = 1796949999.0;
+    s_restart.prompt_tokens_total = 100;
+    s_restart.requests_completed  = 1;
+    tracker.observe(t0 + 3000, s_restart);
+    f += check(tracker.tok_s() == 0.0 && tracker.req_s() == 0.0 && tracker.series_size() == 0,
+               "restart drops stale history and resets counter baseline without a spike");
+
+    // After restart, next positive delta works normally.
+    auto s_after = s_restart;
+    s_after.prompt_tokens_total = 600;
+    s_after.requests_completed  = 3;
+    tracker.observe(t0 + 4000, s_after);
+    f += check(std::fabs(tracker.tok_s() - 500.0) < 1e-6 &&
+                   std::fabs(tracker.req_s() - 2.0) < 1e-6 && tracker.series_size() == 1,
+               "deltas recover cleanly after sidecar restart");
+
+    // Window pruning (> 11 minutes later drops old peak).
+    tracker.observe(t0 + SidecarStatsTracker::kWindowMs + 10'000, s_after);
+    f += check(tracker.series_size() == 0 && tracker.peak_tok_s() == 0.0,
+               "points older than 11 min window are pruned");
+
+    // Unreachable zeroes live gauges and marks available=false.
+    tracker.note_unreachable(t0 + SidecarStatsTracker::kWindowMs + 11'000);
+    const auto unreach_j = tracker.to_json(t0 + SidecarStatsTracker::kWindowMs + 11'000);
+    f += check(!unreach_j.at("available").get<bool>() &&
+                   unreach_j.at("requests_running").get<std::uint64_t>() == 0 &&
+                   unreach_j.at("tok_s").get<double>() == 0.0,
+               "unreachable sidecar clears live availability and running gauges");
+
+    auto ocr = parse_sidecar_metrics(
+        "ninfer_max_concurrency 12\n"
+        "ninfer_request_duration_seconds_sum 3.5\n"
+        "ninfer_request_duration_seconds_count 2\n"
+        "ninfer_time_to_first_token_seconds_sum 0.4\n"
+        "ninfer_time_to_first_token_seconds_count 2\n"
+        "ninfer_engine_requests_total{outcome=\"completed\"} 2\n"
+        "ninfer_requests_total{outcome=\"completed\"} 14\n"
+        "ninfer_prompt_tokens_total 1200\nninfer_generation_tokens_total 350\n");
+    SidecarStatsTracker stream;
+    stream.observe(t0, ocr);
+    ocr.requests_completed += 2;
+    ocr.prompt_tokens_total += 400;
+    ocr.generation_tokens_total += 250;
+    stream.observe(t0 + 2000, ocr);
+    const auto live = stream.to_json(t0 + 2000);
+    f += check(live.at("mean_latency_ms") == 1750 && live.at("mean_ttft_ms") == 200 &&
+               live.at("max_concurrency") == 12 && live.at("requests_completed") == 4 &&
+               live.at("series").at("gen_tok_s").at(0) == 125 &&
+               live.at("series").at("prompt_tok_s").at(0) == 200 &&
+               live.at("series").at("tok_s").at(0) == 325 && live.at("req_s") == 1,
+               "generation rates split input and output with independent engine counters");
+    stream.note_unreachable(t0 + 3000);
+    ocr.requests_completed += 10;
+    stream.observe(t0 + 5000, ocr);
+    f += check(stream.req_s() == 0 && stream.series_size() == 1 &&
+               unreach_j.at("mean_latency_ms").is_null(),
+               "a missed scrape cannot create a burst and unavailable latency stays unknown");
+
+    // 3. Live loopback poll via SidecarManager in monitor_only mode.
+    httplib::Server mock;
+    std::atomic<std::uint64_t> scrape_n{0};
+    mock.Get("/health", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(R"({"status":"ok","model":"loaded"})", "application/json");
+    });
+    mock.Get("/metrics", [&scrape_n](const httplib::Request&, httplib::Response& res) {
+        const std::uint64_t n = ++scrape_n;
+        const std::string body =
+            "ninfer_engine_ready 1\n"
+            "ninfer_server_start_time_seconds 1700000000.0\n"
+            "ninfer_model_info{model_name=\"mock-embed\"} 1\n"
+            "ninfer_max_context_tokens 4096\n"
+            "ninfer_prompt_tokens_total " + std::to_string(n * 1000) + "\n"
+            "ninfer_engine_requests_total{outcome=\"completed\"} " + std::to_string(n * 4) + "\n"
+            "ninfer_rank_compute_units_total{rank=\"0\",node=\"0\",path=\"graph\"} " + std::to_string(n * 4) + "\n"
+            "ninfer_memory_allocation_bytes{rank=\"0\",node=\"0\",resource=\"weights\",location=\"device\"} 1048576\n";
+        res.set_content(body, "text/plain");
+    });
+    const int port = mock.bind_to_any_port("127.0.0.1");
+    std::thread mock_thread([&mock] { mock.listen_after_bind(); });
+
+    SupervisorConfig cfg;
+    cfg.monitor_only = true;
+    SidecarSpec spec;
+    spec.id          = "mock-embed";
+    spec.name        = "Mock Embed";
+    spec.engine_host = "127.0.0.1";
+    spec.engine_port = port;
+    spec.enabled     = true;
+    cfg.sidecars.push_back(spec);
+
+    {
+        SidecarManager mgr(cfg);
+        mgr.start_all();
+        nlohmann::json st;
+        for (int i = 0; i < 40; ++i) {
+            st = mgr.status_json();
+            if (st.is_array() && st.size() == 1 && st[0].contains("stats") &&
+                st[0]["stats"].value("available", false) &&
+                st[0]["stats"].value("tok_s", 0.0) > 0.0) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        mgr.stop_all();
+        const bool ok_live = st.is_array() && st.size() == 1 && st[0].contains("stats") &&
+                             st[0]["stats"].value("available", false) &&
+                             st[0]["stats"].value("model_id", "") == "mock-embed" &&
+                             st[0]["stats"].value("device_bytes", std::uint64_t{0}) == 1048576ULL &&
+                             st[0]["stats"].value("tok_s", 0.0) > 0.0 &&
+                             st[0]["stats"].value("req_s", 0.0) > 0.0 &&
+                             !st[0]["stats"]["series"]["t_ms"].empty();
+        f += check(ok_live, "SidecarManager live health_loop scrapes /metrics and emits live stats");
+    }
+
+    mock.stop();
+    if (mock_thread.joinable()) { mock_thread.join(); }
+    return f;
+}
+
+// Hold an inheritable pipe open exactly as a concurrent engine launch would.
+// A long-lived sibling must not keep that pipe writable after its owner exits.
+int test_child_pipe_isolation(const char* executable) {
+    using namespace ninfer::supervisor;
+    SupervisorConfig cfg;
+    cfg.engine.executable = std::filesystem::absolute(executable).string();
+    cfg.engine.args = {"--test-supervisor-child"};
+    cfg.logs_dir = std::filesystem::temp_directory_path().string();
+#ifdef _WIN32
+    const auto log = "ninfer-child-" + std::to_string(GetCurrentProcessId()) + ".log";
+    EngineChild child(cfg, log);
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE reader{}, writer{};
+    if (!CreatePipe(&reader, &writer, &sa, 0)) { return fail("create adjacent log pipe"); }
+    std::thread worker([&] { child.run_loop(); });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!child.status().ready && std::chrono::steady_clock::now() < end) {
+        Sleep(10);
+    }
+    CloseHandle(writer);
+    const bool closed = !PeekNamedPipe(reader, nullptr, 0, nullptr, nullptr, nullptr) &&
+                        GetLastError() == ERROR_BROKEN_PIPE;
+    CloseHandle(reader);
+#else
+    const auto log = "ninfer-child-" + std::to_string(getpid()) + ".log";
+    EngineChild child(cfg, log);
+    int fds[2]{-1, -1};
+    if (pipe(fds) != 0) { return fail("create adjacent log pipe"); }
+    std::thread worker([&] { child.run_loop(); });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!child.status().ready && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    close(fds[1]);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+    char byte = 0;
+    const ssize_t n = read(fds[0], &byte, 1);
+    const bool closed = (n == 0);
+    close(fds[0]);
+#endif
+    const auto status = child.status();
+    child.request_quit();
+    child.stop();
+    worker.join();
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(cfg.logs_dir) / log, ec);
+    return check(status.ready && status.pid, "child can write its own startup log") +
+           check(closed, "a live sibling must not block EOF on a stopped engine's log pipe");
+}
+
+int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--test-supervisor-child") {
+        std::cerr << "server status=ready\n" << std::flush;
+        std::this_thread::sleep_for(std::chrono::seconds(15));
+        return 0;
+    }
     int failures = 0;
+    failures += test_child_pipe_isolation(argv[0]);
     failures += test_retired_flag_migration();
     failures += test_reserve_budget_with_planned_capacity();
     failures += test_context_plan_from_server_start();
@@ -2839,6 +3693,7 @@ int main() {
     failures += test_artifact_headers();
     failures += test_engine_param_validation();
     failures += test_context_limits();
+    failures += test_muse_glimmer_rules();
     failures += test_inkling_rules();
     failures += test_redact_engine_args();
     failures += test_engine_endpoint_sync();
@@ -2857,8 +3712,12 @@ int main() {
     failures += test_frontend_routing();
     failures += test_frontend_proxy();
     failures += test_engine_bench();
+    failures += test_embeddings_playground();
     failures += test_frontends_request();
     failures += test_frontend_host_apply();
+    failures += test_vram_auto_ple_policy();
+    failures += test_sidecars_config_and_lifecycle();
+    failures += test_sidecar_metrics_parsing_and_rates();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

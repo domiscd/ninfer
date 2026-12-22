@@ -16,6 +16,7 @@ set(ninfer_op_tests
   causal_conv1d_silu
   layer_norm
   embedding
+  embedding_ops
   rope
   embedding_interpolate_add
   scalar
@@ -51,6 +52,20 @@ ninfer_add_op_test(ninfer_softmax_attention_test
 
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/plain_and_packed.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/softmax_attention/context.cpp"
+  LIBRARIES ninfer_ops)
+
+if(NINFER_TARGET STREQUAL "rtx5090")
+  ninfer_add_op_test(ninfer_muse_grouped_conv_prepare_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dynamic_grouped_conv_prepare.cpp"
+    LIBRARIES ninfer_ops)
+  target_compile_definitions(ninfer_muse_grouped_conv_prepare_test PRIVATE NINFER_TEST_MUSE_GLIMMER=1)
+  ninfer_add_op_test(ninfer_muse_projections_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_muse_projections.cpp"
+    LIBRARIES ninfer_linear_family_support)
+endif()
+
+ninfer_add_op_test(ninfer_grouped_attention_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_grouped_attention.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_sliding_window_attention_test
@@ -136,6 +151,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/hyper_connection/tests.cmake")
 
 include("${CMAKE_CURRENT_LIST_DIR}/gdn_input_proj/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/ple/tests.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/overlay/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_attention/gated_delta_net/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/rmsnorm/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/gdn_control/tests.cmake")

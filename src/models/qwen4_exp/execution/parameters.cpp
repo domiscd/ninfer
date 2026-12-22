@@ -13,6 +13,8 @@ public:
         return ops::prepare_linear_weight(inputs);
     }
 
+    Weight weight(WeightId id) const { return native_weight(model_.weight(id).view); }
+
     Tensor tensor(WeightId id) const { return parameter_tensor(model_.weight(id)); }
 
     Tensor hc_norm(WeightId id) const {
@@ -27,12 +29,21 @@ public:
     }
 
     HcParameters hc(const HcWeights& w) const {
+        const auto down      = linear({w.down});
+        const auto injection = linear({w.injection.value()});
+        const auto up        = linear({w.up});
+        if (down.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            return {hc_norm(w.norm), ops::HcFp8MixWeights{down, up, injection.weight}};
         return {hc_norm(w.norm),
-                {linear({w.down}).weight, linear({w.injection.value()}).weight, linear({w.up}).weight}};
+                ops::HcBf16MixWeights{down.weight, injection.weight, up.weight}};
     }
 
     FinalHcParameters final_hc(const HcWeights& w) const {
-        return {hc_norm(w.norm), {linear({w.down}).weight, linear({w.up}).weight}};
+        const auto down = linear({w.down});
+        const auto up   = linear({w.up});
+        if (down.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            return {hc_norm(w.norm), ops::HcFp8FinalMixWeights{down, up}};
+        return {hc_norm(w.norm), ops::HcBf16FinalMixWeights{down.weight, up.weight}};
     }
 
     ops::QsaKvPrepareParameters kv_prepare(const QsaWeights& q) const {
@@ -45,7 +56,12 @@ public:
     MtpHistoryParameters history(const BlockWeights& w, const BlockProfile& profile) const {
         const auto& q = std::get<QsaWeights>(w.mixer);
         MtpHistoryParameters out;
-        out.mix = {linear({w.attention_hc.down}).weight, linear({w.attention_hc.up}).weight};
+        const auto down = linear({w.attention_hc.down});
+        const auto up   = linear({w.attention_hc.up});
+        if (down.weight.qtype == QType::FP8_E4M3FN_ROW_BF16)
+            out.mix = ops::HcFp8FinalMixWeights{down, up};
+        else
+            out.mix = ops::HcBf16FinalMixWeights{down.weight, up.weight};
         if (std::holds_alternative<PackedQsaProjectionProfile>(std::get<QsaProfile>(profile.mixer).input))
             out.attention.input = PackedQsaProjection{
                 linear({q.query, q.gate, q.key, q.value}), linear({q.index_query, q.index_key})};
@@ -55,7 +71,7 @@ public:
         return out;
     }
 
-    BlockParameters block(const BlockWeights& w, const BlockProfile& profile, bool mtp) const {
+    BlockParameters block(const BlockWeights& w, const BlockProfile& profile) const {
         BlockParameters out;
         out.attention_hc = hc(w.attention_hc);
         out.moe_hc       = hc(w.moe_hc);
@@ -69,12 +85,14 @@ public:
                 tensor(g->norm),
                 linear({g->output})};
         } else {
-            const auto& q = std::get<QsaWeights>(w.mixer);
+            const auto& q      = std::get<QsaWeights>(w.mixer);
+            const auto& q_prof = std::get<QsaProfile>(profile.mixer);
             QsaParameters p;
-            if (std::holds_alternative<PackedQsaProjectionProfile>(std::get<QsaProfile>(profile.mixer).input))
-                p.input = PackedQsaProjection{linear({q.query,q.gate,q.key,q.value}), linear({q.index_query,q.index_key})};
-            else if (mtp)
+            if (std::holds_alternative<ops::LinearProfile>(q_prof.input))
                 p.input = linear({q.key, q.value, q.index_key, q.query, q.gate, q.index_query});
+            else if (std::holds_alternative<PackedQsaProjectionProfile>(q_prof.input))
+                p.input = PackedQsaProjection{linear({q.query, q.gate, q.key, q.value}),
+                                              linear({q.index_query, q.index_key})};
             else
                 p.input = MainQsaProjection{linear({q.query, q.gate}),
                                             linear({q.key, q.value, q.index_query, q.index_key})};
@@ -98,6 +116,32 @@ public:
         }
         return out;
     }
+
+    DraftParameters draft(const dflash::Weights& w, bool runtime_shortlist) const {
+        DraftParameters out{weight(w.token_embedding),
+                            linear({w.feature_projection}),
+                            linear({w.output_head}),
+                            linear({w.selector->hidden_projection}),
+                            tensor(w.context_norm),
+                            tensor(w.final_norm),
+                            weight(w.selector->predecessor_codebook),
+                            weight(w.selector->successor_codebook),
+                            {},
+                            runtime_shortlist};
+        const auto conv = [&](const dflash::DynamicConvWeights& c) {
+            return DynamicConvParameters{tensor(c.base_kernel), linear({c.kernel_projection})};
+        };
+        for (const auto& layer : w.layers) {
+            const auto& a = layer.attention;
+            out.layers.push_back({tensor(layer.input_norm), tensor(layer.post_attention_norm),
+                                  tensor(a.query_norm), tensor(a.key_norm),
+                                  linear({a.query, a.key, a.value}), linear({a.output}),
+                                  linear({layer.mlp.gate, layer.mlp.up}), linear({layer.mlp.down}),
+                                  weight(a.context_key), weight(a.context_value),
+                                  conv(*layer.attention_conv), conv(*layer.mlp_conv)});
+        }
+        return out;
+    }
 private:
     const ModelShard& model_;
     const ModelProfile& profile_;
@@ -113,7 +157,7 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
     text.head      = p.linear({w.text.head});
     text.final_hc  = p.final_hc(w.text.final_hc);
     for (std::size_t i = 0; i < w.text.layers.size(); ++i)
-        text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i), false));
+        text.layers.push_back(p.block(w.text.layers[i], this->profile->text.layers.at(i)));
     const auto& ple = w.text.ple;
     text.ple        = {p.projection({ple.key, ple.value}),
                        {p.hc_norm(ple.norm_key), p.hc_norm(ple.norm_query), p.hc_norm(ple.norm_conv),
@@ -127,10 +171,15 @@ Parameters::Parameters(const ModelShard& model, std::shared_ptr<const ModelProfi
                          p.linear({m.fc_hidden}),
                          p.tensor(m.embedding_norm),
                          p.tensor(m.hidden_norm),
-                         p.block(m.layer, this->profile->mtp.value().layer, true),
+               m.proposal_token_ids ? std::optional<Tensor>(p.tensor(*m.proposal_token_ids))
+                                              : std::nullopt,
+                         m.proposal_rows,
+                         m.runtime_shortlist,
+                         p.block(m.layer, this->profile->mtp.value().layer),
                          p.final_hc(m.final_hc),
                          p.history(m.layer, this->profile->mtp.value().layer)};
     }
+    if (w.draft) draft = p.draft(*w.draft, w.draft_runtime_shortlist);
     if (w.vision) vision = qwen::prepare_vision(model.weight_data(), *w.vision);
 }
 } // namespace ninfer::models::qwen4_exp::execution

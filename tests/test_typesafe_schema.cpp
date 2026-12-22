@@ -1,15 +1,19 @@
 #include "serve/typesafe_systemone.h"
+#include "serve/branch_fanout.h"
 #include "serve/http_server.h"
 #include "serve/openai_chat.h"
+#include "serve/translate.h"
 #include "text/grammar.h"
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <cmath>
 #include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -541,7 +545,7 @@ int main() {
             image_request("Camera: img-1 at dusk", move, Json{{"img-1", asset(png64)}}), {},
             images_on);
         failures += check(request.images.size() == 1 && request.images[0].reference == "img-1" &&
-                              request.images[0].data_uri == "data:image/png;base64," + png64,
+                              request.images[0].data_uri() == "data:image/png;base64," + png64,
                           "a base64 asset becomes a data URI");
         failures += check(request.state.parts() ==
                               Parts{{.text = "Camera: "}, {.image = 0}, {.text = " at dusk"}},
@@ -565,7 +569,7 @@ int main() {
             wire[1]["content"] ==
                 Json::array({Json{{"type", "text"}, {"text", "State to evaluate:\nCamera: "}},
                              Json{{"type", "image_url"},
-                                  {"image_url", Json{{"url", request.images[0].data_uri}}}},
+                                  {"image_url", Json{{"url", request.images[0].data_uri()}}}},
                              Json{{"type", "text"},
                                   {"text", " at dusk"},
                                   {"prompt_cache_breakpoint", Json{{"mode", "explicit"}}}}}) &&
@@ -695,13 +699,13 @@ int main() {
             image_request("door-ref", move,
                           Json{{"door-ref", {{"type", "image"}, {"part", "door"}, {"data_base64", "!!"}}}}),
             {}, door);
-        failures += check(request.images[0].data_uri == "data:image/jpeg;base64," + encode64(upright) &&
+        failures += check(request.images[0].data_uri() == "data:image/jpeg;base64," + encode64(upright) &&
                               request.state.parts() == Parts{{.image = 0}},
                           "a multipart image, its EXIF orientation cleared");
         request = parse_systemone_request(
             image_request("r", urgent, Json{{"r", {{"format", "jpg"}, {"data_base64", encode64(jpeg)}}}}),
             {}, images_on);
-        failures += check(request.images[0].data_uri == "data:image/jpeg;base64," + encode64(upright),
+        failures += check(request.images[0].data_uri() == "data:image/jpeg;base64," + encode64(upright),
                           "a base64 image, its EXIF orientation cleared");
         failures += check(parse_systemone_request(plus(request_with(urgent), "assets", nullptr))
                                   .images.empty() &&
@@ -858,7 +862,7 @@ int main() {
                               input.transport.uploads[0].content_type == "image/jpeg" &&
                               parse_systemone_request(parse_systemone_body(input.body), {}, input.transport)
                                       .images[0]
-                                      .data_uri == "data:image/jpeg;base64," + encode64(upright),
+                                      .data_uri() == "data:image/jpeg;base64," + encode64(upright),
                           "a multipart request reads its request part and file parts");
         const auto multipart_refused = [&](httplib::Request bad, const std::string& label) {
             try {
@@ -1013,8 +1017,11 @@ int main() {
                 distributions.push_back(marker);
             }
             const auto path = read_box_path(digits, distributions);
+            const auto coords = read_box_coordinates(digits);
             failures += check(path && path->edges == std::array<std::string, 4>{"123", "45", "6", "1000"},
                               "greedy coordinates");
+            failures += check(coords && *coords == path->edges,
+                              "read_box_coordinates matches read_box_path without distributions");
             failures += check(path && path->path[0].size() == 4 && path->path[1].size() == 3 &&
                                   path->path[2].size() == 2 && path->path[3].size() == 5 &&
                                   close_to(path->path[0][3][0], 0.03) && close_to(path->path[1][0][0], 0.05) &&
@@ -1023,8 +1030,25 @@ int main() {
                               "each edge's path distributions");
             digits.resize(15);
             distributions.resize(15);
-            failures += check(!read_box_path(digits, distributions),
+            failures += check(!read_box_path(digits, distributions) && !read_box_coordinates(digits),
                               "a generation cut inside the last number has no box");
+            failures += check(!read_box_coordinates({1, 10, std::nullopt, 2, std::nullopt, 3,
+                                                     std::nullopt, 4, std::nullopt}),
+                              "read_box_coordinates rejects out-of-range digit values");
+            const std::vector<std::vector<std::optional<int>>> malformed_coords{
+                {},
+                {0, 0, 5, std::nullopt, 1, std::nullopt, 2, std::nullopt, 3, std::nullopt},
+                {1, 0, 0, 1, std::nullopt, 1, std::nullopt, 2, std::nullopt, 3, std::nullopt},
+                {9, 9, 9, 9, 9, 9, 9, 9, 9, 9, std::nullopt, 1, std::nullopt, 2, std::nullopt, 3,
+                 std::nullopt},
+                {1, std::nullopt, 2, std::nullopt, 3, std::nullopt, 4, std::nullopt, 5,
+                 std::nullopt},
+            };
+            for (const auto& bad : malformed_coords) {
+                std::vector<SystemOneDigits> dummy_dists(bad.size());
+                failures += check(!read_box_coordinates(bad) && !read_box_path(bad, dummy_dists),
+                                  "read_box_coordinates and read_box_path reject empty, leading-zero, >1000, overflow, and 5th-number streams");
+            }
         }
 
         // The digit tree against an explicit value distribution: the oracle derives each node's
@@ -1128,37 +1152,73 @@ int main() {
                                                    {"criteria", Json::array({"Calm", "Annoyed", "Hostile"})}}}}}};
         const SystemOneRequest plain = parse_systemone_request(body);
         failures += check(!plain.policy.active() &&
-                              plain.policy.readout == ninfer::product::SystemOnePolicy::Readout::Single,
-                          "no policy field keeps the single readout");
+                              plain.policy.readout == ninfer::product::SystemOnePolicy::Readout::Single &&
+                              plain.policy.box_confidence ==
+                                  ninfer::product::SystemOnePolicy::BoxConfidence::Tree,
+                          "no policy field keeps single readout and tree box confidence");
         ninfer::product::SystemOnePolicy defaults;
         defaults.readout          = ninfer::product::SystemOnePolicy::Readout::Averaged;
+        defaults.box_confidence   = ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath;
         defaults.reasoning_budget = 1024;
         const SystemOneRequest defaulted = parse_systemone_request(body, defaults);
         failures += check(defaulted.policy.readout == ninfer::product::SystemOnePolicy::Readout::Averaged &&
+                              defaulted.policy.box_confidence ==
+                                  ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath &&
                               defaulted.policy.reasoning_budget == 1024,
                           "server defaults apply when policy is omitted");
         body["policy"] = Json{{"readout", "averaged"}, {"reasoning_budget", 512},
-                              {"escalate_entropy", 0.5}, {"answer_weight", 0.8}};
+                              {"escalate_entropy", 0.5}, {"answer_weight", 0.8},
+                              {"box_confidence", "none"}};
         const SystemOneRequest explicit_policy = parse_systemone_request(body, defaults);
         failures += check(explicit_policy.policy.reasoning_budget == 512 &&
+                              explicit_policy.policy.box_confidence ==
+                                  ninfer::product::SystemOnePolicy::BoxConfidence::None &&
                               close_to(explicit_policy.policy.escalate_entropy, 0.5) &&
                               close_to(explicit_policy.policy.answer_weight, 0.8),
                           "explicit policy overrides the defaults");
-        body["policy"] = Json{{"readout", "single"}};
-        failures += check(parse_systemone_request(body, defaults).policy.readout ==
-                              ninfer::product::SystemOnePolicy::Readout::Single,
-                          "explicit single readout overrides an averaged default");
+        body["policy"] = Json{{"readout", "single"}, {"box_confidence", "tree"}};
+        const SystemOneRequest single_tree = parse_systemone_request(body, defaults);
+        failures += check(single_tree.policy.readout == ninfer::product::SystemOnePolicy::Readout::Single &&
+                              single_tree.policy.box_confidence ==
+                                  ninfer::product::SystemOnePolicy::BoxConfidence::Tree,
+                          "explicit single readout and tree box_confidence override defaults");
+        for (const auto& [wire, expected_mode] :
+             std::vector<std::pair<const char*, ninfer::product::SystemOnePolicy::BoxConfidence>>{
+                 {"tree", ninfer::product::SystemOnePolicy::BoxConfidence::Tree},
+                 {"greedy_path", ninfer::product::SystemOnePolicy::BoxConfidence::GreedyPath},
+                 {"none", ninfer::product::SystemOnePolicy::BoxConfidence::None}}) {
+            body["policy"] = Json{{"box_confidence", wire}};
+            const SystemOneRequest mode_req = parse_systemone_request(body);
+            failures += check(mode_req.policy.box_confidence == expected_mode &&
+                                  !mode_req.policy.active(),
+                              std::string("policy.box_confidence=") + wire +
+                                  " parses cleanly without activating decision policy");
+        }
         for (const auto& invalid : std::vector<Json>{"averaged", Json{{"readout", "triple"}},
                                                      Json{{"reasoning_budget", -1}},
                                                      Json{{"escalate_entropy", 1.5}},
                                                      Json{{"answer_weight", "high"}},
+                                                     Json{{"box_confidence", "fast"}},
+                                                     Json{{"box_confidence", "Tree"}},
+                                                     Json{{"box_confidence", ""}},
+                                                     Json{{"box_confidence", nullptr}},
+                                                     Json{{"box_confidence", 0}},
+                                                     Json{{"box_confidence", true}},
                                                      Json{{"unknown", 1}}}) {
             body["policy"] = invalid;
             try {
                 (void)parse_systemone_request(body);
                 failures += check(false, "invalid policy rejected");
             } catch (const SystemOneError& error) {
-                failures += check(error.status() == 400, "invalid policy is a usage error");
+                const bool bad_box_conf = invalid.is_object() && invalid.contains("box_confidence");
+                const bool message_ok =
+                    !bad_box_conf ||
+                    (error.detail().is_object() &&
+                     error.detail()["error_type"] == "api_usage_error" &&
+                     error.detail()["message"] ==
+                         "policy.box_confidence must be \"tree\", \"greedy_path\" or \"none\"");
+                failures += check(error.status() == 400 && message_ok,
+                                  "invalid policy is a usage error");
             }
         }
         body.erase("policy");
@@ -1220,6 +1280,1245 @@ int main() {
                               !parse_letter_answer("A B", letters) &&
                               !parse_letter_answer("", letters),
                           "letter answers parse strictly");
+    }
+
+    // 1Q state publish & mid-prompt prefix split gating (read_only, unkeyed 1Q text-only never
+    // publishes, images, cache key, multi-Q).
+    {
+        const Json single_q = Json{
+            {"state", "short state"},
+            {"model", "jev-latest"},
+            {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "Yes?"}}}}}};
+        const SystemOneRequest req_1q = parse_systemone_request(single_q);
+        failures += check(!should_publish_systemone_state(req_1q, false) &&
+                              !should_publish_systemone_state(req_1q, true),
+                          "1Q unkeyed text-only state never publishes");
+        failures += check(!should_split_systemone_state_prefix(req_1q, false) &&
+                              !should_split_systemone_state_prefix(req_1q, true),
+                          "unkeyed text-only 1Q never sets mid-prompt state cache_breakpoint");
+
+        httplib::Request keyed_http;
+        keyed_http.body = single_q.dump();
+        keyed_http.set_header(kSystemOnePromptCacheKeyHeader, "tenant-a:doc-42");
+        const SystemOneHttpInput keyed_in = read_systemone_input(keyed_http);
+        const SystemOneRequest keyed_req =
+            parse_systemone_request(parse_systemone_body(keyed_in.body), {}, keyed_in.transport);
+        failures += check(keyed_req.prompt_cache_key == "tenant-a:doc-42" &&
+                              should_publish_systemone_state(keyed_req, false) &&
+                              !should_publish_systemone_state(keyed_req, true) &&
+                              should_split_systemone_state_prefix(keyed_req, false) &&
+                              !should_split_systemone_state_prefix(keyed_req, true),
+                          "1Q with X-Prompt-Cache-Key header publishes and splits unless read_only");
+
+        const Json two_q = Json{
+            {"state", "short"},
+            {"model", "jev-latest"},
+            {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "A?"}}},
+                               {"q2", Json{{"type", "noul"}, {"instructions", "B?"}}}}}};
+        const SystemOneRequest req_2q = parse_systemone_request(two_q);
+        failures += check(should_publish_systemone_state(req_2q, false) &&
+                              !should_publish_systemone_state(req_2q, true) &&
+                              should_split_systemone_state_prefix(req_2q, false) &&
+                              !should_split_systemone_state_prefix(req_2q, true),
+                          "multi-Q always publishes and splits unless read_only");
+
+        const std::string png_bytes(std::string("\x89PNG\r\n\x1a\n", 8) + std::string(4, '\0'));
+        const SystemOneTransport images_on{.images_enabled = true};
+        const SystemOneRequest req_img = parse_systemone_request(
+            Json{{"state", "img-ref"},
+                 {"model", "jev-latest"},
+                 {"assets",
+                  Json{{"img-ref", Json{{"format", "png"}, {"data_base64", encode64(png_bytes)}}}}},
+                 {"questions", Json{{"q1", Json{{"type", "noul"}, {"instructions", "Cat?"}}}}}},
+            {}, images_on);
+        failures += check(should_publish_systemone_state(req_img, false) &&
+                              !should_publish_systemone_state(req_img, true) &&
+                              should_split_systemone_state_prefix(req_img, false) &&
+                              !should_split_systemone_state_prefix(req_img, true),
+                          "1Q with image publishes and splits unless read_only");
+
+        // Box state publish, mid-prompt prefix split, and kBoxAnswerHead checkpoint gating.
+        const auto box_body = [&](const char* confidence_mode, bool multi_q) {
+            Json questions{{"b1", Json{{"type", "box"}, {"instructions", "the button"}}}};
+            if (multi_q) {
+                questions["q2"] = Json{{"type", "noul"}, {"instructions", "Is it visible?"}};
+            }
+            Json b{{"state", "img-ref"},
+                   {"model", "jev-latest"},
+                   {"assets",
+                    Json{{"img-ref", Json{{"format", "png"}, {"data_base64", encode64(png_bytes)}}}}},
+                   {"questions", std::move(questions)}};
+            if (confidence_mode != nullptr) {
+                b["policy"] = Json{{"box_confidence", confidence_mode}};
+            }
+            return b;
+        };
+        const SystemOneRequest box_1q_tree =
+            parse_systemone_request(box_body(nullptr, false), {}, images_on);
+        failures += check(should_publish_systemone_state(box_1q_tree, false) &&
+                              should_split_systemone_state_prefix(box_1q_tree, false) &&
+                              should_publish_systemone_box_head(box_1q_tree, false) &&
+                              !should_publish_systemone_state(box_1q_tree, true) &&
+                              !should_split_systemone_state_prefix(box_1q_tree, true) &&
+                              !should_publish_systemone_box_head(box_1q_tree, true),
+                          "1Q Box default tree mode publishes state, splits prefix, and checkpoints box head");
+        for (const char* fast_mode : {"greedy_path", "none"}) {
+            const SystemOneRequest box_1q_fast =
+                parse_systemone_request(box_body(fast_mode, false), {}, images_on);
+            failures += check(!should_publish_systemone_state(box_1q_fast, false) &&
+                                  !should_split_systemone_state_prefix(box_1q_fast, false) &&
+                                  !should_publish_systemone_box_head(box_1q_fast, false),
+                              std::string("unkeyed 1Q Box with box_confidence=") + fast_mode +
+                                  " skips state publish, state split, and box head checkpoint");
+
+            const SystemOneTransport keyed_images{.images_enabled   = true,
+                                                  .prompt_cache_key = "frame-42"};
+            const SystemOneRequest box_1q_keyed =
+                parse_systemone_request(box_body(fast_mode, false), {}, keyed_images);
+            failures += check(should_publish_systemone_state(box_1q_keyed, false) &&
+                                  should_split_systemone_state_prefix(box_1q_keyed, false) &&
+                                  !should_publish_systemone_box_head(box_1q_keyed, false) &&
+                                  !should_publish_systemone_state(box_1q_keyed, true),
+                              std::string("keyed 1Q Box with box_confidence=") + fast_mode +
+                                  " publishes and splits state without checkpointing box head");
+
+            const SystemOneRequest box_multi_fast =
+                parse_systemone_request(box_body(fast_mode, true), {}, images_on);
+            failures += check(should_publish_systemone_state(box_multi_fast, false) &&
+                                  should_split_systemone_state_prefix(box_multi_fast, false) &&
+                                  !should_publish_systemone_box_head(box_multi_fast, false),
+                              std::string("multi-Q with Box box_confidence=") + fast_mode +
+                                  " still publishes and splits shared state");
+        }
+    }
+
+    // Fast 0-extra-read Box greedy_path confidence against an independent closed-form oracle,
+    // plus response JSON shape for none/greedy_path.
+    {
+        constexpr double kUniformSpread =
+            static_cast<double>((1001ULL * 1001ULL) / 4ULL) / 1001.0;
+        const auto single_edge_certain = [](std::string_view edge) {
+            std::vector<SystemOneDigits> p(edge.size() + 1, SystemOneDigits{});
+            for (std::size_t k = 0; k < edge.size(); ++k) {
+                p[k][static_cast<std::size_t>(edge[k] - '0')] = 1.0;
+            }
+            return p;
+        };
+        const auto make_certain_box = [&](std::array<std::string, 4> edges) {
+            SystemOneBoxPath path;
+            path.edges = edges;
+            for (std::size_t e = 0; e < 4; ++e) { path.path[e] = single_edge_certain(edges[e]); }
+            return path;
+        };
+
+        // 1) Certain 4-edge box has confidence 1.0.
+        failures += check(close_to(calculate_greedy_box_confidence(
+                                       make_certain_box({"120", "47", "890", "1000"})),
+                                   1.0, 1e-12),
+                          "greedy_path confidence is 1.0 for a certain 4-edge box");
+
+        // 2) Degenerate all-zero edge or empty edge string yields 0.0 cleanly.
+        SystemOneBoxPath zero_path = make_certain_box({"500", "500", "600", "600"});
+        zero_path.path[2]          = {SystemOneDigits{}, SystemOneDigits{}, SystemOneDigits{},
+                                      SystemOneDigits{}};
+        failures += check(close_to(calculate_greedy_box_confidence(zero_path), 0.0, 1e-12),
+                          "greedy_path confidence returns 0.0 on all-zero edge distributions");
+        SystemOneBoxPath empty_edge = make_certain_box({"500", "500", "600", "600"});
+        empty_edge.edges[0].clear();
+        failures += check(close_to(calculate_greedy_box_confidence(empty_edge), 0.0, 1e-12),
+                          "greedy_path confidence returns 0.0 on empty edge string");
+
+        // 2b) Non-canonical/out-of-range edges ("005", "1001", "9999", "4294967296"),
+        //     overflowing finite probabilities (1e200 * 1e200 -> +inf), NaN/Inf entries, and
+        //     sum(p) != 1 distributions never produce NaN, wrap around, or mask broken edges.
+        {
+            for (const char* bad_edge : {"005", "1001", "9999", "4294967296"}) {
+                SystemOneBoxPath bad = make_certain_box({"500", "500", "600", "600"});
+                bad.edges[0]         = bad_edge;
+                bad.path[0]          = single_edge_certain(bad_edge);
+                const double c       = calculate_greedy_box_confidence(bad);
+                failures += check(std::isfinite(c) && close_to(c, 0.0, 1e-12),
+                                  std::string("greedy_path rejects invalid edge ") + bad_edge);
+            }
+
+            // Overflowing child mass (1e200 * 1e200 -> +inf) must yield 0.0 (not NaN or 1.0).
+            SystemOneBoxPath overflow_box = make_certain_box({"516", "200", "700", "800"});
+            SystemOneDigits ov0{}, ov1{}, ov2{}, ov3{};
+            ov0[5] = 1e200;
+            ov1[1] = 1e200;
+            ov2[6] = 1.0;
+            overflow_box.path[0] = {ov0, ov1, ov2, ov3};
+            const double ov_conf = calculate_greedy_box_confidence(overflow_box);
+            failures += check(std::isfinite(ov_conf) && close_to(ov_conf, 0.0, 1e-12),
+                              "greedy_path overflow mass returns 0.0 without NaN or min-masking");
+
+            // Total-sum overflow across finite sibling masses (1e308 + 1e308 -> +inf) -> 0.0.
+            SystemOneBoxPath sum_ov = make_certain_box({"500", "200", "700", "800"});
+            SystemOneDigits sv0{}, sv1{}, sv2{}, sv3{};
+            sv0[5] = 1e308;
+            sv0[4] = 1e308;
+            sv1[0] = 1.0;
+            sv2[0] = 1.0;
+            sum_ov.path[0] = {sv0, sv1, sv2, sv3};
+            const double sum_ov_conf = calculate_greedy_box_confidence(sum_ov);
+            failures += check(std::isfinite(sum_ov_conf) && close_to(sum_ov_conf, 0.0, 1e-12),
+                              "greedy_path total overflow returns 0.0");
+
+            // NaN / +Inf / -Inf digit probabilities sanitize cleanly without producing NaN.
+            SystemOneBoxPath nan_box = make_certain_box({"516", "200", "700", "800"});
+            SystemOneDigits nd0{};
+            nd0[5] = std::numeric_limits<double>::quiet_NaN();
+            nd0[4] = std::numeric_limits<double>::infinity();
+            nd0[3] = -std::numeric_limits<double>::infinity();
+            nan_box.path[0][0] = nd0;
+            const double nan_conf = calculate_greedy_box_confidence(nan_box);
+            failures += check(std::isfinite(nan_conf) && close_to(nan_conf, 0.0, 1e-12),
+                              "greedy_path all-NaN/Inf edge returns 0.0");
+
+            // Non-unit sum(p) != 1 (< 1 and > 1): normalized cleanly by total mass.
+            SystemOneBoxPath sub_sum = make_certain_box({"516", "200", "700", "800"});
+            SystemOneDigits s0{}, s1{}, s2{}, s3{};
+            s0[5] = 0.40;
+            s0[4] = 0.10; // sum = 0.50 at root; non-digit mass at "" is ignored
+            s1[1] = 1.0;
+            s2[6] = 1.0;
+            sub_sum.path[0] = {s0, s1, s2, s3};
+            const double exp_sub = 1.0 - ((0.10 * 66.5) / 0.50) / kUniformSpread;
+            failures += check(close_to(calculate_greedy_box_confidence(sub_sum), exp_sub, 1e-12),
+                              "greedy_path normalizes sum(p) < 1 cleanly");
+
+            SystemOneBoxPath sup_sum = make_certain_box({"516", "200", "700", "800"});
+            SystemOneDigits u0{}, u1{}, u2{}, u3{};
+            u0[5] = 0.60;
+            u0[4] = 0.60; // sum = 1.20 > 1
+            u1[1] = 1.0;
+            u2[6] = 1.0;
+            sup_sum.path[0] = {u0, u1, u2, u3};
+            const double exp_sup = 1.0 - ((0.60 * 66.5) / 1.20) / kUniformSpread;
+            failures += check(close_to(calculate_greedy_box_confidence(sup_sum), exp_sup, 1e-12),
+                              "greedy_path normalizes sum(p) > 1 cleanly");
+        }
+
+        // 3) 3-digit edge "516" mixing exact ones-digit leaves (515/516/517), tens sibling ("52" ->
+        //    524.5), hundreds sibling ("4" -> 449.5), and early stop at "5" (0.05) vs independent
+        //    closed-form oracle.
+        {
+            SystemOneBoxPath p = make_certain_box({"516", "100", "800", "900"});
+            SystemOneDigits d0{}, d1{}, d2{}, d3{};
+            d0[5] = 0.90;
+            d0[4] = 0.10;
+            d1[1] = 0.75;
+            d1[2] = 0.20; // leaves 0.05 stopping mass at value 5
+            d2[6] = 0.60;
+            d2[5] = 0.30;
+            d2[7] = 0.10;
+            p.path[0] = {d0, d1, d2, d3};
+
+            // Independent closed-form oracle:
+            const double m_4   = 0.10;                       // rep = 449.5, |449.5 - 516| = 66.5
+            const double m_5   = 0.90 * 0.05;                // exact = 5,   |5 - 516|     = 511
+            const double m_52  = 0.90 * 0.20;                // rep = 524.5, |524.5 - 516| = 8.5
+            const double m_515 = 0.90 * 0.75 * 0.30;         // exact = 515, |515 - 516|   = 1
+            const double m_516 = 0.90 * 0.75 * 0.60;         // exact = 516, |516 - 516|   = 0
+            const double m_517 = 0.90 * 0.75 * 0.10;         // exact = 517, |517 - 516|   = 1
+            const double total = m_4 + m_5 + m_52 + m_515 + m_516 + m_517;
+            const double spread =
+                m_4 * 66.5 + m_5 * 511.0 + m_52 * 8.5 + m_515 * 1.0 + m_517 * 1.0;
+            const double expected = std::clamp(1.0 - (spread / total) / kUniformSpread, 0.0, 1.0);
+            failures += check(close_to(calculate_greedy_box_confidence(p), expected, 1e-12),
+                              "greedy_path 3-digit edge matches independent closed-form oracle");
+        }
+
+        // 4) Bimodal hundreds split anchored at greedy value ("501" vs "2...") vs tight +/-1px
+        //    jitter ("501" vs "502"): proves bucket aggregation never distorts the mode and bimodal
+        //    uncertainty drops sharply while tight jitter stays near 1.0.
+        {
+            SystemOneBoxPath bimodal = make_certain_box({"501", "200", "700", "800"});
+            SystemOneDigits d0{}, d1{}, d2{}, d3{};
+            d0[5] = 0.50;
+            d0[2] = 0.50; // unexpanded "2" -> 249.5, |249.5 - 501| = 251.5
+            d1[0] = 1.0;
+            d2[1] = 1.0;
+            bimodal.path[0]          = {d0, d1, d2, d3};
+            const double exp_bimodal = 1.0 - (0.50 * 251.5) / kUniformSpread;
+
+            SystemOneBoxPath tight = make_certain_box({"501", "200", "700", "800"});
+            SystemOneDigits t0{}, t1{}, t2{}, t3{};
+            t0[5] = 1.0;
+            t1[0] = 1.0;
+            t2[1] = 0.50;
+            t2[2] = 0.50; // exact leaf 502, |502 - 501| = 1.0
+            tight.path[0]          = {t0, t1, t2, t3};
+            const double exp_tight = 1.0 - (0.50 * 1.0) / kUniformSpread;
+
+            const double got_bimodal = calculate_greedy_box_confidence(bimodal);
+            const double got_tight   = calculate_greedy_box_confidence(tight);
+            failures += check(close_to(got_bimodal, exp_bimodal, 1e-12) &&
+                                  close_to(got_tight, exp_tight, 1e-12) &&
+                                  got_bimodal < 0.55 && got_tight > 0.995,
+                              "greedy_path distinguishes bimodal hundreds split from +/-1px jitter");
+        }
+
+        // 5) 1-digit ("0"), 2-digit ("47"), "100" (100 vs 1000), "1000", and min-over-4-edges.
+        {
+            SystemOneBoxPath edge_cases = make_certain_box({"0", "47", "100", "1000"});
+            // Edge 0 ("0", scale_len=1): 0.8 on 0, 0.2 on "1" (rep 1.0, dist 1).
+            edge_cases.path[0][0][0] = 0.8;
+            edge_cases.path[0][0][1] = 0.2;
+            const double exp_e0 = 1.0 - (0.2 * 1.0) / kUniformSpread;
+
+            // Edge 1 ("47", scale_len=2): 0.7 on "4" (0.6 on "47", 0.4 on "48" -> rep 48, dist 1),
+            // 0.3 on "5" (rep 54.5, dist 7.5).
+            edge_cases.path[1] = {SystemOneDigits{}, SystemOneDigits{}, SystemOneDigits{}};
+            edge_cases.path[1][0][4] = 0.7;
+            edge_cases.path[1][0][5] = 0.3;
+            edge_cases.path[1][1][7] = 0.6;
+            edge_cases.path[1][1][8] = 0.4;
+            const double exp_e1 = 1.0 - (0.7 * 0.4 * 1.0 + 0.3 * 7.5) / kUniformSpread;
+
+            // Edge 2 ("100", scale_len=3): 0.9 on 100, 0.1 on 1000 (dist 900).
+            edge_cases.path[2][3][0] = 0.1;
+            const double exp_e2 = 1.0 - (0.1 * 900.0) / kUniformSpread;
+
+            // Edge 3 ("1000", scale_len=3): 0.8 on 1000, 0.2 on 100 (dist 900).
+            edge_cases.path[3][3][0] = 0.8;
+            const double exp_e3 = 1.0 - (0.2 * 900.0) / kUniformSpread;
+
+            auto edge_conf = [&](std::size_t idx) {
+                SystemOneEdgeTree t(0.0);
+                t.seed_greedy_path(edge_cases.edges[idx], edge_cases.path[idx]);
+                return t.greedy_confidence(edge_cases.edges[idx]);
+            };
+            failures += check(close_to(edge_conf(0), exp_e0, 1e-12) &&
+                                  close_to(edge_conf(1), exp_e1, 1e-12) &&
+                                  close_to(edge_conf(2), exp_e2, 1e-12) &&
+                                  close_to(edge_conf(3), exp_e3, 1e-12) &&
+                                  close_to(calculate_greedy_box_confidence(edge_cases), exp_e3,
+                                           1e-12),
+                              "greedy_path handles 0, 2-digit, 100, 1000, and min-over-4-edges");
+        }
+
+        // 6) Response JSON with box_confidence none vs greedy_path omits usage.policy when only
+        //    box_confidence is configured.
+        {
+            const std::string png = std::string("\x89PNG\r\n\x1a\n", 8) + "pixels";
+            const SystemOneTransport images_on{.images_enabled = true};
+            const auto make_box_req = [&](const char* mode) {
+                return parse_systemone_request(
+                    Json{{"model", "jev-latest"},
+                         {"state", "frame"},
+                         {"assets",
+                          Json{{"frame",
+                                Json{{"format", "png"}, {"data_base64", encode64(png)}}}}},
+                         {"questions",
+                          Json{{"btn", Json{{"type", "box"}, {"instructions", "Submit"}}}}},
+                         {"policy", Json{{"box_confidence", mode}}}},
+                    {}, images_on);
+            };
+            const SystemOneRequest req_none   = make_box_req("none");
+            const SystemOneRequest req_greedy = make_box_req("greedy_path");
+            std::vector<SystemOneAnswer> ans_none(1);
+            ans_none[0].box = box_from_coordinates({100, 200, 300, 400});
+            const Json out_none = make_systemone_response_json(
+                req_none, "qwen3.8-27b", ans_none,
+                SystemOneUsage{.input_tokens = 400, .output_tokens = 15, .policy = req_none.policy.active()});
+            std::vector<SystemOneAnswer> ans_greedy = ans_none;
+            ans_greedy[0].confidence =
+                calculate_greedy_box_confidence(make_certain_box({"100", "200", "300", "400"}));
+            const Json out_greedy = make_systemone_response_json(
+                req_greedy, "qwen3.8-27b", ans_greedy,
+                SystemOneUsage{
+                    .input_tokens = 400, .output_tokens = 15, .policy = req_greedy.policy.active()});
+            failures += check(out_none["answers"]["btn"]["confidence"].is_null() &&
+                                  !out_none["usage"].contains("policy") &&
+                                  close_to(out_greedy["answers"]["btn"]["confidence"].get<double>(),
+                                           1.0, 1e-12) &&
+                                  !out_greedy["usage"].contains("policy"),
+                              "box_confidence none/greedy_path emit expected confidence and omit usage.policy");
+        }
+    }
+
+    // Box cross-edge BFS wave planner: determinism, exact equivalence to serial 4-edge tree,
+    // wave depth bound, and exact shared budget enforcement.
+    {
+        auto oracle = [](std::size_t edge, const std::string& node) -> SystemOneDigits {
+            SystemOneDigits d{};
+            if (edge == 0) {
+                // Greedy "0" with off-greedy "1" -> "12"
+                if (node.empty()) { d[0] = 0.70; d[1] = 0.25; d[2] = 0.005; }
+                else if (node == "1") { d[2] = 0.60; d[3] = 0.10; }
+                else if (node == "12") { d[0] = 0.20; }
+                else if (node == "13") { d[5] = 0.10; }
+            } else if (edge == 1) {
+                // Greedy "100" expanding at depth 3 to "1000" + off-greedy "9" -> "99"
+                if (node.empty()) { d[1] = 0.80; d[9] = 0.18; }
+                else if (node == "1") { d[0] = 0.85; d[1] = 0.10; }
+                else if (node == "10") { d[0] = 0.90; d[1] = 0.05; }
+                else if (node == "100") { d[0] = 0.35; }
+                else if (node == "9") { d[9] = 0.70; d[8] = 0.20; }
+                else if (node == "99") { d[5] = 0.50; }
+                else if (node == "11") { d[0] = 0.25; }
+                else if (node == "98") { d[0] = 0.10; }
+            } else if (edge == 2) {
+                // Greedy "47" with sibling 1-digit and 2-digit branches
+                if (node.empty()) { d[4] = 0.65; d[5] = 0.30; }
+                else if (node == "4") { d[7] = 0.60; d[8] = 0.30; }
+                else if (node == "47") { d[0] = 0.15; }
+                else if (node == "48") { d[1] = 0.20; }
+                else if (node == "5") { d[0] = 0.50; d[1] = 0.40; }
+                else if (node == "50") { d[2] = 0.30; }
+                else if (node == "51") { d[3] = 0.20; }
+            } else {
+                // Greedy "385" with off-greedy "37" and "4"
+                if (node.empty()) { d[3] = 0.85; d[4] = 0.12; }
+                else if (node == "3") { d[8] = 0.70; d[7] = 0.25; }
+                else if (node == "38") { d[5] = 0.80; d[6] = 0.15; }
+                else if (node == "37") { d[9] = 0.50; }
+                else if (node == "4") { d[0] = 0.60; }
+                else if (node == "40") { d[0] = 0.20; }
+            }
+            return d;
+        };
+
+        SystemOneBoxPath path;
+        path.edges = {"0", "100", "47", "385"};
+        for (std::size_t e = 0; e < 4; ++e) {
+            for (std::size_t k = 0; k <= path.edges[e].size(); ++k) {
+                path.path[e].push_back(oracle(e, path.edges[e].substr(0, k)));
+            }
+        }
+
+        // Serial reference: per-edge SystemOneEdgeTree using next()/supply().
+        double ref_conf          = 1.0;
+        std::size_t ref_reads    = 0;
+        for (std::size_t e = 0; e < 4; ++e) {
+            SystemOneEdgeTree tree(kBoxTreePrune);
+            while (const auto node = tree.next()) {
+                const bool on_greedy =
+                    node->size() <= path.edges[e].size() &&
+                    path.edges[e].compare(0, node->size(), *node) == 0;
+                if (!on_greedy) { ++ref_reads; }
+                tree.supply(*node, oracle(e, *node));
+            }
+            ref_conf = std::min(ref_conf, tree.confidence());
+        }
+
+        // Batched cross-edge planner with exact budget.
+        std::size_t reads_left = ref_reads;
+        SystemOneBoxConfidencePlanner planner(kBoxAnswerHead, path, kBoxTreePrune);
+        std::size_t waves         = 0;
+        bool deterministic_order  = true;
+        while (true) {
+            const std::vector<SystemOneBoxRead> wave = planner.next_wave(reads_left);
+            if (wave.empty()) { break; }
+            ++waves;
+            for (std::size_t i = 1; i < wave.size(); ++i) {
+                if (wave[i].edge < wave[i - 1].edge) { deterministic_order = false; }
+            }
+            std::vector<SystemOneDigits> dists;
+            dists.reserve(wave.size());
+            for (const SystemOneBoxRead& r : wave) { dists.push_back(oracle(r.edge, r.node)); }
+            planner.supply_wave(dists);
+        }
+        failures += check(deterministic_order && waves <= 3 && planner.done() &&
+                              !planner.budget_exhausted() && reads_left == 0 &&
+                              planner.confidence().has_value() &&
+                              std::fabs(*planner.confidence() - ref_conf) < 1e-12,
+                          "Box BFS wave planner matches serial tree exactly within <=3 waves");
+
+        // Tight budget (ref_reads - 1) must zero reads_left and return nullopt confidence.
+        std::size_t short_budget = ref_reads - 1;
+        SystemOneBoxConfidencePlanner tight(kBoxAnswerHead, path, kBoxTreePrune);
+        while (true) {
+            const std::vector<SystemOneBoxRead> wave = tight.next_wave(short_budget);
+            if (wave.empty()) { break; }
+            std::vector<SystemOneDigits> dists;
+            dists.reserve(wave.size());
+            for (const SystemOneBoxRead& r : wave) { dists.push_back(oracle(r.edge, r.node)); }
+            tight.supply_wave(dists);
+        }
+        failures += check(tight.budget_exhausted() && short_budget == 0 && !tight.confidence(),
+                          "Box BFS planner returns nullopt and zeros budget when exhausted");
+
+        // Normal 4-edge box without "100" completes in <= 2 waves.
+        SystemOneBoxPath path2 = path;
+        path2.edges[1]         = "250";
+        path2.path[1]          = {oracle(3, ""), oracle(3, "3"), oracle(3, "38"), oracle(3, "385")};
+        std::size_t b2         = kMaximumBoxReads;
+        SystemOneBoxConfidencePlanner planner2(kBoxAnswerHead, path2, kBoxTreePrune);
+        std::size_t waves2 = 0;
+        while (true) {
+            const auto wave = planner2.next_wave(b2);
+            if (wave.empty()) { break; }
+            ++waves2;
+            std::vector<SystemOneDigits> dists;
+            for (const auto& r : wave) {
+                dists.push_back(oracle(r.edge == 1 ? 3 : r.edge, r.node));
+            }
+            planner2.supply_wave(dists);
+        }
+        failures += check(waves2 <= 2 && planner2.done() && planner2.confidence().has_value(),
+                          "standard 4-edge Box finishes confidence tree in <=2 waves");
+    }
+
+    // Direct GenerationRequest lowering & zero-token-change Framed/Letter prefix breakpoints.
+    {
+        const std::string png_bytes(std::string("\x89PNG\r\n\x1a\n", 8) + std::string(8, '\x7f'));
+        const SystemOneTransport images_on{.images_enabled = true};
+        const Json body{
+            {"state", "Before img-1"},
+            {"model", "jev-latest"},
+            {"assets",
+             Json{{"img-1", Json{{"format", "png"}, {"data_base64", encode64(png_bytes)}}}}},
+            {"questions",
+             Json{{"q1", Json{{"type", "choice"},
+                              {"instructions", "Pick one."},
+                              {"criteria", Json{{"left", "Go left"}, {"right", "Go right"}}}}}}}};
+        const SystemOneRequest req_mm = parse_systemone_request(body, {}, images_on);
+
+        for (const bool framed : {false, true}) {
+            const SystemOneLetterPrompt lp =
+                build_letter_prompt(req_mm, req_mm.questions[0], framed ? 0 : 1, framed);
+            SystemOneBranchOptions pub_opts;
+            pub_opts.publish              = true;
+            pub_opts.candidates           = {10, 11};
+            pub_opts.allow_packed_prefill = true;
+            const GenerationRequest gen_pub =
+                build_systemone_generation_request(lp.messages, req_mm.images, pub_opts);
+            failures += check(gen_pub.sampling.temperature == std::optional<double>(0.0) &&
+                                  gen_pub.sampling.presence_penalty == std::optional<double>(0.0) &&
+                                  gen_pub.sampling.frequency_penalty == std::optional<double>(0.0) &&
+                                  gen_pub.sampling.repetition_penalty == std::optional<double>(1.0),
+                              "build_systemone_generation_request explicitly zeros sampling penalties");
+            ninfer::product::ServeOptions server_with_penalties;
+            server_with_penalties.launch.generation.sampling.temperature        = 0.7F;
+            server_with_penalties.launch.generation.sampling.presence_penalty   = 1.5F;
+            server_with_penalties.launch.generation.sampling.frequency_penalty  = 0.7F;
+            server_with_penalties.launch.generation.sampling.repetition_penalty = 1.2F;
+            const ninfer::RequestOptions translated =
+                to_request_options(gen_pub, server_with_penalties, PromptOptionInputs{}, true);
+            failures +=
+                check(translated.execution.sampling.temperature == std::optional<float>(0.0F) &&
+                          translated.execution.sampling.presence_penalty ==
+                              std::optional<float>(0.0F) &&
+                          translated.execution.sampling.frequency_penalty ==
+                              std::optional<float>(0.0F) &&
+                          translated.execution.sampling.repetition_penalty ==
+                              std::optional<float>(1.0F),
+                      "to_request_options neutralizes non-zero server sampling penalties for System One");
+
+            SystemOneBranchOptions ro_opts = pub_opts;
+            ro_opts.publish                = false;
+            const GenerationRequest gen_ro =
+                build_systemone_generation_request(lp.messages, req_mm.images, ro_opts);
+
+            auto flatten_text = [](const ChatTurn& t) {
+                std::string out;
+                for (const ContentPart& p : t.content) {
+                    if (p.kind == ContentKind::Text) { out += p.text; }
+                }
+                return out;
+            };
+            auto image_bytes = [](const ChatTurn& t) {
+                std::vector<std::vector<std::uint8_t>> imgs;
+                for (const ContentPart& p : t.content) {
+                    if (p.kind == ContentKind::Image) { imgs.push_back(p.source.bytes); }
+                }
+                return imgs;
+            };
+            std::size_t bp_count = 0;
+            std::string before_bp;
+            for (const ContentPart& p : gen_pub.messages[1].content) {
+                if (p.kind == ContentKind::Text) { before_bp += p.text; }
+                if (p.cache_boundary_after) {
+                    ++bp_count;
+                    break;
+                }
+            }
+            const std::string expected_prefix = framed ? "Evidence:\nBefore \n\n" : "State:\nBefore \n\n";
+            const std::vector<std::uint8_t> expected_raw(png_bytes.begin(), png_bytes.end());
+            failures += check(
+                !gen_pub.prompt_cache_read_only && !gen_pub.allow_engine_automatic_shared_prefixes &&
+                    gen_ro.prompt_cache_read_only && gen_ro.allow_engine_automatic_shared_prefixes &&
+                    gen_pub.allow_packed_prefill && bp_count == 1 && before_bp == expected_prefix &&
+                    flatten_text(gen_pub.messages[1]) == flatten_text(gen_ro.messages[1]) &&
+                    image_bytes(gen_pub.messages[1]) ==
+                        std::vector<std::vector<std::uint8_t>>{expected_raw} &&
+                    image_bytes(gen_pub.messages[1]) == image_bytes(gen_ro.messages[1]) &&
+                    gen_pub.messages[1].content[1].source.kind ==
+                        ninfer::product::media_acquire::SourceKind::Bytes &&
+                    gen_pub.messages[1].content[1].source.media_type == "image/png",
+                framed ? "Framed multimodal breakpoint preserves exact bytes and uses SourceKind::Bytes"
+                       : "Letter multimodal breakpoint preserves exact bytes and uses SourceKind::Bytes");
+        }
+
+        // Pure text-only Framed/Letter split preserves exact concatenated text with 1 boundary.
+        const SystemOneRequest req_txt = parse_systemone_request(
+            Json{{"state", "Plain text state."},
+                 {"model", "jev-latest"},
+                 {"questions",
+                  Json{{"q1", Json{{"type", "noul"}, {"instructions", "Valid?"}}}}}});
+        const SystemOneLetterPrompt framed_txt = build_letter_prompt(req_txt, req_txt.questions[0], 0, true);
+        const GenerationRequest pub_txt = build_systemone_generation_request(
+            framed_txt.messages, req_txt.images, SystemOneBranchOptions{.publish = true});
+        const GenerationRequest ro_txt = build_systemone_generation_request(
+            framed_txt.messages, req_txt.images, SystemOneBranchOptions{.publish = false});
+        failures += check(pub_txt.messages[1].content.size() == 2 &&
+                              pub_txt.messages[1].content[0].text == "Evidence:\nPlain text state.\n\n" &&
+                              pub_txt.messages[1].content[0].cache_boundary_after.has_value() &&
+                              pub_txt.messages[1].content[0].cache_boundary_after->evidence ==
+                                  ninfer::SharedCandidateEvidence::ExplicitBoundary &&
+                              !pub_txt.messages[1].content[1].cache_boundary_after.has_value() &&
+                              ro_txt.messages[1].content.size() == 1 &&
+                              pub_txt.messages[1].content[0].text + pub_txt.messages[1].content[1].text ==
+                                  ro_txt.messages[1].content[0].text,
+                          "text-only Framed breakpoint splits after state with zero byte change");
+
+        // Unkeyed SystemOne multi-Q publication downgrades state cache boundary evidence from
+        // ExplicitBoundary to RequestedAutomatic so one-shot bursts keep Wave-1/Wave-2 intra-request
+        // reuse without claiming explicit eviction protection over shared chat checkpoints.
+        const GenerationRequest unkeyed_framed = build_systemone_generation_request(
+            framed_txt.messages, req_txt.images,
+            SystemOneBranchOptions{.publish = true, .explicit_cache_hint = false});
+        SystemOneMessages native_msgs = build_systemone_messages(req_txt);
+        native_msgs.back().cache_breakpoint = true;
+        native_msgs.push_back(SystemOneTurn{.role    = SystemOneTurn::Role::User,
+                                            .content = build_question_prompt(req_txt.questions[0])});
+        const GenerationRequest keyed_native = build_systemone_generation_request(
+            native_msgs, req_txt.images,
+            SystemOneBranchOptions{.publish = true, .explicit_cache_hint = true});
+        const GenerationRequest unkeyed_native = build_systemone_generation_request(
+            native_msgs, req_txt.images,
+            SystemOneBranchOptions{.publish = true, .explicit_cache_hint = false});
+        failures += check(
+            unkeyed_framed.messages[1].content[0].cache_boundary_after.has_value() &&
+                unkeyed_framed.messages[1].content[0].cache_boundary_after->evidence ==
+                    ninfer::SharedCandidateEvidence::RequestedAutomatic &&
+                keyed_native.messages[0].content.back().cache_boundary_after.has_value() &&
+                keyed_native.messages[0].content.back().cache_boundary_after->evidence ==
+                    ninfer::SharedCandidateEvidence::ExplicitBoundary &&
+                unkeyed_native.messages[0].content.back().cache_boundary_after.has_value() &&
+                unkeyed_native.messages[0].content.back().cache_boundary_after->evidence ==
+                    ninfer::SharedCandidateEvidence::RequestedAutomatic,
+            "explicit_cache_hint controls ExplicitBoundary vs RequestedAutomatic on System One state markers");
+    }
+
+    // Non-blocking BranchFanoutLimiter & ordered run_branch_wave: deadlock-freedom under 24
+    // concurrent callers, saturated W=1 fallback, strict caller-thread ascending submission order
+    // before concurrent wait, transient extra-worker 429 ordered wave continuation, and
+    // deterministic lowest-index error propagation with clean cancellation drain.
+    {
+        BranchFanoutLimiter limiter(8, 24);
+        failures += check(limiter.try_acquire_extra(7, 8).width() == 1 &&
+                              limiter.try_acquire_extra(7, 24).width() == 1 &&
+                              limiter.reserved_extra() == 0,
+                          "saturated limiter falls back cleanly to W=1 serial");
+
+        std::atomic<std::size_t> peak_extra{0};
+        std::atomic<std::size_t> completed_items{0};
+        std::atomic<bool> order_ok{true};
+        std::vector<std::thread> callers;
+        callers.reserve(24);
+        auto never_429 = [](const std::exception_ptr&) { return false; };
+        for (int c = 0; c < 24; ++c) {
+            callers.emplace_back([&] {
+                const auto caller_tid = std::this_thread::get_id();
+                auto lease            = limiter.try_acquire_extra(7, 2);
+                const std::size_t cur = limiter.reserved_extra();
+                std::size_t prev      = peak_extra.load(std::memory_order_relaxed);
+                while (cur > prev && !peak_extra.compare_exchange_weak(prev, cur)) {}
+                std::vector<int> seen(10, 0);
+                std::vector<std::size_t> submit_order;
+                run_branch_wave(
+                    seen.size(), lease.width(),
+                    [&](std::size_t idx, bool, const std::atomic<bool>&) {
+                        if (std::this_thread::get_id() != caller_tid) {
+                            order_ok.store(false, std::memory_order_relaxed);
+                        }
+                        submit_order.push_back(idx);
+                    },
+                    [&](std::size_t idx, bool, const std::atomic<bool>&) {
+                        seen[idx] += 1;
+                        completed_items.fetch_add(1, std::memory_order_relaxed);
+                    },
+                    never_429);
+                if (submit_order.size() != seen.size()) {
+                    order_ok.store(false, std::memory_order_relaxed);
+                } else {
+                    for (std::size_t i = 0; i < seen.size(); ++i) {
+                        if (submit_order[i] != i || seen[i] != 1) {
+                            order_ok.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& t : callers) { t.join(); }
+        failures += check(completed_items.load() == 240 && peak_extra.load() <= 7 &&
+                              limiter.reserved_extra() == 0 && order_ok.load(),
+                          "24-thread ordered fan-out stress completes deadlock-free in index order");
+
+        // Prepare completes for the whole chunk before submit_one runs, and transient extra-worker
+        // 429 drains already-submitted items before continuing in strict index order while
+        // re-preparing only the index that threw 429 (not later already-prepared items).
+        auto is_429 = [](const std::exception_ptr& err) {
+            try {
+                if (err) { std::rethrow_exception(err); }
+            } catch (const ApiException& ex) { return ex.error().status == 429; } catch (...) {
+                return false;
+            }
+            return false;
+        };
+        const auto caller_tid = std::this_thread::get_id();
+        std::vector<int> prep_count(8, 0);
+        std::vector<int> waited(8, 0);
+        std::vector<std::size_t> submitted_seq;
+        bool submit_on_caller = true;
+        bool prep_before_sub  = true;
+        run_branch_wave(
+            8, 4,
+            [&](std::size_t idx, const std::atomic<bool>&) { prep_count[idx] += 1; },
+            [&](std::size_t idx, bool is_extra, const std::atomic<bool>&) {
+                if (std::this_thread::get_id() != caller_tid) { submit_on_caller = false; }
+                if (prep_count[idx] == 0) { prep_before_sub = false; }
+                if (is_extra && (idx == 2 || idx == 5)) {
+                    throw ApiException(ApiError{.status = 429, .message = "busy"});
+                }
+                submitted_seq.push_back(idx);
+            },
+            [&](std::size_t idx, bool, const std::atomic<bool>&) { waited[idx] += 1; },
+            is_429);
+        const std::vector<std::size_t> expected_seq{0, 1, 2, 3, 4, 5, 6, 7};
+        bool all_waited_once = true;
+        for (int v : waited) { all_waited_once = all_waited_once && v == 1; }
+        failures += check(submit_on_caller && prep_before_sub && all_waited_once &&
+                              submitted_seq == expected_seq && prep_count[2] == 2 &&
+                              prep_count[3] == 1 && prep_count[5] == 2 && prep_count[6] == 1,
+                          "ordered wave retries extra-worker 429 in order and preserves prepared peers");
+
+        // Non-429 submit error cancels and drains already-submitted items without overwriting the
+        // submit error.
+        std::vector<int> drained(4, 0);
+        std::atomic<bool> drained_with_abort{true};
+        std::string submit_caught;
+        try {
+            run_branch_wave(
+                4, 4,
+                [&](std::size_t idx, bool, const std::atomic<bool>&) {
+                    if (idx == 2) { throw std::runtime_error("submit-err-2"); }
+                },
+                [&](std::size_t idx, bool, const std::atomic<bool>& aborted) {
+                    drained[idx] += 1;
+                    if (!aborted.load(std::memory_order_acquire)) {
+                        drained_with_abort.store(false, std::memory_order_relaxed);
+                    }
+                    throw std::runtime_error("cancelled-" + std::to_string(idx));
+                },
+                is_429);
+        } catch (const std::runtime_error& ex) { submit_caught = ex.what(); }
+        failures += check(submit_caught == "submit-err-2" && drained[0] == 1 && drained[1] == 1 &&
+                              drained[2] == 0 && drained[3] == 0 && drained_with_abort.load(),
+                          "submit error drains earlier submitted items with abort and rethrows root cause");
+
+        // Deterministic lowest-index error propagation during concurrent wait.
+        std::string caught;
+        try {
+            run_branch_wave(
+                6, 4,
+                [&](std::size_t, bool, const std::atomic<bool>&) {},
+                [&](std::size_t idx, bool, const std::atomic<bool>&) {
+                    if (idx == 1) { throw std::runtime_error("err-1"); }
+                    if (idx == 3) { throw std::runtime_error("err-3"); }
+                },
+                is_429);
+        } catch (const std::runtime_error& ex) { caught = ex.what(); }
+        failures += check(caught == "err-1", "run_branch_wave propagates lowest-index wait error");
+    }
+
+    // Multi-branch parent_outcome telemetry accounting invariants and cancellation handling.
+    {
+        const auto make_branch_outcome = [](int prompt_tokens, std::uint32_t reused,
+                                            std::uint32_t computed,
+                                            ninfer::FinishReason reason =
+                                                ninfer::FinishReason::OutputLimit,
+                                            std::uint64_t engine_id = 1,
+                                            std::optional<double> first_token = 0.01) {
+            GenerationOutcome o;
+            o.prompt_tokens                 = prompt_tokens;
+            o.completion_tokens             = reason == ninfer::FinishReason::Cancelled ? 0 : 1;
+            o.finish_reason                 = reason;
+            o.service_prepare_seconds       = 0.002;
+            o.stats.engine_request_id       = engine_id;
+            o.stats.reused_prompt_tokens    = reused;
+            o.stats.computed_prefill_tokens = computed;
+            o.stats.prefix_reuse_path =
+                reused > 0 ? ninfer::PrefixReusePath::Checkpoint : ninfer::PrefixReusePath::Root;
+            o.stats.timings.first_token_seconds = first_token;
+            o.stats.timings.prefill_seconds     = 0.005;
+            o.stats.timings.decode_seconds      = 0.001;
+            return o;
+        };
+
+        // 1) Warm shared state across 10 branches (BentoKit production pattern):
+        //    branch 0 hits 2489 cached tokens + computes 7; 9 sibling branches hit 2489 + compute
+        //    6..7 tokens each. Dedup prompt = 2553, hit = 2489 (<= prompt), computed = 64,
+        //    reused + computed == prompt_tokens, path == Checkpoint.
+        SystemOneOutcomeAccumulator warm;
+        std::int64_t warm_billed = 0;
+        const std::array<std::uint32_t, 10> warm_fresh{7, 7, 7, 7, 6, 6, 6, 6, 6, 6};
+        for (std::size_t k = 0; k < warm_fresh.size(); ++k) {
+            const auto o = make_branch_outcome(static_cast<int>(2489 + warm_fresh[k]), 2489,
+                                               warm_fresh[k], ninfer::FinishReason::OutputLimit,
+                                               100 + k, 0.010 + 0.001 * static_cast<double>(k));
+            warm.record(o, k == 0);
+            warm_billed +=
+                systemone_billed_input_tokens(o.prompt_tokens, o.stats.reused_prompt_tokens, k == 0);
+        }
+        const GenerationOutcome warm_final = warm.finalize(0.08);
+        failures += check(
+            warm_billed == 2553 && warm_final.prompt_tokens == 2553 &&
+                warm_final.stats.reused_prompt_tokens == 2489 &&
+                warm_final.stats.computed_prefill_tokens == 64 &&
+                warm_final.stats.reused_prompt_tokens <=
+                    static_cast<std::uint32_t>(warm_final.prompt_tokens) &&
+                warm_final.stats.reused_prompt_tokens + warm_final.stats.computed_prefill_tokens ==
+                    static_cast<std::uint32_t>(warm_final.prompt_tokens) &&
+                warm_final.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint &&
+                warm_final.completion_tokens == 10 && warm_final.stats.engine_request_id == 100,
+            "warm multi-branch System One keeps hit <= prompt, hit + computed == prompt, and matches billed input_tokens");
+
+        // 2) Cold shared state across 3 branches (BentoKit production pattern):
+        //    branch 0 computes full 1210 tokens from root and publishes state; branches 1 & 2
+        //    hit branch 0's intra-request state checkpoint (725 + 724) and compute 20 + 23.
+        //    Dedup prompt = 1253, inter-request hit = 0, computed = 1253, path == Root.
+        SystemOneOutcomeAccumulator cold;
+        const auto cold0 = make_branch_outcome(1210, 0, 1210, ninfer::FinishReason::OutputLimit, 200);
+        const auto cold1 = make_branch_outcome(745, 725, 20, ninfer::FinishReason::OutputLimit, 201);
+        const auto cold2 = make_branch_outcome(747, 724, 23, ninfer::FinishReason::OutputLimit, 202);
+        cold.record(cold0, true);
+        cold.record(cold1, false);
+        cold.record(cold2, false);
+        const std::int64_t cold_billed =
+            systemone_billed_input_tokens(cold0.prompt_tokens, cold0.stats.reused_prompt_tokens, true) +
+            systemone_billed_input_tokens(cold1.prompt_tokens, cold1.stats.reused_prompt_tokens, false) +
+            systemone_billed_input_tokens(cold2.prompt_tokens, cold2.stats.reused_prompt_tokens, false);
+        const GenerationOutcome cold_final = cold.finalize(0.12);
+        failures += check(
+            cold_billed == 1253 && cold_final.prompt_tokens == 1253 &&
+                cold_final.stats.reused_prompt_tokens == 0 &&
+                cold_final.stats.computed_prefill_tokens == 1253 &&
+                cold_final.stats.prefix_reuse_path == ninfer::PrefixReusePath::Root,
+            "cold multi-branch System One reports 0 inter-request cache hits and root reuse path");
+
+        // 3) Policy Averaged out-of-order Wave 0 completion: non-primary branches finish before
+        //    primary; result must be deterministic and identical to in-order recording.
+        const auto pol_native =
+            make_branch_outcome(1050, 1000, 50, ninfer::FinishReason::OutputLimit, 300, 0.015);
+        const auto pol_letter =
+            make_branch_outcome(1040, 1000, 40, ninfer::FinishReason::OutputLimit, 301, 0.012);
+        const auto pol_framed =
+            make_branch_outcome(1060, 0, 1060, ninfer::FinishReason::OutputLimit, 302, 0.020);
+        SystemOneOutcomeAccumulator in_order;
+        in_order.record(pol_native, true);
+        in_order.record(pol_letter, false);
+        in_order.record(pol_framed, false);
+        SystemOneOutcomeAccumulator out_of_order;
+        out_of_order.record(pol_framed, false);
+        out_of_order.record(pol_letter, false);
+        out_of_order.record(pol_native, true);
+        const GenerationOutcome pol_a = in_order.finalize(0.05);
+        const GenerationOutcome pol_b = out_of_order.finalize(0.05);
+        failures += check(
+            pol_a.prompt_tokens == 2150 && pol_a.stats.reused_prompt_tokens == 1000 &&
+                pol_a.stats.computed_prefill_tokens == 1150 &&
+                pol_a.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint &&
+                pol_b.prompt_tokens == pol_a.prompt_tokens &&
+                pol_b.stats.reused_prompt_tokens == pol_a.stats.reused_prompt_tokens &&
+                pol_b.stats.computed_prefill_tokens == pol_a.stats.computed_prefill_tokens &&
+                pol_b.stats.prefix_reuse_path == pol_a.stats.prefix_reuse_path &&
+                pol_b.stats.engine_request_id == 300 &&
+                pol_b.stats.timings.first_token_seconds == std::optional<double>(0.012),
+            "out-of-order Wave 0 completion produces deterministic primary accounting and earliest TTFT");
+
+        // 4) Mid-prefill cancellation: partial prefill must not fabricate cache hits, and any
+        //    cancelled branch marks the coalesced outcome Cancelled.
+        SystemOneOutcomeAccumulator partial_cancel;
+        partial_cancel.record(
+            make_branch_outcome(1000, 500, 120, ninfer::FinishReason::Cancelled, 400, std::nullopt),
+            true);
+        partial_cancel.record(
+            make_branch_outcome(1000, 500, 0, ninfer::FinishReason::Cancelled, 401, std::nullopt),
+            false);
+        const GenerationOutcome partial_final = partial_cancel.finalize(0.03);
+        failures += check(
+            partial_cancel.any_cancelled() &&
+                partial_final.finish_reason == ninfer::FinishReason::Cancelled &&
+                partial_final.prompt_tokens == 1500 &&
+                partial_final.stats.reused_prompt_tokens == 500 &&
+                partial_final.stats.computed_prefill_tokens == 120 &&
+                partial_final.stats.reused_prompt_tokens +
+                        partial_final.stats.computed_prefill_tokens <=
+                    static_cast<std::uint32_t>(partial_final.prompt_tokens) &&
+                !partial_final.stats.timings.first_token_seconds.has_value(),
+            "mid-prefill cancelled branches preserve actual work and stay <= prompt_tokens");
+
+        // Later branch cancellation after primary succeeded still settles as Cancelled.
+        SystemOneOutcomeAccumulator late_cancel;
+        late_cancel.record(make_branch_outcome(1000, 900, 100, ninfer::FinishReason::OutputLimit, 410),
+                           true);
+        late_cancel.record(
+            make_branch_outcome(1010, 900, 4, ninfer::FinishReason::Cancelled, 411, std::nullopt),
+            false);
+        const GenerationOutcome late_final = late_cancel.finalize(0.04);
+        failures += check(late_final.finish_reason == ninfer::FinishReason::Cancelled &&
+                              late_final.stats.reused_prompt_tokens == 900 &&
+                              late_final.stats.computed_prefill_tokens == 104,
+                          "late branch cancellation marks parent outcome Cancelled");
+
+        // Wave 0 non-primary branch only (e.g. short Averaged+reasoning_budget Choice where
+        // Letter publishes in Wave 0 and cancels before primary Native runs in Wave 1): preserves
+        // the first recorded branch's cached prefix in both prompt_tokens and reused_prompt_tokens.
+        SystemOneOutcomeAccumulator no_primary;
+        no_primary.record(
+            make_branch_outcome(1040, 1000, 40, ninfer::FinishReason::OutputLimit, 420, 0.01),
+            false);
+        const GenerationOutcome no_primary_single = no_primary.finalize(0.03, true);
+        failures += check(
+            no_primary_single.finish_reason == ninfer::FinishReason::Cancelled &&
+                no_primary_single.prompt_tokens == 1040 &&
+                no_primary_single.stats.reused_prompt_tokens == 1000 &&
+                no_primary_single.stats.computed_prefill_tokens == 40 &&
+                no_primary_single.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint,
+            "cancellation before primary branch preserves Wave 0 branch cached prefix");
+        no_primary.record(
+            make_branch_outcome(1060, 1000, 60, ninfer::FinishReason::Cancelled, 421, std::nullopt),
+            false);
+        const GenerationOutcome no_primary_multi = no_primary.finalize(0.04, true);
+        failures += check(
+            no_primary_multi.prompt_tokens == 1100 &&
+                no_primary_multi.stats.reused_prompt_tokens == 1000 &&
+                no_primary_multi.stats.computed_prefill_tokens == 100 &&
+                no_primary_multi.stats.reused_prompt_tokens +
+                        no_primary_multi.stats.computed_prefill_tokens ==
+                    static_cast<std::uint32_t>(no_primary_multi.prompt_tokens) &&
+                no_primary_multi.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint,
+            "multiple non-primary branches before primary still satisfy reused + computed == prompt");
+
+        // 4b) Wall-clock merged prefill/decode/vision intervals: 4 overlapping concurrent Wave-1
+        //     branches must not sum overlapping prefill durations (which previously under-reported
+        //     System One prefill tok/s by ~4x), while disjoint multi-wave spans sum cleanly.
+        {
+            const auto make_timed_branch = [&](int prompt, std::uint32_t reused,
+                                               std::uint32_t computed, double prefill_s,
+                                               double queue_s, std::uint64_t units,
+                                               double boundary_s, std::uint64_t d2h_bytes) {
+                GenerationOutcome o = make_branch_outcome(prompt, reused, computed,
+                                                          ninfer::FinishReason::OutputLimit, 500);
+                o.stats.timings.prefill_seconds                      = prefill_s;
+                o.stats.engine_timing.queue_wait_seconds             = queue_s;
+                o.stats.engine_timing.prefill_units                  = units;
+                o.stats.engine_timing.engine_boundary_exposed_seconds = boundary_s;
+                o.stats.scheduling.device_to_host_bytes              = d2h_bytes;
+                return o;
+            };
+
+            SystemOneOutcomeAccumulator concurrent_wave;
+            for (int k = 0; k < 4; ++k) {
+                const auto o = make_timed_branch(2000, 1500, 500, 0.040, 0.005, 1, 0.003 + k * 0.001,
+                                                 1024);
+                concurrent_wave.record(
+                    o, k == 0, SystemOneOutcomeAccumulator::BranchWindow{0.010, 0.055}, false);
+            }
+            const GenerationOutcome cw_final = concurrent_wave.finalize(0.060);
+            failures += check(
+                close_to(cw_final.stats.timings.prefill_seconds, 0.040, 1e-6) &&
+                    close_to(cw_final.stats.engine_timing.queue_wait_seconds, 0.005, 1e-6) &&
+                    close_to(cw_final.stats.engine_timing.engine_boundary_exposed_seconds, 0.006, 1e-6) &&
+                    cw_final.stats.engine_timing.prefill_units == 4 &&
+                    cw_final.stats.scheduling.device_to_host_bytes == 4096 &&
+                    concurrent_wave.intra_request_reused_tokens() == 4500 &&
+                    concurrent_wave.raw_prompt_tokens() == 8000,
+                "concurrent overlapping System One branches merge prefill wall-clock interval and aggregate engine timing");
+
+            // Multi-wave (Wave 0 [0.000, 0.050] p=0.045 + Wave 1 [0.052, 0.070] x4 p=0.015):
+            // merged prefill wall-clock must be 0.045 + 0.015 = 0.060, independent of record order.
+            const auto w0 = make_timed_branch(1200, 0, 1200, 0.045, 0.002, 1, 0.004, 0);
+            const auto w1 = make_timed_branch(1220, 1180, 40, 0.015, 0.001, 1, 0.002, 0);
+            SystemOneOutcomeAccumulator mw_a, mw_b;
+            mw_a.record(w0, true, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.050}, false);
+            for (int k = 0; k < 4; ++k) {
+                mw_a.record(w1, false, SystemOneOutcomeAccumulator::BranchWindow{0.052, 0.070},
+                            false);
+            }
+            for (int k = 0; k < 4; ++k) {
+                mw_b.record(w1, false, SystemOneOutcomeAccumulator::BranchWindow{0.052, 0.070},
+                            false);
+            }
+            mw_b.record(w0, true, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.050}, false);
+            const GenerationOutcome mwa_f = mw_a.finalize(0.075);
+            const GenerationOutcome mwb_f = mw_b.finalize(0.075);
+            failures += check(
+                close_to(mwa_f.stats.timings.prefill_seconds, 0.060, 1e-6) &&
+                    close_to(mwb_f.stats.timings.prefill_seconds, 0.060, 1e-6) &&
+                    mw_a.intra_request_reused_tokens() == 4720 &&
+                    mw_b.intra_request_reused_tokens() == 4720,
+                "multi-wave System One sums disjoint wave intervals and merges within-wave overlap deterministically");
+
+            // Disjoint Wave-0 prompt family (is_independent_root = true): Native primary misses cold
+            // (0 reused), Framed independent root hits inter-request cache (1000 reused), and a
+            // Wave-1 Native follower hits Wave-0's intra-request state (1000 reused).
+            const auto nat_cold = make_timed_branch(1050, 0, 1050, 0.030, 0.0, 1, 0.0, 0);
+            const auto frm_warm = make_timed_branch(1060, 1000, 60, 0.005, 0.0, 1, 0.0, 0);
+            const auto nat_w1   = make_timed_branch(1020, 1000, 20, 0.004, 0.0, 1, 0.0, 0);
+            SystemOneOutcomeAccumulator ind_a, ind_b;
+            ind_a.record(nat_cold, true, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.032}, false);
+            ind_a.record(frm_warm, false, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.010}, true);
+            ind_a.record(nat_w1, false, SystemOneOutcomeAccumulator::BranchWindow{0.035, 0.042}, false);
+            ind_b.record(frm_warm, false, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.010}, true);
+            ind_b.record(nat_w1, false, SystemOneOutcomeAccumulator::BranchWindow{0.035, 0.042}, false);
+            ind_b.record(nat_cold, true, SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.032}, false);
+            const GenerationOutcome ia = ind_a.finalize(0.045);
+            const GenerationOutcome ib = ind_b.finalize(0.045);
+            failures += check(
+                ia.prompt_tokens == 2130 && ia.stats.reused_prompt_tokens == 1000 &&
+                    ia.stats.computed_prefill_tokens == 1130 &&
+                    ia.stats.reused_prompt_tokens + ia.stats.computed_prefill_tokens ==
+                        static_cast<std::uint32_t>(ia.prompt_tokens) &&
+                    ia.stats.prefix_reuse_path == ninfer::PrefixReusePath::Checkpoint &&
+                    ind_a.intra_request_reused_tokens() == 1000 &&
+                    ib.prompt_tokens == ia.prompt_tokens &&
+                    ib.stats.reused_prompt_tokens == ia.stats.reused_prompt_tokens &&
+                    ib.stats.computed_prefill_tokens == ia.stats.computed_prefill_tokens &&
+                    close_to(ia.stats.timings.prefill_seconds, 0.034, 1e-6) &&
+                    close_to(ib.stats.timings.prefill_seconds, 0.034, 1e-6),
+                "disjoint Wave-0 independent root preserves inter-request cache hits and reused + computed == prompt");
+
+            // Unkeyed 1Q Averaged (3 disjoint family roots running concurrently in primary_wave
+            // with warm inter-request cache hits, plus unkeyed escalation root): each family
+            // root's inter-request hit is preserved in reused_prompt_tokens (NOT misclassified
+            // as intra-request reuse), keeping reused + computed == prompt_tokens.
+            SystemOneOutcomeAccumulator averaged_1q;
+            // Native root (primary): 1200 prompt, 1000 warm inter-request hit, 200 computed
+            averaged_1q.record(make_timed_branch(1200, 1000, 200, 0.012, 0.0, 1, 0.0, 0), true,
+                               SystemOneOutcomeAccumulator::BranchWindow{0.000, 0.015}, false);
+            // Letter family root (independent): 1220 prompt, 1000 warm hit, 220 computed
+            averaged_1q.record(make_timed_branch(1220, 1000, 220, 0.013, 0.0, 1, 0.0, 0), false,
+                               SystemOneOutcomeAccumulator::BranchWindow{0.001, 0.016}, true);
+            // Framed family root (independent): 1240 prompt, 1000 warm hit, 240 computed
+            averaged_1q.record(make_timed_branch(1240, 1000, 240, 0.014, 0.0, 1, 0.0, 0), false,
+                               SystemOneOutcomeAccumulator::BranchWindow{0.002, 0.018}, true);
+            const GenerationOutcome avg_final = averaged_1q.finalize(0.020);
+            failures += check(
+                avg_final.prompt_tokens == 3660 &&
+                    avg_final.stats.reused_prompt_tokens == 3000 &&
+                    avg_final.stats.computed_prefill_tokens == 660 &&
+                    averaged_1q.intra_request_reused_tokens() == 0 &&
+                    avg_final.stats.reused_prompt_tokens +
+                            avg_final.stats.computed_prefill_tokens ==
+                        static_cast<std::uint32_t>(avg_final.prompt_tokens) &&
+                    close_to(avg_final.stats.timings.prefill_seconds, 0.016, 1e-6),
+                "unkeyed 1Q Averaged family roots preserve warm inter-request hits and merged prefill wall time");
+
+            // Fallback without explicit windows still clamps summed prefill_seconds to wall time.
+            SystemOneOutcomeAccumulator unwindowed;
+            for (int k = 0; k < 4; ++k) {
+                unwindowed.record(make_timed_branch(1000, 800, 200, 0.040, 0.0, 1, 0.0, 0), k == 0);
+            }
+            const GenerationOutcome uw_final = unwindowed.finalize(0.050);
+            failures += check(uw_final.stats.timings.prefill_seconds <= 0.050 + 1e-9,
+                              "unwindowed fallback clamps prefill_seconds to request wall time");
+        }
+
+        // 5) Candidate logprob extraction: cancelled branch settles cleanly (nullopt), while a
+        //    non-cancelled branch missing its distribution still throws the genuine error.
+        GenerationOutcome valid_branch;
+        valid_branch.finish_reason = ninfer::FinishReason::OutputLimit;
+        valid_branch.token_logprobs.push_back(TokenLogprobPosition{
+            .candidates = {TokenLogprobEntry{.token_id = 1, .logprob = -0.2F, .raw_logprob = -0.3F},
+                           TokenLogprobEntry{.token_id = 2, .logprob = -1.5F, .raw_logprob = -1.7F}}});
+        const auto valid_lp = extract_systemone_candidate_logprobs(valid_branch, 2, false);
+        failures += check(valid_lp.has_value() && valid_lp->size() == 2 &&
+                              std::abs((*valid_lp)[0] - (-0.3)) < 1e-6 &&
+                              std::abs((*valid_lp)[1] - (-1.7)) < 1e-6,
+                          "valid branch extracts expected candidate logprobs");
+
+        GenerationOutcome cancelled_branch;
+        cancelled_branch.finish_reason = ninfer::FinishReason::Cancelled;
+        failures += check(!extract_systemone_candidate_logprobs(cancelled_branch, 2, false).has_value(),
+                          "cancelled branch with empty token_logprobs returns nullopt without throwing");
+
+        GenerationOutcome empty_non_cancelled;
+        empty_non_cancelled.finish_reason = ninfer::FinishReason::OutputLimit;
+        failures += check(!extract_systemone_candidate_logprobs(empty_non_cancelled, 2, true).has_value(),
+                          "client-cancelled missing distribution returns nullopt");
+        std::string missing_branch_err;
+        try {
+            (void)extract_systemone_candidate_logprobs(empty_non_cancelled, 2, false);
+        } catch (const std::runtime_error& ex) { missing_branch_err = ex.what(); }
+        failures += check(missing_branch_err == "System One branch returned no candidate distribution",
+                          "non-cancelled branch missing distribution preserves genuine internal error");
+
+        std::string wrong_count_err;
+        try {
+            (void)extract_systemone_candidate_logprobs(valid_branch, 3, false);
+        } catch (const std::runtime_error& ex) { wrong_count_err = ex.what(); }
+        failures += check(wrong_count_err == "System One branch returned no candidate distribution",
+                          "non-cancelled branch with wrong candidate count preserves genuine error");
+
+        // 6) Box read digit extraction: cancelled read settles cleanly (nullopt), while
+        //    non-cancelled missing/short reads preserve genuine errors.
+        GenerationOutcome valid_box_read;
+        valid_box_read.finish_reason = ninfer::FinishReason::OutputLimit;
+        TokenLogprobPosition box_pos;
+        for (int d = 0; d < 10; ++d) {
+            box_pos.candidates.push_back(
+                TokenLogprobEntry{.token_id = static_cast<ninfer::TokenId>(d),
+                                  .raw_logprob = d == 4 ? 0.0F : -100.0F});
+        }
+        valid_box_read.token_logprobs.push_back(box_pos);
+        const auto box_digits = extract_systemone_box_read_digits(valid_box_read, false);
+        failures += check(box_digits.has_value() && std::abs((*box_digits)[4] - 1.0) < 1e-6,
+                          "valid box read extracts 10-digit distribution");
+
+        GenerationOutcome cancelled_box_read;
+        cancelled_box_read.finish_reason = ninfer::FinishReason::Cancelled;
+        failures += check(!extract_systemone_box_read_digits(cancelled_box_read, false).has_value(),
+                          "cancelled box read returns nullopt without throwing");
+
+        GenerationOutcome empty_box_read;
+        empty_box_read.finish_reason = ninfer::FinishReason::OutputLimit;
+        failures += check(!extract_systemone_box_read_digits(empty_box_read, true).has_value(),
+                          "client-cancelled empty box read returns nullopt without throwing");
+        std::string missing_box_err;
+        try {
+            (void)extract_systemone_box_read_digits(empty_box_read, false);
+        } catch (const std::runtime_error& ex) { missing_box_err = ex.what(); }
+        failures += check(missing_box_err == "System One box read returned no distribution",
+                          "non-cancelled box read missing distribution preserves genuine error");
+
+        GenerationOutcome short_box_read;
+        short_box_read.finish_reason = ninfer::FinishReason::OutputLimit;
+        short_box_read.token_logprobs.push_back(TokenLogprobPosition{
+            .candidates = {TokenLogprobEntry{.token_id = 0, .raw_logprob = 0.0F}}});
+        failures += check(!extract_systemone_box_read_digits(short_box_read, true).has_value(),
+                          "client-cancelled short box read returns nullopt without throwing");
+        std::string short_box_err;
+        try {
+            (void)extract_systemone_box_read_digits(short_box_read, false);
+        } catch (const std::runtime_error& ex) { short_box_err = ex.what(); }
+        failures += check(short_box_err == "System One box read returned no digit distribution",
+                          "non-cancelled box read with short candidates preserves genuine error");
+    }
+
+    // Multi-digit Box helpers (`\p{N}{1,3}` tokenizers: 0..999 single-token, 1000 = 100+0 or 1 tok).
+    {
+        const std::array<std::optional<std::string_view>, 8> canonical{
+            "12", std::nullopt, "345", std::nullopt, "678", std::nullopt, "999", std::nullopt};
+        const auto coords = read_multidigit_box_coordinates(canonical);
+        failures += check(coords.has_value() && (*coords)[0] == "12" && (*coords)[1] == "345" &&
+                              (*coords)[2] == "678" && (*coords)[3] == "999",
+                          "multidigit box parses canonical 1-token coordinates");
+
+        const std::array<std::optional<std::string_view>, 9> with_1000{
+            "0", std::nullopt, "100", "0", std::nullopt, "77", "0", std::nullopt, "1000"};
+        const auto coords_1000 = read_multidigit_box_coordinates(with_1000);
+        failures += check(coords_1000.has_value() && (*coords_1000)[0] == "0" &&
+                              (*coords_1000)[1] == "1000" && (*coords_1000)[2] == "770" &&
+                              (*coords_1000)[3] == "1000",
+                          "multidigit box parses split 1000 and multi-token integers without trailing delim");
+
+        const std::array<std::optional<std::string_view>, 7> bad_leading_zero{
+            "05", std::nullopt, "10", std::nullopt, "20", std::nullopt, "30"};
+        failures += check(!read_multidigit_box_coordinates(bad_leading_zero).has_value(),
+                          "multidigit box rejects leading-zero coordinate");
+
+        const std::array<std::optional<std::string_view>, 7> bad_oob{
+            "1001", std::nullopt, "10", std::nullopt, "20", std::nullopt, "30"};
+        failures += check(!read_multidigit_box_coordinates(bad_oob).has_value(),
+                          "multidigit box rejects coordinate > 1000");
+
+        const std::array<std::optional<std::string_view>, 5> too_few{
+            "10", std::nullopt, "20", std::nullopt, "30"};
+        failures += check(!read_multidigit_box_coordinates(too_few).has_value(),
+                          "multidigit box rejects fewer than four edges");
+
+        std::array<double, kBoxCoordinateScale + 1> spike{};
+        spike[420] = 1.0;
+        failures += check(std::abs(calculate_multidigit_edge_confidence(spike) - 1.0) < 1e-12,
+                          "multidigit edge confidence is 1.0 for delta distribution");
+
+        std::array<double, kBoxCoordinateScale + 1> uniform{};
+        uniform.fill(1.0 / static_cast<double>(uniform.size()));
+        failures += check(std::abs(calculate_multidigit_edge_confidence(uniform) - 0.0) < 1e-12,
+                          "multidigit edge confidence is 0.0 for uniform 0..1000 distribution");
+
+        // Exact parity with SystemOneEdgeTree::confidence() on a two-point distribution.
+        SystemOneEdgeTree tree(0.0);
+        SystemOneDigits d0{};
+        d0[5] = 1.0;
+        tree.supply("", d0);
+        SystemOneDigits d5{};
+        d5[0] = 1.0;
+        tree.supply("5", d5);
+        SystemOneDigits d50{};
+        d50[0] = 0.7;
+        d50[5] = 0.3;
+        tree.supply("50", d50);
+        std::array<double, kBoxCoordinateScale + 1> two_point{};
+        two_point[500] = 0.7;
+        two_point[505] = 0.3;
+        failures += check(std::abs(calculate_multidigit_edge_confidence(two_point) -
+                                   tree.confidence()) < 1e-12,
+                          "multidigit edge confidence matches SystemOneEdgeTree exactly");
+
+        // Test read_multidigit_box_path including Pass 1 inline 100 vs 1000 split.
+        auto make_pos = [](std::initializer_list<std::pair<std::size_t, float>> entries,
+                           std::size_t count = kBoxCoordinateScale) {
+            TokenLogprobPosition pos;
+            pos.candidates.reserve(count);
+            for (std::size_t i = 0; i < count; ++i) {
+                pos.candidates.push_back(TokenLogprobEntry{
+                    .token_id = static_cast<ninfer::TokenId>(i), .raw_logprob = -100.0F});
+            }
+            for (const auto& [idx, lp] : entries) { pos.candidates[idx].raw_logprob = lp; }
+            return pos;
+        };
+        const std::array<std::optional<std::string_view>, 8> path_toks{
+            "100", "0", std::nullopt, "200", std::nullopt, "500", std::nullopt, "800"};
+        const std::vector<TokenLogprobPosition> path_pos{
+            make_pos({{100, std::log(0.8F)}, {99, std::log(0.2F)}}),
+            make_pos({{0, std::log(0.75F)}}),
+            make_pos({}),
+            make_pos({{200, std::log(1.0F)}}),
+            make_pos({}),
+            make_pos({{500, std::log(0.9F)}, {100, std::log(0.1F)}}),
+            make_pos({}),
+            make_pos({{800, std::log(1.0F)}}),
+        };
+        const auto readout =
+            read_multidigit_box_path(path_toks, path_pos, kBoxCoordinateScale, 100, 0);
+        failures += check(readout.has_value() && readout->edges[0] == "1000" &&
+                              readout->hundred_resolved[0] &&
+                              std::abs(readout->masses[0][1000] - 0.6) < 1e-5 &&
+                              std::abs(readout->masses[0][100] - 0.2) < 1e-5 &&
+                              !readout->hundred_resolved[2] &&
+                              std::abs(readout->hundred_mass[2] - 0.1) < 1e-5,
+                          "multidigit box path splits greedy 100/1000 inline and flags off-greedy 100");
+        if (readout) {
+            // Edge 0 has bimodal mass across 99 (0.2), 100 (0.2), and 1000 (0.6): L1 spread from
+            // mode 1000 is 360.2 > uniform spread 250.25, so Score dispersion clamps to 0.0.
+            const double bimodal_conf = calculate_multidigit_box_confidence(readout->masses);
+            failures += check(bimodal_conf == 0.0,
+                              "multidigit box confidence clamps bimodal 99/100/1000 spread to 0.0");
+            // Replacing edge 0 with tight mass around 500/505 yields confidence strictly in (0, 1).
+            auto tight_masses = readout->masses;
+            tight_masses[0].fill(0.0);
+            tight_masses[0][500] = 0.7;
+            tight_masses[0][505] = 0.3;
+            const double tight_conf = calculate_multidigit_box_confidence(tight_masses);
+            failures += check(std::isfinite(tight_conf) && tight_conf > 0.0 && tight_conf < 1.0,
+                              "multidigit box confidence is finite in (0, 1) for tight spread");
+        }
     }
 
     if (failures == 0) {

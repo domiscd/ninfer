@@ -4,8 +4,13 @@ namespace ninfer::ops::detail::gated_delta_net {
 namespace {
 constexpr int kFoldWarps = 8;
 
-template <class StateT>
+template <bool StreamingRead, class StateT>
 __device__ __forceinline__ float4 load_state_row(const StateT* state, int row, int col) {
+    if constexpr (StreamingRead) {
+        // Large active_rows (>= 4, >= 240 MiB) exceed L2 capacity; stream reads to avoid
+        // evicting replay records and subsequent model weights from L2.
+        return load_state_float4_streaming(state + row * kStateDim + col);
+    }
     // Keep prefetched rows resident through the compute pass and possible in-place store.
     return common::load_state_float4_l2_retained(state + row * kStateDim + col);
 }
@@ -16,7 +21,11 @@ __device__ __forceinline__ void store_state_row(StateT* state, int row, int col,
     common::store_state_float4_streaming(state + row * kStateDim + col, value);
 }
 
-template <int RowsPerPass, bool Sequential, class StateT>
+// A folded prefix must continue exactly like the same tokens applied one at a time, so that a
+// verified round and plain decode publish the same FP32 state. apply_transition is the fused form
+// the compiler emits for the one-token update in kernels/transition.cuh, fma(alpha, S, delta * k);
+// gdn_fold/decode_equivalence requires the two to stay bit-identical.
+template <int RowsPerPass, bool StreamingRead, class StateT>
 __device__ __forceinline__ void fold_window(float4 (&initial)[RowsPerPass],
                                             const FoldWindow<kStateDim>& sm, const StateT* source,
                                             StateT* destination, int warp, int col, int commit) {
@@ -28,21 +37,18 @@ __device__ __forceinline__ void fold_window(float4 (&initial)[RowsPerPass],
         if (base + kFoldWarps * RowsPerPass < kStateDim) {
 #pragma unroll
             for (int r = 0; r < RowsPerPass; ++r)
-                next[r] = load_state_row(source, base + (RowsPerPass + r) * kFoldWarps, col);
+                next[r] = load_state_row<StreamingRead>(source,
+                                                        base + (RowsPerPass + r) * kFoldWarps, col);
         }
 #pragma unroll
         for (int r = 0; r < RowsPerPass; ++r)
-            acc[r] = Sequential ? initial[r] : scale_state(initial[r], sm.total_decay);
+            acc[r] = initial[r];
         for (int t = 0; t < commit; ++t) {
-            const auto key = common::load_vec<float4>(sm.scaled_key[t] + col);
+            const auto key    = common::load_vec<float4>(sm.scaled_key[t] + col);
+            const float alpha = sm.alpha[t];
 #pragma unroll
-            for (int r = 0; r < RowsPerPass; ++r) {
-                const float delta = sm.delta[t][base + r * kFoldWarps];
-                if constexpr (Sequential)
-                    acc[r] = apply_transition(acc[r], sm.alpha[t], delta, key);
-                else
-                    acc[r] = add_outer(acc[r], delta, key);
-            }
+            for (int r = 0; r < RowsPerPass; ++r)
+                acc[r] = apply_transition(acc[r], alpha, sm.delta[t][base + r * kFoldWarps], key);
         }
 #pragma unroll
         for (int r = 0; r < RowsPerPass; ++r) {
@@ -52,7 +58,7 @@ __device__ __forceinline__ void fold_window(float4 (&initial)[RowsPerPass],
     }
 }
 
-template <int RowsPerPass, class Geometry, class Rows, class StateT>
+template <int RowsPerPass, bool StreamingRead, class Geometry, class Rows, class StateT>
 __global__ __launch_bounds__(common::kWarpSize* kFoldWarps, 4) void linear_fold_kernel(
     const __grid_constant__ FoldAccess<Geometry, Rows, StateT> access) {
     static_assert(kStateDim % (kFoldWarps * RowsPerPass) == 0);
@@ -88,7 +94,7 @@ __global__ __launch_bounds__(common::kWarpSize* kFoldWarps, 4) void linear_fold_
         float4 initial[RowsPerPass];
 #pragma unroll
         for (int r = 0; r < RowsPerPass; ++r)
-            initial[r] = load_state_row(source, warp + r * kFoldWarps, col);
+            initial[r] = load_state_row<StreamingRead>(source, warp + r * kFoldWarps, col);
         __syncthreads();
         const auto key    = common::load_vec<float4>(sm.scaled_key[0] + col);
         const float decay = sm.total_decay;
@@ -97,9 +103,10 @@ __global__ __launch_bounds__(common::kWarpSize* kFoldWarps, 4) void linear_fold_
 #pragma unroll
             for (int r = 0; r < RowsPerPass; ++r) {
                 const int dv      = base + r * kFoldWarps;
-                const auto result = add_outer(scale_state(initial[r], decay), sm.delta[0][dv], key);
+                const auto result = apply_transition(initial[r], decay, sm.delta[0][dv], key);
                 if (dv + kFoldWarps * RowsPerPass < kStateDim)
-                    initial[r] = load_state_row(source, dv + kFoldWarps * RowsPerPass, col);
+                    initial[r] =
+                        load_state_row<StreamingRead>(source, dv + kFoldWarps * RowsPerPass, col);
                 store_state_row(destination, dv, col, result);
             }
         }
@@ -108,27 +115,21 @@ __global__ __launch_bounds__(common::kWarpSize* kFoldWarps, 4) void linear_fold_
             common::cp_async<16, Cache::cg>(sm.delta[t] + col,
                                             access.delta_ptr(column + t, head) + col);
         common::cp_commit();
-        if (warp == 0) stage_decays(sm, access, column, head, lane, commit);
+        if (warp == 0 && lane < commit) sm.alpha[lane] = access.alpha(column + lane, head);
         float4 initial[RowsPerPass];
 #pragma unroll
         for (int r = 0; r < RowsPerPass; ++r)
-            initial[r] = load_state_row(source, warp + r * kFoldWarps, col);
+            initial[r] = load_state_row<StreamingRead>(source, warp + r * kFoldWarps, col);
         __syncthreads();
-        const bool fallback = sm.fallback;
         for (int t = warp; t < commit; t += kFoldWarps) {
             auto key = load_raw_qk_lane(access.key_ptr(column + t, head), col);
             normalize_qk_lane<true>(key.value, lane);
-            const float suffix = fallback ? 1.f : sm.suffix[t];
             common::store_vec(sm.scaled_key[t] + col,
-                              make_float4(key.value[0] * suffix, key.value[1] * suffix,
-                                          key.value[2] * suffix, key.value[3] * suffix));
+                              make_float4(key.value[0], key.value[1], key.value[2], key.value[3]));
         }
         common::cp_wait<0>();
         __syncthreads();
-        if (fallback)
-            fold_window<RowsPerPass, true>(initial, sm, source, destination, warp, col, commit);
-        else
-            fold_window<RowsPerPass, false>(initial, sm, source, destination, warp, col, commit);
+        fold_window<RowsPerPass, StreamingRead>(initial, sm, source, destination, warp, col, commit);
     }
     if (warp == 0) access.publish_conv(layer, head, lane, commit, column, row);
 }
@@ -140,8 +141,13 @@ struct FoldLauncher {
         // Two rows per pass improve the 36-layer, 24-head working set.
         constexpr int RowsPerPass = Geometry::kValueHeads == 24 ? 2 : 4;
         const dim3 grid(Geometry::kValueHeads, Geometry::kLayers, active_rows);
-        linear_fold_kernel<RowsPerPass>
-            <<<grid, common::kWarpSize * kFoldWarps, 0, stream>>>(access);
+        if (active_rows >= 4) {
+            linear_fold_kernel<RowsPerPass, true>
+                <<<grid, common::kWarpSize * kFoldWarps, 0, stream>>>(access);
+        } else {
+            linear_fold_kernel<RowsPerPass, false>
+                <<<grid, common::kWarpSize * kFoldWarps, 0, stream>>>(access);
+        }
     }
 };
 } // namespace

@@ -48,6 +48,10 @@ ninfer_add_op_test(ninfer_linear_bf16_a16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_bf16_a16.cpp"
   LIBRARIES ninfer_linear_test_support)
 
+ninfer_add_op_test(ninfer_linear_indexed_gather_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/gather/test.cpp"
+  LIBRARIES ninfer_ops)
+
 ninfer_add_op_test(ninfer_linear_split_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_split.cpp"
   LIBRARIES ninfer_linear_test_support)
@@ -93,6 +97,10 @@ if(NINFER_TARGET STREQUAL "rtx5090")
     "${CMAKE_CURRENT_LIST_DIR}/split/cases_segmented.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/split/cases_two_output.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/split/cases_multi_output.cpp")
+  foreach(rows IN ITEMS 5120 8192)
+    ninfer_linear_family_test(ninfer_linear_split_family_test
+      ninfer_linear_split_bf16_${rows}x1024_test --format bf16 --shape ${rows} 1024)
+  endforeach()
   foreach(rows IN ITEMS 8576 6528 5120 2048)
     ninfer_linear_family_test(ninfer_linear_split_family_test
       ninfer_linear_split_bf16_${rows}x2304_test --format bf16 --shape ${rows} 2304)
@@ -109,6 +117,8 @@ if(NINFER_TARGET STREQUAL "rtx5090")
     "${CMAKE_CURRENT_LIST_DIR}/swiglu/runner.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/swiglu/cases_bf16.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/swiglu/cases_nvfp4.cpp")
+  ninfer_linear_family_test(ninfer_linear_swiglu_family_test
+    ninfer_linear_swiglu_bf16_7168x1024_test --format bf16 --shape 7168 1024)
   ninfer_linear_family_test(ninfer_linear_swiglu_family_test
     ninfer_linear_swiglu_bf16_18432x2304_test --format bf16 --shape 18432 2304)
   ninfer_linear_family_test(ninfer_linear_swiglu_family_test

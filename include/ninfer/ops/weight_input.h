@@ -66,6 +66,7 @@ struct WeightInput {
     ActivationCalibrationView calibration;
 };
 
+[[nodiscard]] bool linear_rows_are_contiguous(std::span<const WeightInput> rows);
 [[nodiscard]] LinearProfile describe_linear_weight(std::span<const WeightInput> rows);
 [[nodiscard]] ProjectionProfile describe_projection_weights(std::span<const WeightInput> rows);
 

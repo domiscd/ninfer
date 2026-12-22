@@ -142,6 +142,7 @@ struct RequestControl {
     Lifecycle resume_lifecycle  = Lifecycle::Empty;
     bool publish_continuation   = true;
     std::vector<CaptureGroup> capture_groups;
+    std::optional<std::uint32_t> discovered_shared_frontier;
     std::size_t next_capture = 0;
     std::uint32_t last_saved = 0, last_intermediate_attempt = 0;
     std::optional<std::uint32_t> retry_frontier;
@@ -367,10 +368,12 @@ public:
     // Finite physical actions, each including every optional holder needed for its release.
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle> allowed,
                                                   std::span<const CheckpointHandle> excluded,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&,
+                                                  bool materialize_releases = true) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle> allowed,
-                  std::span<const CheckpointHandle> excluded, const ContextDemand&) const;
+                  std::span<const CheckpointHandle> excluded, const ContextDemand&,
+                  bool materialize_releases = true) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> host_victims);
     [[nodiscard]] runtime::ContextStart submit_demotion(const ContextDemotion&,

@@ -4,6 +4,7 @@
 // adapters normalize before this layer and render IDs, usage, and response events after it.
 
 #include "ninfer/engine.h"
+#include "serve/branch_fanout.h"
 #include "serve/expert_route_recorder.h"
 #include "product/config/options.h"
 #include "serve/request.h"
@@ -115,6 +116,7 @@ struct PreparedRequest {
     int prompt_tokens    = 0;
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;
+    bool thinking_loop_guard = false;
     std::optional<ninfer::ReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     // Prompt positions the request asked logprobs for, to label the readout in the outcome.
@@ -165,6 +167,38 @@ public:
         return engine_->run_at_quiescence(std::move(work));
     }
 
+    [[nodiscard]] ninfer::PlePatchResult
+    patch_ple_rows(std::string_view overlay_id, std::span<const ninfer::PleRowPatch> rows,
+                   bool invalidate_prefix_cache = true) const {
+        return engine_->patch_ple_rows(overlay_id, rows, invalidate_prefix_cache);
+    }
+
+    [[nodiscard]] ninfer::PlePatchResult
+    revert_ple_rows(std::string_view overlay_id, bool invalidate_prefix_cache = true) const {
+        return engine_->revert_ple_rows(overlay_id, invalidate_prefix_cache);
+    }
+
+    [[nodiscard]] ninfer::OverlaySlotInfo load_overlay(std::string_view id,
+                                                       const std::string& path) const {
+        return engine_->load_overlay(id, path);
+    }
+
+    void unload_overlay(std::string_view id) const { engine_->unload_overlay(id); }
+
+    [[nodiscard]] std::vector<ninfer::OverlaySlotInfo> list_overlays() const {
+        return engine_->list_overlays();
+    }
+
+    [[nodiscard]] ninfer::PleResidencyStatus ple_residency_status() const {
+        return engine_->ple_residency_status();
+    }
+
+    [[nodiscard]] ninfer::PleResidencyTransition set_ple_residency(ninfer::PlePlacement target) const {
+        return engine_->set_ple_residency(target);
+    }
+
+    [[nodiscard]] std::string artifact_id_hex() const { return engine_->artifact_id_hex(); }
+
     [[nodiscard]] ninfer::ModelSamplingDefaults sampling_defaults() const {
         return engine_->sampling_defaults();
     }
@@ -178,6 +212,26 @@ public:
                                           ninfer::GenerationObservationOptions observation = {},
                                           std::function<bool()> is_cancelled               = {},
                                           ContextCacheHints context_cache = {}) const;
+    // Frontend-only preparation returning a reusable PreparedPrompt without submitting to Engine.
+    [[nodiscard]] ninfer::PreparedPrompt
+    prepare_prompt(const GenerationRequest& req, std::function<bool()> is_cancelled = {},
+                   ContextCacheHints context_cache = {}) const;
+    [[nodiscard]] bool supports_continuation_token_append() const noexcept {
+        return engine_->supports_continuation_token_append();
+    }
+    [[nodiscard]] ninfer::PreparedPrompt
+    append_continuation_tokens(const ninfer::PreparedPrompt& base,
+                               std::span<const ninfer::TokenId> suffix,
+                               bool clear_cache_opportunities = true) const {
+        return engine_->append_continuation_tokens(base, suffix, clear_cache_opportunities);
+    }
+    // Submits a pre-built PreparedPrompt (e.g. cloned via append_continuation_tokens) directly to
+    // the Engine without re-running media acquisition, Jinja rendering, or tokenization.
+    [[nodiscard]] PreparedRequest
+    submit_prepared_prompt(const GenerationRequest& req, ninfer::PreparedPrompt prompt,
+                           GenerationConsumerMode consumer_mode,
+                           ninfer::GenerationObservationOptions observation = {},
+                           std::function<bool()> is_cancelled               = {}) const;
     [[nodiscard]] int count_prompt_tokens(const GenerationRequest& req,
                                           std::function<bool()> is_cancelled = {}) const;
     // Frontend-only preparation: inspect template boundaries without submitting generation.
@@ -195,6 +249,11 @@ public:
     void warmup();
 
     void request_stop() noexcept { engine_->request_stop(); }
+
+    // Non-blocking shared fan-out reservation for multi-branch serving endpoints. Returns a lease
+    // whose width() is at least 1 (the caller's own thread) and never blocks or oversubscribes.
+    [[nodiscard]] BranchFanoutLimiter::Lease
+    try_acquire_branch_fanout(std::size_t desired_extra) const noexcept;
 
 private:
     [[nodiscard]] ninfer::PromptInput acquire_prompt_input(
@@ -225,6 +284,7 @@ private:
     std::shared_ptr<ExpertRouteRecorder> expert_route_recorder_;
     std::unique_ptr<ninfer::Engine> engine_;
     std::shared_ptr<RequestCapacity> request_capacity_;
+    std::unique_ptr<BranchFanoutLimiter> branch_fanout_;
 };
 
 } // namespace ninfer::serve

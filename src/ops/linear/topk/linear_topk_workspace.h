@@ -7,23 +7,24 @@
 
 namespace ninfer::ops::detail {
 
-inline constexpr std::int32_t kLinearTopK                = 16;
-inline constexpr std::int32_t kLinearTopKMaxChunkColumns = 128;
-inline constexpr std::int32_t kLinearTopKGroupedRows     = 128;
-inline constexpr std::int32_t kLinearTopKDirectRows      = 16;
-inline constexpr std::int32_t kLinearTopKMergeFanIn      = 32;
-inline constexpr std::int32_t kLinearTopKFullRows        = 248320;
-inline constexpr std::int32_t kLinearTopKFullValidRows   = 248077;
-inline constexpr std::int32_t kLinearTopKOptimizedRows   = 131072;
-inline constexpr std::int32_t kLinearTopKHidden          = 5120;
+inline constexpr std::int32_t kLinearTopK                    = 16;
+inline constexpr std::int32_t kLinearTopKMaxChunkColumns     = 256;
+inline constexpr std::int32_t kLinearTopKKeysMaxChunkColumns = 128;
+inline constexpr std::int32_t kLinearTopKGroupedRows         = 128;
+inline constexpr std::int32_t kLinearTopKDirectRows          = 16;
+inline constexpr std::int32_t kLinearTopKMergeFanIn          = 32;
+inline constexpr std::int32_t kLinearTopKFullRows            = 248320;
+inline constexpr std::int32_t kLinearTopKFullValidRows       = 248077;
+inline constexpr std::int32_t kLinearTopKOptimizedRows       = 131072;
+inline constexpr std::int32_t kLinearTopKHidden              = 5120;
+inline constexpr std::int32_t kLinearTopKHidden2048          = 2048;
 
-inline bool linear_topk_chunk_reachable(int columns, int first, int last) {
+inline bool linear_topk_chunk_reachable(int columns, int first, int last,
+                                        int max_chunk = kLinearTopKMaxChunkColumns) {
     bool reachable = columns >= first && columns <= last;
-    if (last > kLinearTopKMaxChunkColumns) {
-        if (columns == kLinearTopKMaxChunkColumns) return true;
-        const auto next = std::int64_t(first) + (columns - first % kLinearTopKMaxChunkColumns +
-                                                 kLinearTopKMaxChunkColumns) %
-                                                    kLinearTopKMaxChunkColumns;
+    if (last > max_chunk) {
+        if (columns == max_chunk) return true;
+        const auto next = std::int64_t(first) + (columns - first % max_chunk + max_chunk) % max_chunk;
         reachable |= next <= last;
     }
     return reachable;
@@ -44,11 +45,10 @@ struct LinearTopKWorkspace {
 
 template <class Allocator>
 LinearTopKWorkspace
-allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std::int32_t columns,
-                               std::int32_t rows_per_producer, std::int32_t tile_columns = 0,
-                               std::int32_t block_k = 128) {
-    const std::int32_t producer_groups = common::div_up(head_rows, rows_per_producer);
-    const std::int32_t merge_groups    = common::div_up(producer_groups, kLinearTopKMergeFanIn);
+allocate_linear_topk_workspace_groups(Allocator& allocator, std::int32_t producer_groups,
+                                      std::int32_t columns, std::int32_t rows_per_producer,
+                                      std::int32_t tile_columns = 0, std::int32_t block_k = 128) {
+    const std::int32_t merge_groups = common::div_up(producer_groups, kLinearTopKMergeFanIn);
     const std::int32_t secondary_groups =
         merge_groups > kLinearTopKMergeFanIn ? common::div_up(merge_groups, kLinearTopKMergeFanIn) : 0;
     LinearTopKWorkspace out;
@@ -66,6 +66,15 @@ allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std
     out.columns           = columns;
     out.rows_per_producer = rows_per_producer;
     return out;
+}
+
+template <class Allocator>
+LinearTopKWorkspace
+allocate_linear_topk_workspace(Allocator& allocator, std::int32_t head_rows, std::int32_t columns,
+                               std::int32_t rows_per_producer, std::int32_t tile_columns = 0,
+                               std::int32_t block_k = 128) {
+    return allocate_linear_topk_workspace_groups(allocator, common::div_up(head_rows, rows_per_producer),
+                                                 columns, rows_per_producer, tile_columns, block_k);
 }
 
 } // namespace ninfer::ops::detail

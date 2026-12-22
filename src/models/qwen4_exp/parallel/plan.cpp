@@ -1,19 +1,24 @@
 #include "models/qwen4_exp/parallel/plan.h"
 
+#include "ninfer/ops/weight_input.h"
+
 #include <algorithm>
+#include <array>
 #include <numeric>
 
 namespace ninfer::models::qwen4_exp {
 namespace {
 RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::uint32_t rank,
-                   std::uint32_t ep_size) {
+                   std::uint32_t ep_size,
+                   std::optional<ple::Placement> single_rank_ple = {}) {
     const auto& c = definition.config().text;
     const auto& w = definition.weights();
     RankPlan p;
     p.rank                = rank;
     p.size                = size;
     p.ep_size             = ep_size;
-    p.ple_placement       = size == 1 ? ple::Placement::Disk : ple::Placement::Device;
+    p.ple_placement =
+        size == 1 ? single_rank_ple.value_or(ple::Placement::Disk) : ple::Placement::Device;
     p.gdn_keys            = partition_range(c.gdn.key_heads, size, rank);
     p.gdn_values          = partition_range(c.gdn.value_heads, size, rank);
     p.qsa_queries         = partition_range(c.qsa.query_heads, size, rank);
@@ -64,7 +69,7 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
         a.bindings.push_back({id, a.shape, 0, n * r.size});
         p.assemblies.push_back(std::move(a));
     };
-    const auto block = [&](const BlockWeights& b, bool mtp) {
+    const auto block = [&](const BlockWeights& b) {
         if (const auto* g = std::get_if<GdnWeights>(&b.mixer)) {
             rows({{g->query, true}, {g->key, true}, {g->value, true}, {g->z, true}});
             rows({{g->a, true}, {g->b, true}});
@@ -85,7 +90,10 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
             p.assemblies.push_back(std::move(conv));
         } else {
             const auto& q = std::get<QsaWeights>(b.mixer);
-            if (mtp)
+            const std::array all{definition.input(q.key),       definition.input(q.value),
+                                 definition.input(q.index_key), definition.input(q.query),
+                                 definition.input(q.gate),      definition.input(q.index_query)};
+            if (ops::linear_rows_are_contiguous(all))
                 rows({{q.key, true},
                       {q.value, true},
                       {q.index_key, false},
@@ -104,23 +112,28 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
         rows({{m.shared_gate, true}, {m.shared_up, true}});
         columns(m.shared_down);
     };
-    for (const auto& b : w.text.layers) block(b, false);
+    for (const auto& b : w.text.layers) block(b);
     rows({{w.text.head, true}});
     if (w.mtp) {
-        block(w.mtp->layer, true);
+        if (w.mtp->proposal_token_ids)
+            throw std::invalid_argument(
+                "Qwen4Exp distributed execution does not support indexed proposal heads");
+        block(w.mtp->layer);
         rows({{w.mtp->head, true}});
     }
     return p;
 }
 } // namespace
 
-RankPlan plan_single_rank(const ModelDefinition& definition) {
-    return rank_plan(definition, 1, 0, 1);
+RankPlan plan_single_rank(const ModelDefinition& definition, ple::Placement ple_placement) {
+    return rank_plan(definition, 1, 0, 1, ple_placement);
 }
 
 ParallelPlan plan_parallel(const ModelDefinition& definition, const DeploymentOptions& deployment) {
     const auto& o   = deployment.parallel;
     const auto size = static_cast<std::uint32_t>(deployment.ranks.size());
+    if (definition.config().draft && size != 1)
+        throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
     if ((size != 1 && size != 2) || o.tp != size || (o.ep != 1 && o.ep != size) || o.dp != 1 ||
         o.pp != 1 || o.adp != 1)
         throw std::invalid_argument(

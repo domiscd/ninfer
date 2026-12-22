@@ -34,6 +34,23 @@ struct RuntimeHostWorkStats {
 
     std::uint64_t stats_publication_ns          = 0;
     std::uint64_t stats_publication_invocations = 0;
+    std::uint64_t reclaim_exec_ns                      = 0;
+    std::uint64_t reclaim_exec_invocations             = 0;
+    std::uint64_t reclaim_admit_ns                     = 0;
+    std::uint64_t reclaim_admit_invocations            = 0;
+    std::uint64_t prepare_semantic_capture_ns          = 0;
+    std::uint64_t prepare_semantic_capture_invocations = 0;
+    std::uint64_t candidates_ns                        = 0;
+    std::uint64_t candidates_invocations               = 0;
+    std::uint64_t reclaim_calls                        = 0;
+    std::uint64_t capture_probes                       = 0;
+    std::uint64_t capture_rejected                     = 0;
+    std::uint64_t capture_preserve_calls               = 0;
+    std::uint64_t start_demote_started                 = 0;
+    std::uint64_t start_demote_deferred                = 0;
+    std::uint64_t start_demote_stale                   = 0;
+    std::uint64_t demotion_tier_stops                  = 0;
+    std::uint64_t demotion_waiting_stops               = 0;
 };
 
 // Monotonic execution counters, boundary-consistent current gauges, and explicitly named last
@@ -134,6 +151,17 @@ struct ContextCostSummary {
     std::filesystem::path preset_path;
 };
 
+enum class ResolvedPlePlacement : std::uint8_t {
+    Disk,
+    Host,
+    Device,
+};
+
+struct PleLoadSummary {
+    ResolvedPlePlacement placement = ResolvedPlePlacement::Disk;
+    std::uint64_t bytes            = 0;
+};
+
 struct LoadSummary {
     std::string architecture;
     std::string model_name;
@@ -151,6 +179,7 @@ struct LoadSummary {
     // active RoPE scaling (equal when no scaling is selected).
     std::uint32_t native_context    = 0;
     std::uint32_t position_capacity = 0;
+    std::optional<PleLoadSummary> ple;
     ContextCostSummary context_cost;
 };
 
@@ -173,6 +202,11 @@ struct EngineDescription {
     std::vector<PlacementDescriptor> placements;
     std::uint32_t max_context = 0, max_concurrency = 0, prefill_chunk = 0;
     std::uint32_t native_context = 0, position_capacity = 0;
+    // Native embedding output dimension for EnginePurpose::Embedding models (0 otherwise).
+    std::uint32_t embedding_dim = 0;
+    // Loaded multimodal component capabilities (e.g. GemmaEmbedding2 optional vision/audio).
+    bool supports_vision = false;
+    bool supports_audio  = false;
     std::optional<float> yarn_factor;
     std::vector<ContextPoolCapacity> context_pools;
     std::uint64_t context_token_capacity_estimate = 0;

@@ -11,14 +11,20 @@
 namespace ninfer::models::inkling2::detail {
 namespace {
 
-context::PhysicalReclaim physical_facts(const SessionImpl& session,
-                                        std::span<const CheckpointHandle> allowed,
-                                        std::span<const CheckpointHandle> excluded = {}) {
+std::vector<context::ReclaimPool> reclaim_pools(const SessionImpl& session) {
     std::vector<context::ReclaimPool> pools;
+    pools.reserve(session.directory.pool_count());
     for (std::uint16_t i = 0; i < session.directory.pool_count(); ++i) {
         const auto& pool = session.directory.pool(i);
         pools.push_back({&pool.histories(), &pool.pages()});
     }
+    return pools;
+}
+
+context::PhysicalReclaim physical_facts(const SessionImpl& session,
+                                        std::span<const CheckpointHandle> allowed,
+                                        std::span<const CheckpointHandle> excluded = {}) {
+    const auto pools = reclaim_pools(session);
     return {session.checkpoints, session.directory, pools, allowed, excluded};
 }
 
@@ -53,22 +59,18 @@ SessionImpl::checkpoint_pages(std::span<const CheckpointHandle> records, std::ui
 
 ContextReleaseSet SessionImpl::footprint(std::span<const CheckpointHandle> input,
                                          bool released) const {
-    ContextReleaseSet result;
     if (released) {
-        if (std::any_of(input.begin(), input.end(),
-                        [&](auto handle) { return !checkpoints.erasable(handle); }))
-            return result;
-        const auto facts = physical_facts(*this, input);
-        auto selected    = facts.inventory->select();
-        auto probe       = selected.probe(input);
-        return selected.released();
+        const auto pools = reclaim_pools(*this);
+        return context::checkpoint_release_set(checkpoints, directory, pools, input)
+            .value_or(ContextReleaseSet{});
     }
-    for (const auto image : checkpoint_images(input)) result.merge(directory.state_release(image));
+    ContextReleaseSet result;
+    for (const auto image : checkpoint_images(input)) result.append(directory.state_release(image));
     for (std::uint16_t pool = 0; pool < directory.pool_count(); ++pool) {
-        for (const auto page : checkpoint_pages(input, pool)) {
-            const auto facts = directory.page_release(page);
-            result.records.insert(result.records.end(), facts.records.begin(), facts.records.end());
-            result.pages.push_back(page);
+        const auto pages = checkpoint_pages(input, pool);
+        if (!pages.empty()) {
+            result.pages.insert(result.pages.end(), pages.begin(), pages.end());
+            directory.pool(pool).pages().collect_all_records(pages, result.records);
         }
     }
     result.normalize();
@@ -77,10 +79,17 @@ ContextReleaseSet SessionImpl::footprint(std::span<const CheckpointHandle> input
 
 context::ReleasePlan<ContextRelease, ContextReleaseSet>
 SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
-                           std::span<const CheckpointHandle> excluded, const ContextDemand&) const {
+                           std::span<const CheckpointHandle> excluded, const ContextDemand&,
+                           bool materialize_releases) const {
     auto facts = physical_facts(*this, allowed, excluded);
     context::ReleasePlan<ContextRelease, ContextReleaseSet> result{{}, facts.inventory};
     if (operation) return result;
+    if (!materialize_releases) {
+        for (const auto& group : facts.groups)
+            if (!group.released.empty() || group.sources.size() > 1)
+                result.releases.push_back({group.sources, {}});
+        return result;
+    }
     auto selected = facts.inventory->select();
     for (const auto& group : facts.groups) {
         auto probe = selected.probe(group.sources);
@@ -92,8 +101,9 @@ SessionImpl::plan_releases(std::span<const CheckpointHandle> allowed,
 
 ContextReclaimPlan SessionImpl::plan_reclaim(std::span<const CheckpointHandle> allowed,
                                              std::span<const CheckpointHandle> excluded,
-                                             const ContextDemand& demand) const {
-    auto plan = plan_releases(allowed, excluded, demand);
+                                             const ContextDemand& demand,
+                                             bool materialize_releases) const {
+    auto plan = plan_releases(allowed, excluded, demand, materialize_releases);
     return {{}, std::move(plan.releases), std::move(plan.inventory)};
 }
 
@@ -189,17 +199,22 @@ CheckpointSummary Session::checkpoint_summary(CheckpointHandle handle) const {
     return result;
 }
 
+std::uint64_t Session::context_residency_revision() const noexcept {
+    return impl_->directory.residency_revision();
+}
+
 context::ReleasePlan<ContextRelease, ContextReleaseSet>
 Session::plan_releases(std::span<const CheckpointHandle> allowed,
                        std::span<const CheckpointHandle> excluded,
-                       const ContextDemand& demand) const {
-    return impl_->plan_releases(allowed, excluded, demand);
+                       const ContextDemand& demand, bool materialize_releases) const {
+    return impl_->plan_releases(allowed, excluded, demand, materialize_releases);
 }
 
 ContextReclaimPlan Session::plan_reclaim(std::span<const CheckpointHandle> allowed,
                                          std::span<const CheckpointHandle> excluded,
-                                         const ContextDemand& demand) const {
-    return impl_->plan_reclaim(allowed, excluded, demand);
+                                         const ContextDemand& demand,
+                                         bool materialize_releases) const {
+    return impl_->plan_reclaim(allowed, excluded, demand, materialize_releases);
 }
 
 runtime::ContextStart Session::start_demote(const ContextDemotion&,
@@ -244,12 +259,7 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
     if (!removed_device.empty()) throw std::invalid_argument("Inkling2 has no Host demotion");
     const auto& p = *impl_;
     std::vector<RecoveryPoint> result;
-    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
-        const auto handle = p.checkpoints.handle(i);
-        if (!p.checkpoints.valid(handle)) continue;
-        if (!selected.empty() &&
-            std::find(selected.begin(), selected.end(), handle) == selected.end())
-            continue;
+    const auto emit = [&](CheckpointHandle handle) {
         const auto& record = p.checkpoints.at(handle);
         runtime::RecoveryDescription value;
         value.restores.reserve(p.placements.size());
@@ -286,6 +296,23 @@ Session::recovery_points(const ContextReleaseSet& removed_device,
         }
         result.push_back(
             {handle, context::recovery_description(recovery_budget(), std::move(value))});
+    };
+    if (!selected.empty()) {
+        std::vector<CheckpointHandle> handles;
+        handles.reserve(selected.size());
+        for (const auto handle : selected)
+            if (p.checkpoints.valid(handle)) handles.push_back(handle);
+        std::sort(handles.begin(), handles.end(),
+                  [](auto a, auto b) { return a.index < b.index; });
+        handles.erase(std::unique(handles.begin(), handles.end()), handles.end());
+        result.reserve(handles.size());
+        for (const auto handle : handles) emit(handle);
+        return result;
+    }
+    result.reserve(p.checkpoints.size());
+    for (std::uint32_t i = 0; i < p.checkpoints.size(); ++i) {
+        const auto handle = p.checkpoints.handle(i);
+        if (p.checkpoints.valid(handle)) emit(handle);
     }
     return result;
 }

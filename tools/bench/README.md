@@ -4,6 +4,26 @@
 [ninfer_bench 与 Op benches](../../bench/README.md)。这些工具各自保留真实请求和计时边界，
 不从另一层的吞吐推导本层性能。
 
+## LightOnOCR HTTP comparison
+
+Run [lighton_ocr.py](lighton_ocr.py) with Pillow, a TrueType font and two already warm local
+endpoints serving the same checkpoint. The script generates paired single-image pages in memory.
+Use fresh offsets across runs to avoid prefix and media cache hits. Keep the two engines on the
+same GPU and avoid unrelated activity while comparing them.
+
+```powershell
+python tools/bench/lighton_ocr.py http://127.0.0.1:8102 http://127.0.0.1:18102 `
+  --font C:/Windows/Fonts/arial.ttf --lanes 1 8 12 --pages 12 --rounds 2 --offset 20000 --output ocr.jsonl
+```
+
+Each round alternates the server order, with sequential runs at each offered concurrency.
+The client sends a new page as soon as a request completes. Wall time includes HTTP, image
+processing, prefill, generation and streaming. The `first` value measures median seconds to
+first nonempty content. `cer` is the character-weighted edit rate after collapsing whitespace,
+and `plain_cer` also removes leading Markdown heading or bullet markers. Inspect the saved
+per-page answers and finishes before comparing throughput. Repeated inventory lines test
+literal transcription. They do not qualify tables, handwriting, grounding or document layout.
+
 ## Serving corpus benchmark
 
 [run_serve_corpus.py](run_serve_corpus.py)按固定语料串行请求，显式选择 `LABEL=PATH` artifact、

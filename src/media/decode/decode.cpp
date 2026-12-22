@@ -4,10 +4,14 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/display.h>
 #include <libavutil/error.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/pixdesc.h>
+#include <libavutil/samplefmt.h>
+#include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
 
@@ -694,6 +698,320 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy,
     out.width  = scan.first_frame.width;
     out.height = scan.first_frame.height;
     out.indices.assign(plan.indices.begin(), plan.indices.begin() + out.frames.size());
+    return out;
+}
+
+namespace {
+
+class AudioDecoder {
+public:
+    AudioDecoder(std::span<const std::uint8_t> input) {
+        try {
+            format_ = avformat_alloc_context();
+            if (format_ == nullptr) { throw std::bad_alloc(); }
+            cursor_              = BufferCursor{input.data(), input.size(), 0};
+            std::uint8_t* buffer = static_cast<std::uint8_t*>(av_malloc(32'768));
+            if (buffer == nullptr) { throw std::bad_alloc(); }
+            io_ =
+                avio_alloc_context(buffer, 32'768, 0, &cursor_, read_packet, nullptr, seek_packet);
+            if (io_ == nullptr) {
+                av_free(buffer);
+                throw std::bad_alloc();
+            }
+            format_->pb = io_;
+            format_->flags |= AVFMT_FLAG_CUSTOM_IO;
+            AVFormatContext* raw = format_;
+            int rc               = avformat_open_input(&raw, nullptr, nullptr, nullptr);
+            format_              = raw;
+            if (rc < 0) { throw_invalid_media("failed to open audio media: " + av_error(rc)); }
+            if ((rc = avformat_find_stream_info(format_, nullptr)) < 0) {
+                throw_invalid_media("failed to inspect audio media: " + av_error(rc));
+            }
+            stream_index_ = av_find_best_stream(format_, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+            if (stream_index_ < 0) {
+                throw_invalid_media("media has no decodable audio stream");
+            }
+            stream_              = format_->streams[stream_index_];
+            const AVCodec* codec = avcodec_find_decoder(stream_->codecpar->codec_id);
+            if (codec == nullptr) { throw_invalid_media("audio codec is not supported"); }
+            codec_ = avcodec_alloc_context3(codec);
+            if (codec_ == nullptr) { throw std::bad_alloc(); }
+            if ((rc = avcodec_parameters_to_context(codec_, stream_->codecpar)) < 0 ||
+                (rc = avcodec_open2(codec_, codec, nullptr)) < 0) {
+                throw_invalid_media("failed to open audio codec: " + av_error(rc));
+            }
+            packet_ = av_packet_alloc();
+            frame_  = av_frame_alloc();
+            if (packet_ == nullptr || frame_ == nullptr) { throw std::bad_alloc(); }
+        } catch (...) {
+            cleanup();
+            throw;
+        }
+    }
+
+    ~AudioDecoder() { cleanup(); }
+
+    AudioDecoder(const AudioDecoder&)            = delete;
+    AudioDecoder& operator=(const AudioDecoder&) = delete;
+
+    [[nodiscard]] double duration_seconds() const noexcept {
+        if (stream_->duration > 0) {
+            return static_cast<double>(stream_->duration) * av_q2d(stream_->time_base);
+        }
+        if (format_->duration > 0) { return static_cast<double>(format_->duration) / AV_TIME_BASE; }
+        return 0.0;
+    }
+
+    Audio decode_mono_float(const Policy& policy, int target_sample_rate,
+                            std::uint64_t max_samples) {
+        Audio out;
+        out.sample_rate = target_sample_rate;
+
+        int cur_in_rate          = 0;
+        AVSampleFormat cur_in_fmt = AV_SAMPLE_FMT_NONE;
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
+        AVChannelLayout cur_in_layout{};
+        bool has_in_layout = false;
+        auto cleanup_layout = [&]() noexcept {
+            if (has_in_layout) {
+                av_channel_layout_uninit(&cur_in_layout);
+                has_in_layout = false;
+            }
+        };
+#else
+        std::uint64_t cur_in_layout = 0;
+#endif
+        struct LayoutGuard {
+            std::function<void()> fn;
+            ~LayoutGuard() {
+                if (fn) { fn(); }
+            }
+        };
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
+        LayoutGuard layout_guard{cleanup_layout};
+#endif
+
+        std::vector<float> scratch;
+
+        auto ensure_resampler = [&](const AVFrame* frame) {
+            const int in_rate = frame->sample_rate > 0 ? frame->sample_rate : codec_->sample_rate;
+            if (in_rate <= 0) { throw_invalid_media("audio frame has invalid sample rate"); }
+            const auto in_fmt = static_cast<AVSampleFormat>(frame->format);
+            if (in_fmt == AV_SAMPLE_FMT_NONE) {
+                throw_invalid_media("audio frame has invalid sample format");
+            }
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
+            AVChannelLayout in_layout{};
+            if (frame->ch_layout.nb_channels > 0 &&
+                frame->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC) {
+                if (av_channel_layout_copy(&in_layout, &frame->ch_layout) < 0) {
+                    throw std::bad_alloc();
+                }
+            } else {
+                const int channels = frame->ch_layout.nb_channels > 0
+                                         ? frame->ch_layout.nb_channels
+                                         : codec_->ch_layout.nb_channels;
+                if (channels <= 0) {
+                    throw_invalid_media("audio frame has invalid channel count");
+                }
+                av_channel_layout_default(&in_layout, channels);
+            }
+            const bool unchanged = swr_ != nullptr && in_rate == cur_in_rate &&
+                                   in_fmt == cur_in_fmt && has_in_layout &&
+                                   av_channel_layout_compare(&in_layout, &cur_in_layout) == 0;
+            if (unchanged) {
+                av_channel_layout_uninit(&in_layout);
+                return;
+            }
+            swr_free(&swr_);
+            AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_MONO;
+            int rc = swr_alloc_set_opts2(&swr_, &out_layout, AV_SAMPLE_FMT_FLT, target_sample_rate,
+                                         &in_layout, in_fmt, in_rate, 0, nullptr);
+            if (rc < 0 || swr_ == nullptr) {
+                av_channel_layout_uninit(&in_layout);
+                throw std::runtime_error("failed to configure audio resampler: " + av_error(rc));
+            }
+            if ((rc = swr_init(swr_)) < 0) {
+                av_channel_layout_uninit(&in_layout);
+                swr_free(&swr_);
+                throw_invalid_media("failed to initialize audio resampler: " + av_error(rc));
+            }
+            cleanup_layout();
+            cur_in_layout = in_layout;
+            has_in_layout = true;
+#else
+            std::uint64_t in_layout = frame->channel_layout;
+            if (in_layout == 0) {
+                const int channels = frame->channels > 0 ? frame->channels : codec_->channels;
+                if (channels <= 0) {
+                    throw_invalid_media("audio frame has invalid channel count");
+                }
+                in_layout = static_cast<std::uint64_t>(av_get_default_channel_layout(channels));
+            }
+            if (swr_ != nullptr && in_rate == cur_in_rate && in_fmt == cur_in_fmt &&
+                in_layout == cur_in_layout) {
+                return;
+            }
+            swr_free(&swr_);
+            swr_ = swr_alloc_set_opts(nullptr, AV_CH_LAYOUT_MONO, AV_SAMPLE_FMT_FLT,
+                                      target_sample_rate, static_cast<std::int64_t>(in_layout),
+                                      in_fmt, in_rate, 0, nullptr);
+            if (swr_ == nullptr) { throw std::bad_alloc(); }
+            const int rc = swr_init(swr_);
+            if (rc < 0) {
+                swr_free(&swr_);
+                throw_invalid_media("failed to initialize audio resampler: " + av_error(rc));
+            }
+            cur_in_layout = in_layout;
+#endif
+            cur_in_rate = in_rate;
+            cur_in_fmt  = in_fmt;
+        };
+
+        auto append_converted = [&](const std::uint8_t* const* src_data, int src_samples) {
+            int total_produced          = 0;
+            const std::uint8_t* const* cur_src = src_data;
+            int cur_src_samples         = src_samples;
+            while (true) {
+                const std::int64_t delay = swr_get_delay(swr_, cur_in_rate);
+                const std::int64_t est   = av_rescale_rnd(
+                    delay + cur_src_samples, target_sample_rate, cur_in_rate, AV_ROUND_UP);
+                if (est <= 0) { break; }
+                const std::uint64_t remaining =
+                    out.pcm.size() < max_samples ? (max_samples - out.pcm.size()) : 0ULL;
+                // Allocate at most 1M samples per chunk (+1 beyond remaining to catch overflow).
+                const std::int64_t capped = std::min<std::int64_t>(
+                    est, static_cast<std::int64_t>(
+                             std::min<std::uint64_t>(remaining + 1ULL, 1ULL << 20)));
+                if (static_cast<std::size_t>(capped) > scratch.size()) {
+                    scratch.resize(static_cast<std::size_t>(capped));
+                }
+                std::uint8_t* dst_planes[1] = {reinterpret_cast<std::uint8_t*>(scratch.data())};
+                const int produced = swr_convert(swr_, dst_planes, static_cast<int>(capped),
+                                                 const_cast<const std::uint8_t**>(cur_src),
+                                                 cur_src_samples);
+                if (produced < 0) {
+                    throw_invalid_media("failed to resample audio frame: " + av_error(produced));
+                }
+                if (static_cast<std::uint64_t>(produced) > remaining) {
+                    throw Error(ErrorKind::BudgetExceeded,
+                                "decoded audio samples exceed processor limit");
+                }
+                if (produced > 0) {
+                    out.pcm.insert(out.pcm.end(), scratch.data(), scratch.data() + produced);
+                    total_produced += produced;
+                }
+                cur_src         = nullptr;
+                cur_src_samples = 0;
+                // Only continue draining when a single input frame exceeded our chunk cap
+                // (or when flushing with src_data == nullptr until 0 samples remain).
+                if (src_data != nullptr && est <= capped) { break; }
+                if (produced == 0) { break; }
+            }
+            return total_produced;
+        };
+
+        auto receive = [&] {
+            while (true) {
+                const int rc = avcodec_receive_frame(codec_, frame_);
+                if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) { return; }
+                if (rc < 0) {
+                    throw_invalid_media("failed to decode audio frame: " + av_error(rc));
+                }
+                if (policy.checkpoint) { policy.checkpoint(); }
+                if (frame_->nb_samples > 0) {
+                    ensure_resampler(frame_);
+                    (void)append_converted(
+                        const_cast<const std::uint8_t* const*>(frame_->extended_data),
+                        frame_->nb_samples);
+                }
+                av_frame_unref(frame_);
+            }
+        };
+
+        while (true) {
+            const int rc = av_read_frame(format_, packet_);
+            if (rc == AVERROR_EOF) { break; }
+            if (rc < 0) { throw_invalid_media("failed while reading audio media: " + av_error(rc)); }
+            if (packet_->stream_index == stream_index_) {
+                const int send = avcodec_send_packet(codec_, packet_);
+                if (send < 0 && send != AVERROR(EAGAIN)) {
+                    av_packet_unref(packet_);
+                    throw_invalid_media("failed to submit audio packet: " + av_error(send));
+                }
+                receive();
+            }
+            av_packet_unref(packet_);
+        }
+        const int flush = avcodec_send_packet(codec_, nullptr);
+        if (flush < 0 && flush != AVERROR_EOF) {
+            throw_invalid_media("failed to flush audio decoder: " + av_error(flush));
+        }
+        receive();
+
+        if (swr_ != nullptr) {
+            while (true) {
+                if (policy.checkpoint) { policy.checkpoint(); }
+                const int drained = append_converted(nullptr, 0);
+                if (drained <= 0) { break; }
+            }
+        }
+        return out;
+    }
+
+private:
+    void cleanup() noexcept {
+        swr_free(&swr_);
+        av_frame_free(&frame_);
+        av_packet_free(&packet_);
+        avcodec_free_context(&codec_);
+        if (format_ != nullptr) { avformat_close_input(&format_); }
+        if (io_ != nullptr) {
+            av_freep(&io_->buffer);
+            avio_context_free(&io_);
+        }
+    }
+
+    AVFormatContext* format_ = nullptr;
+    AVIOContext* io_         = nullptr;
+    AVCodecContext* codec_   = nullptr;
+    AVPacket* packet_        = nullptr;
+    AVFrame* frame_          = nullptr;
+    AVStream* stream_        = nullptr;
+    SwrContext* swr_         = nullptr;
+    BufferCursor cursor_;
+    int stream_index_ = -1;
+};
+
+} // namespace
+
+Audio decode_audio_mono_16k(std::span<const std::uint8_t> bytes, const Policy& policy,
+                            int target_sample_rate) {
+    validate_input(bytes, policy);
+    if (target_sample_rate <= 0) {
+        throw std::invalid_argument("audio target sample rate must be positive");
+    }
+    if (policy.max_audio_samples == 0 || !(policy.max_audio_duration_seconds > 0.0) ||
+        !std::isfinite(policy.max_audio_duration_seconds)) {
+        throw std::invalid_argument("audio decode policy limits must be positive");
+    }
+    if (policy.checkpoint) { policy.checkpoint(); }
+
+    AudioDecoder decoder(bytes);
+    const double duration = decoder.duration_seconds();
+    if (duration > policy.max_audio_duration_seconds) {
+        throw Error(ErrorKind::BudgetExceeded, "audio duration exceeds processor limit");
+    }
+    const double max_dur_samples =
+        std::ceil(policy.max_audio_duration_seconds * static_cast<double>(target_sample_rate));
+    const std::uint64_t duration_cap =
+        (max_dur_samples > static_cast<double>(std::numeric_limits<std::uint64_t>::max()))
+            ? std::numeric_limits<std::uint64_t>::max()
+            : static_cast<std::uint64_t>(max_dur_samples);
+    const std::uint64_t max_samples = std::min(policy.max_audio_samples, duration_cap);
+
+    Audio out = decoder.decode_mono_float(policy, target_sample_rate, max_samples);
+    if (out.pcm.empty()) { throw_invalid_media("audio contains no decoded samples"); }
     return out;
 }
 

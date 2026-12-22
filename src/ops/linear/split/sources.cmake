@@ -26,11 +26,13 @@ target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n6144_k2048.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n6144_k5120.cu"
   "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n9216_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n9216_k2048_qgkv.cu"
 )
 
 target_sources(ninfer_ops_non_rdc PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/shapes/n14336_k5120/a4_tma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/shapes/n16384_k5120/a4_tma.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/q8/shapes/n2560_k2048.cu"
 )
 
 if(NINFER_TARGET_RTX5090)
@@ -39,7 +41,14 @@ target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n16384_k
 target_sources(ninfer_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/bf16/shapes/n13312_k2560.cu"
   "${CMAKE_CURRENT_LIST_DIR}/bf16/shapes/n640_k2560.cu"
-  "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n13312_k2560/shape.cu")
+  "${CMAKE_CURRENT_LIST_DIR}/bf16/shapes/n640_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/bf16/shapes/n9216_k2048_qgkv.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/bf16/shapes/n9856_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/bf16/shapes/n1152_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n13312_k2560/shape.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n640_k2048.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n9216_k2048_qgkv.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/fp8/shapes/n12288_k2048.cu")
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/bf16/${NINFER_TARGET}/sources.cmake")
 
@@ -47,6 +56,10 @@ if(NINFER_TARGET STREQUAL "rtx5090")
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n14976_k5120.cu"
     "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n2176_k5120.cu")
+  target_sources(ninfer_ops_non_rdc PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n1152_k2048.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n12288_k2048.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/fp8/rtx5090/shapes/n9856_k2048.cu")
 endif()
 
 include("${CMAKE_CURRENT_LIST_DIR}/q8/${NINFER_TARGET}/sources.cmake")

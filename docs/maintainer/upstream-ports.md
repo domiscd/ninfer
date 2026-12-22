@@ -35,7 +35,7 @@ change, a product change rather than dormant source.
 | RTX 5090 Op tuning (23 commits, `2ebf2937d..bea6de86e`) | Carry additive shapes. Production-route changes for the 27B (`dc2a56fb6` 5120x6144 T9-16 to A4, `bc72f8533` PDL-chained NVFP4 quantization, `3fb2bd621`/`0d32c2a61`/`47bfd71a6` GDN tiles and record staging, `83fad4604`/`31a338ebe`/`ca2c80da9` vocabulary routes) are carried for per-GPU A/B. `f918cbdf2` allows shared row views for `RowScale` only; the fork's `RowScaleFp32` keeps its complete-parent guard. `3b7229dad` renames the HC types to `HcBf16*` and keeps the fork's separate `down`/`injection` weights; H=2560 keeps the single-tree norm. MSVC needs 64-byte TMA descriptor alignment (`2ebf2937d`, softcapped MoE `Maps`). |
 | Context fixes (`1fdb37160`, `3b76b98c1`, `ebdc67e58`) | Carry. `unsigned __int128` in the retention cost becomes `WideProduct` with new add/subtract helpers. The fork's discovered-prefix gate and readout reuse caps are re-ported onto `prefix_key`/`PrefixQuery`. |
 | xgrammar backport (`8e4648129`) | Carry. The fork's 128-byte JSON whitespace bound is unchanged. |
-| Concurrency expansion (`54466d120`) | Adapt. The fork keeps its 1..8 lane contract (`kMaximumConcurrency`) and its concurrency clamp on top of upstream's replan. Upstream's row-window top-k planner is not carried; the fork's top-k layout stays canonical and takes the memset-free merge of `22c225b60`. The Op now admits batches above 8, so the fork's fused FP8 k2560 GDN route is bounded to the 8 rows its kernels implement and wider batches materialize. |
+| Concurrency expansion (`54466d120`) | Adapt. The fork keeps the general eight-lane limit and allows up to twelve for [compact BF16 Qwen3.5 generation](../serving.md#lightonocr). Upstream's row-window top-k planner is not carried; the fork's top-k layout stays canonical and takes the memset-free merge of `22c225b60`. The Op now admits batches above 8, so the fork's fused FP8 k2560 GDN route is bounded to the 8 rows its kernels implement and wider batches materialize. |
 | Spark performance (`a107b983a`, `0b346813a`, `72d72df38`) | `a107b983a` deferred: its edits to the shared block-scaled MoE compute kernel do not apply to the fork's kernel generation. The Spark-only dispatch and sharding are inert on `rtx5090`. |
 | Docs and benchmarks (`d9ad9dea4`, `0386059d0`, `454b922f6`, `69b54747a`, `5aaa64869`) | Fork references stay the authority; JSONL decode-saturation workloads carried. `5aaa64869` (AGENTS numerical policy on cross-path differences and speculative on/off tokens) is deferred to a maintainer decision because it would relax the fork's invariance contracts. |
 | Dynamic speculative verification (14 commits) | Carry the foundation. Fork divergence: the length policy defaults to `fixed` on every entry point; `adaptive` is opt-in (see divergences). |
@@ -2050,17 +2050,21 @@ were produced with recipe overrides and are not committed recipes.
 | Request model names (`d17f6a52`) | the public model id only | `--model-alias NAME` (repeatable) adds names that `GET /v1/models` lists; every server also accepts `default`; responses report the public id | One client configuration keeps working across artifacts and renamed ids. Added 2026-10-11 |
 | Chat Completions `allowed_tools` entries (`d17f6a52`) | flat `{"type":"function","name":...}` only | also OpenAI's documented `{"type":"function","function":{"name":...}}` | The documented shape returned HTTP 400 `function name must be a string`; worth offering upstream |
 | Routed-expert statistics and trace | no routed-expert observation | `--expert-stats` / `--expert-trace DIR`: the NVFP4-bank `sparse_moe` optionally publishes its top-10 selection, the `qwen4_exp` Program mirrors it per executed unit, and the server keeps live counts (`GET /admin/experts`) and writes `.nxtr` traces with request-log ids | Measures expert-activation skew on real traffic for an expert VRAM budget (keeping only part of the routed experts resident). Off by default; startup reserves the trace slices only when enabled. Op test checks the published ids against the FP64 oracle selection; Engine real cases check record shape, tags, positions and unchanged greedy output |
-| Engine-discovered shared prefix on first sighting (`493b78c4`, `bb8c4068`) | saved whenever its coverage budget allows, ahead of the request's deeper points | takes free space only on its first sighting; the next request to reach it publishes it under the ordinary optional-capture budget (repeated demand still needs two committed requests) | As a fallback it shrank the same request's turn-closure budget to the tokens between them, so with a full context cache a plain multi-turn chat resumed only from the system prefix. Flash-Next v3 with a full cache (Host context 9.49 of 9.52 GB): turns 2 to 4 of a 5.2K-token-system chat reused 5,182 tokens each before and 5,189 / 5,226 / 5,263 after; with ~500-token answers turn 5 reused 5,182 of 7,292 before and 6,892 of 7,480 after. `493b78c4` gated on reused demand, which a capture sees only from the third request, so a full-cache shared system message (~5.7K tokens) asked different questions reused 0, 0, 0, then 5,738; `bb8c4068` gates on another request's crossing: 0, 0, then 5,740 from the third request. The cost against upstream, which reuses from the second request: with no free space, the second request over a new unmarked system message still prefills it cold; an explicit `prompt_cache_breakpoint` on that message reuses from the second request. Real case `conversation chain survives a full cache` also requires a third question over the conversation's system message to resume from it (1,850 of 1,871 tokens); Flash-Next reuse cases pass, and the 27B `prefix_real` and native-transaction tests passed with `493b78c4`. From the port onto the native Session (`19b6bc88a`) until 2026-11-30, Flash-Next's gate read the request's capture list at the Sequence's index. The Sequence also inserts intermediate checkpoints into its own list, so once one preceded a discovered prefix the gate judged the wrong point: it held the intermediate checkpoint to the first-sighting rule and let the discovered prefix itself through on its first sighting. That needs an intermediate checkpoint before the prefix (with the default 8,192-token interval, a prefix more than 10,240 tokens past the reused frontier), which none of the measurements above reach. The gate now reads the Sequence's list, as Qwen3.5 and Inkling do; the CPU Session case `discovered_prefix_gate_follows_inserted_points` (`tests/models/qwen4_exp/test_packed_prefill.cpp`) fails at both points with the old read. Proposed upstream |
+| Engine-discovered shared prefixes, intra-message divergence discovery, and single-flight warming (`493b78c4`, `bb8c4068`, updated 2026-12-10) | `EngineStructural` prefixes are saved whenever their coverage budget allows without protecting the same request's deeper turn-closure budget; intra-message shared prefixes without markers are not split; concurrent cold requests admit in parallel from root | `EngineStructural` leading prefixes (system/developer/tools) are admitted on **first sighting** under the ordinary optional-capture budget, while a request's own newly published `EngineStructural` checkpoint handles are excluded from shrinking that same request's later `InputReplay`/turn-closure recovery gain (`excluded_fallbacks`) so multi-turn chains still survive a full cache; on fresh bind with `automatic_checkpoints`, `PrefixStore::match()` mid-edge divergence frontiers (`>= 64` tokens beyond reused frontier, media-boundary aligned) auto-inject a `SharedPrefix` capture and seed one prior demand sighting; during fresh admission, single-flight prefix warming defers followers whose shared prefix (`>= 64` tokens beyond existing reuse, including dynamically injected common prefixes) is already being warmed by an active materializing/prefilling leader without blocking unrelated requests, waking on publish/skip/prefill-exit/pause/cancel | `493b78c4`/`bb8c4068` had fixed multi-turn chain collapse under a full cache by deferring `EngineStructural` admission to the second sighting, which caused two full cold misses before hitting on request #3 (issue #79) and left concurrent cold waves prefilling the same prefix N times; requests sharing long prefixes inside the user message collapsed to the system boundary (issue #78). Same-request fallback exclusion preserves both 1-hit system reuse and full-cache multi-turn survival without needing a second sighting. Also eliminates the coordinator capture/reclaim CPU stall (caching `RecoveryCostEvaluation` across a capture's `ScopedEvaluation`, reusing freshly built `RecoveryLedger` basis, zero-copy `ContextPool::assess_plan`, zero-alloc `probe_restore` / `demotion_for_group` / `drop_redundant_host_replicas`, O(N log N) `released_histories`/`released_pages`). Source integrated across `qwen4_exp`, `qwen3_5`, `inkling2`, and `glm5next` with CPU unit and `EngineCore` tests (`ninfer_prefix_store_test`, `ninfer_resource_manager_test`, `ninfer_qwen4_exp_packed_prefill_test`); RTX PRO 6000 Blackwell `Qwen4-35B-A3B` HTTP probes verified 1-hit structural reuse (99.6% on req #2), multi-turn closure preservation (99.7% on turn 2), intra-message prefix discovery (99.7% on k=3, TTFT 262 ms -> 25.3 ms), and 4-way concurrent single-flight warming for both structural system and unmarked intra-user prefixes (1 cold + 3 hits on wave 1); saturated-cache GPU coordinator latency and real-checkpoint test suite (`conversation_chain_survives_a_full_cache`) remain pending |
+| Saturated-cache reclaim, prefill capture decoupling, bounded admission reclaim, and System One attribution/cache hygiene (Wave 1, 2026-12-10) | Single-page demotions can mix Main KV and MTP pools from the same history and run per-shortage without headroom batching; prefill launch runs full synchronous optional-capture reclaim before first token and can split short suffixes; fresh admission runs unbounded synchronous reclaim loops in one cycle; fork-only System One metrics and cache publication | Class-separated demotion planning and donor selection eliminate collateral MTP pool mixing while supporting cross-class cold donors on multi-block deficits; single-step execution demotions expand to bounded 32-page headroom when Host space is free without extra Host evictions; `PageDirectory`/`StateDirectory`/`HistoryDirectory`/`ContextSnapshot`/`ContextPool`/`ResourceManager`/`ReclaimSelection` cut saturated-cache reclaim planning overhead across `qwen4_exp`, `qwen3_5`, `inkling2`, and `glm5next`. Prefill launch uses `CaptureReclaimMode::EssentialOnly` (deferring prompt-end optional captures post-TTFT), suppresses `< 100`-token non-essential mid-suffix splits, and skips `InputReplay`/`Continuation` leaf saves on explicit packed candidate-logprob 1-token scoring branches; fresh admission caps reclaim-requiring admissions to 1 per cycle while resident lanes are active and applies per-cycle wall-clock budgets (12 ms active / 50 ms idle) without busy-spinning. `SystemOneOutcomeAccumulator` merges overlapping concurrent branch wall-clock intervals, tracks per-family roots for warm inter-request hits while separating `intra_request_reused_tokens`, stops unkeyed 1Q text-only calls from publishing, and downgrades unkeyed multi-Q state breakpoints to `RequestedAutomatic` | Source integrated across `qwen4_exp`, `qwen3_5`, `inkling2`, and `glm5next`, runtime, and serve. Verified with a clean zero-`/FORCE` Windows 11 Release build (MSVC 19.51, CUDA 13.3 `sm_120a`, Ninja; `ninfer-serve` and all 11 Wave 1 test binaries linked cleanly, plus standalone MSVC 19.51 compile checks on `qwen3_5`/`inkling2`/`glm5next` `session/reclaim.cpp`) and 11/11 CPU CTests passing with `CUDA_VISIBLE_DEVICES=""` (`ninfer_context_pool_test`, `ninfer_scheduler_test`, `ninfer_engine_schedule_test`, `ninfer_resource_manager_test`, `ninfer_recovery_test`, `ninfer_prefix_store_test`, `ninfer_optional_context_test`, `ninfer_qwen4_exp_packed_prefill_test`, `ninfer_typesafe_schema_test`, `ninfer_rerank_test`, `ninfer_request_log_test`). Windows 11 RTX PRO 6000 Blackwell serving qualification (`Qwen4-35B-A3B` NVFP4, 16 GiB Device + 12 GiB Host FP8 KV, MTP K=5, saturated to `17.02–17.17 / 17.18 GB` Device, `12.64–12.84 / 12.88 GB` Host, `41,340–45,780` occupied KV page groups, `236–258` histories, `191–217` states; baseline `req#1018–1025` had `23,180–31,222` KV groups, `362–514` histories, `277–326` states): saturated cold prefill (`max_tokens=1`, thinking off, 0 concurrent traffic) improved client effective throughput `1.45–2.20x` across `6.8K–260.5K` (`6.8K` `0.401s`/`16.97k` vs `0.767s`/`8.65k`; `28.6K` `1.717s`/`16.66k` vs `3.489s`/`8.20k`; `58.5K` `3.349s`/`17.47k` vs `7.366s`/`7.94k`; `122.8K` `8.337s`/`14.73k` vs `11.752s`/`10.14k` at `119.2K`; `260.5K` `17.282s`/`15.07k` vs `24.654s`/`10.26k` at `253.1K`, with `engine_boundary` `6.830s -> 2.369s`, uninstrumented residual `2.277s -> 0.045s`, `engine_commit_output` `0.394s -> 0.803s`); saturated pure-decode spill (3x `max_tokens=1024`, `finish=length`, `268–291 tok/s`, 0 concurrent traffic) cut 5s `engine_boundary` from `3.22–3.58 s` to `0.075–0.091 s` (`0.99–2.67 ms/spilled page` vs `~294 ms/page`) with `d2h_mtp = 0` across all 120 spilled Main KV pages; saturated 99.8%-cached short-suffix multi-turn (`~15K` prefix + 5 turns adding `+34` new tokens each, with 3 concurrent requests overlapping turns 3–6) cut TTFT to `26–46 ms` (vs `454–594 ms` baseline on `~30K` +29 new tokens), `engine_boundary = 0 ms`, residual `1 ms`, and preserved `99.77%` prefix reuse across all 5 continuation turns; PR #80 regression probes (`#79a` 99.6%/99.7%, `#78` 99.7%, `#79b` 1 cold + 3 hits) all passed with zero errors in engine logs. Pending hardware qualification: GPU real-checkpoint CTest suites (`test_reclaim_real`, `test_engine_real`), RTX 5090, and Linux G4 |
+| `qwen4_exp` `B=1` workhorse prefill CUDA graphs, eager launch fusion, and adaptive solo-4096 / concurrent-2048 chunking (Wave 2, 2026-12-10) | `qwen4_exp` prefills run strictly eager (~1,300+ launches/chunk, crossing the Windows WDDM 1,024-kernel submission cliff at ~30–38 ms/chunk host `session_call`); `--prefill-chunk` is fixed regardless of competing decode lanes | Wave 2B fuses three high-frequency prefill kernels (`qsa/indexer` persistent cooperative multi-window indexer, `gated_residual/mix/fp8` `finish_split_k_down_encode_up_kernel`, and `moe/.../h2048_engine` cooperative `group_tiles_coop_h2048`) to drop eager prefill launches below the WDDM 1,024-kernel cliff. Wave 2A adds immutable `PrefillGraphSuite` capturing workhorse `B=1` packed-prefill widths (`{prefill_chunk}` -> 7 graphs at `2048@256K`; `{2048, prefill_chunk}` -> 13 graphs at `4096@256K`) with process/device-guarded representative-bucket warmup (3–5 passes once per device), zero replay launches during capture, and clean eager fallback for short tails, `B>1` packed prefill, vision, prompt readouts, Host PLE, overlays, and `CUDA_GRAPH_DISABLE=1`; `Session` adaptively caps prefill/replay chunks to `min(prefill_chunk, 2048)` while any peer lane is `Phase::Active` and uses full `prefill_chunk` when solo | Source integrated across `qwen4_exp` ops/program/session and tests (`feat/wave2-prefill-launch-and-chunking`, clean zero-`/FORCE` Windows 11 Release build on MSVC 19.51 / CUDA 13.3 `sm_120a`, 6/6 CPU CTests including `ninfer_qwen4_exp_prefill_graph_test` + `py_compile` PASS). Windows 11 RTX PRO 6000 Blackwell hardware qualification (`Qwen4-35B-A3B` turbo NVFP4, 16 GiB Device + 12 GiB Host FP8 KV, MTP K=5, 0 errors/warnings in engine logs): 4/4 GPU op oracle suites PASS (`ninfer_qsa_indexer_test` 111/111, `ninfer_hc_combine_mix_fp8_test`, `ninfer_hc_mix_fp8_test` 170/170, `ninfer_moe_block_scaled_test nvfp4 --geometry 2048` 4/4), plus `ninfer_ple_disk_prepare_gpu_test`, `ninfer_qwen4_exp_shortlist_test`, `ninfer_qwen4_exp_graph_kernels_test`, and `ninfer_qwen4_exp_reclaim_real_test` (38.8 s) all PASS. Same-binary idle-GPU A/B (`CUDA_GRAPH_DISABLE=1` vs graphed `2048`, 4 lengths `539..146,409` tok crossing `K2..K256`): **96/96 tokens bit-exact (`0.00000` max `\|Δlogprob\|`)**; eager Wave 2B cut `session_call` from Wave 1 `30.3–37.5 ms/u` to `7.75–10.40 ms/u`, and graphed Wave 2A cut `146.4K` `session_call` further to `0.73 ms/u` (`565.4 -> 53.2 ms`, 10.6× over eager / 51× over Wave 1; TTFT `6.978 -> 6.808 s`, `21.59k tok/s` GPU); isolated `PrefillGraphSuite` calibration delta `+16.0 MiB` (`2048`, `5.0 s` vs `5.2 s`) and `+36.0 MiB` (`4096`, `5.7 s` vs `5.2 s`). Solo `--prefill-chunk 4096` vs `2048`: `+3.7%` (`7.4K`), `+6.1%` (`30K`), `+7.1%` (`146.4K`, TTFT `6.808 -> 6.356 s`, `23.12k tok/s` GPU); concurrent 512-tok streaming decode + `59.4K` prefill verified adaptive throttling (`16` units solo `~3,957 tok/chunk` -> `30` units concurrent `~2,047 tok/chunk`, overlap decode ITL p50 `97.0 ms` / p95 `102.1 ms` / max `105.7 ms`, solo ITL p50 `6.9 ms`); vision fallback (`102` tok), non-zero lane (`>=3`, `9.2K` at `3.10 ms/u`), `B>1` packed `/v1/rerank`, PR #80 probes, and `set_ple_residency(Device -> Host -> Device)` rebuild (`21K` post-reclaim `2.21 ms/u`) all PASS; byte-identical Wave 1 vs Wave 2 serving A/B matched 168/168 tokens across `539..146,409` tok (and a Wave 1 `4096` control matched Wave 2 `4096` to 5 decimal places, confirming the `turbo` NVFP4 `2048 vs 4096` `FusedDownWide` dynamic `split_k` score difference is pre-existing). `ninfer_qwen4_exp_engine_real_test` passed 19/28 cases (including `graph matches eager`, `host round trip`, `conversation chain survives a full cache`, `prompt hidden states` 0/41.9M diffs, `mtp graphs and ragged batches`, `mtp long fp8`, `long concurrent reuse`, `mtp shared prefix promotion`, `mtp staged materialization ledger`); the 9 failures are pre-existing/artifact-specific (`3` Flash-Next `e512_k10` trace assertions, `2` `B=4/8` decode parity cases outside Wave 2 thresholds, `2` `turbo` FP8 `split_k` chunk/causal-score cases, `1` `mtp host round trip` expecting Wave 1's eliminated collateral MTP spill, `1` `vision generation and reuse` cache mismatch). Pending hardware qualification: physical RTX 5090 (`170 SM`, `96 MiB L2`, `MaxQueries=128`) and Linux G4 |
+| `qwen4_exp` Blackwell (`sm_120a`) GPU prefill kernels: QSA union-grouped FP8 sparse GQA + persistent indexer, NVFP4 H2048 MoE, and FP8 HC TMA up + chunked GDN + SM-aware `WaveCtas` (Wave 3, 2026-12-10) | `sparse_gqa_union_grouped` falls back slowly on scattered `U > 960` selections and `qsa_indexer` uses round-robin partitioning; NVFP4 H2048 MoE stages FP32 contributions and 8-warp TMA; HC up-projection uses non-TMA FP8 MMA with 2-tier SM `WaveCtas`; chunked GDN uses unpacked control/recurrence buffers | Wave 3A adds pre-sort positional-diff + 8192-bit bloom guard, full-prefix shortcut, overlaid `<= 99 KiB` in-CTA 8-warp per-query fallback (`U > 960`, **3.2–5.5×** scattered; `+1.3–3.5%` tradeoff at compact `U <= 512`), and tile-compacted split-QK union loop in `sparse_gqa/grouped.cuh`, plus 64-bit contiguous per-CTA job ranges in `indexer_persistent_windows_kernel` (**-6–12%**, beating unfused). Wave 3B cuts NVFP4 H2048 MoE prefill **-27–33% (`1.37–1.49×`)** at 2K/4K via BF16 `contributions_bf16`, 16-warp `Cols=128` TMA, `wide_shared_mma` `ldmatrix_x4`, 3-CTA/SM FP8 Gate, and delayed PDL. Wave 3C adds HC `UpTma64x128` (**-21–25%**), chunked GDN packed `ControlChunk` + block-recursive `(I+L)^-1` + group-shared QK + dual-buffered recurrence (**2.17–2.28×**, **-24.7–27.8%** workspace), and 3-tier SM-aware `WaveCtas` (`82 / 170 / 188` SMs) | Source integrated across `src/ops` + `tests/ops/moe` (`feat/wave3-gpu-prefill-kernels`, 16 files, clean zero-`/FORCE` uniform-STL Release build under CUDA 13.3 `sm_120a`, `git diff --check` clean). Windows 11 RTX PRO 6000 Blackwell hardware qualification: 7/7 combined GPU FP64 oracle suites PASS (`ninfer_qsa_sparse_gqa_test --format fp8` 251/251, `ninfer_qsa_indexer_test` 111/111, `ninfer_moe_block_scaled_test nvfp4 --geometry 2048` 4/4, `ninfer_hc_combine_mix_fp8_test`, `ninfer_hc_mix_fp8_test` 170/170, `ninfer_linear_add_fp8_test`, `ninfer_gated_delta_net_test` 401/401) and `compute-sanitizer` (`memcheck` + `synccheck` + `racecheck`) verified 0 errors / 0 hazards across all three tracks. End-to-end `Qwen4-35B-A3B` turbo NVFP4 serving (`--prefill-chunk 4096`, FP8 KV, MTP K=5, 0 external traffic, 0 errors/warnings in engine logs): GPU prefill hit **`30.80k tok/s`** (`8.1K`, `+14.1%` vs idle W2), **`31.25k tok/s`** (`32K`, `+22.5%`), **`30.15k tok/s`** (`63.3K`), and **`28.24k tok/s`** (`155.9K`, **`5.55 s` TTFT**, `+22.1%` vs idle W2), with `24/24` exact parity on `32K`/`63K`/`156K` (expected BF16/FP8 near-tie diffs on `636` idx 1 and `8.1K` idx 23); concurrent `35.3K` prefill beside streaming decode preserved adaptive `4096 -> 2048` throttling (`10` -> `19` units) with overlap decode ITL `p50 68.0 ms` / `p95 74.2 ms` / `max 76.0 ms` (vs W2 `97.0 / 102.1 / 105.7 ms`); `/v1/rerank` dropped `0.399 -> 0.179 s` (`2.23×`), solo MTP-5 decode reached `292.0 tok/s`, vision fallback (`0.070 s`) and PR #80 probes passed, and graph calibration delta was `+0.19 MiB` (`86.00 -> 86.19 MiB`, load `37.4 s` vs `33.7 s`). Pending hardware qualification: physical 82-SM RTX PRO 4500 SE (`WaveCtas` 82-SM tier), physical 170-SM RTX 5090, and Linux G4 |
 | JSON structural whitespace | unbounded at every site | each run is limited to 128 bytes, at the root and inside containers and const/enum literals | Sampling could stay in whitespace until the output limit and never reach the value. On the final source a schema request with a thinking budget of 2 returned 160 tokens of whitespace from the first byte, and `{"const":{"changed":true}}` did the same inside the object once the root alone was bounded, so every site needs the limit. Upstream's test rejects "an arbitrary length limit" but only checks 80 spaces, and it passes unchanged. Cost: the first JSON compile in a process took about 260 ms instead of about 9 ms on the Qwen3.8 vocabulary (about 171 ms at a limit of 80, 77 ms at 32); later new grammars in that fixture took about 10-45 ms. Decode time for the same output is unchanged |
 | Static YaRN RoPE (`--yarn-factor`) | the Qwen3.5 position capacity is the artifact's `max_position_embeddings` (262,144) and the converter rejects scaled RoPE | opt-in startup factor in (1,4] for Qwen3.5-family Text RoPE (MTP scaled with it), never stored in the artifact; `max_context` up to `floor(F*262144)`; the causal-attention visible-key envelope rises from 262,144 to 1,048,576; Supervisor limits come from the artifact and the YaRN choice | Community request for 1M-token contexts, documented by Qwen for these checkpoints. Integrated into `workstation` by PR #42 (`f6443b0ef`); the following is feature-specific qualification from that change. Hardware qualification is Linux G4 only: the FP64-oracle RoPE and 1M-key attention suites and Qwen3.8-27B retrieval, speed and memory at 256K, 515K and 1.04M ([performance](../performance.md#yarn-long-context-qwen38-27b)). Native Windows builds the products and tests with MSVC and passes the CPU-only CLI, startup-option, Supervisor and dashboard tests; GPU tests and inference ran only on the G4, so no Windows, Workstation Edition, RTX 5090, OrcaRouter or 35B MoE inference was run. The design was compared with an outside contributor's Flash-Next 1M YaRN experiment (same YaRN parameters, enabled automatically above 262,144 there); no code from it was used. DFlash drafts are not scaled. Fork feature; nothing upstream to port |
 | Idle unload (`--idle-unload`) | the model is resident for the life of the process; the fork's Supervisor used to stop the whole process after an idle period, so the port refused connections until a manual start | the server keeps listening; after the idle limit the Engine is destroyed, `/health` answers 200 with `model: unloaded`, and the first model request reloads it with the startup options while concurrent requests wait for that one load (503 `model_unavailable` if it fails). `GET`/`POST /admin/residency` read and change the limit live; the Supervisor's idle choice now sets it | A stopped engine looked down to clients and health-checked routers until someone started it again. Fork feature; nothing upstream to port. Residency state machine covered by `ninfer_model_residency_test`; real-model HTTP contract by the opt-in `ninfer_serve_idle_unload_real_test` |
 | `POST /v1/rerank` | no rerank route | Jina-shaped rerank scored by an in-process System One Choice; `GET /v1/models` advertises `ninfer-choice-rerank-v1`; missing or wrong API key is HTTP 401 with the OpenAI error object | Added 2026-10-02. `return_documents` defaults to true. Choice labels stay off the public response |
 | HTTP content codings | cpp-httplib built without zlib or zstd: any compressed request body is an empty HTTP 415, and responses are never compressed | `ninfer::httplib` is built with zlib and zstd (vendored static zlib 1.3.1 and zstd 1.5.7 on Windows, the system libraries on Linux): request bodies with one `gzip`, `deflate` or `zstd` coding are decoded (the payload limit applies to the decoded size too), other codings are 415 and undecodable bodies 400 in the route's protocol; JSON and text responses are encoded for clients that accept gzip or zstd, never SSE. The Supervisor proxy drops `Content-Encoding` and `Vary` between hops | TypeSafe's SDKs (Python 0.7.5, JavaScript 0.7.0) zstd-compress every body from 1 KiB, so System One was unusable from them. Added 2026-11-30; covered by `ninfer_http_request_encoding_test` on the wire, `ninfer_http_error_handler_test` and `ninfer_supervisor_test`. Fork feature; nothing upstream to port |
-| Resident lane capacity (`54466d120`) | `max_concurrency` without the 8-lane ceiling; Op contracts reach B=64 | `kMaximumConcurrency = 8` stays the startup limit on every entry point; Ops keep their wider contracts, and fork-only fused routes that stop at eight rows (FP8 k2560 GDN) materialize above it | The product contract is one to eight requests (AGENTS); the Supervisor plans and the desktop reserve are sized for it. Added 2026-11-30 |
+| Resident lane capacity (`54466d120`) | `max_concurrency` without the 8-lane ceiling; Op contracts reach B=64 | The general limit is eight. The compact dense BF16 generation route admits twelve with FP32 state and speculation off. Other models retain the existing cap | The compact route uses dynamically sized readouts and masked graph rows. Other routes require separate verification. Updated 2026-12-12 |
+| GDN control split for `[64,2048]` (Qwen4-35B-A3B; `4366c7b66`) | the number of partial sums follows the launch width: 8 through 1,024 columns, 4 through 2,048, 2 through 4,096, 1 beyond | 8 from 128 columns at every width, a launch beyond the cooperative capacity sliced by columns; one column, 2-16 and 17-127 columns keep upstream's routes | A row's g and beta changed in their last FP32 bits with the prefill chunk width and the model amplified it: with the MoE and sparse-GQA corrections applied, `prefill chunk invariance` still differed at 3,587 of 3,599 scores (up to 4.86 nats) between chunks 1,024 and 4,096 on the RTX PRO 6000 ([record](../performance.md#prefill-chunk-invariance-2026-10-06)). Flash-Next's `[96,2560]` control already keeps one split. Changed 2026-12-05. On the RTX PRO 6000 the `[64,2048]` column case fails upstream's table at 22 comparisons and passes this one, and the Engine case is exact at chunks 2,048, 1,536, 1,024, 768 and 640 against 4,096; at 2,048-token chunks no cost was resolved (+1.16% cold with overlapping ranges, workspace identical). On the RTX 5090 the column case fails and passes the same way and the Engine case is exact at the same five widths; its cost is not measured there. The materialized norm+control table of this geometry (Qwen3.5 family) is unchanged and still follows the width |
 | Speculative length policy (`d1e00f8b2`, `df59d316c`) | `adaptive` by default: startup calibration, then shorter verification when drafts are unlikely to pay off | `fixed` by default on every entry point; `--spec-length-policy adaptive` (and `spec_length_policy` in the Supervisor) opts in | The fork's best draft length is per task, and the policy changes which drafts each row verifies; it stays opt-in until measured on the fork's own workloads (the 27B with MTP). Calibration runs at every Engine construction, including each idle reload (357 ms for Inkling-2-Mini on the G4). On Inkling-2-Mini (G4) adaptive verification was within 2.3% of fixed on copy-edit decode at C=1–8 and 17–34% slower on 8K–256K retrieval answers ([performance](../performance.md#upstream-sync-22c225b60-and-inkling-2-mini-on-colab-g4-2026-11-30)). Added 2026-11-30 |
 | Readout-bearing prefill (`74d0c8276` and the packed-prefill series) | every text prefill can join a packed ragged batch | a request with token logprobs, prompt-position logprobs, hidden rows or reasoning features prefills exclusively on the sequential route | The packed route publishes no per-position readouts, so System One, TypeSafe, text-form `/v1/score` and hidden rows would fail or read stale state. Added 2026-11-30 |
 | Flash-Next multi-request prefill (the packed-prefill series) | several prompts share one packed prefill launch | Flash-Next prefills one request per step; Qwen3.5 and Inkling keep the packed batch | Flash-Next's short-launch routes (A16 MoE, small-T projection tiles, sparse-attention plans) follow the launch's token count, so a packed prompt's first token depended on which requests arrived with it: `batched matches single` diverged at B=4 and B=8 away from ties, while the same requests prefilled one at a time match exactly. The expert route trace also published positions past a row's end on the packed route. Added 2026-12-02 |
-| Sparse-GQA plans (`676e119c2`, `d01e04bac`, `51e30a8c3`) | partitions, tile rows and softmax schedule follow a cost model over the total query count | windows of up to 48 queries take the one-query plan; launches of 256 queries or more take the plan of a launch too wide to split; the cost model decides only in between | FP16 probabilities depend on each partition's maximum, so the cost model made a decode column differ bitwise alone and inside a verification batch, and a prompt's scores differ with its prefill chunking (3,365 of 3,599 scores, up to 7.51 nats, between 4,096- and 1,024-token chunks). The exact column check fails at 512 and 2,053 tokens without the first rule, the exact `prefill_windows` check without the second. Short windows restored 2026-11-30 (first restored in the October sync); wide launches 2026-12-02 |
+| Sparse-GQA plans (`676e119c2`, `d01e04bac`, `51e30a8c3`) | partitions, tile rows and softmax schedule follow a cost model over the total query count | windows of up to 48 queries take the one-query plan; launches of 256 queries or more take the plan of a launch too wide to split; the cost model decides only in between; for 16Q/2KV the cost model plans for the L2 regime at every bucket, so no plan above K2 depends on the bucket | FP16 probabilities depend on each partition's maximum, so the cost model made a decode column differ bitwise alone and inside a verification batch, and a prompt's scores differ with its prefill chunking (3,365 of 3,599 scores, up to 7.51 nats, between 4,096- and 1,024-token chunks). The exact column check fails at 512 and 2,053 tokens without the first rule, the exact `prefill_windows` check without the second. Short windows restored 2026-11-30 (first restored in the October sync); wide launches 2026-12-02. Qwen4Exp sequence frames pass the bucket of `max_context`, so the cost model's L2-residency test followed the configured limit instead of the cache: the scores of the same 151-156-token rerank requests changed between 65,536 and 131,072 with K8V4 and between 32,768 and 65,536 with FP8 on both the RTX 5090 and the RTX PRO 6000 (the winner changed with K8V4 on both and with FP8 on the RTX 5090) and were bit-identical where the plan did not change, while both plans stayed inside the A16 criterion against FP64 on the captured operands (largest relative L2 0.00167 of 0.0028 over ten layers and both formats). Capacity rule added 2026-12-05: plan equality across K8..M1 is checked on the host. On the RTX PRO 6000 the sparse-GQA suites pass (1,169 of 1,169 cases) and six of six rerank cells are bit-equal across 32,768, 65,536 and 131,072, so FP8 scores at 65,536 and 131,072 differ from those of the previous release; a cold 125,398-token prefill at a 131,072-token context, compared against that release with each KV format, resolved no difference at three runs per arm (worst candidate run +211 ms, K8V4). On the RTX 5090 the K8V4, NVFP4 and FP8 sparse-GQA suites pass (223, 214 and 247 cases). The K8V4 four-document rerank preserves every score across forward, repeated and reversed requests at 65,536 and 131,072, correcting the previous 128K winner. The BF16 and INT8 suites, FP8 rerank and timing are unmeasured on this device. Prefill throughput over histories that leave L2 is not separately measured |
 | Grouped integer conversion (`2519b6fdc`) | `grouped_mse` only | `grouped_mse` by default; `grouped_absmax` registered and pinned by the `nvfp4full` and OrcaRouter recipes | Re-conversion reproduces the published fork artifacts, and `verify_nvfp4full.py` stays bit-exact. Moving those recipes needs a KL gate of absmax against mse. Added 2026-11-30 |
 | Block-scaled MoE compute kernel (`a107b983a`) | shared compute kernel edited for the Spark dispatch | the fork's kernel generation (with expert subsets and token validity) is kept | The shared edits target a different kernel generation; Spark is not a fork target. Added 2026-11-30 |
 
@@ -2468,3 +2472,1101 @@ that exact scalar encoder, with ragged/Graph replay, untouched bytes and metadat
 checks, plus its rejected shape boundaries. Other independent fork runners remain.
 The old duplicate append fixture is removed. This is source migration, not a GPU
 pass; all these tests still require compilation and execution on final source.
+
+### Fork Qwen4-35B-A3B proposal head
+
+The fork extends Qwen4Exp MTP on single-GPU artifacts with a shared 2048-wide BF16 head.
+The optimized route gathers a per-request set of proposal rows and retains full-vocabulary
+target verification. Artifacts with their own optimized head keep their declared weights.
+The gather, confidence and checkpoint-release checks ran on Windows with a 96 GB RTX PRO
+6000 and the 35B-A3B NVFP4 artifact. RTX 5090 and Linux qualification remains open for this
+addition. [Measurements](../performance/rtx-pro-6000.md#qwen4-35b-a3b-runtime-mtp-shortlist).
+
+### Fork Qwen4 prompt hidden states
+
+`POST /v1/hidden_states` now reads the Qwen4Exp package. A residual layer returns every
+hyper-connection stream of the Main residual (streams x hidden values per token); `-2` is the
+stream before block 0 and `-1` the mixed row the output head reads, which has its own width and
+is requested alone. A capturing request prefills alone on the sequential route and neither
+reuses nor publishes a prefix. [Serving](../serving.md#prompt-hidden-states-post-v1hidden_states)
+holds the contract and
+[Qwen4Exp execution](qwen4_exp-execution.md) the ownership.
+
+Source integration: the host Session test covers window accumulation and the refused shapes;
+two real-artifact cases cover text and image prompts. The causal hidden-readout case no longer
+assumes the Flash-Next hidden size, so it also runs on Qwen4-35B-A3B.
+
+Hardware qualification, Linux, 96 GB RTX PRO 6000 Blackwell Server Edition, Qwen4-35B-A3B
+NVFP4 artifact:
+
+- Real-artifact cases: one 1,280-token window and two 640-token windows return identical
+  words at `-2`, three blocks and `-1`; the `-1` rows equal the causal-scoring hidden rows
+  exactly. Ten neighbouring cases (chunk invariance, causal scoring and prefix independence,
+  logprobs, graph, batch, Vision, MTP, host round trip) pass.
+- Served, 39 checks on prompts of 40, 1,870 and 5,882 tokens and two image prompts: frame
+  geometry, payload order, bit-identical repeats, the four refusals, bit-identical captures
+  after a cached conversation and beside two chat requests, and an ordinary request still
+  reusing its own prefix after a capture.
+- Independent oracle: the BF16 checkpoint in Transformers (`Qwen4MoeForCausalLM` at commit
+  `08641c5b43af`), forward hooks on the embedding and every decoder layer, the frame's own
+  token ids. `-2` is bit-identical. Every tapped block matches its own reference layer better
+  than any other, stream by stream. Mean cosine falls with depth: 0.9992 after block 0, 0.995
+  after block 10, 0.963 to 0.981 after block 20, 0.915 to 0.960 after block 39, and 0.856 to
+  0.944 at `-1` (relative L2 0.04 to 0.35, and 0.31 to 0.47 at `-1`). Through the reference
+  head the two `-1` states choose the same token at 72.5 to 78.0 % of positions. A BF16 KV
+  cache moves the two long prompts by at most 0.3 points. Both sides predict the prompt's own next token equally often
+  (30.2 % reference, 30.8 % engine on the longest prompt). The taps are exact copies of the
+  activations the engine computes, so this is the distance between the NVFP4 artifact's
+  execution and a BF16-arithmetic reference, and it applies to generation as well; which
+  operand accounts for it was not separated. Image positions were not compared: the reference
+  run loads no vision tower.
+- Cost: eight residual layers of the 5,882-token prompt (771 MB) took 1.6 to 1.9 s of prefill
+  against 0.25 s for `-1` alone; of the 1,870-token prompt, 0.29 to 0.48 s against 0.07 s.
+
+The Qwen3.8-Flash-Next mixed artifact ran the real-artifact cases on the same device: both
+hidden-state cases (2,560 wide at `-1`, 10,240 per residual layer; identical words across the
+two window layouts, `-1` equal to the causal-scoring rows), causal hidden readout, chunk
+invariance, causal scoring and Vision reuse pass. It was neither served nor compared with a
+reference checkpoint.
+
+Open: a Windows GPU run, RTX 5090, the reference comparison at image positions, and a
+reference comparison for Flash-Next.
+
+### Upstream port: Qwen4Exp Host-RAM PLE placement (`a9cebd3b3`, `5e1838029`)
+
+Ported upstream's Host-RAM PLE table placement and SIMD NF4 row decode onto `qwen4_exp` with
+native Windows MSVC and Linux support:
+
+- Added `PlePlacement::Host`, C API `NINFER_PLE_HOST = 3`, CLI `--ple-placement auto|device|host|disk`
+  and TOML `engine.ple_placement`, plus resolved PLE placement reporting in `LoadSummary` and
+  startup logs.
+- Implemented `ple::host::Table` (2 MiB aligned backing via `_aligned_malloc`/`_aligned_free` on
+  Windows and `posix_memalign`/`madvise(MADV_HUGEPAGE)` on POSIX, supporting both `NF4_G16_E4M3FN`
+  and `U4Z8_G16_FP16` shards at widths 128 and 160 with upfront scale validation) and the 8-worker
+  `ple::host::RowDecoder` integrated into `ple::disk::PrepareService`.
+- Added runtime-dispatched AVX-512 BW/VL and AVX2 `decode_nf4_row_validated` on both MSVC x64 and
+  GCC/Clang x86-64 (retaining ARM NEON and scalar fallback).
+- `PlePlacement::Auto` now orders candidates `ResidentDevicePle -> ResidentHostPle -> Resident`
+  (and `HostExpertsHostPle -> HostExperts` when CPU expert offload is supported), enforcing an
+  8 GiB Host RAM reserve (`kHostReserveBytes`) before admitting Host PLE so shared desktops do not
+  swap. DFlash2 and lookup drafts continue to require Resident Device PLE.
+
+Source integration & Windows verification (Windows 11, MSVC 19.51, CUDA 13.3, RTX PRO 6000
+Blackwell):
+
+- CPU unit tests pass: `ninfer_nf4_test`, `ninfer_nf4_exact` (184,912 entries),
+  `ninfer_ple_disk_table_test`, `ninfer_ple_disk_prepare_host_test` (both `nf4` and `u4` across
+  single/split fixtures, inline and 64-token parallel `RowDecoder` batches, and corrupt-scale
+  rejection), `ninfer_qwen4_exp_startup_test`, `ninfer_cli_options_test`,
+  `ninfer_serve_options_test`, and `ninfer_fork_startup_options_test`.
+- Real-artifact CLI smoke test on Qwen4-35B-A3B Turbo NVFP4 (`--spec mtp --draft-tokens 2`,
+  `--temperature 0`, `--no-thinking`, `--no-vision`, `--max-tokens 24`): `--ple-placement host`
+  loads `20.0 GiB` device weights + `10.7 GiB` Host PLE (vs `30.9 GiB` device weights + `10.9 GiB`
+  Device PLE), achieves `15/15` MTP2 acceptance (`2.88 tok/step`), and produces 24/24 bit-identical
+  token IDs against `--ple-placement device`.
+
+Hardware qualification (Linux, RTX 5090 32 GiB, Qwen4-35B-A3B uncalibrated Turbo NVFP4, `--kv-dtype fp8`, 2 lanes + vision + MTP2 + 1280 MiB context pool):
+
+- `--ple-placement auto` selects `Host` (`weights 20.9 GiB | PLE host 10.7 GiB`, `23.17 GiB` total
+  GPU VRAM, 0 extra VRAM vs `disk`).
+- Throughput vs `--ple-placement disk`: decode `497.4 / 366.2 tok/s` (`auto`: `497.2 / 365.6`) vs
+  `426.6 / 332.1 tok/s` (+10.3% to +16.6%); long-prompt prefill `20,017.8 tok/s` (`auto`:
+  `20,089.6`) vs `17,144.9 tok/s` (+16.8% to +17.2%).
+- Bit-exactness: 96/96 identical generated token IDs across both prompts (`host` vs `disk`).
+- Costs: `70.9 s` startup vs `45.1 s` for `disk` (+25.8 s one-time table load/validation) and
+  `10.73 GiB` Host RAM.
+
+Open hardware qualification: `U4Z8_G16_FP16` real-artifact Host PLE run.
+
+### Fork extension: Live PLE residency eviction/reclaim & Supervisor VRAM control
+
+Added zero-restart live `Device PLE <-> Host PLE` residency transitions in `ninfer-serve` and
+1-click / optional automatic VRAM-pressure step-down controls in `ninfer-supervisor`:
+
+- **Engine & `qwen4_exp`**:
+  - Decoupled `DevicePleTable` GPU backing into its own independently freeable `DeviceBuffer`
+    (`ModelShard::evict_ple_to_host`, `ModelShard::reclaim_ple_to_device`) and added direct
+    VRAM <-> Host RAM transfer paths on `ple::host::Table` (NF4 and U4Z8, zero disk I/O).
+  - Reserved dual-mode PLE staging up front on discrete single-rank GPUs so live `Device <-> Host`
+    transitions require no `persistent_` or `context_` reallocation.
+  - Added `Engine::ple_residency_status()` and `Engine::set_ple_residency(PlePlacement)` executing
+    at Engine quiescence: enforces 8 GiB Host RAM reserve on eviction and desktop reserve +
+    headroom on reclaim, refuses eviction when `ple_engram_v1` overlays / DFlash2 / lookup drafts
+    are active, clears cached KV prefixes before CUDA Graph re-capture, and rolls back cleanly on
+    failure. All mounted non-engram overlays (`subspace_v1`, `lora_v1`, `kb_cartridge_v1`) and
+    HTTP server state survive intact.
+- **Serving (`/admin/vram`)**:
+  - `GET /admin/vram` publishes `tiers: [{name: "ple", released, held_bytes, min_bytes, max_bytes,
+    reclaimable_bytes, host_bytes}]`, `release: {supported, reason}`, `last_transition`, and
+    `last_reason`.
+  - Added `POST /admin/vram/release` and `POST /admin/vram/reclaim`.
+- **Supervisor (`ninfer-supervisor`)**:
+  - Added loopback + `X-NInfer-Supervisor: 1` endpoints `POST /api/vram/release`,
+    `POST /api/vram/reclaim`, and `POST /api/vram/policy`.
+  - Added compact PLE residency bar on the Monitor GPU memory card with 1-click Free/Restore button
+    and persisted optional `Auto-evict under VRAM pressure` toggle (`vram_policy` in
+    `supervisor.json`). Auto-pressure runs in `Collector::observe_loop()` (1 Hz, even with no
+    browser open), debounces sustained reserve breach before evicting (`reason: "auto_pressure"`),
+    reclaims only after headroom returns for the cooldown window, and never overrides a manual
+    release.
+
+Verification (Windows 11, MSVC 19.51, CUDA 13.3, RTX PRO 6000 Blackwell):
+
+- Unit tests pass: `ninfer_supervisor_test` (including `AutoPleEvictionController` state machine,
+  config JSON round-trip, and `/admin/vram/release|reclaim` proxy round-trip),
+  `ninfer_supervisor_dashboard_test`, `ninfer_ple_disk_prepare_host_test`,
+  `ninfer_qwen4_exp_startup_test`, `ninfer_qwen4_exp_packed_prefill_test`, and
+  `ninfer_http_overlays_test`.
+- Live E2E `ninfer-serve` verification on Qwen4-35B-A3B Turbo NVFP4 (`--spec mtp --draft-tokens 2`,
+  `--no-vision`, `--desktop-reserve 8GiB`):
+  - `POST /admin/vram/release`: `5,987 ms` engine (`6,009 ms` wall), NVML `memory.used` dropped
+    **`-11,112 MiB` (`-10.85 GiB`)** immediately (`held_bytes: 0`, `host_bytes: 10.73 GiB`).
+  - `POST /admin/vram/reclaim`: `3,157 ms` engine (`3,185 ms` wall), NVML `memory.used` restored
+    `+11,102 MiB` (`-10 MiB` net vs initial, zero leak; idempotent repeat returns `changed: false`).
+  - Greedy `/v1/chat/completions` (`temperature: 0`, 35 completion tokens) matched identically across
+    Device PLE #1 -> Host PLE -> Device PLE #2.
+
+Open verification: Linux build, RTX 5090 live release/reclaim run, `U4Z8_G16_FP16` live D2H/H2D
+transfer, and end-to-end Supervisor auto-pressure trigger under synthetic GPU load.
+
+### Fork optimization & serving fix: Compact grammar mask upload skip & System One telemetry/cancellation
+
+Integrated two independent improvements on top of `workstation` (`60192b0f4`):
+
+- **Compact grammar mask upload & VRAM slot caching (`src/text/grammar.{h,cpp}`, `src/models/common/grammar_mask_upload.h`, `src/runtime/executor/{contract.h,protocol.cpp}`, `qwen4_exp`, `qwen3_5`, `glm5next`, `inkling2`)**:
+  - Replaced unconditional per-position full-vocabulary bitmask uploads (~31 KiB/position) with a
+    three-mode `GrammarMaskBatch` / `DecisionInput::Row` (`constrained_positions`, `broadcast_key`,
+    `words`) contract and per-lane `GrammarMaskUploadCache` with zero CUDA kernel changes:
+    1. **Unconstrained (`constrained_positions == 0`)**: when XGrammar `FillNextTokenBitmask`
+       returns false and no `GrammarStateConstraint` filters the mask, emits 0 words, uploads 0
+       bytes, and clears `SamplingMask{nullptr, 0}` / `allowed = nullptr`.
+    2. **Broadcast + VRAM slot cache (`broadcast_key >= 2`)**: when every reachable non-dead draft
+       position shares one identical constrained mask (verified by `std::memcmp`, with position-0
+       interning so rejected speculative transitions never evict reasoning-prefix masks such as
+       `<think>`), emits one mask (`stride = 0`), uploads once on cache miss, and uploads 0 bytes
+       on subsequent rounds while the key stays resident in lane slot `(b, 0)`.
+    3. **Mixed per-position (`broadcast_key == 0`)**: compacts only constrained positions in
+       ascending order, coalesces contiguous H2D runs, and fills unconstrained slots on-device via
+       `cudaMemsetAsync(..., 0xFF)` (cached under `kAllOnesGrammarMaskKey = 1`).
+  - Preserves exact token-mask semantics, draft lookahead acceptance/rollback, `dead_positions`,
+    `mask_positions`, and exact H2D `mask_upload_bytes` reporting, plus CUDA Graph stream-order
+    safety via disjoint pinned `SamplingConfig` staging (`sampling_ingress()` tail in `qwen4_exp`,
+    `host_sampling_update` in `qwen3_5`, `sampling_config_staging` in `glm5next`/`inkling2`, and
+    direct pre-ingress writes before fused `start_target` in `inkling2`). Distributed wire framing
+    and `WorkContract::payload_capacity` (+12 B/row) are updated in lockstep.
+- **System One prefix telemetry deduplication & clean cancellation settlement (`src/serve/typesafe_systemone*.{h,cpp}`)**:
+  - Added `SystemOneOutcomeAccumulator` so multi-branch fan-out records deduplicated billed
+    `prompt_tokens` (unchanged HTTP `usage.input_tokens` billing), sums actual GPU
+    `computed_prefill_tokens`, and reports only the primary branch's inter-request
+    `reused_prompt_tokens` (with Wave-0 fallback if cancelled before the primary branch runs),
+    guaranteeing `0 <= prefix_cache_hit_tokens <= prompt_tokens`,
+    `prefix_cache_hit_tokens + computed_prefill_tokens == prompt_tokens` on completed requests, and
+    `prefix_reuse_path = Checkpoint` iff `reused > 0`.
+  - Settled client disconnects / `FinishReason::Cancelled` across branch waves, escalations, and
+    Box greedy/confidence reads cleanly as `FinishReason::Cancelled` / HTTP 499 instead of logging
+    spurious internal 500 errors (`"System One branch returned no candidate distribution"`), while
+    isolating sibling-error aborts (`wave_aborted`) from client cancellation and suppressing
+    premature `request_rejected` entries on extra-worker errors while branch 0 drains.
+
+Source integration & Windows verification (Windows 11, MSVC 19.51, CUDA 13.3 `sm_120a`, Release, Ninja):
+
+- Built 11 targets cleanly (`ninfer-serve`, `ninfer`, `ninfer_grammar_test`,
+  `ninfer_grammar_mask_upload_test`, `ninfer_typesafe_schema_test`, `ninfer_request_log_test`,
+  `ninfer_supervisor_test`, `ninfer_qwen_tool_constraints_test`, `ninfer_qwen_frontend_test`,
+  `ninfer_qwen4_exp_packed_prefill_test`, `ninfer_http_overlays_test`).
+- All 9/9 unit CTests pass (`13.29 s` total, `CUDA_VISIBLE_DEVICES=-1`):
+  - `ninfer_grammar_test` (`0.15 s`): unconstrained skip, mixed draft windows, `<think>` broadcast
+    dedup & rollback stability, dead-position compact batches.
+  - `ninfer_grammar_mask_upload_test` (`0.14 s`): custom `GrammarStateConstraint` soundness,
+    200-position Qwen `<think>` broadcast -> 1-mask / 99.5% upload skip vs bit-exact oracle,
+    `<tool_call>` JSON entry/invalidation, mixed unconstrained+constrained cache protocol.
+  - `ninfer_typesafe_schema_test` (`0.65 s`), `ninfer_request_log_test` (`0.45 s`),
+    `ninfer_supervisor_test` (`8.28 s`): deduplicated multi-branch prefix invariants, Wave-0
+    `!have_primary_` fallback, cancelled branch/box settlement, and Supervisor `ClientActivityLog`.
+  - `ninfer_qwen_frontend_test` (`1.13 s`), `ninfer_qwen_tool_constraints_test` (`0.29 s`),
+    `ninfer_qwen4_exp_packed_prefill_test` (`0.63 s`), `ninfer_http_overlays_test` (`0.45 s`).
+
+Open hardware qualification: live GPU E2E `ninfer-serve` verification of thinking+tools
+`mask_upload_bytes` reduction and System One cold/warm/cancelled request logs on RTX PRO 6000
+Blackwell (deferred because the shared workstation GPU had `20.84 GiB` free VRAM, below the
+`31 GiB` safety threshold required to launch an isolated Host-PLE test server without encroaching
+on the desktop reserve), Linux build, distributed protocol build/test, and RTX 5090 qualification.
+
+### Fork extension: Native GemmaEmbedding2 (`embeddinggemma-2`) encoder engine, serving & sidecars
+
+Added native `GemmaEmbedding2` bidirectional encoder support across conversion, Blackwell
+`sm_120a` CUDA Ops, Engine runtime, HTTP serving, benchmarking, and Supervisor sidecar
+co-residency on top of `workstation` (`60df4c307`):
+
+- **Public API, Converter & Gemma4 Tokenizer (`include/ninfer/{engine,types}.h`, `include/ninfer/ops/{bidirectional_attention,linear_geglu,pooling}.h`, `src/text/tokenizer.{h,cpp}`, `tools/convert{,_gemma_embedding2}.py`, `tools/convert/sources/gguf.py`)**:
+  - Added `EnginePurpose::Embedding`, `EmbeddingRequest`/`EmbeddingResult`/`EmbeddingHandle`,
+    `GemmaEmbedding2` v3 artifact spec (413 logical / 341 packed physical BF16 text tensors,
+    271.0M active params, trained context `8,192`, native `768`-dim output with Matryoshka
+    truncation), GGUF v3 Q8_0/F32 source reader + BF16 `.ninfer` converter, and native `gemma4`
+    BPE tokenizer (`vocab=262,144`, `Replace(" " -> "▁")`, `add_space_prefix=false`,
+    `[<bos>=2] + tokens + [<eos>=1]`).
+- **Blackwell `sm_120a` CUDA Ops (`src/ops/`)**:
+  - Added scaled BF16 embedding lookup, direct-scale & unweighted/prescaled RMSNorm + post-RMSNorm
+    residual add, GeGLU tanh-GELU (`linear_geglu` `n4096_k512`), 7 BF16 linear shapes
+    (`n512_k512`, `n512_k1024`, `n512_k2048`, `n768_k512`, `n2048_k512`, `n3072_k512`,
+    `n12288_k512`), fused QKV RMSNorm + split-half NeoX RoPE (`qkv_split.cu`), ragged mean-pooling
+    + L2 normalization (`pooling.cu`), and bidirectional varlen FlashAttention
+    (`bidirectional_attention` for `D=256, Hq=4, Hkv=2` symmetric SWA `|q - k| <= 512` and
+    `D=512, Hq=4, Hkv=1` full attention, attention scale `1.0`, zero recapture across varying
+    `DeviceRaggedBatch` shapes).
+- **Model Runtime & `EmbeddingCore` (`src/models/gemma_embedding2/`, `src/runtime/engine/embedding_core.h`)**:
+  - Implemented `GemmaEmbedding2` `Program` with 9 captured CUDA Graph buckets (`32..8192` tokens)
+    plus eager fallback for oversized single sequences, dynamic ragged coalescing + automatic
+    batch splitting across `max_batch_tokens` (`8192` default), deterministic fatal-batch failure
+    publication before waking callers, and designated `AttentionHeadGeometry` initialization
+    (corrected during integration after GPU test verification caught positional field transposition
+    in `swa_geometry`/`full_geometry`).
+- **Serving, Supervisor & Benchmark (`src/serve/{embedding_service,openai_embeddings,ollama_embed}.{h,cpp}`, `apps/ninfer-supervisor/sidecar_manager.{hpp,cpp}`, `bench/bench_embed.cpp`)**:
+  - Added `POST /v1/embeddings` (OpenAI `float`/`base64`, pre-tokenized integer arrays, Matryoshka
+    `dimensions`, strict overflow HTTP 400), `POST /api/embed` (Ollama wire format, `truncate`
+    default `true`, Matryoshka `dimensions`), `--max-batch-tokens`, generation/embedding endpoint
+    isolation (HTTP 400 cross-route rejection), Supervisor `sidecars[]` co-residency management
+    with validated sidecar IDs / port-collision guards / readiness gating, and `ninfer_bench_embed`.
+  - Added engine `auto_start` (default `true`). With `false` the supervisor brings up its
+    `sidecars[]` and leaves the engine stopped until the dashboard or `POST /api/start` starts it.
+    This lets a 32 GiB card keep embedding and OCR sidecars resident at full budget instead of
+    the engine planning into disk PLE and bounded expert offload behind them.
+
+Windows RTX PRO 6000 Blackwell qualification (Windows 11, MSVC 19.51, CUDA 13.3 `sm_120a`,
+Release, Ninja, `embeddinggemma_2_bf16.ninfer`):
+
+- **Build & Unit / GPU Oracle Tests (all PASS):**
+  - Built all 12 targets (`ninfer-serve`, `ninfer`, `ninfer-supervisor`, `ninfer_bench_embed`,
+    plus all 8 test executables).
+  - CPU suites (8/8 PASS): `ninfer_gemma4_tokenizer_test` (exact real-artifact token counts
+    `s1=15, s2=33, s3=1629, s4=3`), `ninfer_gemma_embedding2_test --host`,
+    `ninfer_embeddings_http_test`, `ninfer_supervisor_test`, `ninfer_cli_options_test`,
+    `ninfer_fork_startup_options_test`, `ninfer_http_overlays_test`, and
+    `ninfer_supervisor_dashboard_test`.
+  - GPU FP64 op oracles: `ninfer_embedding_ops_test` — **10/10 suites PASS (`total_failures=0`)**,
+    including `bidirectional_attention` (`worst_abs=2.51e-3, worst_rel_l2=2.36e-3`) and
+    `cuda_graph_replay` (3 varying `DeviceRaggedBatch` replays, 0 recaptures).
+  - Real-artifact GPU model test: `ninfer_gemma_embedding2_test --gpu` — **PASS** (incl. CUDA
+    Graph vs `use_cuda_graph=false` eager parity).
+- **Live Server E2E Parity & Contracts (`ninfer-serve`, `max_model_len=8192`):**
+  - Startup: `4.25 s` wall (including all 9 CUDA Graph captures); `/admin/vram` Engine allocations
+    `870.7 MB` (`542.0 MB` BF16 weights + `328.7 MB` workspace, `1.25 MB` pinned host I/O); NVML
+    delta `+1,305 MiB` incl. CUDA context (fully released on shutdown).
+  - Numerical parity on all 4 reference prompts vs FP64 Python oracle (dequantized Q8_0 GGUF) and
+    live Ollama `embeddinggemma-2:latest` (`Q8_0`):
+    - `s1` (`15` tok): `cos = 0.999984345` vs FP64 oracle (`max_abs = 9.67e-4`), `0.999921182` vs Ollama.
+    - `s2` (`33` tok): `cos = 0.999974771` vs FP64 oracle (`max_abs = 8.32e-4`), `0.999894694` vs Ollama.
+    - `s3` (`1,629` tok SWA boundary): `cos = 0.999980338` vs FP64 oracle (`max_abs = 8.94e-4`), `0.999930824` vs Ollama.
+    - `s4` (`3` tok): `cos = 0.999985737` vs FP64 oracle (`max_abs = 9.94e-4`), `0.999931651` vs Ollama.
+    - `/v1/embeddings` vs `/api/embed`: `0.00e+00` max diff; unit L2 norm `1.00000001..1.00000007`.
+  - Contracts: ragged batch `[s1, s2, s3, s4]` vs solo batch-1 **`cos = 1.000000000` (`0.00e+00`
+    max diff)**; Matryoshka `128/256/512/768` (`max_abs <= 3.59e-8`, unit norm); `base64`
+    bit-exact IEEE-754 `float32` (`0.00e+00`); pre-tokenized integer arrays (`0.00e+00` single,
+    `cos = 1.000000000` batch); overflow `11,241 > 8,192` tok (`HTTP 400` on `/v1/embeddings` and
+    `/api/embed truncate:false`, `HTTP 200` with `8,192` tok on `truncate:true`); oversized
+    batch-128 (`40,082` tok split across `T_cap=8,192`, `cos = 1.000000000` vs solo); and
+    `POST /v1/chat/completions` -> `HTTP 400` isolation.
+- **Paired Head-to-Head Benchmark vs Ollama (`embeddinggemma-2:latest` Q8_0) on RTX PRO 6000:**
+  - Single-query server latency (`22 / 79 / 308 / 1,230` tok): NInfer `/api/embed` `total_duration`
+    p50 **`1.32 / 1.63 / 3.03 / 6.20 ms`** vs Ollama **`14.19 / 16.71 / 19.16 / 42.46 ms`**
+    (**`6.3x–10.8x`** faster); `ninfer_bench_embed` C++ keep-alive wall p50 **`1.93 / 2.13 / 2.76 /
+    5.37 ms`** (`17 / 49 / 179 / 697` tok, OpenAI) and **`1.92 / 2.77 / 4.52 / 9.68 ms`** (Ollama).
+    *(Note: non-keep-alive Python `urllib` single-query wall times observed ~10–13 ms Windows
+    loopback socket overhead on short requests; server execution time and keep-alive wall times
+    remain 1.3–2.8 ms.)*
+  - Batch throughput (`8 / 32 / 64 / 128` docs × ~308 tok, paired `/api/embed`): NInfer
+    **`180.1k / 305.8k / 320.6k / 282.9k tok/s`** (`13.9 / 32.7 / 62.5 / 141.7 ms`, OpenAI
+    batch-128 `284.0k tok/s`) vs Ollama **`18.0k / 17.1k / 27.5k / 22.8k tok/s`** (`139.0 / 583.5 /
+    728.0 / 1,757.3 ms`) — **`10.0x–17.8x`** higher throughput.
+  - Ragged mixed batch (`64` docs, `21,788` tok): NInfer `/api/embed` **`82.2 ms` (`265.1k tok/s`,
+    `778.8 docs/s`)** vs Ollama **`988.5 ms` (`22.0k tok/s`, `64.7 docs/s`)** — **`12.0x`** faster
+    (OpenAI `/v1/embeddings`: `123.9 ms`, `175.9k tok/s`, `8.0x`).
+  - Concurrent single-query (`8` threads × `20` reqs, `64` words): NInfer **`600.1 qps`** (`/api/embed`,
+    `p50=5.97 ms`) and **`1,046.3 qps`** (`/v1/embeddings`, `p50=7.11 ms`) vs Ollama **`103.3 qps`**
+    (`p50=69.18 ms`) — **`5.8x–10.1x`** higher QPS.
+  - Concurrent batch saturation (`ninfer_bench_embed`, `8` threads × `batch=8 × 179 tok`):
+    **`470.2k tok/s` (`2,606.5 docs/s`, `p50=22.67 ms`)** on OpenAI and **`446.6k tok/s`
+    (`2,476.0 docs/s`, `p50=22.87 ms`)** on Ollama.
+- **Official HF `google/embeddinggemma-2` BF16 Conversion & Paired Benchmark vs vLLM `0.32.0`:**
+  - Verified native HF safetensors conversion directly on official ungated `google/embeddinggemma-2`
+    (`413` `language_model.*` BF16 tensors consumed verbatim, `341` physical tensors + `2` HF
+    tokenizer resources, `547.58 MiB` payload, zero converter changes). Against an independent
+    HF-BF16 FP64 oracle across `s1..s4` (`15 / 33 / 1,629 / 3` tok), official HF-BF16 `.ninfer`
+    achieved **`cos = 0.999985 / 0.999976 / 0.999981 / 0.999988`** (`3.4x–5.3x` lower `1 - cos`
+    error than GGUF `Q8_0`-derived weights, and closer to the FP64 oracle on all 4 prompts than
+    vLLM `0.32.0` BF16 at `0.999975 / 0.999965 / 0.999962 / 0.999977`).
+  - Paired keep-alive `POST /v1/embeddings` benchmark on RTX PRO 6000 against vLLM `0.32.0`
+    (`--runner pooling --dtype bfloat16 --language-model-only --max-model-len 8192
+    --max-num-batched-tokens 16384`, run on local WSL2 loopback to avoid cross-VM socket hops;
+    vLLM uses `TRITON_ATTN` without `torch.compile` or CUDA Graphs on `EmbeddingGemma2Model` and
+    without `orjson`):
+    - Cold ready / NVML VRAM delta: NInfer **`4.35 s`** / `~1.24 GiB` vs vLLM `62.86 s` / `+1.52 GiB`.
+    - Single-query keep-alive p50 (`22 / 79 / 308 / 1,230` tok): NInfer **`1.72 / 2.12 / 3.42 /
+      6.91 ms`** vs vLLM `49.30 / 52.14 / 54.72 / 65.12 ms` (**`9.4x–28.7x`**, or `6.9x–28.7x`
+      vs best of 2 passes).
+    - Batch `64` (`20,022` tok) & Batch `128` (`40,082` tok): NInfer **`317.0k / 317.2k tok/s`**
+      (`float`, `3.76x / 3.13x` vs vLLM `84.2k / 101.2k`) and **`406.6k / 426.8k tok/s`**
+      (`base64`, **`4.32x / 3.86x`** vs vLLM `94.2k / 110.4k`); Ragged `64` (`21,788` tok)
+      **`270.3k`** (`float`, `3.08x`) / **`325.0k tok/s`** (`base64`, `3.67x`).
+    - Concurrent `8t x 20` single (`64w`): NInfer **`1,664.0 qps`** (`p50=4.34 ms`, `max=5.71 ms`)
+      vs vLLM `63.4 qps` (`p50=126.4 ms`, best pass `79.0 qps`, **`21.1x–26.2x`**).
+    - Sustained `8t x batch 8` (`~314` tok): NInfer **`618.0k tok/s`** (`1,968 docs/s`,
+      `p50=29.0 ms`) vs vLLM `156.2k tok/s` (`497 docs/s`, `p50=119.2 ms`, **`3.96x`**, `4.14x`
+      with `base64`).
+- **Multimodal Vision (`gemma4_vision` Image + Video, PR 1 — `feat/embed-multimodal-vision`):**
+  - Source integration:
+    - Converter (`tools/convert/gemma_embedding2.py`): `--components` (`auto` default, `text`,
+      `text,vision`) emits `components["vision"]` with `gemma4_vision` config,
+      `processor_config.json`, and 211 logical BF16 vision bindings packed into 163 physical BF16
+      tensors (`504` total tensors + `3` resources, `867.56 MiB` payload on `google/embeddinggemma-2`,
+      with text-only `.ninfer` and GGUF text-only conversion remaining backward-compatible).
+    - Vision preprocessing (`src/models/gemma_embedding2/vision_preprocess.*`, `frontend.*`):
+      exact `Gemma4ImageProcessor` aspect-ratio resize (`patch_size=16`, `pooling_kernel_size=3`,
+      `max_soft_tokens` in `70..1120`, default `280` image / `140` video) and
+      `EmbeddingGemma2VideoProcessor` frame sampling (`fps=1`, `max_frames=32`, `uniform`/`truncate`)
+      via `ninfer::media::decode`, expanding `<boi> + N*<image>/<video> + <eoi>` with no inter-frame
+      separator.
+    - CUDA `gemma4_vision` encoder & multimodal splice (`src/models/gemma_embedding2/program.*`,
+      `src/ops/pooling/vision_gemma4.cu`, `src/ops/rope/rmsnorm/qkv_split.cu`,
+      `src/ops/softmax_attention/bidirectional/`, `src/ops/linear/projection/bf16/`,
+      `src/ops/linear/geglu/`): 16-layer BF16/FP32 ViT with 2D axial RoPE (`theta=100.0`), D=64
+      12-head bidirectional attention (`scale=1.0`), fused `[6144, 768]` GeGLU, 3×3 spatial pool +
+      `sqrt(768)` + unweighted RMSNorm + `[512, 768]` projection, chunked to cap transient vision
+      workspace, and spliced into `x_0` prior to `per_layer_model_proj` while keeping the text-only
+      CUDA Graph fast path unchanged.
+    - Auto-loaded optional `vision` component (`--no-vision` opt-out, `--no-audio` reserved) and
+      dual multimodal `POST /v1/embeddings` wire format (OpenAI/vLLM `messages` & content-parts
+      arrays + Sentence-Transformers dicts + heterogeneous batches, media acquisition in
+      `EmbeddingService` via `ninfer::product::media_acquire::acquire_bytes`, HTTP 400
+      `audio_not_supported` for audio).
+  - Windows 11 RTX PRO 6000 Blackwell qualification (`MSVC 19.52` / `CUDA 13.3` / `sm_120a`):
+    - Unit & CUDA op-oracle suites: `tests/convert/test_gemma_embedding2_convert.py` (`3/3`),
+      `ninfer_cli_options_test`, `ninfer_embeddings_http_test`, `ninfer_gemma_embedding2_host_test`,
+      `ninfer_gemma_embedding2_gpu_test`, and `ninfer_embedding_ops_test` (including independent
+      FP64 oracles for all 6 vision ops) all PASS.
+    - End-to-end `/v1/embeddings` parity vs HF BF16 CPU oracle (`transformers 5.19.0`, synthetic
+      320×240 PNG and 3s 240×160 10fps MP4):
+      `text_raw = 0.9999602`, `text_query = 0.9999608`, `text_doc = 0.9999384`,
+      `image_only = 0.9999362`, `image_budget_70 = 0.9999395`, `text_plus_image = 0.9999088`;
+      against the same-SWS (`bilinear+full_chroma_int+accurate_rnd`) decoded frames,
+      `video_only = 0.9999550`, `text_plus_video = 0.9998952`,
+      `interleaved_text_image_video = 0.9999407` (against bare `ffmpeg` default fast-chroma YUV→RGB,
+      video cosine is `0.99739–0.99767`, matching HF's own `0.99742` delta between the two
+      `libswscale` modes). Both wire formats, `file://` & `data:` URIs, heterogeneous batches,
+      Matryoshka `128/256/512/768`, `base64`, audio rejection, `--no-vision` (`516.9 MiB` weights
+      vs `836.9 MiB` with vision; `313.5 MiB` runtime workspace), and text-only `.ninfer` backward
+      compatibility all verified.
+- **Multimodal Audio (`gemma4_audio` Conformer + Supervisor Multimodal Embeddings Playground, PR 2 — `feat/embed-multimodal-audio-ui`):**
+  - Source integration:
+    - Media decode (`cmake/Dependencies.cmake`, `src/media/decode/decode.*`): linked LGPL FFmpeg
+      `swresample` into `ninfer::ffmpeg` and added `decode_audio_mono_16k` (WAV/MP3/OGG/FLAC/M4A/Opus/WebM
+      to 16 kHz mono FP32 PCM with bounded input size, duration cap `600 s`, sample cap `9.6M`, and
+      cancellation checkpoints).
+    - Converter (`tools/convert/gemma_embedding2.py`, `tools/convert_gemma_embedding2.py`): extended
+      `--components` to support `audio` (`auto` emits `text,vision,audio` when present; explicit
+      `text,audio` and `text,vision,audio` supported; GGUF text-only unchanged), emitting
+      `components["audio"]` (`gemma4_audio` config, `preprocessor_config.json` resource, and all 752
+      HF BF16/FP32 audio tensors packed into 260 physical tensors including 12 `[10, 4]` FP32 clip-bound
+      tables, `output_proj` weight + bias, and `embed_audio.embedding_projection`; `764` total tensors +
+      `4` resources, `1450.47 MiB` payload on `google/embeddinggemma-2`).
+    - Audio preprocessing & CUDA `gemma4_audio` encoder (`src/models/gemma_embedding2/audio_preprocess.*`,
+      `src/models/gemma_embedding2/{config,definition,model,frontend,program}.*`,
+      `include/ninfer/ops/audio_gemma4.h`, `src/ops/pooling/audio_gemma4.cu`,
+      `src/ops/linear/projection/bf16/bf16_dispatch.cpp`): exact `Gemma4AudioFeatureExtractor` (16 kHz
+      semicausal left-pad `160`, `frame_size_for_unfold=321`, periodic Hann `320`, 512-pt RFFT magnitude,
+      128-bin HTK mel filterbank `0..8000 Hz`, `ln(mel + 0.001)`), 2× SSCP `Conv2d(3×3, s=2, p=1)` +
+      channel `LayerNorm(no bias)` + `ReLU`, 12 Macaron Conformer layers (`H=1024`, 8 heads, all 120
+      `Gemma4ClippableLinear` input/output bounds active, causal local relative attention `0 <= q - k <= 11`
+      with `q_scale`, `k_scale`, softplus `per_dim_scale`, softcap `50.0`, causal depthwise `Conv1d(k=5)`
+      + GLU + SiLU), `output_proj` with bias, `embed_audio` unweighted RMSNorm + `[512, 1536]` projection
+      spliced into `x_0` before PLE (`<boa> + M*<audio> + <eoa>`), preserving the text-only CUDA Graph
+      fast path.
+    - HTTP serving & CLI (`src/serve/openai_embeddings.cpp`, `src/serve/embedding_service.cpp`,
+      `src/runtime/engine/{embedding_core.h,startup.cpp,engine.cpp}`, `src/product/config/schema.cpp`):
+      enabled `audio_url`, `input_audio`, and ST dict `"audio"` with the same RFC 8089 loopback-only
+      `file://` / SSRF / `system`-role guards; auto-loaded optional `audio` component with `--no-audio`
+      opt-out (HTTP 400 `audio_not_supported`) and `/props` `modalities: {vision, video, audio}`.
+    - Supervisor Multimodal Embeddings Playground (`apps/ninfer-supervisor/embeddings_proxy.hpp`,
+      `apps/ninfer-supervisor/dashboard.html`): added `GET /api/embeddings/props`, extended the
+      loopback-only header-gated `POST /api/embeddings` proxy (48 MiB bounded body, inline base64 `data:`
+      URIs only, strict MIME validation, external URLs and `file://` rejected, text-only requests 100%
+      compatible), and added image/video/audio attach & drag-and-drop on query and individual passages
+      with live modality pills, media previews, and ranked cosine similarity across `768/512/256/128` dims.
+  - Windows 11 RTX PRO 6000 Blackwell qualification (`MSVC 19.52` / `CUDA 13.3` / `sm_120a`):
+    - Unit, dashboard, & CUDA op-oracle suites: `tests/convert/test_gemma_embedding2_convert.py` (`6/6`),
+      `tests/test_supervisor_dashboard.py`, `ninfer_supervisor_test`, `ninfer_cli_options_test`,
+      `ninfer_embeddings_http_test`, `ninfer_gemma_embedding2_test --host`,
+      `ninfer_gemma_embedding2_test --gpu`, and `ninfer_embedding_ops_test` (including independent FP64
+      oracles for all `gemma4_audio` ops and `[2048, 1024]`, `[1536, 1024]`, `[512, 1536]` BF16 linears)
+      all PASS.
+    - End-to-end `/v1/embeddings` parity on `embeddinggemma_2_multimodal_bf16.ninfer` (`1.39 GiB` weights,
+      `313.5 MiB` runtime workspace) across all 12 reference cases (`prompt_tokens` exact 12/12):
+      - Text & Image vs HF CPU BF16 oracle: `text_raw = 0.9999602`, `text_query = 0.9999608`,
+        `text_doc = 0.9999384`, `image_only = 0.9999362`, `image_budget_70 = 0.9999395`,
+        `text_plus_image = 0.9999088`.
+      - Audio vs HF oracles: `audio_only` = `0.9995305` vs HF CPU BF16, `0.9997807` vs HF GPU BF16,
+        `0.9996824` vs HF FP32 (exceeding HF's own `BF16 CPU vs FP32 = 0.9991690` and `GPU BF16 vs CPU BF16 = 0.9995127`);
+        `text_plus_audio` = `0.9998164` vs HF CPU BF16 (`0.9999441` vs HF GPU BF16);
+        `audio_odd` (stationary pure sine wave, `32,150` samples) = `0.9986567` vs HF CPU BF16
+        (`0.9978398` vs HF FP32), with bit-exact `mel`/`sscp0`/`sscp1`, `embed_audio` `t=0..2` at
+        `0.99999`, and overall `embed_audio` vs HF FP32 (`0.997619`) matching PyTorch's own
+        `HF GPU BF16 vs HF FP32` (`0.997685`, where both GPU BF16 engines show isolated ~0.97 single-token
+        attention bifurcations on the periodic sine wave).
+      - Video & tri-modal vs bare-`ffmpeg` oracle: `video_only = 0.9973911`, `text_plus_video = 0.9976685`,
+        `interleaved_all = 0.9986995` (715 tokens; governed by the PR 1 `libswscale` mode delta).
+      - Audio wire parity (`input_audio` base64, `audio_url` `data:` & loopback `file://`, ST dict
+        auto-append & manual `<|audio|>`, ST text+audio) all `cos = 1.000000000`; `system`-role audio
+        rejected (HTTP 400); `--no-audio`, `--no-vision`, and backward compatibility on text-only and
+        vision-only `.ninfer` artifacts all verified.
+
+Open hardware qualification: Linux build/qualification and physical RTX 5090 qualification remain
+unverified.
+
+### Prefill Optimization Waves 1–3 & Saturated-Host Reclaim (December 2026)
+
+Merged into `fork/workstation`:
+
+- **Wave 1 (`b37d6da61`, PR #75) & Wave 2 (`d7f23850c`, PR #81)**: Runtime `control_host`
+  reclaim/catalog fast paths, `qwen4_exp` eager/chunked prefill fixes, and host-side prefill
+  scheduling improvements.
+- **Wave 3 (`527142f1a`, PR #83)**: GPU prefill kernel optimizations (SM120 GDN / QSA / NVFP4
+  prefill routes) + chunked prefill improvements.
+  - **Windows 11 physical RTX 5090 (480 W, standard NVFP4, K8V4, `527142f1a`)**: 7/7 GPU FP64
+    op-oracle suites PASS (`0` failures, `0` skips); cold prefill (`--prefill-chunk 4096`)
+    `33.19k` @ 8K, `31.48k` @ 32K, `30.50k` @ 63K (vs `~19.3k` pre-wave baseline `30151ce77`);
+    `--prefill-chunk 2048` `27.32k / 29.57k / 28.71k`; 48/48 bit-exact eager-vs-graph parity at
+    12.4K and 49.9K. *(Pre-existing standard-artifact/K8V4 acceptance gate remains open.)*
+  - **Linux RTX PRO 4500 SE (82-SM, 165 W, turbo NVFP4, `527142f1a`)**: `+33%` cold `~86K` prefill
+    (`11.0K -> 14.6K tok/s`), `1.4x` cached `~82K` TTFT (`36.5 -> 25.8 ms`), `1.19x` 127K prefill
+    under 2 live decode lanes (`12.3 -> 10.3 s`), clean turbo quality check.
+  - **Linux RTX 5090 (32 GB, Host PLE, turbo NVFP4, `527142f1a`)**: Clean quality check, `+35%`
+    concurrent decode lanes under 127K (`67 -> 90–92 tok/s`), `1.22x` cached TTFT (`30.0 -> 24.5
+    ms`), `--prefill-chunk 4096` vs `2048` lifted Host-PLE cold `~86K` prefill `19.6K -> 21.2K`
+    (`+8%`).
+- **Track A (`perf/saturated-host-reclaim`, source integration)**:
+  - Saturated-Host same-tier demotion batching in `ResourceManager::reclaim()` (removes the
+    `action.host_victims.empty()` barrier while strictly preserving priority ceiling, revocation
+    rights, and admission budgets), plus bounded 32-page cold-only headroom expansion on both
+    `ReclaimPurpose::Execution` and `ReclaimPurpose::FreshAdmission` (single-cohort
+    `expand_demotion_for_headroom(..., allow_extra_host=true)` and multi-cohort cold KV combining
+    via `demotion_kv_pages`, strictly cold-only so reused/hot Host cache is never evicted for
+    headroom).
+  - Stateless `control_host` CPU reductions: eliminate redundant second `host_victims_in_order()`
+    when single-part Host selection already matches, preserve `CachedRelations` via exact `O(N)`
+    subset projection across pure victim erasures, replace `std::map<std::vector<uint32_t>, Group>`
+    in `PhysicalReclaim` with a hashed table + deterministic final sort, and scope
+    `ScopedEvaluation` across reclaim retries in `EngineCore`.
+  - MSVC `14.44` `C2326` lambda-capture fixes in `bidirectional/launch.cu` and
+    `gated_residual/mix/fp8/rtx5090/up_tma.cuh`.
+  - Track A.2 records execution and admission reclaim, capture processing, candidate lookup,
+    demotion outcomes and batching stops. Capture preservation reuses the last exact Host
+    placement result within one synchronous search and avoids repeated release-credit queries.
+    The existing reuse priority, waiting and admission limits continue to apply.
+  - **Track A.3 (`perf/reclaim-admit-a3`, source integration)**:
+    - Eliminates the redundant second `PhysicalReclaim` on both `reclaim_admit` (`excluded != {}`)
+      and `reclaim_exec` (`excluded == {}`) by preparing the recovery ledger before seeding
+      `Evaluation::Host` and reusing the seeded plan whenever its recorded `excluded` set is
+      contained in `protected_sources`.
+    - Moves `all_cold_host_released` / `cold_feasible` evaluation onto `Evaluation::Host` and
+      defers it lazily so unconstrained Host cache hits never copy/sort Host release sets or run
+      extra `can_place_host()` scans.
+    - Adds `ContextDirectory::HostReleaseMeasureTable` (precomputed once per `Evaluation::Host`
+      with exact integer equivalence to `ContextDirectory::release_measure()`), O(1) blocked/snapshot
+      lookups in `ReclaimSelection`, zero-copy cached Host selection (`selected_cache_index`),
+      cached `victims_facts`/`waiting` on `CachedHostPlan`, and optional 4-arg
+      `qwen4_exp::Session::demotion_work(..., host_released)` to avoid redundant `footprint()` scans.
+    - Fixes `qwen4_exp::SessionImpl::expand_demotion_for_headroom()` to preserve the remaining
+      `headroom_extra_pages` tail across Call #1 (`allow_extra_host=false`) -> Call #2
+      (`allow_extra_host=true`), replaces linear step-by-step saturated-Host combining in Loops A
+      and C with target-first / binary-search prefix probing (preserving exact `demotion_tier_stops`
+      and `demotion_waiting_stops` accounting and restoring `Evaluation::Host` on failed probes),
+      and adds saturated-Host largest-`units` tie-breaking plus a sound cold Host-loss lower bound
+      (`min_cold_host_loss`, gated on unit-requirement infeasibility and cold `waiting==0` bounds).
+    - Filters `PhysicalReclaim::Group::pages` to `pages.device_resident()` (preserving full
+      `group.released.pages`/`.records`) and hoists per-history scratch vectors.
+    - Synthetic CPU-only Release 540-history saturated Host+Device `reclaim_admit` (`excluded=1`,
+      5 runs each, cold `CachedRelations`, real `qwen4_exp::Session`, 16 hot Host checkpoints
+      preserved untouched):
+      - `single-cohort-32pg` (18.7k Host + 12.3k Dev KV pg): `19.59 ms` median (`21.71 ms` mean)
+        -> `12.24 ms` median (`11.93 ms` mean, `1.60x` median / `1.82x` mean), `demoted_cohorts=1`.
+      - `tail-headroom-18to32` (13.2k Host + 6.7k Dev KV pg, 1->18->32pg): `30.72 ms` median
+        (`31.53 ms` mean, `demoted_cohorts=15`) -> `9.55 ms` median (`10.00 ms` mean,
+        `demoted_cohorts=1`, `3.22x` median / `3.15x` mean).
+      - `fragmented-multi-cohort` (13.6k Host + 1.3k Dev KV pg, 14 cohorts combined to 32pg):
+        `28.20 ms` median (`28.13 ms` mean) -> `10.13 ms` median (`9.78 ms` mean, `2.78x` median /
+        `2.88x` mean), `demoted_cohorts=14`.
+  - Hardware qualification on live saturated-Host workloads remains pending live server testing.
+
+### Qwen4-35B-A3B GSQ-RCO Blackwell Recipes & `nvfp4_batched_mse` (Source Integration)
+
+Added in fork converter tooling (`tools/convert/methods.py`, `tools/convert/official_recipes.py`,
+`tests/convert/test_qwen4_rco_recipes.py`) with zero C++/CUDA runtime changes:
+
+- **`nvfp4_batched_mse` (`tools/convert/methods.py`)**: Rank-3 `[E,N,K]` batched NVFP4 encoder
+  computing per-expert FP32 divisors (`binary32(2688 / max|W_e|)`, clamped to finite FP32 for
+  subnormal maxima, `1.0` for all-zero experts) and exhaustive 126-scale E4M3FN G16 FP64 MSE search
+  via `quantize_stored_scale` (identical CPU and CUDA semantics; strictly `<=` per-group MSE vs
+  `nvfp4_batched_maxabs`). Pre-existing official recipes remain pinned to `nvfp4_batched_maxabs` to
+  preserve published artifact reproducibility.
+- **Three GSQ-RCO-guided Blackwell mixed-precision recipes for `Qwen4-35B-A3B` (`official_recipes.py`)**:
+  - `qwen4_35b_a3b_pro6000_rco_balanced` (`~26.4 GiB` non-PLE / `~37.3 GiB` incl. Device NF4 PLE):
+    Top-16 hottest MoE layers in `FP8_E4M3FN_BLOCK128X128_BF16` (`AllowA8`), next-8 warm in NVFP4
+    MSE (`A16Only`), bottom-16 cool in NVFP4 MSE (`AllowA4`), `BF16` shared experts on all 40
+    layers, selective `BF16`/`Q8_G32_FP16`/`FP8_E4M3FN_ROW_FP32` mixers (`QSA index` all `BF16`,
+    `GDN in` never `BF16`), `BF16` `token_embedding` & `final_hc`, `FP8_E4M3FN_ROW_BF16`
+    `output_head` (preserves DFlash2 `ProposalHead::Optimized` shortlist) & layer HCs.
+  - `qwen4_35b_a3b_pro6000_rco_quality` (`~29.7 GiB` non-PLE / `~40.6 GiB` incl. Device NF4 PLE):
+    Top-24 MoE layers + MTP in `FP8_E4M3FN_BLOCK128X128_BF16`, bottom-16 in NVFP4 MSE (`A16Only`,
+    zero W4A4), all 30 GDN `in` in `Q8_G32_FP16`, all GDN `out` and all 10 QSA `qgkv`/`index`/`out`
+    in `BF16`, `FP8_E4M3FN_ROW_BF16` `output_head` & layer HCs (retaining DFlash2 shortlist and MTP
+    `linear_topk`).
+  - `qwen4_35b_a3b_rtx5090_rco_asym` (`~21.8 GiB` non-PLE for 32 GB RTX 5090 / RTX PRO 4500 with
+    Host/Disk NF4 PLE): Top-20 `down`-sensitive MoE layers in asymmetric `Q4_G64_FP16` gate/up +
+    `Q6_G64_FP16` down (`grouped_mse`, mandatory `Q8_G32_FP16` shared experts), remaining 20 layers
+    + MTP in NVFP4 MSE (`AllowA4`, `BF16` shared experts), preserving CPU expert offload across all
+    40 layers, plus selective `BF16`/`Q8` mixers and `FP8_E4M3FN_ROW_BF16` `output_head`.
+- **Verification status**: Source integration, CPU unit/oracle/dry-run tests, and real-config plan
+  validation complete; end-to-end GPU conversion and live RTX PRO 6000 / RTX 5090 quality and
+  throughput qualification remain pending.
+
+### Selective upstream runtime & serving port (Option B, PR 1 — `716484630`, `508943439`, `9ac6919c6`, `2e8058461` overlap)
+
+Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge-base:
+
+- **`716484630` (`src/models/qwen3_5/session/pause.cpp`)**: Reset `execution_frontier` to
+  `saved->frontier` when pausing `qwen3_5` mid-replay so subsequent resume coverage includes the
+  next unit beyond `replay_target`.
+- **`9ac6919c6` (`src/serve/translate.cpp`, `tests/test_openai_schema.cpp`)**: Accept
+  `chat_template_kwargs.reasoning_effort = "off"` as `RequestedReasoningEffort::None`, while
+  retaining the fork's deliberate `d3fe5784a` top-level `reasoning_effort = "off"` synonym for
+  Qwen4 clients and rejecting unrecognized values.
+- **`508943439` (`src/runtime/engine/engine_schedule.inl`)**: Allow non-owner resident units to
+  reclaim cold cache via `ReclaimPurpose::OptionalWrite` under pressure instead of blocking behind
+  `progress_owner()`, while keeping resident preemption and snapshot revocation restricted to the
+  progress owner.
+- **`2e8058461` compute/context overlap (`src/models/common/context/directory.{h,cpp}`, model
+  sessions, `src/runtime/engine/context_cache/resource_manager.h`,
+  `src/runtime/engine/engine_schedule.inl`)**:
+  - Decouple ready decode/control lanes from a single `Pending` lane in `reserve_resident_units()`
+    by falling through with `allow_reclaim = false` when no `progress_owner` is active.
+  - Add bounded cold-only proactive demotion (`device_needs_proactive_demote()` +
+    `ResourceManager::try_proactive_demote()`) in the compute shadow at the end of `advance_cycle()`,
+    attributed to `HostWorkClass::Control` and recorded in `start_demote_*` counters (uses
+    `ModelContract::Session` in the `requires` constraint so it instantiates across all EngineCore
+    model contracts).
+- **Verification status**: Windows 11 (MSVC 14.52 + 14.44 STL, CUDA 13.3, Release, Ninja) —
+  `ninfer_engine_schedule_test` (including new compute-shadow proactive demotion test),
+  `ninfer_context_pool_test`, and `ninfer_scheduler_test` PASS (`ok`); all 7 modified C++
+  translation units (`pause.cpp`, `translate.cpp`, `directory.cpp`, `qwen4_exp/session/context.cpp`,
+  `qwen3_5/session/session.cpp`, `inkling2/session/checkpoints.cpp`, `test_openai_schema.cpp`)
+  compile cleanly. Full `ninfer_openai_schema_test` link/run and live PRO 6000 / RTX 5090 serving
+  qualification run alongside Option B PR 2.
+
+### Selective upstream Qwen4 kernel port (Option B, PR 2 — QSA & GDN `input_conv_control`)
+
+Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge-base. Audit
+confirmed `ple_gate_conv_add`, `hc_combine_norm_mix`, and `gated_rmsnorm_linear` were already
+present on `workstation`; PR 2 ports the two highest-leverage missing upstream kernel families:
+
+- **QSA indexer, sparse GQA & fused prepare (`include/ninfer/ops/qsa.h`,
+  `src/ops/softmax_attention/qsa/`, `src/models/qwen4_exp/execution/qsa.cpp`,
+  `tests/ops/softmax_attention/qsa/`, `bench/ops/softmax_attention/qsa/`)**:
+  - Ported upstream `block_union.cu`, `split_d.cu`, `score_simt.cuh` + `radix.cuh` +
+    `partition_score.cuh` + `finish.cuh`, 256-slot CUDA graph patching, and fused
+    `qsa_prepare_update` / `qsa_prepare_kv_update`.
+  - Wired `qsa_prepare_update` and `qsa_prepare_kv_update` into `qwen4_exp/execution/qsa.cpp`,
+    removing the separate per-layer `qsa_tail_extract` launches and scratch record buffers.
+  - Restored MSVC `#if defined(_MSC_VER)` guards in `tests/ops/softmax_attention/qsa/cache_reference.h`
+    and `sparse_gqa_fixture.h` (replacing GCC `_Float16`).
+- **GDN fused `gdn_input_proj_conv_control` & FP8 `[12288, 2048]` window/prefill routes
+  (`include/ninfer/ops/gdn_input_conv.h`, `include/ninfer/ops/gdn_input_proj.h`,
+  `src/ops/linear_attention/gated_delta_net/input_conv/`, `control/operands.{h,cpp}`,
+  `src/models/qwen4_exp/execution/{gdn,workspace}.cpp`, `tests/ops/gdn_input_proj/test_snapshot.cpp`,
+  `bench/ops/gdn_input_proj/`)**:
+  - Ported upstream `gdn_input_proj_conv_control`, `fp8/conv_control.cuh` (`T=1..4`),
+    `fp8/conv_window.cuh` (`T=5..6` MMA window), `kernels/projected_conv_pairs.cuh`, and
+    `fp8/rtx5090/` TMA A8/sliced-K A16 schedules; wired `gdn_input_proj_conv_control` into
+    `qwen4_exp/execution/{gdn,workspace}.cpp` (fusing 30 per-step `gdn_control_proj` launches into
+    the GDN input-conv kernel at `B=1, T=1..6`).
+  - **Fork compatibility adaptations**:
+    - Parameterized `gdn_fp8_n12288_k2048` (`conv_control.cuh`, `conv_window.cuh`,
+      `convolution_n12288_k2048.cu`, and RTX 5090 / Spark A16 & A8 projections) on row-scale type
+      (`float` vs `__nv_bfloat16`) so both upstream `FP8_E4M3FN_ROW_BF16` and the fork's live
+      Qwen4 `FP8_E4M3FN_ROW_FP32` artifacts use the full fused kernel path.
+    - Preserved LightOnOCR `BF16 [8192, 1024]` (`Format::Bf16`, `6144`-channel `projected_conv.cu`)
+      and Qwen3.8-Flash-Next `FP8_E4M3FN_ROW_FP32 [16384, 2560]` (`fp8/k2560_fp32.{h,cu}` with its
+      `columns <= 32 || tokens <= 6` A16 guard).
+  - Added `gdn_input_snapshot/control` FP64 oracle coverage in `tests/ops/gdn_input_proj/test_snapshot.cpp`
+    for both `FP8_E4M3FN_ROW_FP32` and `FP8_E4M3FN_ROW_BF16` (update + record `T=1..8`, `B=1/B=8`,
+    ragged `valid_columns`, and CUDA graph capture).
+- **Deferred to follow-up**: upstream GDN chunked recurrence (`65676ce0d`) and MoE 8192-slice
+  (`f7afbbb3d`, requires auditing `int16_t smem_ranks` in `h2048_wide.cuh` before enabling).
+- **Verification status** (Windows 11, MSVC 14.52 + 14.44 STL, CUDA 13.3, Release, Ninja, RTX PRO
+  6000 Blackwell Workstation Edition):
+  - **QSA FP64 oracles (1,533/1,533 PASS, 0 skipped)**: `ninfer_qsa_prepare_test` (417/417),
+    `ninfer_qsa_tail_extract_test` (25/25), `ninfer_qsa_indexer_test` (103/103),
+    `ninfer_qsa_sparse_gqa_test` (988/988).
+  - **GDN FP64 oracles (100% PASS)**: `ninfer_gdn_control_proj_test` (OK),
+    `ninfer_gdn_input_proj_conv_record_test` (456/456), `ninfer_gdn_input_proj_conv_snapshot_test`
+    (all BF16/quantized + new `gdn_input_snapshot/control` cases PASS).
+  - **Model & serve build/tests**: `ninfer_model_execution`, `ninfer_engine`, `ninfer_serve` link
+    cleanly; `ninfer_openai_schema_test`, `ninfer_qwen4_exp_loading_test`, and
+    `ninfer_qwen4_exp_graph_kernels_test` PASS. (`ninfer_qwen4_exp_state_test --host` fails in
+    unrelated `controls()` with pre-existing `tensor dimensions must be positive`; end-to-end live
+    serving A/B and RTX 5090 / Linux qualification remain pending.)
+  - **Paired PRO 6000 Op microbenchmarks (graph, cold)** — Op-level only, not end-to-end serving:
+    - QSA `16Q/2KV` FP8 KV (`idx + gqa` combined per layer): Prefill `T=4096 B=1` `1.40×–1.78×`
+      (`L=16K` `1915.2→1074.7 us`, `L=64K` `2532.3→1526.3 us`, `L=128K` `3234.1→2139.9 us`,
+      `L=256K` `5079.4→3641.0 us`); Decode `1.18×–1.75×` (`B=1 T=1 L=64K` `46.8→32.9 us`,
+      `B=1 T=1 L=256K` `63.0→36.5 us`, `B=8 T=6 L=64K` `131.6→75.2 us`, `B=8 T=6 L=256K`
+      `223.1→153.9 us`, `B=8 T=8 L=64K` `111.6→87.5 us`, `B=8 T=8 L=256K` `201.9→171.8 us`).
+      Exception: raw `gqa-decode` alone at `B=8 T=8` moved `+1.8 us` (`L=64K` `58.1→59.9 us`) and
+      `+4.0 us` (`L=256K` `53.6→57.6 us`), more than offset by `idx-decode` dropping `53.4→27.6 us`
+      and `148.4→114.3 us`.
+    - GDN `fp8_fp32 [12288, 2048] allow-a8` (`input_conv + control` baseline vs fused
+      `gdn_input_proj_conv_control`): Prefill `snapshot` `B=1` `T=512` `181.2→68.7 us` (`2.64×`),
+      `T=2048` `883.1→220.1 us` (`4.01×`), `T=4096` `2301.6→515.8 us` (`4.46×`); Decode/MTP
+      `B=1 T=1` `26.69→19.68 us` (`1.36×`), `B=8 T=1` `27.04→25.31 us` (`1.07×`), `B=1 T=4`
+      `30.21→21.44 us` (`1.41×`), `B=1 T=6` `35.84→23.46 us` (`1.53×`), `B=1 T=8`
+      `26.47→26.21 us` (`1.01×`), `B=8 T=4` `~29.3→29.02 us` (`1.01×`), `B=8 T=6`
+      `41.15→27.84 us` (`1.48×`), `B=8 T=8` `32.73→29.57 us` (`1.11×`).
+
+### Selective upstream GDN recurrence, FP8 linear/quant, RMSNorm & MoE 8192-slice port (Option B, PR 3 — `65676ce0d`, `47230d439`, `7596432bc`, `f7afbbb3d`)
+
+Adapted onto `workstation` (`bb052ae69`) without advancing the `22c225b60` merge-base:
+
+- **GDN register-direct chunked recurrence & `qkh-dedup` prepare (`65676ce0d`,
+  `src/ops/linear_attention/gated_delta_net/recurrence/`, `sources.cmake`,
+  `tests/ops/linear_attention/gated_delta_net/test_recurrence.cpp`)**:
+  - Replaced the fork's Wave 3 `kChunkSize=64` chunked path with upstream's `kChunkSize=16`
+    register-direct TF32 MMA recurrence (`chunk_recurrence.cuh`), `qkh-dedup` prepare
+    (`chunk_prepare.cuh`), SM-aware ragged value-tile selector, and `T>=4` (`B>=8: T>=6`) chunked
+    threshold after paired PRO 6000 A/B showed `1.29×–1.84×` speedup and `-31.5%` smaller
+    workspace (`76.5 → 52.4 MB` at `T=4096`).
+  - Moved self-contained `prepare.cu` and `recurrence.cu` to `ninfer_ops_non_rdc`, reducing whole-TU
+    register pressure and avoiding Windows `nvlink` RDC commit OOMs.
+- **Vectorized FP8 A8 activation quantization (`47230d439`,
+  `src/ops/linear/kernels/fp8/fp8_a8.cu`)**:
+  - Upgraded from scalar 32-bit/16-bit pair loads/stores to 128-bit `uint4` loads + 64-bit `uint2`
+    stores (`kVec8` for all Qwen4 widths `2048`/`4096`/`8192`), while preserving
+    `Fp8Activation2560Geometry` for Qwen3.8-Flash-Next using `Threads=128` (`uint2`/`uint32_t`).
+- **RMSNorm `D2048Vector` & `D8192Vector` (`7596432bc`,
+  `src/ops/normalization/rmsnorm/{dispatch.cpp,launch.cu,launch.h}`)**:
+  - Added whole-row-in-registers 128-bit `NormVector` CTA launches (`256T` for `d=2048`, `512T` for
+    `d=8192`) on RTX 5090 / PRO 6000.
+- **Qwen4 FP8 linear & split schedules (`7596432bc`, `src/ops/linear/kernels/fp8/split_k_gemv.cuh`,
+  `projection/fp8/shapes/n2048_k4096.cu`, `projection/fp8/shapes/n2048_k2048.cu`,
+  `split/fp8/shapes/n12288_k2048.cu`)**:
+  - Added `Scale`-parameterized `split_k_gemv.cuh` for `T=1` (`[2048, 4096]` FP32-scale and
+    `[2048, 2048]` BF16-scale) and upstream TMA A8 schedules (`Tma32x32`, `Tma64x64`, `Tma64x128`,
+    `Tma256x128`, `Tma128x256RowFast`).
+  - **Fork invariance adaptation**: `[2048, 4096]` FP32-scale keeps non-split `Tma128x128` /
+    `Tma256x128` / `Tma128x256` instead of `TmaSplitKSchedule` (`Split170`), because dynamic split-K
+    broke bit-exact `T=289..8192` chunk invariance in `ninfer_linear_fp8_fp32_test`.
+  - Retained fork `n248320_k2048.cu` LM head untouched (already at `1,612–1,621 GB/s` = 96.3–96.8%
+    of sustained DRAM read roofline on PRO 6000 at `T=1..48`).
+- **MoE `h2048_i512_e256_k8` NVFP4 single-pass 8192-token slice (`f7afbbb3d`,
+  `topk_softmax_swiglu_moe/dispatch.h`, `topk_softmax_swiglu_moe/.../h2048_i512_e256_k8/dispatch.cpp`,
+  `routed_swiglu/.../h2048_i512_e256_k8/dispatch.cpp`, `tests/ops/moe/test_block_scaled.cpp`)**:
+  - Verified `h2048_wide.cuh` `int16_t smem_ranks` is bounded per-tile (`kHistogramAssignments <= 32767`)
+    and `launch_group_tiles` falls back cleanly if cooperative occupancy is exceeded; enabled
+    `all_slice_tokens = masked_slice_tokens = 8192` and added explicit `M=8192` and `M=8200` FP64
+    oracle cases.
+- **Explicitly skipped from upstream**: `1de1376c2` MoE (fork Wave 2/3 PRO 6000 engine is already
+  ahead and carries CPU offload + LoRA overlays), `8c7f058ac` HC / `7596432bc` PLE (already fused &
+  Wave 2/3 tuned on `workstation`), `532b73aa3` Q4 `linear_topk` (FP8 `output_head` used on PRO
+  6000 Turbo artifacts).
+- **Verification status** (Windows 11, MSVC 14.52 + 14.44 STL, CUDA 13.3, Release, Ninja, RTX PRO
+  6000 Blackwell Workstation Edition):
+  - **All 7 independent FP64 oracle suites PASS (0 failures, 0 skipped)**:
+    `ninfer_gated_delta_net_test` (438/438, 47.3s), `ninfer_rmsnorm_test` (OK),
+    `ninfer_linear_fp8_a16_test` (OK), `ninfer_linear_fp8_a8_test` (OK),
+    `ninfer_linear_fp8_fp32_test` (OK, bit-exact `T=289..8192` invariance),
+    `ninfer_linear_split_two_output_test` (OK), `ninfer_moe_block_scaled_test` (all 7 format/geometry
+    sub-suites including new `M=8192`/`M=8200` cases PASS).
+  - **Paired PRO 6000 Op microbenchmarks (`graph`, `cold`)** — Op-level only, not end-to-end serving:
+    - GDN recurrence (`16Q/32V`, FP32 state, 30 layers): `T=4` `8.93→8.99 us` (flat), `T=6`
+      `11.26→8.70 us` (`1.29×`), `T=8` `13.25→8.51 us` (`1.56×`), `T=64` `16.80→10.56 us`
+      (`1.59×`), `T=512` `43.49→23.68 us` (`1.84×`), `T=2048` `132.77→76.51 us` (`1.74×`), `T=4096`
+      `259.01→145.34 us` (`1.78×`, `-3.41 ms/chunk`, workspace `76.5→52.4 MB`), ragged `4×1024`
+      `217.63→133.76 us` (`1.63×`, `-2.52 ms/chunk`).
+    - RMSNorm (`heads=1`): `d=2048` `T=1/6/48` `3.81/3.30/3.46→2.94/2.94/2.91 us` (`1.12×–1.29×`),
+      `T=512` `4.86→5.06 us` (`+0.19 us`), `T=4096` `15.14→15.04 us`; `d=8192` `T=1`
+      `4.80→3.33 us` (`1.44×`), `T=512` `10.94→9.15 us` (`1.20×`), `T=4096` `54.18→54.02 us`.
+    - FP8 Linear & `fp8_a8.cu`: `[2048, 2048]` A8 `T=4096` `76.74→70.94 us` (`1.08×`, `484.3` vs
+      `447.8 TFLOP/s`); `[248320, 2048]` A8 `T=4096` (isolating `fp8_a8.cu`) `7164.2→6966.0 us`
+      (`-198 us` median, `-68 us` min).
+    - MoE `h2048` NVFP4 + FP8 shared: `M=4096` flat (`748.2→745.2 us`, `313.6 MiB`), `M=8192`
+      `1780.7→1248.4 us` (`1.43×` median / `1.19×` min `1474.0→1236.7 us`, `378.5 TFLOP/s`,
+      workspace `313.6→627.2 MiB`).
+  - End-to-end live serving A/B and RTX 5090 / Linux qualification remain pending.
+
+### Qwen4 Upstream Wave 1 (`49dab0678`, `7596432bc`, `2fa1f0927`, `e66c49a1c`, `b6d18d472`, `fd2710a48`, `37a539ac9`, `1c179a217`, `10fed7e83`, `9f7e60f02`)
+
+Adapted onto `fix/linux-tests-and-prefill-invariance` (`8e809bc37`) without advancing the
+`22c225b60` merge-base, keeping `src/models/qwen4_exp/` in-place to preserve all fork-exclusive
+features (overlays `subspace`/`lora`/`ple_engram`, System One/readout/rerank, `thinking_loop_guard`,
+`thinking_budget_tokens`, `reasoning_effort="off"`, `route_trace`, B=1 prefill CUDA graphs, U4Z8
+PLE, FP8 32K runtime shortlist, Windows 11 MSVC + CUDA 13.3):
+
+- **`FP8_E4M3FN_ROW_BF16` mixers, 1-parent QSA `n9856`, and Q4 `n248320_k2048` (`49dab0678`,
+  `7596432bc`)**:
+  - Added `rowwise_routes.cuh` and RTX 5090 / PRO 6000 `FP8_E4M3FN_ROW_BF16` shapes
+    `projection/fp8/rtx5090/shapes/n2048_k4096.cu` (registered alongside `kFp8F32N2048K4096`) and
+    `split/fp8/rtx5090/shapes/{n9856_k2048,n1152_k2048,n12288_k2048}.cu` (registered alongside
+    `FP8_E4M3FN_ROW_FP32` `n9216_k2048_qgkv`/`n640_k2048`/`n12288_k2048`), plus
+    `projection/q4/rtx5090/shapes/n248320_k2048.cu` for full-vocabulary Q4 MTP proposal heads.
+  - Placed all new standalone `.cu` translation units in `ninfer_ops_non_rdc` to prevent Windows
+    `nvlink` RDC commit OOMs.
+  - **Fork invariance adaptation**: stripped dynamic `TmaSplitKSchedule` (`Split170`/`Split340`)
+    from `n9856_k2048`, `n1152_k2048`, and `n2048_k4096` (using non-split TMA schedules matching PR
+    #97/#99) so Qwen4 prefill chunk invariance stays bit-exact.
+  - Retained fork's `src/ops/ple/gate_conv.cu` (already ahead with Blackwell DSMEM cluster fusion
+    and PDL).
+- **Dual-artifact `Qwen4ExpForCausalLM` + `Qwen4MoeForCausalLM` runtime, supervisor & converter
+  (`2fa1f0927` compat slice, `e66c49a1c`, `b6d18d472`, `fd2710a48`)**:
+  - Extended `src/models/registry.cpp`, `src/models/qwen4_exp/config.{h,cpp}`,
+    `src/models/qwen4_exp/overlays.cpp`, and `apps/ninfer-supervisor/{logic.hpp,server.cpp}`
+    (`is_qwen4_architecture`) to accept both `Qwen4ExpForCausalLM` (`qwen4_exp_*`) and
+    `Qwen4MoeForCausalLM` (`qwen4_moe_*` / `qwen4_vision`), enabling tight Qwen4 reasoning close
+    when `chat_protocol == "encoding_qwen4"` or `model_type == "qwen4_moe_text"`.
+  - Added `ops::linear_rows_are_contiguous` and 3-way QSA input detection in
+    `qwen4_exp/execution/{profile,parameters}.cpp` and `parallel/plan.cpp` (1-parent contiguous
+    `n9856`, fork 2-parent Turbo `9216+640`, legacy `8192+1664`), keeping `LoraAttnOutHook`,
+    `floating_control`, `U4Z8` PLE, and automatic `proposal/head` Q4 vs 32K runtime shortlist
+    selection.
+  - Ported remaining `b6d18d472` workspace savings in `qwen4_exp/execution/{workspace,qsa,mtp,text}`
+    (removed dead QSA record buffers and skipped unused `HistoryRoots::normalized` for FP8 HC).
+  - Added upstream `qwen4_35b_a3b` / `qwen4_35b_a3b_a16` 1-parent QSA `FP8_E4M3FN_ROW_BF16`
+    converter recipes in `tools/convert/official_recipes.py` alongside fork `turbo`/`rco` recipes.
+- **Targeted upstream bugfixes (`37a539ac9`, `1c179a217`, `10fed7e83`, `9f7e60f02`)**:
+  - `37a539ac9`: added `vision::Window::limit_after` and `SessionImpl::prefetch_window_end` to
+    compute next-window PLE prefetch past pending checkpoints.
+  - `1c179a217`: preserved received tool member order and omitted synthetic `strict`/`parameters`
+    defaults in `src/serve/{request.h,translate.cpp,anthropic_messages_request.cpp,openai_chat_request.cpp,openai_responses_request.cpp}`.
+  - `10fed7e83`: decoded bare `null` as JSON `null` for nullable string tool parameters in
+    `src/models/common/qwen/frontend/{tool_call_parser,tool_contract}.cpp`.
+  - `9f7e60f02`: passed `text::kMaxJsonWhitespace` to `XMLToolCallingConverter` in
+    `src/models/common/qwen/frontend/tool_grammar.cpp`.
+- **Status**: Source integration complete; Linux RTX PRO 6000 (`ninfer-g4`) qualification passed
+  functional, oracle, and invariance gates (see below); Windows MSVC and RTX 5090 qualification
+  remain pending.
+- **Linux G4 qualification (`ninfer-g4`, RTX PRO 6000 Blackwell 96 GB, GCC 13, CUDA 13.3,
+  `sm_120a`)**:
+  - **Build**: `657/657` targets clean.
+  - **FP64 op oracles (`11/11 PASS`)**: `ninfer_linear_fp8_a16_test`, `ninfer_linear_fp8_a8_test`,
+    `ninfer_linear_fp8_fp32_test`, `ninfer_linear_q4_a16_test` (including Q4 `248320×2048`),
+    `ninfer_linear_split_test` (new `FP8_E4M3FN_ROW_BF16` `n9856`/`n1152`/`n12288` + retained
+    `FP8_E4M3FN_ROW_FP32` `n9216`/`n640`/`n12288`), `ninfer_gated_delta_net_test`,
+    `ninfer_qsa_sparse_gqa_{bf16,int8,fp8,nvfp4,k8v4}_test`.
+  - **Host / serving / frontend / supervisor / Qwen4 / Python tests (`35/35 PASS`)**:
+    `18/18` C++ suites (`openai_schema`, `openai_responses{,_store}`, `anthropic_schema`,
+    `supervisor{,_dashboard,_linux}`, `qwen_frontend`, `tool_call_parser`, `vision_window`,
+    `qwen4_exp_{loading,shortlist,startup,graph_kernels,state,state_layout,packed_prefill,prefill_graph}`)
+    and `17/17` Python converter tests (`test_qwen4_rco_recipes.py`, `test_qwen4_turbo_recipe.py`,
+    `test_proposal.py`, also `17/17 PASS` locally on Windows).
+  - **Dual-artifact functional & bit-exact invariance (`--kv-dtype fp8`, chunk=4096)**:
+    - Fork Turbo (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`): `prefill chunk invariance`
+      **PASS (`0/3,599` diffs across 2048/1536/1024/768/640 vs 4096)**, `prompt hidden states`
+      **PASS (`0` diffs)**; cold 18K prefill `40,361.9 tok/s` (`-0.7%` vs PR #99 `40,635.8`),
+      65K prefill `38,859.3 tok/s` (`0.0%` vs `38,863.4`), C=1 MTP0 `3.729 ms/step`.
+    - Upstream Official (`neroued/Qwen4-35B-A3B-NInfer`, `qwen4_35b_a3b.ninfer`): loads cleanly on
+      fork binary, `prefill chunk invariance` **PASS (`0/3,599` diffs)**, `prompt hidden states`
+      **PASS (`0` diffs)**, `C=1 MTP3` **PASS (`acc=0.453`, `6.424 ms/step`, `364.7 tok/s`)**,
+      `C=1 MTP5` **PASS (`acc=0.351`, `8.270 ms/step`, `332.0 tok/s`)**; cold 18K prefill
+      `40,932.7 tok/s` (`87.88 ms`), 65K prefill `39,156.7 tok/s` (`104.21 ms`), C=1 MTP0
+      `3.680 ms/step`, prefill workspace peak `496.76 MB`.
+  - **Paired `nsys` attribution vs upstream `10fed7e83` on identical `qwen4_35b_a3b.ninfer` (queued
+    for Wave 1b)**:
+    - Prefill gap (`442.36` vs `405.45 ms`, `+36.9 ms`): Wave 1 `n9856` (`9.64` vs `9.56 ms`),
+      `n12288` (`39.78` vs `40.11 ms`), QSA (`81.34` vs `82.28 ms`), and routed MoE (`85.25` vs
+      `87.16 ms`) match or beat upstream; the gap is fork `wide_shared_mma` (`51.90 ms`) vs
+      upstream FP8 A8 TMA shared expert (`SwiGluTokenMajorMmaEpilogue` + `SharedA8Epilogue`,
+      `11.05 ms`, `~38–40 ms` faster) plus `+4.0 ms` in `hc::mix::fp8`.
+    - C=1 MTP0 gap (`118.84` vs `112.37 ms` over 31 steps, `+0.21 ms/step`): fork MoE
+      `decode_vector_down<4>` (`16.05 ms`) vs upstream `1de1376c2` `vector_down<8>` (`9.43 ms`,
+      `-6.62 ms` / `-0.21 ms/step`).
+    - Prefill workspace peak (`496.76 MB` vs `422.71 MB`, `+74.05 MB`): queued with Wave 1b
+      alongside FP8 A8 TMA shared expert and `vector_down<8>`.
+
+### Qwen4 Upstream Wave 1b (`1de1376c2`, `ee2044983`, `2cfc0d1fb` MoE shared A8 TMA + C=1 decode + `-74 MB` workspace)
+
+- **Branch / Status**: `perf/qwen4-wave1b-moe-shared` (stacked on Wave 1 `11a338d0d`). Source
+  integrated; **Linux GCC 13 + CUDA 13.3 (`sm_120a`) RTX PRO 6000 Blackwell qualified**; Windows
+  MSVC + CUDA 13.3 build and physical RTX 5090 hardware qualification pending. Merge-base unchanged
+  at `22c225b60`.
+- **Changes**:
+  - **FP8 A8 TMA shared expert + BF16 TMA router** (`h2048_shared_a8.cu` in `ninfer_ops_non_rdc`,
+    `fp8_geometry.h`, `fp8_a8.cu`, `h2048_engine.{h,cu}`, `h2048_wide.cuh`): registered
+    `Fp8Activation256Geometry` and `Fp8Activation512Geometry` (`32`-thread vectorized quantize) and
+    wired `SwiGluTokenMajorMmaEpilogue` (`shared_gate`) + `SharedA8Epilogue` (`shared_down`) with a
+    fused `SharedRoutedOutput` epilogue that loads `contributions_bf16` via coalesced `uint4`
+    streaming loads in deterministic `j = 0..7` order (no `routed_sum` buffer, no atomics, fixed
+    non-split `BK = 128` K-order from `T = 17..8192` for bit-exact chunk invariance). Supports both
+    `FP8_E4M3FN_ROW_BF16` and `FP8_E4M3FN_ROW_FP32`, plus fixed K-order `launch_bf16_a16_tma_mma`
+    for the `257×2048` router, `reduce_split3_contributions` for Split3 overlays, and
+    `LoraMoeActivationFormat::Bf16TokenMajor` (`include/ninfer/ops/overlay.h`, `src/ops/overlay/lora.cu`,
+    `src/ops/moe/topk_softmax_swiglu_moe/entry.cpp`).
+  - **MoE C=1 decode `vector_down<8>`** (`h2048_decode.cuh`, `h2048_small.cuh`, `h2048_engine.cu`):
+    switched `T = 1` `decode_product` and `shared_product` to BF16 (`Bf16TokenMajor` for LoRA),
+    fused BF16 router + shared gate/up in `decode_control_shared<5>` (`154` CTAs — single wave on
+    both 170-SM RTX 5090 and 188-SM RTX PRO 6000), switched `decode_select` to bitonic
+    `select_experts<Shape, true>`, and ported 8-warp `decode_vector_gate<8, true>` + `vector_down<8>`
+    (`256` CTAs, native `dot_group_bf16` + `dot8_bf16`, preserving `Split3BfloatResult`).
+  - **Prefill workspace peak `-74.05 MB`** (`h2048_engine.h`, `compute.cuh`): allocated
+    `contributions_bf16` directly as `DType::BF16` (`128 MiB` vs `256 MiB` FP32 at `M = 4096`) for
+    `allow_a4 && tokens > 48` and templated `grouped_mma` on `ContributionT = __nv_bfloat16` for
+    non-affine indexed fallback, keeping MoE + Split3 workspace (`417.0 MB`) below GDN's `422.71 MB`
+    peak without affecting overlays or B=1 prefill graphs.
+  - **Tests & bench**: extended `tests/ops/moe/test_block_scaled.cpp` with `AllowA8` FP8
+    `ROW_BF16`/`ROW_FP32` FP64 oracle, wide-row parity, `AddResidual`, `Subset::None`, and Split3
+    cases; updated `bench/ops/moe/block_scaled.cu` to pass `AllowA8` on FP8 shared weights when
+    `--policy allow_a4`.
+- **Verification (Linux GCC 13 + CUDA 13.3 on `ninfer-g4` RTX PRO 6000 Blackwell `sm_120a`)**:
+  - **Build & Tests**: `405/405` targets clean; `ctest -R moe` **`13/13` active PASS** (2 skipped
+    `qwen3_5_moe{_offload}_real_test`); `ctest -R overlay` **`2/2` PASS** (`ninfer_http_overlays_test`,
+    `ninfer_subspace_overlay_test`).
+  - **Paired cold MoE bench (`ninfer_moe_block_scaled_bench --format nvfp4 --shared-format fp8_bf16 --policy allow_a4 --geometry 2048 --operation complete --cache cold`, Wave 1 -> Wave 1b)**:
+    - `M=1`: indep `28.06 -> 23.94 us` (`-14.7%`), same `26.62 -> 22.53 us` (`-15.4%`), mixed
+      `28.00 -> 22.53 us` (`-19.5%`). Identical on `--shared-format fp8_fp32`.
+    - `M=6/8/16`: unchanged (`71.7 / 90.1 / 151.6 us` indep).
+    - `M=48/64`: minor trade-off (`indep 309.2 -> 315.4 us` `+2.0%`, `340.0 -> 348.2 us` `+2.4%`;
+      `same 64.9 -> 69.7 us`, `65.5 -> 73.7 us`) from launching separate FP8 A8 shared + TMA router
+      starting at `T = 17` to preserve bit-exact wide-row parity from `M = 24..4096`.
+    - `M=2048`: indep `567.3 -> 514.0 us` (`-9.4%`), same `344.1 -> 286.1 us` (`-16.8%`), mixed
+      `618.5 -> 563.2 us` (`-8.9%`), ws `156.8 -> 94.8 MiB` (`-62.0 MiB`).
+    - `M=4096`: indep `815.1 -> 659.5 us` (`-19.1%`, `358.2 TF`), same `671.7 -> 516.1 us`
+      (`-23.2%`, `457.7 TF`), mixed `935.9 -> 780.3 us` (`-16.6%`, `302.7 TF`), ws
+      `313.6 -> 189.6 MiB` (`-124.0 MiB`). `fp8_fp32` matched (`657.4 / 516.1 / 780.3 us`).
+  - **Dual-artifact real-model gate (`--kv-dtype fp8`, chunk=4096)**:
+    - **Fork Turbo (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`)**:
+      `prefill chunk invariance` **PASS (`0/3,599` diffs across 640..2048 vs 4096)**,
+      `prompt hidden states` **PASS (`0` diffs)**; cold 18K prefill `40,361.9 -> 43,053.6 tok/s`
+      (`+6.67%`, `83.55 ms/unit` — exceeds upstream `10fed7e83`'s `42,986`), cold 65K prefill
+      `38,859.3 -> 41,274.2 tok/s` (`+6.21%`, `98.86 ms/unit`), prefill workspace peak
+      `496.76 -> 422.71 MB` (`-74.05 MB`), C=1 MTP0 `3.729 -> 3.606 ms/step` (`-0.123 ms/step`,
+      `+3.4%`).
+    - **Upstream Official (`qwen4_35b_a3b.ninfer`) on fork binary**:
+      `prefill chunk invariance` **PASS (`0/3,599` diffs)**, `prompt hidden states` **PASS (`0`
+      diffs)**; cold 18K prefill `40,932.7 -> 43,465.4 tok/s` (`+6.19%`, `82.76 ms/unit`, steady
+      `43,535 tok/s` — beats `>= 42.3K` target and upstream `42,986`), cold 65K prefill
+      `39,156.7 -> 41,587.8 tok/s` (`+6.21%`, `98.12 ms/unit` — beats `>= 41.0K` target and
+      upstream `~41.4K`), prefill workspace peak `496.76 -> 422.71 MB` (`422,707,200 B`, exact match
+      to upstream `422.71 MB`, beats `<= 430 MB` target), C=1 MTP0 `3.680 -> 3.570 ms/step`
+      (`-0.110 ms/step`, `+3.1%`).
+  - **C=1 MTP0 `nsys` attribution (31 steps, `114.08 ms` GPU sum vs upstream `112.37 ms`)**:
+    MoE C=1 decode reached full parity with upstream `10fed7e83` (**`35.49 ms`** vs **`35.45 ms`**:
+    `decode_control_shared<5>` `4.99` vs `4.97 ms`, `decode_select` `6.67` vs `6.65 ms`,
+    `decode_vector_gate<8,1>` `14.27` vs `14.40 ms`, `decode_vector_down<8>` `9.56` vs `9.43 ms`,
+    down `-4.76 ms` from Wave 1 `40.25 ms`). The remaining `+0.070 ms/step` above the `<= 3.50 ms`
+    target (`+0.165 ms/step` vs upstream `3.405 ms`) is 100% outside MoE (`hc::mix::fp8` 3-kernel
+    launches/barriers `~0.11 ms/step` + `fused_gated_rmsnorm_fp8_m1` `~0.04 ms/step`), queued for
+    Wave 2 HC/GDN.
+
+### Selective Qwen4 Wave 2 port: Causal DFlash2 (K=7), Q8 codebooks, Q4 proposal, Host-PLE & `FusedMtpPrefix` (December 2026)
+
+Source-integrated on `feat/qwen4-upstream-wave2-dflash2` (stacked on Wave 1b `c250eb982`; merge-base
+stays at `22c225b60`), adapting upstream commits `cb6b94f05`, `5e1838029`, `edee54290`, `424c733b9`,
+and `9cff12810` onto the fork's `src/models/qwen4_exp/` dual-artifact package (`Qwen4ExpForCausalLM`
++ `Qwen4MoeForCausalLM`):
+
+- **DFlash2 Ops (`cb6b94f05`)**:
+  - Added `gated_residual/stream_mean.cu`, causal `sliding_window_attention` (`h=2048`), Q8/BF16
+    `context_kv_materialize` (preserving 64-byte TMA descriptor alignment for MSVC),
+    `dynamic_grouped_conv` (`h=2048`), Q8 codebook `candidate_selector` / `gathered_selector`,
+    Q4 `248320x2048` `linear_topk` (`HeadProfile::Q4Full`), `rmsnorm_pack_tail`, `rmsnorm_rope`,
+    and BF16/Q8 draft shapes (`linear/projection/{bf16/n256_k2048,q8/n2048_k10240}`,
+    `linear/split/q8/n2560_k2048`), with new standalone `.cu` files registered in
+    `ninfer_ops_non_rdc` for Windows `nvlink` memory safety.
+- **Host-PLE Pipeline & `FusedMtpPrefix` (`5e1838029`)**:
+  - Ported `TokenHasher` reciprocal reduction (with MSVC `_udiv128`/`__umulh` fallback),
+    `ple::disk::InputPrefixes` / `prepare_complete` / `prefixes()` / `poll(..., HostEmbedding*)`,
+    and `ProposalTopology::FusedMtpPrefix` / `ResidentBody::Prefix` / fused graph decision in
+    `src/models/common/graph/{suite,target_body}` and `qwen4_exp/program/{dispatch,execution,graphs,mtp,ple_pipeline}`,
+    while preserving fork's `optimistic_commit` (`cudaGraphCondTypeIf`) and
+    `access_policy_recorder` (no `cudaGraphExecUpdate` on graphs with conditional nodes) and live
+    Host/Device PLE residency switching.
+- **Qwen4 Causal DFlash2 Execution, Config & Converter (`edee54290`, `424c733b9`, `9cff12810`)**:
+  - Wired `feature_slots[layer + 1]` capture in `qwen4_exp/execution/text.cpp` alongside
+    `subspace`/`lora`/`ple_engram` overlays, `hidden_taps`, `route_trace`, System One/readouts,
+    and B=1 prefill graphs.
+  - Enabled Host-RAM and Disk PLE with DFlash2 (retaining the Resident Device PLE requirement only
+    for `--lookup-draft`), preserved `ProposalHead::Optimized` FP8 runtime-shortlist fallback when
+    `proposal/head` is absent, and kept `length_policy = fixed` default with opt-in `adaptive`.
+  - Retired the superseded unfinished fork draft path (`src/ops/dflash2/`,
+    `src/models/qwen4_exp/dflash2/`, `tools/convert/dflash2_qwen4.py`, and their tests).
+  - Updated `tools/convert/{dflash,official_recipes,qwen4_exp}.py` (fixing the `_qwen4_35b_a3b`
+    shadowing in `official_recipes.py`, wiring `_qwen4_dflash2` and `proposal/head` for DFlash2).
+- **Verification (Linux GCC 13 + CUDA 13.3 on `ninfer-g4` RTX PRO 6000 Blackwell `sm_120a`, plus local Windows CPU Python pytest; native Windows MSVC build and RTX 5090 GPU runs remain pending)**:
+  - **Build & Unit/Oracle Suites**: full target build clean (`BUILD_RC=0`); **`28/28`** C++ Op FP64 oracle and unit CTests pass (`ninfer_stream_mean_test`, `ninfer_sampling_test` [`candidate_selector` + `gathered_selector`], `ninfer_linear_topk_test`, `ninfer_linear_topk_fp8_k2048_test`, `ninfer_sliding_window_attention_test`, `ninfer_context_kv_materialize_test`, `ninfer_dynamic_grouped_conv_prepare_test`, `ninfer_linear_dynamic_grouped_conv_add_test`, `ninfer_draft_*`, `ninfer_nf4_test`, `ninfer_nf4_exact_test`, `ninfer_ple_disk_prepare_{host,gpu}_test`, `ninfer_decode_graph_suite_test`, `ctest -R overlay`, `ninfer_qwen4_exp_{loading,startup,graph_kernels,state,state_layout,prefill_graph,packed_prefill}_test`); **`18/18`** Python converter tests pass on G4 (`test_qwen4_dflash2`, `test_qwen4_rco_recipes`, `test_qwen4_turbo_recipe`, `test_proposal`; `28/28` including `test_qwen3_5` on local CPU).
+  - **Real-Artifact DFlash2 Suite (`ninfer_qwen4_exp_dflash2_real_test` on `qwen4_35b_a3b.ninfer`, `--kv-dtype fp8`)**: **ALL 4 MODES PASS** — `full` (Host-PLE, reasoning `AL=5.278` at `757.1 tok/s`, essay `AL=2.293` at `329.3 tok/s`), `optimized` (Host-PLE, reasoning `AL=5.278` at `747.2 tok/s`, essay `AL=2.238` at `318.0 tok/s`), `eager` (Device-PLE, reasoning `AL=5.222` at `657.2 tok/s`, essay `AL=2.262` at `289.8 tok/s`), `adaptive` (Host-PLE, `26` calibration anchors, dense `2,176`-tok prefill, packed ragged prefill `8` rows / `4` steps via opt-in `allow_packed_prefill=true`, 4-row decode, exact `2,207`-tok checkpoint reuse).
+  - **Dual-Artifact Real-Model Gate (`--kv-dtype fp8`)**:
+    - **Fork Turbo (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`) — zero regression**: `prefill chunk invariance` **PASS (`0/3,599` diffs)**; cold 18K prefill **`43,092.4 tok/s`** (`83.477 ms`, ws `422.71 MB` vs Wave 1b `43,053.6`); `C=1 MTP0` **`3.611 ms/step`**, `C=1 MTP5` `9.053 ms/step` (`acc=0.341`).
+    - **Upstream Official (`qwen4_35b_a3b.ninfer`)**:
+      - `prefill chunk invariance`: **PASS (`0/3,599` diffs)**.
+      - **Host-RAM PLE DFlash2 K=7 (`--ple-placement host --context-capacity 1GiB`)**: peak VRAM **`22,595 MiB` (`22.07 GiB` `< 24 GiB`, RTX 5090 safe)** on `full` (`22,853 MiB` / `22.32 GiB` on `optimized`), clean graph execution; Essay `C=1 fixed full` `7.057 ms/step` (`292.1 tok/s`), Coding/JSONL `C=1 adaptive full` `6.789 ms/step` (`791.3 tok/s`, `acc=0.809`).
+      - **Device-PLE DFlash2 K=7 parity & throughput (`--no-thinking --temperature 0`)**:
+        - Unambiguous 30-line JSONL (`256 tok`, `fixed full`): CLI `dflash2` vs `spec=none` **100% byte-for-byte identical**; `C=1` exact **`444/454` accepted (`acc=0.978`)** matching upstream `10fed7e83` to the last token (**`1,036.4 tok/s`**, `7.457 ms/step` vs upstream `1,145.4 tok/s`, `6.759 ms/step`); `C=8` exact **`3,552/3,632` accepted (`acc=0.978`)** matching upstream to the last token (**`3,521.9 tok/s`**, `15.172 ms/step` vs upstream `3,930.9 tok/s`, `13.675 ms/step`).
+        - Open-ended Essay: `C=1 spec=none` `279.9 tok/s` (`3.574 ms/step`), `C=1 fixed full` `284.6 tok/s` (`7.238 ms/step`, `acc=0.154`), `C=1 adaptive full` `379.8 tok/s` (`5.844 ms/step`, `acc=0.376`), `C=8 adaptive full` **`1,249.2 tok/s`** (`12.139 ms/step`, `acc=0.383` vs upstream `1,446 tok/s`).
+        - 28-field C++ struct -> JSONL prompt: fork `spec=none` and `dflash2` both followed a borderline greedy prose branch (`prompt=497`, yielding `760.8 tok/s` `C=1 adaptive` at `acc=0.803` and `2,263.0 tok/s` `C=8 fixed` at `acc=0.593`, vs upstream `1,128` / `3,782 tok/s` on pure JSONL).
+  - **`nsys --cuda-graph-trace=node` attribution (DFlash2 K=7 `fixed full`, Fork Wave 2 vs Upstream `10fed7e83`)**:
+    - **Wave 2 DFlash2 proposal (`C=1`)**: **`0.423 ms/step`** vs **`0.423 ms/step`** (**`0.000 ms` delta — 100% parity**); commit/sample `0.013` vs `0.020 ms/step`.
+    - **Remaining step-latency gap (`+0.70 ms/step` @ C=1, `+1.50 ms/step` @ C=8)** is 100% in unported Target `T=8..64` kernels (queued for follow-up HC/GDN/MoE wave): `Target-HC-Mix` `+0.398 ms/step` (`1.553` vs `1.155 ms`), `Target-GDN` `+0.363 ms/step` (`0.781` vs `0.418 ms`), `Target-MoE` `T=8` `+0.208 ms/step` (`3.066` vs `2.858 ms`), and `Target-MoE` `T=64` `+1.50 ms/step`.
+
+### Selective Qwen4 Wave 3 port: `max_concurrency <= 32` & `cbe31803a` quadratic reclaim/restore/pause elimination (December 2026)
+
+Source-integrated on `feat/qwen4-upstream-wave3-c32-reclaim` (stacked on Wave 2 `4b74734fc`;
+merge-base stays at `22c225b60`), selectively adapting upstream `54466d120` (architecture-scoped
+concurrency expansion for Qwen4) and porting upstream `cbe31803a` (plus small non-overlapping O(1)
+hotpath helpers from `2e8058461`) cleanly underneath fork Track A.1/A.2/A.3:
+
+- **Architecture-Scoped Concurrency Expansion (`max_concurrency <= 32` for Qwen4)**:
+  - Raised `kMaximumConcurrency` to `32` in `include/ninfer/types.h` while introducing
+    `kCompactQwen3_5MaximumConcurrency = 12` (keeping LightOnOCR compact BF16 Qwen3.5 strictly
+    `<= 12` and standard Qwen3.5/Inkling2/others at `kStandardMaximumConcurrency = 8`), and updated
+    `src/runtime/engine/startup.cpp`, `src/models/qwen3_5/startup.cpp`, `src/product/config/schema.cpp`,
+    `apps/ninfer-supervisor/{config.hpp,logic.hpp}`, `docs/windows-app.md`, and their unit tests.
+  - **Bugfix (`qwen4_exp/program/execution.cpp`)**: replaced the fixed 8-element stack array
+    `std::array<ops::SamplingMask, kStandardMaximumConcurrency> row_masks{}` with
+    `std::vector<ops::SamplingMask> row_masks(batch)`, eliminating the `C > 8` constrained-grammar
+    stack overflow.
+  - **CUDA Graph & Op Bounds (`B=16/32, M=128/256, columns=224`)**:
+    - Guarded `use_cuda_graph && max_concurrency * (draft_tokens + 1) > 256` at startup in
+      `src/models/qwen4_exp/program/planning.cpp` (matching `kIndexerGraphPatchMaxSlots = 256`).
+    - Raised `kLinearTopKMaxChunkColumns` to `256` (keeping canonical layout and stateless merge,
+      running `C=32, K=7` `columns = 224` in one pass) while retaining
+      `kLinearTopKKeysMaxChunkColumns = 128` for `keys/` and removing the hard `keys.ne[2] > 8`
+      batch cap in `src/ops/linear/topk/keys/entry.cpp`.
+    - Extended `linear_topk` (`224/256/257` cols + `B=16/32, K=7`), `sampling`
+      (`vocabulary_candidates/qwen4_c32_k7`), and `qsa/test_sparse_gqa`
+      (`sparse_gqa/fp8/concurrency/b32_t8`) oracle tests.
+- **Quadratic Reclaim / Restore / Pause Elimination (`cbe31803a` + clean `2e8058461` helpers under Track A.1/A.2/A.3)**:
+  - Ported `RecordReleaseLookup`, zero-alloc `PageDirectory::{has_rank,record}`, zero-copy
+    normalized fast path in `ContextDirectory`, batched `HistoryDirectory::missing_device_parts`
+    and O(1) `requires_tail_copy` / `history_tail_requirements(prefix)`, direct
+    `checkpoint_release_set`, lightweight `release_groups()`, coalesced `demotion_work`,
+    batched `ContextReleaseSet::append` + single `normalize` across `ReleaseInventory::Selection`,
+    `ReclaimSelection`, `pause_options`, `describe_demotion`, and `combine_demotions`, plus
+    `ContextPool` O(1) usage metadata, `CheckpointStore` `free_hint_`, and `PrefixQuery::key`.
+  - Built a hybrid `batch_restore_requirements` in `src/models/common/context/snapshot.h` that
+    preserves fork Track A's O(1) warm `CachedRestore` delta cache when `removed_device.empty()`
+    and uses upstream's single-pass batched `missing_device_parts` when counterfactual removals are
+    non-empty; preserved all Track A.1/A.2/A.3 `ResourceManager` structures (`host_useful_indices`,
+    `HostMeasureTable`, `CachedHostPlan`, `metadata_shortage`, rollback invariants, proactive
+    demotion) while forwarding `host_rel` to Qwen3.5 `demotion_work` and skipping empty-release
+    `pause_projection` work.
+  - Ported `cbe31803a` unit tests into `tests/models/common/context/{test_kv_history,test_recovery}.cpp`.
+- **Verification (Linux GCC 13 + CUDA 13.3 on `ninfer-g4` RTX PRO 6000 Blackwell `sm_120a`; native Windows MSVC build and RTX 5090 GPU runs remain pending)**:
+  - **Build, CPU & Op Suites**: **`587/587`** targets built cleanly (`BUILD_RC=0`); **`14/14`**
+    CPU/serving/supervisor/overlay CTests pass (`context_pool`, `engine_schedule`,
+    `resource_manager`, `typesafe_schema`, `serve_options`, `http_overlays`, `subspace_overlay`,
+    `supervisor`, `supervisor_dashboard`, `supervisor_linux`, `context_store`, `kv_history`,
+    `recovery`, `prefix_store`); **`7/7`** Op oracle suites pass (`linear_topk`,
+    `linear_topk_fp8_k2048`, `sampling` [incl. `qwen4_c32_k7`], `gated_delta_net`, `qsa_indexer`,
+    `qsa_sparse_gqa_bf16`, `qsa_sparse_gqa_fp8` [incl. `b32_t8`]).
+  - **Real Qwen4 `C=16` & `C=32` DFlash2 K=7 (`qwen4_35b_a3b.ninfer`, `--kv-dtype fp8`, `256 tok`, `1w+2r`)**:
+    - Clean 30-line JSONL (exact `acc=0.978` token-for-token match to upstream `10fed7e83`):
+      **`C=16 adaptive`** **`5,025.8 tok/s`** (`18.513 ms/step`, `7,104/7,264` vs upstream
+      `5,340.3 tok/s`, **94.1%**); **`C=32 fixed`** **`6,175.6 tok/s`** (`25.641 ms/step`,
+      `14,208/14,528` vs upstream `6,241.5 tok/s`, **98.9%**).
+    - Essay (`DECODE_PROMPT`): **`C=16 adaptive`** **`1,889.7 tok/s`** (`16.732 ms/step`,
+      `acc=0.330` vs upstream `2,064 tok/s`, 91.6%); **`C=32 fixed`** **`2,333.6 tok/s`**
+      (`25.045 ms/step`, `acc=0.185` vs upstream `2,403 tok/s`, **97.1%**).
+    - 28-field Coding prompt (prose branch): `C=16 adaptive` `3,007.3 tok/s` (`acc=0.571`),
+      `C=32 fixed` `4,471.6 tok/s` (`acc=0.609`).
+  - **Constrained JSON Schema Grammar at `C=16` & `C=32` (DFlash2 K=7 adaptive, proving `row_masks` fix)**:
+    - `C=16`: **`16/16`** valid schema-conformant JSON in `1.17 s` (`errors=0`) — **PASS**.
+    - `C=32`: **`32/32`** valid schema-conformant JSON in `1.15 s` (`errors=0`) — **PASS**.
+  - **Reclaim Stress (`cbe31803a` + Track A.1/A.2/A.3)**:
+    - `ninfer_qwen4_exp_reclaim_real_test`: **PASS** on both Upstream Official (`4.10 s`) and Fork
+      Turbo (`4.11 s`).
+    - Saturated-cache `C=32` churn (`4 GiB` device + `4 GiB` host, `ckpt=512`, 3 waves x 32 unique
+      ~1K-tok prompts = 96 requests): **`96/96 OK`** (`1.77 s`, `2.14 s`, `1.85 s`), zero warnings,
+      errors, or Track A.3 rollback violations.
+  - **Fork Turbo Regression (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`) — zero regression**:
+    - `prefill chunk invariance`: **PASS (`0/3,599` diffs)**; cold 18K prefill **`43,151.1 tok/s`**
+      (`83.363 ms`, ws `422.71 MB` vs Wave 2 `43,092.4`); `C=16` MTP5 decode (`128 tok`, `1w+2r`)
+      **PASS** at **`1,561.0 tok/s`** (`18.833 ms/step`, `acc=0.342`).
+
+### Selective Qwen4 Wave 2b port: Target `T=8..64` HC-Mix, GDN & NVFP4 MoE decode tuning (December 2026)
+
+Source-integrated on `perf/qwen4-wave2b-target-decode` (branched from `workstation` `8c54cf6ea`;
+merge-base stays at `22c225b60`), closing the Wave 2 `nsys`-attributed Target `T=8..64` decode gap
+against upstream `10fed7e83` across `Target-HC-Mix`, `Target-GDN`, and `Target-MoE` while
+preserving dual-artifact `qwen4_exp/`, Split3 LoRA/Subspace overlays, `0/3,599` prefill chunk
+invariance, and Fork Turbo 18K prefill / `C=1` MTP0 baselines:
+
+- **Target-HC-Mix (`src/ops/gated_residual/mix/fp8/rtx5090/{fused_h2048.cu,small.cuh,launch.cu,up_tma.cuh}`)**:
+  - Lowered `kFusedVectorColumns` from `8` to `4` (sending `M=5..8` to segmented FP8 A8 Regime B;
+    updated `tests/ops/gated_residual/test_combine_mix_fp8.cpp` A8 tolerance crossover from `m > 8`
+    to `m > 4`).
+  - Upgraded `SmallDownSchedule` to `kBlockRows = 16, kWarpsRows = 1` with token-major partials,
+    `blockIdx.y` tiling, and warp-leader `cta_mbarrier_arrive` (without `fence.proxy.async.shared::cta`,
+    applied to `up_tma.cuh` as well).
+  - Extended Regime B through `M = 5..128`: `M=5..64` uses 16-partition `16x16x16` segments and
+    `M=65..128` uses 8-partition `32x32x8` segments (matching upstream `Segment<8, 32>`, avoiding
+    4-CTA DSMEM cluster sync at `M=128` while keeping `M=128` at 4 kernel nodes and preserving
+    fixed 4-way split-K for `M >= 129` `verify_width_invariance` `base_m=140` and `0/3,599` chunk
+    invariance).
+  - Upgraded `FusedA8UpEpilogue::finish_tile` to bank-conflict-free 128-bit `uint4` coalesced
+    loads/stores (`PackedGateOutput` swizzle), vectorized `combine_stream_encode` injection weight
+    loads to 128-bit `uint4`, and added `fused_up_thin16x32_kernel` with targeted PDL overlap
+    (preloading stage-0 weights before `pdl::wait_for_dependencies()` and splitting stage-0/stage-1
+    `cp_commit()`).
+- **Target-GDN (`src/ops/linear_attention/gated_delta_net/{input_conv,control,replay}`)**:
+  - Raised RTX 5090 fused `input_conv` `kLastFusedTokens` to `8` (`case 7:`/`case 8:` in
+    `convolution_n12288_k2048.cu`, `pdl::trigger_dependents()` before warp-0 epilogue in
+    `conv_window.cuh`), keeping exact FP32 `p` (no BF16 `p` rounding), `B <= 32`, Qwen3.8 `k2560`,
+    and both `ROW_BF16`/`ROW_FP32`.
+  - Switched `gdn_control` `M=1..16` (`control/plan.cpp`, `control/bf16/n64_k2048.cu`,
+    `control/kernels/gemv.cuh`) to `TiledGemv` (`grid(64, M)`, no PDL stall) while keeping
+    `Route{128, kLast, mma(64, 8)}` for chunk invariance.
+  - Removed the slower 1-warp `record_window_1warp_kernel` in `replay/rtx5090/record.cu` so
+    `B=1, T<=8` uses the 4-warp SMEM `record_window_kernel<Masked, 8, StateT>`.
+  - Kept `gated_rmsnorm_linear.cu` untouched to preserve `test_gated_rmsnorm_linear` bit-exact
+    BF16-boundary parity.
+- **Target-MoE (`src/ops/moe/kernels/cuda/block_scaled/nvfp4/rtx5090/{h2048_decode.cuh,h2048_small.cuh,h2048_engine.{h,cu},h2048_shared_a8.cu,h2048_tma.{h,cu,cuh},h2048_wide.cuh}`, `entry.cpp`)**:
+  - Upgraded Regime 2 (`T=2..16`) to fused `decode_control_shared<5, true, Packed, SharedMatrix>`
+    (SMEM `x`, BF16 `shared_product`, A4 quant), pure routed `small_vector_gate<Packed>`, and
+    2-stripe concurrent-shared `small_vector_down<Packed, 16, 2>` / `<false, 4, 1>` with full
+    `Split3BfloatResult` and BF16 `LoraMoeIntermediates` support.
+  - Upgraded Regime 3 (`T=17..256`): `tma_columns` `32` (`<128`), `64` (`<512`), `128` (`>=512`);
+    non-persistent `32x64`/`32x128`/`64x128` TMA with `StreamWeights=false`, L2 128B promotion,
+    warp-leader mbarrier arrive, static grid-stride dispatch, `__launch_bounds__(S::threads, 1)`
+    (removing the 113-register cap on 288-thread `64x128` Down), hoisted `fast_factor` + 128-bit
+    coalesced `emit_gate` stores, and kept deterministic `contributions_bf16` + `columns=128` for
+    `T>=512`.
+  - Replaced the 8-CTA cluster `wide_route_select_and_group` with direct `wide_route_selection` +
+    single-block `group_small_h2048` up to `kSingleBlockGroup = 256` (`int16_t ranks[2048]`, 4 KiB
+    SMEM, eliminating 40 GPU-wide `group_tiles_coop_h2048` cooperative drains/step at `C=16` and
+    `C=32`), and added linear-K BF16 TMA router tiles `<16, 8, 128, 16, 8, 3>` (`T<=128`) and
+    `<16, 16, 128, 16, 16, 3>` (`T<=256`, `272` CTAs vs `40` for `64x32`, bit-exact wide-row
+    parity).
+- **Verification (Linux GCC 13 + CUDA 13.3 on `ninfer-g4` RTX PRO 6000 Blackwell `sm_120a`, `--kv-dtype fp8`; native Windows MSVC build and RTX 5090 GPU runs remain pending)**:
+  - **Build & Oracle/Contract Gate**: `BUILD=0`; `ninfer_hc_{mix,combine_mix}_fp8_test` 2/2 PASS;
+    GDN oracle suites 4/4 PASS; `ctest -R "moe|overlay"` 17/17 PASS (2 skipped real);
+    `ninfer_qwen4_exp_dflash2_real_test` all 4 modes PASS (reasoning `820.5` full / `885.3` opt
+    tok/s); `prefill chunk invariance` **`0/3,599`** (`max |dlogprob|=0`) PASS on both Official and
+    Fork Turbo.
+  - **Official `qwen4_35b_a3b.ninfer` DFlash2 K=7 (`256 tok`, `1w+2r`, `--kv-dtype fp8`)**:
+    - Clean 30-line JSONL (`acc=0.978` exact match): `C=1 fixed` **`1,150.6 tok/s`** (`6.709 ms/step`,
+      up from `1,036`, beats upstream `1,145` by `+0.5%`); `C=8 fixed` **`3,764.7 tok/s`**
+      (`14.033 ms/step`, up from `3,522`, `-4.2%` vs upstream `3,931`); `C=16 adaptive`
+      **`5,161.9 tok/s`** (`17.930 ms/step`, up from `5,026`, `-3.3%` vs upstream `5,340`);
+      `C=32 fixed` **`6,270.2 tok/s`** (`25.451 ms/step`, up from `6,176`, beats upstream `6,242`
+      by `+0.5%`).
+    - Essay: `C=8 adaptive` **`1,256.8 tok/s`** (`all 8` step `11.848 ms`, `acc=0.307`; paired
+      upstream `10fed7e83` measured `1,374.0 tok/s`, `all 8` step `11.623 ms`, `acc=0.320`);
+      `C=16 adaptive` **`2,073.4 tok/s`** (`14.688 ms/step`, up from `1,890`, beats upstream
+      `2,064` by `+0.5%`); `C=32 fixed` **`2,358.1 tok/s`** (`24.553 ms/step`, up from `2,334`,
+      `-1.9%` vs upstream `2,403`).
+    - **Remaining `C=8`/`C=16` wall-clock gap attribution**: `nsys` and paired upstream runs prove
+      that on Essay `C=8` (`+208 ms` total wall vs paired upstream `1,374 tok/s`), `197 ms` (95%)
+      is the fork's deliberate 1-request-per-step prefill divergence (`16` prefills x `10.94 ms` +
+      `30` tail `all 1` steps vs upstream packed `13` x `5.72 ms` + `13` tail steps); on JSONL
+      `C=16`, 60 ramp steps (`all 1..15` x 4) dominate against 36 steady-state `all 16` steps.
+  - **Fork Turbo (`swift_qwen4_35b_a3b_pro6000_turbo_nvfp4.ninfer`, `--kv-dtype fp8`) — zero regression**:
+    - `prefill chunk invariance` **`0/3,599`** PASS; cold 18K prefill **`43,644.0 tok/s`** (`+549 tok/s`
+      vs `43,095` baseline, ws **`422.71 MB`**); `C=1 MTP0` **`3.608 ms/step`** (`<= 3.61`);
+      `C=16 MTP5` (`128 tok`, `acc=0.323`) **`1,528.9 tok/s`**, steady `all 16` **`17.700 ms/step`**
+      (`-1.13 ms/step` vs Wave 3 `18.833 ms/step`).

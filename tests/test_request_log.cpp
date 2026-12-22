@@ -1,6 +1,7 @@
 #include "serve/operational_log.h"
 #include "core/platform.h"
 #include "serve/request_log.h"
+#include "serve/typesafe_systemone.h"
 
 #include <nlohmann/json.hpp>
 
@@ -412,9 +413,92 @@ int main() {
                       "resolved thinking mode missing");
     failures += check(started.at("request").at("thinking_budget") == 256,
                       "resolved thinking budget missing");
+    failures += check(started.at("request").at("thinking_loop_guard") == false,
+                      "default thinking loop guard flag should be false");
+    {
+        RequestLogContext guarded_context   = context;
+        guarded_context.thinking_loop_guard = true;
+        const Json guarded_started =
+            Json::parse(format_request_start_json("serve-test", 2001, guarded_context));
+        failures += check(guarded_started.at("request").at("thinking_loop_guard") == true,
+                          "thinking loop guard flag missing from start record");
+        failures += check(render_request_start(guarded_context).message.find(", loop guard") !=
+                              std::string::npos,
+                          "operational log missing loop guard indicator");
+    }
     failures += check(started.at("request").at("requested_reasoning_effort") == "xhigh" &&
                           !started.at("request").contains("resolved_reasoning_effort"),
                       "requested and resolved reasoning effort are not distinguished");
+    {
+        RequestLogContext required_tool    = context;
+        required_tool.tool_choice.mode     = ToolChoiceMode::Required;
+        const Json required_started =
+            Json::parse(format_request_start_json("serve-test", 2001, required_tool));
+        failures += check(required_started.at("request").at("tool_choice") == "required",
+                          "required tool_choice logged as unknown instead of required");
+    }
+    failures += check(started.at("request").at("requested_model") == started.at("request").at("model") &&
+                          started.at("request").at("overlays") == Json::array() &&
+                          started.at("request").at("overlays_source") == "stock",
+                      "default Stock request log overlay fields mismatch");
+    {
+        RequestLogContext ov_ctx = context;
+        ov_ctx.requested_model   = "Qwen4-35B-A3B:v04e@0.85+kb_v2";
+        ov_ctx.overlays          = {{"v04e", 0.85F}, {"kb_v2", std::nullopt}};
+        ov_ctx.overlays_explicit = true;
+        const Json ov_start = Json::parse(format_request_start_json("serve-test", 2002, ov_ctx));
+        const Json ov_done  = Json::parse(format_request_done_json("serve-test", 2003, ov_ctx, {}));
+        failures += check(ov_start.at("request").at("requested_model") ==
+                                  "Qwen4-35B-A3B:v04e@0.85+kb_v2" &&
+                              ov_start.at("request").at("overlays").size() == 2 &&
+                              ov_start.at("request").at("overlays").at(0).at("id") == "v04e" &&
+                              std::abs(ov_start.at("request").at("overlays").at(0).at("scale").get<double>() -
+                                       0.85) < 1.0e-5 &&
+                              ov_start.at("request").at("overlays").at(1).at("id") == "kb_v2" &&
+                              ov_start.at("request").at("overlays").at(1).at("scale").is_null() &&
+                              ov_start.at("request").at("overlays_source") == "client" &&
+                              ov_done.at("request").at("overlays") == ov_start.at("request").at("overlays") &&
+                              ov_done.at("request").at("requested_model") ==
+                                  "Qwen4-35B-A3B:v04e@0.85+kb_v2",
+                          "explicit multi-overlay request_start/request_done log fields mismatch");
+        const std::string ov_pretty = render_request_start(ov_ctx).message;
+        failures += check(ov_pretty.find("| overlays v04e@0.85, kb_v2") != std::string::npos,
+                          "operational request_start missing active overlays summary");
+
+        RequestLogContext stock_ctx = context;
+        stock_ctx.requested_model   = "Qwen4-35B-A3B:stock";
+        stock_ctx.overlays.clear();
+        stock_ctx.overlays_explicit = true;
+        const Json stock_start =
+            Json::parse(format_request_start_json("serve-test", 2004, stock_ctx));
+        failures += check(stock_start.at("request").at("requested_model") == "Qwen4-35B-A3B:stock" &&
+                              stock_start.at("request").at("overlays") == Json::array() &&
+                              stock_start.at("request").at("overlays_source") == "client",
+                          "explicit :stock override log fields mismatch");
+
+        RequestLogContext def_ctx = context;
+        def_ctx.overlays          = {{"v04e", std::nullopt}};
+        def_ctx.overlays_explicit = false;
+        const Json def_start =
+            Json::parse(format_request_start_json("serve-test", 2005, def_ctx));
+        failures += check(def_start.at("request").at("overlays").size() == 1 &&
+                              def_start.at("request").at("overlays_source") == "server_default" &&
+                              !def_start.at("request").contains("kb_cartridge"),
+                          "server_default overlay log fields mismatch");
+
+        RequestLogContext kb_ctx = context;
+        kb_ctx.requested_model   = "Qwen4-35B-A3B:vexordb_kb";
+        kb_ctx.overlays          = {{"vexordb_kb", std::nullopt}};
+        kb_ctx.overlays_explicit = true;
+        kb_ctx.kb_cartridge      = KbCartridgeStats{2, 24.5, 412, 85};
+        const Json kb_done = Json::parse(format_request_done_json("serve-test", 2006, kb_ctx, {}));
+        failures += check(kb_done.at("request").contains("kb_cartridge") &&
+                              kb_done.at("request").at("kb_cartridge").at("matched_chunks") == 2 &&
+                              kb_done.at("request").at("kb_cartridge").at("top_score") == 24.5 &&
+                              kb_done.at("request").at("kb_cartridge").at("injected_chars") == 412 &&
+                              kb_done.at("request").at("kb_cartridge").at("elapsed_us") == 85,
+                          "kb_cartridge request_done telemetry fields mismatch");
+    }
     failures += check(started.at("request").at("preserve_thinking") == true &&
                           started.at("request").at("preserve_thinking_semantic_change") == true,
                       "resolved preserve-thinking metadata missing");
@@ -528,9 +612,11 @@ int main() {
                                .host_to_device_bytes = 2097152,
     };
     outcome.stats.thinking = ninfer::ThinkingBudgetStats{.configured_budget     = 256,
+                                                         .loop_guard_enabled    = true,
                                                          .model_thinking_tokens = 256,
                                                          .injected_tokens       = 19,
-                                                         .applied               = true};
+                                                         .applied               = true,
+                                                         .reason = ninfer::ThinkingControlReason::Budget};
 
     const Json done = Json::parse(format_request_done_json("serve-test", 3000, context, outcome));
     failures += check(done.at("request").at("request_id") == 7 &&
@@ -578,8 +664,17 @@ int main() {
     failures += check(done.at("result").at("thinking_budget") == 256 &&
                           done.at("result").at("model_thinking_tokens") == 256 &&
                           done.at("result").at("thinking_control_tokens") == 19 &&
-                          done.at("result").at("thinking_control_applied") == true,
+                          done.at("result").at("thinking_control_applied") == true &&
+                          done.at("result").at("thinking_control_reason") == "budget",
                       "thinking-control result accounting missing");
+    {
+        auto loop_outcome                    = outcome;
+        loop_outcome.stats.thinking.reason   = ninfer::ThinkingControlReason::LoopGuard;
+        const Json loop_done                 = Json::parse(
+            format_request_done_json("serve-test", 3001, context, loop_outcome));
+        failures += check(loop_done.at("result").at("thinking_control_reason") == "loop_guard",
+                          "loop_guard thinking control reason not logged");
+    }
     failures +=
         check(done.at("result").at("tool_call_parse").at("marker_seen") == false &&
                   done.at("result").at("tool_call_parse").at("structured_call_count") == 0 &&
@@ -901,23 +996,42 @@ int main() {
                                                               .peak_occupied_bytes = 20ULL << 20}};
     throughput.current.last_selected_frontier_tokens      = 64;
     throughput.current.pressure_spill_pages               = 4;
-    throughput.current.host_work                          = {
-                                 .engine_boundary_ns            = 1000000,
-                                 .session_call_ns               = 2000000,
-                                 .executor_poll_ns              = 3000000,
-                                 .engine_commit_output_ns       = 4000000,
-                                 .engine_maintenance_ns         = 5000000,
-                                 .scheduler_yield_ns            = 300000000,
-                                 .decode_host_ns                = 10000000,
-                                 .decode_scheduler_yield_ns     = 200000000,
-                                 .prefill_host_ns               = 3000000,
-                                 .prefill_scheduler_yield_ns    = 50000000,
-                                 .control_host_ns               = 2000000,
-                                 .control_scheduler_yield_ns    = 50000000,
-                                 .prefill_units                 = 4,
-                                 .control_units                 = 1,
-                                 .stats_publication_ns          = 250000,
-                                 .stats_publication_invocations = 5,
+    throughput.previous.host_work.reclaim_exec_ns          = 100000;
+    throughput.previous.host_work.reclaim_exec_invocations = 1;
+    throughput.previous.host_work.start_demote_started     = 2;
+    throughput.previous.host_work.demotion_tier_stops      = 1;
+    throughput.current.host_work                           = {
+                                  .engine_boundary_ns                   = 1000000,
+                                  .session_call_ns                      = 2000000,
+                                  .executor_poll_ns                     = 3000000,
+                                  .engine_commit_output_ns              = 4000000,
+                                  .engine_maintenance_ns                = 5000000,
+                                  .scheduler_yield_ns                   = 300000000,
+                                  .decode_host_ns                       = 10000000,
+                                  .decode_scheduler_yield_ns            = 200000000,
+                                  .prefill_host_ns                      = 3000000,
+                                  .prefill_scheduler_yield_ns           = 50000000,
+                                  .control_host_ns                      = 2000000,
+                                  .control_scheduler_yield_ns           = 50000000,
+                                  .prefill_units                        = 4,
+                                  .control_units                        = 1,
+                                  .stats_publication_ns                 = 250000,
+                                  .stats_publication_invocations        = 5,
+                                  .reclaim_exec_ns                      = 300000,
+                                  .reclaim_exec_invocations             = 3,
+                                  .reclaim_admit_ns                     = 50000,
+                                  .reclaim_admit_invocations            = 1,
+                                  .prepare_semantic_capture_ns          = 400000,
+                                  .prepare_semantic_capture_invocations = 4,
+                                  .candidates_ns                        = 10000,
+                                  .candidates_invocations               = 2,
+                                  .reclaim_calls                        = 3,
+                                  .capture_probes                       = 5,
+                                  .capture_rejected                     = 3,
+                                  .capture_preserve_calls               = 1,
+                                  .start_demote_started                 = 4,
+                                  .start_demote_deferred                = 1,
+                                  .demotion_tier_stops                  = 2,
     };
     const std::string pretty_throughput = render_throughput(throughput).message;
     failures +=
@@ -1022,6 +1136,21 @@ int main() {
                          .get<double>() -
                      50.0) < 1.0e-12,
         "throughput Host work deltas or normalization are incorrect");
+    const auto& work    = throughput_json.at("host_work");
+    const auto& detail  = work.at("detail_microseconds_per_invocation");
+    const auto& reclaim = work.at("reclaim");
+    failures += check(
+        work.at("detail_invocations").at("reclaim_exec") == 2 &&
+            std::abs(work.at("detail_subset_seconds").at("reclaim_exec").get<double>() - 0.0002) <
+                1.0e-12 &&
+            detail.at("reclaim_exec") == 100.0 && detail.at("reclaim_admit") == 50.0 &&
+            detail.at("prepare_semantic_capture") == 100.0 && detail.at("candidates") == 5.0 &&
+            reclaim.at("reclaim_calls") == 3 && reclaim.at("capture_probes") == 5 &&
+            reclaim.at("capture_rejected") == 3 && reclaim.at("capture_preserve_calls") == 1 &&
+            reclaim.at("start_demote_started") == 2 && reclaim.at("start_demote_deferred") == 1 &&
+            reclaim.at("start_demote_stale") == 0 && reclaim.at("demotion_tier_stops") == 1 &&
+            reclaim.at("demotion_waiting_stops") == 0,
+        "reclaim detail must use interval deltas and separate probes from submissions");
 
     ThroughputReport zero_rounds;
     const Json zero_rounds_json =
@@ -1029,6 +1158,10 @@ int main() {
     failures += check(
         zero_rounds_json.at("decode_batch").at("average_size").is_null() &&
             zero_rounds_json.at("host_work").at("decode_host_microseconds_per_round").is_null() &&
+            zero_rounds_json.at("host_work")
+                .at("detail_microseconds_per_invocation")
+                .at("reclaim_exec")
+                .is_null() &&
             zero_rounds_json.at("host_work")
                 .at("detail_microseconds_per_invocation")
                 .at("stats_publication")
@@ -1078,6 +1211,66 @@ int main() {
     }
     input.close();
     std::filesystem::remove(log_path);
+
+    // Coalesced System One request_done records: multi-branch warm, cold, and cancelled outcomes
+    // must satisfy prefix_cache_hit_tokens <= prompt_tokens and honest finish/reuse reporting.
+    {
+        RequestLogContext sys1_context = context;
+        sys1_context.protocol          = "typesafe_systemone";
+        sys1_context.message_count     = 2;
+
+        SystemOneOutcomeAccumulator warm_acc;
+        for (int b = 0; b < 5; ++b) {
+            GenerationOutcome branch;
+            branch.prompt_tokens                    = 2500;
+            branch.completion_tokens                = 1;
+            branch.finish_reason                    = ninfer::FinishReason::OutputLimit;
+            branch.stats.reused_prompt_tokens       = 2490;
+            branch.stats.computed_prefill_tokens    = 10;
+            branch.stats.prefix_reuse_path          = ninfer::PrefixReusePath::Checkpoint;
+            branch.stats.timings.prefill_seconds    = 0.005;
+            branch.stats.timings.first_token_seconds = 0.010;
+            warm_acc.record(branch, b == 0);
+        }
+        const GenerationOutcome warm_outcome = warm_acc.finalize(0.05);
+        const Json warm_done =
+            Json::parse(format_request_done_json("server-test", 200001, sys1_context, warm_outcome));
+        const auto& warm_res = warm_done.at("result");
+        failures += check(warm_res.at("prompt_tokens") == 2540 &&
+                              warm_res.at("prefix_cache_hit_tokens") == 2490 &&
+                              warm_res.at("computed_prefill_tokens") == 50 &&
+                              warm_res.at("prefix_reuse_path") == "checkpoint",
+                          "System One warm multi-branch JSONL must keep hit <= prompt and sum cleanly");
+        const OperationalRecord warm_op = render_request_done(sys1_context, warm_outcome);
+        failures += check(warm_op.severity == OperationalSeverity::Info &&
+                              warm_op.message.find("98.0%, checkpoint") != std::string::npos,
+                          "System One warm operational log cache percentage must stay <= 100%");
+
+        SystemOneOutcomeAccumulator cancelled_acc;
+        GenerationOutcome cancelled_branch;
+        cancelled_branch.prompt_tokens                 = 1250;
+        cancelled_branch.completion_tokens             = 0;
+        cancelled_branch.finish_reason                 = ninfer::FinishReason::Cancelled;
+        cancelled_branch.stats.reused_prompt_tokens    = 0;
+        cancelled_branch.stats.computed_prefill_tokens = 256;
+        cancelled_branch.stats.prefix_reuse_path       = ninfer::PrefixReusePath::Root;
+        cancelled_branch.stats.timings.prefill_seconds = 0.05;
+        cancelled_acc.record(cancelled_branch, true);
+        const GenerationOutcome cancelled_outcome = cancelled_acc.finalize(0.06, true);
+        const Json sys1_cancel_done               = Json::parse(
+            format_request_done_json("server-test", 200002, sys1_context, cancelled_outcome));
+        failures += check(sys1_cancel_done.at("event") == "request_done" &&
+                              sys1_cancel_done.at("result").at("finish_reason") == "cancelled" &&
+                              sys1_cancel_done.at("result").at("prompt_tokens") == 1250 &&
+                              sys1_cancel_done.at("result").at("prefix_cache_hit_tokens") == 0 &&
+                              sys1_cancel_done.at("result").at("computed_prefill_tokens") == 256 &&
+                              sys1_cancel_done.at("timings_seconds").at("ttft").is_null(),
+                          "cancelled System One request must log request_done cancelled, not error");
+        const OperationalRecord cancel_op = render_request_done(sys1_context, cancelled_outcome);
+        failures += check(cancel_op.severity == OperationalSeverity::Info &&
+                              cancel_op.message.find("cancelled") != std::string::npos,
+                          "cancelled System One operational log must be informational cancelled");
+    }
 
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

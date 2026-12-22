@@ -1,17 +1,24 @@
 #include "artifact/fixture.h"
 #include "models/common/qwen/frontend/test_access.h"
 #include "models/qwen4_exp/definition.h"
+#include "models/qwen4_exp/runtime_types.h"
+#include "models/qwen4_exp/session/internal.h"
 #include "models/qwen4_exp/session/planning.h"
 #include "models/qwen4_exp/session/session.h"
 #include "models/qwen4_exp/work.h"
+#include "runtime/engine/context_cache/resource_manager.h"
+#include "runtime/engine/engine_core.h"
+#include "runtime/engine/instance.h"
 #include "runtime/executor/execution_pool.h"
 #if NINFER_ENABLE_DISTRIBUTED
 #    include "models/qwen4_exp/wire.h"
 #endif
 
+#include <chrono>
 #include <deque>
 #include <iostream>
 #include <numeric>
+#include <thread>
 
 namespace {
 using namespace ninfer;
@@ -58,6 +65,7 @@ void work_contract() {
     forward.rows[3].ids           = {11};
     forward.prefetch =
         q4::PlePrefetch{forward.rows[1].member, 8, {80, 80}, std::vector<TokenId>(chunk, 81)};
+    forward.need_speculative_context = false;
     q4::Work work{{}, forward};
     q4::plan_work_batch(work, *spec.batches);
     spec.validate(work, rt::FrameKind::Compute);
@@ -68,8 +76,11 @@ void work_contract() {
             "prefill counters lost the packed row or token count");
 
     const rt::DecisionRequest request{.vocabulary = spec.public_tokens, .rows = {{0, {}}}};
-    rt::DecisionInput input{.rows = {{0, 1, 0, std::vector<std::uint32_t>(9, ~0U)}}};
+    rt::DecisionInput input{.rows = {{0, 1, 0, 1, 0, std::vector<std::uint32_t>(9, ~0U)}}};
     spec.validate(work, request, input);
+    spec.validate(work, request, rt::DecisionInput{.rows = {{0, 1, 0, 0, 0, {}}}});
+    spec.validate(work, request,
+                  rt::DecisionInput{.rows = {{0, 1, 0, 1, 7, std::vector<std::uint32_t>(9, ~0U)}}});
     auto result = q4::ComputeResult{
         {{.processed = 3, .tokens = {5}}, {.processed = 8}, {.tokens = {6}}, {.processed = 1}}};
     q4::Commit commit;
@@ -100,6 +111,8 @@ void work_contract() {
         spec.validate(decoded, request, input);
         spec.validate(decoded, result, adopted);
         const auto& op = std::get<q4::ForwardWork>(decoded.operation);
+        require(!op.need_speculative_context,
+                "wire lost need_speculative_context=false flag");
         require(op.prefetch && op.prefetch->member.sequence == forward.rows[1].member.sequence &&
                     op.prefetch->ids == forward.prefetch->ids,
                 "wire lost the nonprimary prefetch");
@@ -157,8 +170,9 @@ void work_contract() {
 // Drive the production Session through result, commit and retirement without device weights.
 class Executor final : public rt::Executor<q4::ExecutionTypes> {
 public:
-    explicit Executor(q4::WorkContract contract)
-        : rt::Executor<q4::ExecutionTypes>(batch), contract_(std::move(contract)) {}
+    explicit Executor(q4::WorkContract contract, std::chrono::milliseconds prefill_delay = {})
+        : rt::Executor<q4::ExecutionTypes>(batch), contract_(std::move(contract)),
+          prefill_delay_(prefill_delay) {}
 
     void bind_to_current_thread() override {}
 
@@ -175,15 +189,38 @@ public:
         const rt::ExecutionTicket ticket{epoch(), ++command_,
                                          frames_.accept(std::move(reservation))};
         if (std::holds_alternative<q4::ContextWork>(work.operation)) {
+            last_context_actions = work.actions;
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{ticket, q4::ContextResult{}});
             retire(ticket);
         } else {
+            const auto* fwd = std::get_if<q4::ForwardWork>(&work.operation);
+            if (prefill_delay_.count() > 0 && fwd && fwd->kind == q4::ForwardKind::Prefill) {
+                std::this_thread::sleep_for(prefill_delay_);
+            }
             work_ = std::move(work);
             result_.rows.clear();
+            const auto* forward = std::get_if<q4::ForwardWork>(&work_.operation);
+            hidden_layers       = forward && forward->readout ? forward->readout->hidden_layers
+                                                              : std::vector<std::int32_t>{};
             for (const auto& row : q4::work_rows(work_)) {
                 auto& output     = result_.rows.emplace_back();
                 output.processed = row.ids.size();
-                if (row.sample) output.tokens = {static_cast<TokenId>(10 + result_.rows.size())};
+                if (row.sample || (forward && forward->sample == q4::SampleKind::NextToken)) {
+                    const auto sampled = static_cast<TokenId>(10 + result_.rows.size());
+                    output.tokens      = {sampled};
+                    if (row.logprobs.enabled) {
+                        TokenLogprobs dist;
+                        dist.sampled = {.token = sampled, .logprob = -0.25F, .raw_logprob = -0.25F};
+                        output.logprobs.push_back(std::move(dist));
+                    }
+                }
+                if (hidden_layers.empty()) continue;
+                output.prompt_hidden_size = hidden_width;
+                for (std::uint32_t t = 0; t < output.processed; ++t)
+                    for (std::uint32_t k = 0; k < hidden_layers.size(); ++k)
+                        for (std::uint32_t j = 0; j < hidden_width; ++j)
+                            output.prompt_hidden_rows.push_back(
+                                hidden_word(row.main_frontier + t, k, j));
             }
             events_.emplace_back(rt::ResultReady<q4::ExecutionTypes>{
                 ticket, result_, {q4::ExecutionTypes::describe_work(work_), {}, {}}});
@@ -230,7 +267,16 @@ public:
 
     void observe_in_flight(std::vector<ExecutionProgress>&) const override {}
 
+    // The rows a capturing Program would return: one word per position, tap slot and column.
+    static constexpr std::uint32_t hidden_width = 3;
+    static std::uint16_t hidden_word(std::uint32_t position, std::uint32_t slot,
+                                     std::uint32_t column) {
+        return static_cast<std::uint16_t>(position * 64 + slot * 8 + column);
+    }
+
     std::vector<q4::CommitRow> committed;
+    std::vector<std::int32_t> hidden_layers;
+    q4::ContextActions last_context_actions;
 
 private:
     void retire(rt::ExecutionTicket ticket) {
@@ -244,6 +290,7 @@ private:
     std::deque<rt::ExecutionEvent<q4::ExecutionTypes>> events_;
     std::uint64_t command_ = 0;
     bool failed_           = false;
+    std::chrono::milliseconds prefill_delay_{};
 };
 
 template <class Event>
@@ -268,7 +315,8 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
                     .metadata_budget_bytes = 4 << 20};
     Executor executor(spec);
     q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
-    const auto bind = [&](std::uint32_t lane, std::uint32_t count, bool capture = false) {
+    const auto bind = [&](std::uint32_t lane, std::uint32_t count, bool capture = false,
+                          bool allow_packed = true, bool logprobs_enabled = false) {
         models::qwen::PreparedPromptData prompt;
         prompt.token_ids.assign(count, static_cast<TokenId>(lane));
         prompt.token_types.resize(count);
@@ -276,9 +324,12 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
         for (std::uint32_t axis = 0; axis < 3; ++axis)
             std::iota(prompt.positions.begin() + axis * count,
                       prompt.positions.begin() + (axis + 1) * count, 0);
-        auto base =
-            session.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(prompt)),
-                                 {.requested_output_tokens = 4, .allow_prefix_reuse = capture});
+        rt::ResolvedExecutionOptions opts{.requested_output_tokens = 4,
+                                          .allow_prefix_reuse      = capture,
+                                          .allow_packed_prefill    = allow_packed};
+        opts.logprobs.enabled = logprobs_enabled;
+        auto base = session.plan_request(models::qwen::FrontendTestAccess::from_data(std::move(prompt)),
+                                         opts);
         const auto source = session.inspect_source(base, {});
         require(source && session.start_binding(base, {lane}, *source, nullptr,
                                                 q4::ExecutionUnitKind::Prefill, count),
@@ -287,7 +338,19 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
         require(progress.published && progress.sequence, "prefill binding was not published");
         return *progress.sequence;
     };
-    const std::array members{bind(0, 2), bind(1, 9), bind(2, 6, true), bind(3, 8)};
+    // Default requests (allow_packed_prefill=false) stay exclusive to preserve Chat width
+    // invariance; opt-in packed requests with generated-token logprobs are packable.
+    const auto chat_solo = bind(0, 3, false, false, false);
+    require(session.prefill_candidate(chat_solo).exclusive,
+            "default non-packed request escaped exclusivity");
+    require(session.abort(chat_solo).status == rt::ConsumeStatus::Consumed,
+            "could not release default exclusivity probe");
+
+    const std::array members{bind(0, 2, false, true, true), bind(1, 9, false, true, false),
+                             bind(2, 6, true, true, true), bind(3, 8, false, true, false)};
+    require(!session.prefill_candidate(members[0]).exclusive &&
+                !session.prefill_candidate(members[2]).exclusive,
+            "opt-in packed logprobs request was marked exclusive");
     const q4::ExecutionUnit boundary{members[2], q4::ExecutionUnitKind::Prefill, 6};
     require(bool(session.reserve_units({&boundary, 1})),
             "could not reserve the checkpoint-boundary prefill");
@@ -305,10 +368,10 @@ void mixed_session(const std::shared_ptr<const q4::ModelDefinition>& definition)
     std::array<q4::ExecutionUnit, batch> units;
     for (std::size_t b = 0; b < batch; ++b)
         units[b] = {members[b], q4::ExecutionUnitKind::Prefill, grants[b].max_tokens};
-    // The fork schedules one request per prefill step; the Session still executes the packed
-    // membership it is handed, which the rest of this case drives directly.
-    require(session.prefill_budget_policy().max_sequences_per_step == 1,
-            "the prefill policy admits more than one request per step");
+    // Opt-in packed prefill admits up to max_concurrency sequences per step; default Chat
+    // requests stay exclusive via prefill_candidate().
+    require(session.prefill_budget_policy().max_sequences_per_step == batch,
+            "the prefill policy did not admit max_concurrency sequences per step");
     require(session.reserve_units(units) && session.start_prefill(members, grants),
             "mixed prefill could not start all members");
     auto progress = next<q4::PrefillProgress>(session);
@@ -410,16 +473,1749 @@ void discovered_prefix_gate_follows_inserted_points(
     require(session.abort(member).status == rt::ConsumeStatus::Consumed,
             "the discovered-prefix request did not release");
 }
+// Fork: a hidden-state request prefills alone and without reuse, each window's Work names the
+// taps, and the Session returns the windows' rows as one token-major sequence.
+void hidden_capture_accumulates_windows(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::uint32_t prompt_tokens = 30;
+    const std::vector<std::int32_t> taps{kHiddenStateTapEmbedding, 0};
+    const auto spec = contract();
+    q4::SessionPlan plan{spec.shape, spec.batches};
+    plan.context = {.ranks                 = {{0, 1 << 20, 0}},
+                    .state                 = {32, {{0, {{0, 256, 256}}}}},
+                    .pools                 = {{.pool_id       = 0,
+                                               .logical_pages = 64,
+                                               .histories     = 32,
+                                               .page_capacity = 2,
+                                               .table_rows    = batch,
+                                               .parts         = {{0, {512, 256}}}}},
+                    .metadata_budget_bytes = 4 << 20};
+    Executor executor(spec);
+    q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+    const auto prompt = [&] {
+        models::qwen::PreparedPromptData data;
+        data.token_ids.resize(prompt_tokens);
+        std::iota(data.token_ids.begin(), data.token_ids.end(), 40);
+        data.token_types.resize(prompt_tokens);
+        data.positions.resize(3 * prompt_tokens);
+        for (std::uint32_t axis = 0; axis < 3; ++axis)
+            std::iota(data.positions.begin() + axis * prompt_tokens,
+                      data.positions.begin() + (axis + 1) * prompt_tokens, 0);
+        return models::qwen::FrontendTestAccess::from_data(std::move(data));
+    };
+    const auto refused = [&](std::vector<std::int32_t> layers, bool capture = true) {
+        try {
+            (void)session.plan_request(prompt(), {.requested_output_tokens      = 4,
+                                                  .capture_prompt_hidden_states = capture,
+                                                  .hidden_states_layers = std::move(layers)});
+        } catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    // The fixture has one block: the final output cannot share a frame with a residual tap.
+    require(session.prompt_hidden_layer_count() == 1 && refused({0, kHiddenStateTapFinalNorm}) &&
+                refused({1}) && refused({-3}) && refused({0}, false) &&
+                refused(std::vector<std::int32_t>(kMaximumHiddenStateTapLayers + 1, 0)),
+            "an unsupported hidden-state layer list was planned");
+    const auto plan_capture = [&](bool reuse) {
+        return session.plan_request(prompt(), {.requested_output_tokens      = 4,
+                                               .allow_prefix_reuse           = reuse,
+                                               .capture_prompt_hidden_states = true,
+                                               .hidden_states_layers         = taps});
+    };
+    // Every prompt token is read, so even a caller that allows reuse skips no prefix.
+    const auto reusing = plan_capture(true);
+    for (std::uint32_t frontier = 1; frontier <= prompt_tokens; ++frontier)
+        require(!reusing.prefix_key(frontier), "a hidden-state request offered a reusable prefix");
+    const auto base = plan_capture(false);
+    const auto source = session.inspect_source(base, {});
+    require(source && session.start_binding(base, {0}, *source, nullptr,
+                                            q4::ExecutionUnitKind::Prefill, chunk),
+            "could not reserve the hidden-state binding");
+    auto bound = next<q4::ContextProgress>(session);
+    require(bound.published && bound.sequence, "hidden-state binding was not published");
+    const auto member = *bound.sequence;
+    require(session.prefill_candidate(member).exclusive,
+            "a hidden-state request may share its prefill");
+
+    const q4::ExecutionUnit window{member, q4::ExecutionUnitKind::Prefill, chunk};
+    const auto expected = [&](std::uint32_t tokens) {
+        std::vector<std::uint16_t> rows;
+        for (std::uint32_t t = 0; t < tokens; ++t)
+            for (std::uint32_t k = 0; k < taps.size(); ++k)
+                for (std::uint32_t j = 0; j < Executor::hidden_width; ++j)
+                    rows.push_back(Executor::hidden_word(t, k, j));
+        return rows;
+    };
+    for (const std::uint32_t frontier : {chunk, 2 * chunk}) {
+        require(bool(session.reserve_units({&window, 1})) &&
+                    session.start_prefill(member).has_value(),
+                "could not start a hidden-state window");
+        const auto step = next<q4::PrefillProgress>(session);
+        require(!step.pending && step.rows.size() == 1 && !step.rows[0].complete &&
+                    step.rows[0].processed_prompt_tokens == chunk,
+                "a hidden-state window sampled before the prompt end");
+        require(executor.hidden_layers == taps &&
+                    std::ranges::equal(session.prompt_hidden_rows(0), expected(frontier)),
+                "a hidden-state window lost its taps or rows");
+    }
+    require(bool(session.reserve_units({&window, 1})) && session.start_prefill(member).has_value(),
+            "could not start the sampling hidden-state window");
+    auto progress = next<q4::PrefillProgress>(session);
+    require(progress.pending && progress.rows.size() == 1 && progress.rows[0].complete,
+            "the last hidden-state window did not sample");
+    const std::array decisions{rt::CommitDecision{.accepted_tokens = 1}};
+    (void)session.commit(std::move(*progress.pending), decisions);
+    (void)next<rt::ExecutionComplete>(session);
+    const auto ids = session.prompt_token_ids(0);
+    require(session.prompt_hidden_size(0) == Executor::hidden_width && ids.size() == prompt_tokens &&
+                ids.front() == 40 && ids.back() == 40 + prompt_tokens - 1 &&
+                session.prompt_token_types(0).size() == prompt_tokens &&
+                session.take_prompt_hidden_rows(0) == expected(prompt_tokens) &&
+                session.prompt_hidden_rows(0).empty(),
+            "the hidden-state request did not return every prompt token once");
+    require(session.abort(member).status == rt::ConsumeStatus::Consumed,
+            "the hidden-state request did not release");
+}
+
+void dflash2_kv_copied_on_fork_and_device_capture(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::size_t state_bytes = 256;
+    constexpr LayoutRegion dflash2_region{128, 64, 64};
+
+    const auto state_copies = [](const q4::ContextActions& actions) {
+        std::vector<models::context::RecordCopy> out;
+        if (const auto it = actions.find(0); it != actions.end())
+            for (const auto& op : it->second.operations)
+                if (const auto* copy = std::get_if<models::context::RecordCopy>(&op);
+                    copy && copy->image_count != 0)
+                    out.push_back(*copy);
+        return out;
+    };
+
+    const auto make_prompt = [](std::uint32_t count) {
+        models::qwen::PreparedPromptData data;
+        data.token_ids.assign(count, 42);
+        data.token_types.resize(count);
+        data.positions.resize(3 * count);
+        for (std::uint32_t axis = 0; axis < 3; ++axis)
+            std::iota(data.positions.begin() + axis * count,
+                      data.positions.begin() + (axis + 1) * count, 0);
+        return models::qwen::FrontendTestAccess::from_data(std::move(data));
+    };
+
+    const auto run_case = [&](std::optional<LayoutRegion> region, bool with_host) {
+        const auto spec = contract();
+        q4::SessionPlan plan{spec.shape, spec.batches};
+        plan.draft_context = region;
+        plan.context    = {.ranks = {{0, 1 << 20, with_host ? (1ULL << 20) : 0ULL}},
+                           .state = {32, {{0, {{0, state_bytes, state_bytes}}}}},
+                           .pools = {{.pool_id       = 0,
+                                      .logical_pages = 64,
+                                      .histories     = 32,
+                                      .page_capacity = 2,
+                                      .table_rows    = batch,
+                                      .parts         = {{0, {512, 256}}}}},
+                           .metadata_budget_bytes = 16 << 20};
+        Executor executor(spec);
+        q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+
+        // 1. Root binding clears state and emits no state copy.
+        const auto base0 = session.plan_request(
+            make_prompt(8), {.requested_output_tokens = 4, .allow_prefix_reuse = true});
+        const auto src0 = session.inspect_source(base0, {});
+        require(src0 && session.start_binding(base0, {0}, *src0, nullptr,
+                                              q4::ExecutionUnitKind::Prefill, 8),
+                "could not bind root sequence for dflash2_kv test");
+        auto bound0 = next<q4::ContextProgress>(session);
+        require(bound0.published && bound0.sequence, "root sequence binding was not published");
+        require(state_copies(executor.last_context_actions).empty(),
+                "root binding unexpectedly copied state");
+        const auto seq0 = *bound0.sequence;
+
+        // 2. Device-only Capture must copy dflash2_kv from source to write_destination.
+        const q4::ExecutionUnit unit0{seq0, q4::ExecutionUnitKind::Prefill, 8};
+        require(bool(session.reserve_units({&unit0, 1})), "could not reserve prefill unit");
+        const auto cap0 = session.prepare_capture(seq0, {}, rt::CaptureStorage::Device);
+        require(cap0 && cap0->reserved, "could not reserve device capture");
+        require(session.start_prefill(seq0).has_value(), "could not start prefill before capture");
+        const auto pf0 = next<q4::PrefillProgress>(session);
+        require(pf0.rows[0].capture_ready && !pf0.pending, "prefill did not stop at capture");
+        require(session.start_capture(seq0) == rt::ContextStart::Started,
+                "could not start device capture");
+        const auto cap0_done = next<q4::ContextProgress>(session);
+        require(cap0_done.published && !cap0_done.captured_checkpoints.empty(),
+                "device capture did not publish checkpoint");
+        const auto cap0_copies = state_copies(executor.last_context_actions);
+        if (region) {
+            require(cap0_copies.size() == 1 &&
+                        cap0_copies[0].source.memory == models::context::ContextMemory::Device &&
+                        cap0_copies[0].destination.memory ==
+                            models::context::ContextMemory::Device &&
+                        cap0_copies[0].source.bytes == region->bytes &&
+                        cap0_copies[0].destination.bytes == region->bytes &&
+                        static_cast<std::size_t>(cap0_copies[0].source.offset) % state_bytes ==
+                            region->offset &&
+                        static_cast<std::size_t>(cap0_copies[0].destination.offset) % state_bytes ==
+                            region->offset &&
+                        cap0_copies[0].source.offset != cap0_copies[0].destination.offset,
+                    "device capture did not schedule exact dflash2_kv D2D copy");
+        } else {
+            require(cap0_copies.empty(), "non-dflash2 device capture unexpectedly copied state");
+        }
+
+        // 3. Fork binding from the device checkpoint must copy dflash2_kv from source to destination.
+        const auto cp0   = cap0_done.captured_checkpoints.front();
+        const auto base1 = session.plan_request(
+            make_prompt(12), {.requested_output_tokens = 4, .allow_prefix_reuse = true});
+        const auto src1 = session.inspect_source(base1, cp0, /*consume=*/false);
+        require(src1 && session.start_binding(base1, {1}, *src1, nullptr,
+                                              q4::ExecutionUnitKind::Prefill, 4),
+                "could not start fork binding");
+        const auto bound1 = next<q4::ContextProgress>(session);
+        require(bound1.published && bound1.sequence && bound1.operations.state_forks == 1,
+                "fork binding did not publish a state fork");
+        const auto fork_copies = state_copies(executor.last_context_actions);
+        if (region) {
+            require(fork_copies.size() == 1 &&
+                        fork_copies[0].source.memory == models::context::ContextMemory::Device &&
+                        fork_copies[0].destination.memory ==
+                            models::context::ContextMemory::Device &&
+                        fork_copies[0].source.bytes == region->bytes &&
+                        fork_copies[0].destination.bytes == region->bytes &&
+                        static_cast<std::size_t>(fork_copies[0].source.offset) % state_bytes ==
+                            region->offset &&
+                        static_cast<std::size_t>(fork_copies[0].destination.offset) % state_bytes ==
+                            region->offset &&
+                        fork_copies[0].source.offset != fork_copies[0].destination.offset,
+                    "fork binding did not schedule exact dflash2_kv D2D copy");
+        } else {
+            require(fork_copies.empty(), "non-dflash2 fork binding unexpectedly copied state");
+        }
+        const auto seq1 = *bound1.sequence;
+
+        // 4. Host-backed Capture copies the full image D2H and must NOT emit an extra D2D copy.
+        if (with_host) {
+            const q4::ExecutionUnit unit1{seq1, q4::ExecutionUnitKind::Prefill, 4};
+            require(bool(session.reserve_units({&unit1, 1})),
+                    "could not reserve forked prefill unit");
+            const auto cap1 = session.prepare_capture(seq1, {}, rt::CaptureStorage::Host);
+            require(cap1 && cap1->reserved, "could not reserve host capture");
+            require(session.start_prefill(seq1).has_value(),
+                    "could not start forked prefill before host capture");
+            const auto pf1 = next<q4::PrefillProgress>(session);
+            require(pf1.rows[0].capture_ready && !pf1.pending,
+                    "forked prefill did not stop at host capture");
+            require(session.start_capture(seq1) == rt::ContextStart::Started,
+                    "could not start host capture");
+            const auto cap1_done = next<q4::ContextProgress>(session);
+            require(cap1_done.published && !cap1_done.captured_checkpoints.empty(),
+                    "host capture did not publish checkpoint");
+            const auto host_copies = state_copies(executor.last_context_actions);
+            require(host_copies.size() == 1 &&
+                        host_copies[0].source.memory == models::context::ContextMemory::Device &&
+                        host_copies[0].destination.memory ==
+                            models::context::ContextMemory::Host &&
+                        host_copies[0].source.bytes == state_bytes &&
+                        host_copies[0].destination.bytes == state_bytes,
+                    "host capture did not perform sole full-image D2H copy");
+        }
+
+        require(session.abort(seq1).status == rt::ConsumeStatus::Consumed &&
+                    session.abort(seq0).status == rt::ConsumeStatus::Consumed,
+                "could not release dflash2_kv test sequences");
+    };
+
+    run_case(dflash2_region, true);
+    run_case(std::nullopt, false);
+}
+
+struct StubOutputSession {
+    [[nodiscard]] rt::OutputDecision preview_model(std::span<const TokenId> tokens,
+                                                   std::uint32_t total_budget_remaining,
+                                                   FinishReason limit_reason) const {
+        const auto accepted =
+            static_cast<std::uint32_t>(std::min<std::size_t>(tokens.size(), total_budget_remaining));
+        const bool done = accepted >= total_budget_remaining;
+        return {.accepted_tokens = accepted,
+                .finish_reason   = done ? limit_reason : FinishReason::None};
+    }
+    [[nodiscard]] std::uint32_t model_token_budget_remaining(std::uint32_t rem) const noexcept {
+        return rem;
+    }
+    [[nodiscard]] std::span<const TokenId> pending_control_tokens() const noexcept { return {}; }
+    [[nodiscard]] rt::OutputDecision preview_control(std::span<const TokenId>,
+                                                     std::uint32_t) const {
+        return {};
+    }
+    void validate_generation_capacity(std::uint32_t) const {}
+    [[nodiscard]] rt::OutputDecision preview_terminal(FinishReason reason) const {
+        return {.finish_reason = reason};
+    }
+    [[nodiscard]] models::frontend::PublishedOutput commit_preview() { return {}; }
+    void discard_preview() {}
+    [[nodiscard]] bool constrained() const noexcept { return false; }
+    void observe_constraint(bool, double) noexcept {}
+    void constraint_uploaded(std::size_t) noexcept {}
+    [[nodiscard]] std::optional<ConstraintObservation> constraint_observation() const { return {}; }
+    void grammar_masks(std::span<const TokenId>, rt::DecisionInput::Row&) {}
+    [[nodiscard]] std::vector<GeneratedToolCall> take_tool_calls() noexcept { return {}; }
+    [[nodiscard]] std::optional<models::frontend::ToolOutputError> output_error() const {
+        return {};
+    }
+    [[nodiscard]] ToolCallParseDiagnostics tool_call_parse_diagnostics() const noexcept {
+        return {};
+    }
+    [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept { return 0; }
+    [[nodiscard]] ThinkingBudgetStats thinking_stats() const noexcept { return {}; }
+    [[nodiscard]] std::optional<std::string> matched_stop_string() const { return {}; }
+};
+
+struct StubFrontend {
+    [[nodiscard]] std::vector<TokenId> tokenize_text(std::string_view) const { return {1}; }
+    [[nodiscard]] models::qwen::PreparedPrompt prepare_tokens(std::vector<TokenId> ids,
+                                                              bool = true) const {
+        models::qwen::PreparedPromptData data;
+        data.token_ids = std::move(ids);
+        data.token_types.assign(data.token_ids.size(), 0);
+        data.positions.resize(3 * data.token_ids.size());
+        return models::qwen::FrontendTestAccess::from_data(std::move(data));
+    }
+    [[nodiscard]] StubOutputSession
+    make_output_session(const models::qwen::PreparedPrompt&, const StopPolicy&,
+                        const OutputOptions&, const ThinkingControlOptions&,
+                        const std::optional<OutputConstraint>&, const ToolChoice&) const {
+        return {};
+    }
+};
+
+struct StubContract : q4::RuntimeTypes {
+    using Frontend      = StubFrontend;
+    using OutputSession = StubOutputSession;
+};
+
+struct StubInstance {
+    using ModelContract = StubContract;
+    std::shared_ptr<const q4::ModelDefinition> definition;
+    StubFrontend frontend;
+    std::unique_ptr<rt::Executor<q4::ExecutionTypes>> executor;
+    std::unique_ptr<q4::Session> session;
+
+    ~StubInstance() {
+        try {
+            if (executor) {
+                executor->bind_to_current_thread();
+                executor->drain();
+            }
+        } catch (...) {}
+        session.reset();
+        executor.reset();
+    }
+};
+
+struct CoreFixture {
+    using Instance = StubInstance;
+    using Core     = rt::EngineCore<Instance>;
+
+    std::unique_ptr<Instance> instance;
+    std::unique_ptr<Core> core;
+
+    CoreFixture(const std::shared_ptr<const q4::ModelDefinition>& definition,
+                std::uint32_t max_ctx, std::uint32_t prefill_chunk, std::size_t device_bytes,
+                std::size_t host_bytes, std::chrono::milliseconds prefill_delay = {}) {
+        q4::WorkContract spec{
+            {.max_context     = max_ctx,
+             .max_concurrency = batch,
+             .prefill_chunk   = prefill_chunk,
+             .draft_tokens    = 0,
+             .kv_storage      = KvCacheStorage::BFloat16,
+             .purpose         = EnginePurpose::Generation,
+             .context_cache   = true},
+            257,
+            257,
+            false,
+            false,
+            max_ctx,
+            std::make_shared<const models::BatchExecutionPlan>(
+                models::make_batch_execution_spec(batch, 1, false))};
+        q4::SessionPlan plan{spec.shape, spec.batches};
+        plan.checkpoint_interval = 8192;
+        plan.context             = {.ranks                 = {{0, device_bytes, host_bytes}},
+                                    .state                 = {256, {{0, {{0, 65536, 256}}}}},
+                                    .pools                 = {{.pool_id       = 0,
+                                                               .logical_pages = 8192,
+                                                               .histories     = 256,
+                                                               .page_capacity = max_ctx / 16,
+                                                               .table_rows    = batch,
+                                                               .parts         = {{0, {512, 64}}}}},
+                                    .metadata_budget_bytes = 128ULL << 20};
+        auto exec = std::make_unique<Executor>(spec, prefill_delay);
+        auto prep = q4::prepare_session(definition, std::move(plan));
+        instance  = std::make_unique<Instance>();
+        instance->definition = definition;
+        instance->executor   = std::move(exec);
+        instance->session    = std::make_unique<q4::Session>(std::move(prep), *instance->executor);
+        EngineOptions opts;
+        opts.max_context          = max_ctx;
+        opts.max_concurrency      = batch;
+        opts.max_pending_requests = 32;
+        opts.pending_timeout_ms   = 30000;
+        opts.context_cache.enabled = true;
+        core = std::make_unique<Core>(*instance, opts, rt::generic_context_machine_cost_model());
+    }
+
+    ~CoreFixture() {
+        core.reset();
+        instance.reset();
+    }
+
+    using Opportunity = decltype(models::frontend::PreparedContextCache::opportunities)::value_type;
+
+    static models::qwen::PreparedPrompt
+    make_prompt(const std::vector<TokenId>& ids, std::vector<Opportunity> opps = {},
+                bool automatic_checkpoints = true) {
+        models::qwen::PreparedPromptData data;
+        data.token_ids = ids;
+        data.token_types.assign(ids.size(), 0);
+        data.positions.resize(3 * ids.size());
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            std::iota(data.positions.begin() + static_cast<std::ptrdiff_t>(axis * ids.size()),
+                      data.positions.begin() + static_cast<std::ptrdiff_t>((axis + 1) * ids.size()),
+                      0);
+        data.context_cache.automatic_checkpoints = automatic_checkpoints;
+        data.context_cache.opportunities         = std::move(opps);
+        return models::qwen::FrontendTestAccess::from_data(std::move(data));
+    }
+
+    Core::Submission submit_tokens(const std::vector<TokenId>& ids,
+                                   std::vector<Opportunity> opps = {},
+                                   bool automatic_checkpoints    = true,
+                                   std::uint32_t max_tokens      = 2) {
+        auto prompt  = make_prompt(ids, std::move(opps), automatic_checkpoints);
+        auto summary = prompt.summary();
+        rt::ResolvedRequestOptions opts;
+        opts.execution.requested_output_tokens  = max_tokens;
+        opts.execution.allow_prefix_reuse       = true;
+        opts.execution.allow_prefix_publication = true;
+        return core->submit(std::move(prompt), summary, 0.0, std::move(opts),
+                            OutputConsumerMode::Aggregate, {});
+    }
+
+    GenerationResult run_tokens(const std::vector<TokenId>& ids,
+                                std::vector<Opportunity> opps = {},
+                                bool automatic_checkpoints    = true,
+                                std::uint32_t max_tokens      = 2) {
+        auto sub = submit_tokens(ids, std::move(opps), automatic_checkpoints, max_tokens);
+        return sub.wait(nullptr, {});
+    }
+};
+
+std::vector<TokenId> make_seq(std::uint32_t len, std::uint32_t seed) {
+    std::vector<TokenId> out(len);
+    for (std::uint32_t i = 0; i < len; ++i)
+        out[i] = static_cast<TokenId>(1 + ((i * 13 + seed * 37) % 240));
+    return out;
+}
+
+void intra_message_shared_prefix_discovery(const std::shared_ptr<const q4::ModelDefinition>& def) {
+    CoreFixture fx(def, 1024, 128, 32ULL * 65536, 32ULL * 65536);
+    const auto sys    = make_seq(16, 1);
+    const auto shared = make_seq(256, 2);
+    const auto build  = [&](std::uint32_t q_seed) {
+        auto ids = sys;
+        ids.insert(ids.end(), shared.begin(), shared.end());
+        auto q = make_seq(32, q_seed);
+        ids.insert(ids.end(), q.begin(), q.end());
+        return ids;
+    };
+    const std::vector<CoreFixture::Opportunity> sys_only{
+        {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+         .evidence = SharedCandidateEvidence::EngineStructural,
+         .frontier = 16}};
+
+    // k=1 warms [sys(16) + shared(256) + Q1(32)].
+    const auto r1 = fx.run_tokens(build(10), sys_only);
+    require(r1.stats.reused_prompt_tokens == 0, "issue78: k=1 should miss cold");
+
+    // k=2 with automatic_checkpoints=false must NOT inject the mid-user divergence frontier.
+    const auto r2_explicit = fx.run_tokens(build(20), sys_only, /*automatic_checkpoints=*/false);
+    require(r2_explicit.stats.reused_prompt_tokens == 16,
+            "issue78: explicit-mode k=2 should reuse only sys(16)");
+    const auto r3_explicit = fx.run_tokens(build(30), sys_only, /*automatic_checkpoints=*/false);
+    require(r3_explicit.stats.reused_prompt_tokens == 16,
+            "issue78: explicit-mode k=2 unexpectedly published divergence frontier");
+
+    // k=2 with automatic_checkpoints=true discovers divergence frontier 272 and captures it.
+    const auto r2 = fx.run_tokens(build(40), sys_only, /*automatic_checkpoints=*/true);
+    require(r2.stats.reused_prompt_tokens == 16, "issue78: k=2 should bind from sys(16)");
+
+    // k=3 now hits the auto-discovered intra-message shared prefix at 272!
+    const auto r3 = fx.run_tokens(build(50), sys_only, /*automatic_checkpoints=*/true);
+    require(r3.stats.reused_prompt_tokens == 272,
+            "issue78: k=3 did not reuse the auto-discovered intra-message shared prefix (272)");
+}
+
+void one_hit_structural_admission_preserves_turn_chain(
+    const std::shared_ptr<const q4::ModelDefinition>& def) {
+    // Saturated pool: enough for ~10 checkpoints across Device+Host so fillers fill the cache.
+    CoreFixture fx(def, 1024, 128, 8ULL * 65536, 8ULL * 65536);
+    for (std::uint32_t i = 0; i < 16; ++i) {
+        (void)fx.run_tokens(make_seq(112, 100 + i));
+    }
+
+    const auto sys = make_seq(320, 77);
+    auto turn1     = sys;
+    auto u1        = make_seq(16, 78);
+    turn1.insert(turn1.end(), u1.begin(), u1.end());
+    const std::vector<CoreFixture::Opportunity> turn1_opps{
+        {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+         .evidence = SharedCandidateEvidence::EngineStructural,
+         .frontier = 320},
+        {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+         .evidence = SharedCandidateEvidence::DefaultAutomatic,
+         .frontier = 334}};
+
+    // Turn 1 captures BOTH sys(320) AND turn1 closure(334/336) despite full cache.
+    const auto r1 = fx.run_tokens(turn1, turn1_opps);
+    require(r1.stats.reused_prompt_tokens == 0, "issue79a: turn 1 should start cold");
+
+    // Turn 2 extends Turn 1: must resume from Turn 1's closure (>= 334), not collapse to 320!
+    auto turn2 = turn1;
+    turn2.insert(turn2.end(), r1.generated_token_ids.begin(), r1.generated_token_ids.end());
+    auto u2 = make_seq(16, 79);
+    turn2.insert(turn2.end(), u2.begin(), u2.end());
+    const auto r2 = fx.run_tokens(turn2, turn1_opps);
+    require(r2.stats.reused_prompt_tokens >= 334,
+            "issue79a: turn 2 collapsed to system prefix instead of resuming from turn 1 closure");
+
+    // Independent client with SAME system prompt and DIFFERENT user message hits 320 on its
+    // very first request (1-hit structural prefix admission, no 2nd cold miss).
+    auto client_b = sys;
+    auto ub       = make_seq(20, 80);
+    client_b.insert(client_b.end(), ub.begin(), ub.end());
+    const auto rb = fx.run_tokens(client_b,
+                                  {{.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+                                    .evidence = SharedCandidateEvidence::EngineStructural,
+                                    .frontier = 320}});
+    require(rb.stats.reused_prompt_tokens == 320,
+            "issue79a: independent client did not hit leading structural prefix after 1st request");
+}
+
+void single_flight_prefix_warming(const std::shared_ptr<const q4::ModelDefinition>& def) {
+    // Case A: 4 concurrent cold requests sharing structural system(256) + 1 unrelated request.
+    {
+        CoreFixture fx(def, 1024, 64, 32ULL * 65536, 32ULL * 65536, std::chrono::milliseconds(15));
+        const auto sys = make_seq(256, 300);
+        const std::vector<CoreFixture::Opportunity> sys_opp{
+            {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+             .evidence = SharedCandidateEvidence::EngineStructural,
+             .frontier = 256}};
+        std::vector<CoreFixture::Core::Submission> subs;
+        for (std::uint32_t k = 0; k < 4; ++k) {
+            auto ids = sys;
+            auto q   = make_seq(24, 310 + k);
+            ids.insert(ids.end(), q.begin(), q.end());
+            subs.push_back(fx.submit_tokens(ids, sys_opp));
+        }
+        auto unrelated_sub = fx.submit_tokens(make_seq(160, 400));
+
+        std::uint32_t cold_count = 0, hit_count = 0;
+        for (auto& sub : subs) {
+            const auto res = sub.wait(nullptr, {});
+            if (res.stats.reused_prompt_tokens == 0) ++cold_count;
+            else if (res.stats.reused_prompt_tokens == 256) ++hit_count;
+        }
+        const auto unrelated = unrelated_sub.wait(nullptr, {});
+        require(unrelated.stats.reused_prompt_tokens == 0, "issue79b: unrelated request failed");
+        require(cold_count == 1 && hit_count == 3,
+                "issue79b: concurrent system-prefix batch did not single-flight (expected 1 cold + 3 hits)");
+    }
+
+    // Case B: 4 concurrent cold requests sharing an unmarked intra-user prefix(256).
+    {
+        CoreFixture fx(def, 1024, 64, 32ULL * 65536, 32ULL * 65536, std::chrono::milliseconds(15));
+        const auto shared = make_seq(256, 500);
+        std::vector<CoreFixture::Core::Submission> subs;
+        for (std::uint32_t k = 0; k < 4; ++k) {
+            auto ids = shared;
+            auto q   = make_seq(24, 510 + k);
+            ids.insert(ids.end(), q.begin(), q.end());
+            subs.push_back(fx.submit_tokens(ids));
+        }
+        std::uint32_t cold_count = 0, hit_count = 0;
+        for (auto& sub : subs) {
+            const auto res = sub.wait(nullptr, {});
+            if (res.stats.reused_prompt_tokens == 0) ++cold_count;
+            else if (res.stats.reused_prompt_tokens == 256) ++hit_count;
+        }
+        require(cold_count == 1 && hit_count == 3,
+                "issue79b+78: concurrent unmarked shared-prefix batch did not warm on wave 1");
+    }
+
+    // Case C: Leader cancelled mid-prefill wakes follower cleanly with no deadlock.
+    {
+        CoreFixture fx(def, 1024, 64, 32ULL * 65536, 32ULL * 65536, std::chrono::milliseconds(25));
+        const auto sys = make_seq(256, 600);
+        const std::vector<CoreFixture::Opportunity> sys_opp{
+            {.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+             .evidence = SharedCandidateEvidence::EngineStructural,
+             .frontier = 256}};
+        auto ids1 = sys;
+        auto q1   = make_seq(24, 610);
+        ids1.insert(ids1.end(), q1.begin(), q1.end());
+        auto ids2 = sys;
+        auto q2   = make_seq(24, 620);
+        ids2.insert(ids2.end(), q2.begin(), q2.end());
+
+        auto leader   = fx.submit_tokens(ids1, sys_opp);
+        auto follower = fx.submit_tokens(ids2, sys_opp);
+        std::atomic<bool> cancel_flag{false};
+        CancellationView cancel([&] { return cancel_flag.load(std::memory_order_acquire); });
+        std::thread canceller([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            cancel_flag.store(true, std::memory_order_release);
+        });
+        try {
+            (void)leader.wait(nullptr, cancel);
+        } catch (const RequestError&) {
+            // Expected cancellation.
+        }
+        canceller.join();
+        const auto follower_res = follower.wait(nullptr, {});
+        require(!follower_res.generated_token_ids.empty(),
+                "issue79b: follower did not complete after leader cancellation");
+    }
+}
+
+void qwen4_exp_main_kv_demotion_zero_collateral_mtp(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::size_t kBlockBytes = 65536;
+    constexpr std::size_t kMainBytes  = 4096; // 16 MainKV pages per 64 KiB block
+    constexpr std::size_t kMtpBytes   = 512;  // 128 MTP pages per 64 KiB block
+    constexpr std::uint32_t kMaxCtx   = 4096;
+    constexpr std::uint32_t kChunk    = 2048;
+
+    q4::WorkContract spec{{.max_context     = kMaxCtx,
+                           .max_concurrency = batch,
+                           .prefill_chunk   = kChunk,
+                           .draft_tokens    = 0,
+                           .kv_storage      = KvCacheStorage::BFloat16,
+                           .purpose         = EnginePurpose::Generation,
+                           .context_cache   = true},
+                          257,
+                          257,
+                          false,
+                          false,
+                          kMaxCtx,
+                          std::make_shared<const models::BatchExecutionPlan>(
+                              models::make_batch_execution_spec(batch, 1, false))};
+    q4::SessionPlan plan{spec.shape, spec.batches};
+    // 8 Device blocks: 3 States (3 blks) + 64 MainKV pages (4 blks) + 64 MTP pages (1 blk).
+    // 8 Host blocks free (ample space for MainKV, MTP, and State).
+    plan.context = {.ranks                 = {{0, 8ULL * kBlockBytes, 8ULL * kBlockBytes}},
+                    .state                 = {32, {{0, {{0, kBlockBytes, 256}}}}},
+                    .pools                 = {{.pool_id       = 0,
+                                               .logical_pages = 256,
+                                               .histories     = 32,
+                                               .page_capacity = kMaxCtx / 64,
+                                               .table_rows    = batch,
+                                               .parts         = {{0, {kMainBytes, 256}}}},
+                                              {.pool_id       = 1,
+                                               .logical_pages = 256,
+                                               .histories     = 32,
+                                               .page_capacity = kMaxCtx / 64,
+                                               .table_rows    = batch,
+                                               .parts         = {{0, {kMtpBytes, 256}}}}},
+                    .metadata_budget_bytes = 32ULL << 20};
+    Executor executor(spec);
+    q4::detail::SessionImpl p(definition, std::move(plan));
+    p.executor            = &executor;
+    p.identity_generation = executor.epoch().value;
+
+    const auto run_tx = [&](models::context::ContextTransaction& tx) {
+        tx.prepare_actions();
+        tx.mark_submitted();
+        tx.mark_completed();
+        tx.publish();
+    };
+
+    const auto settle_demote = [&] {
+        while (p.operation) {
+            bool saw_result = false;
+            while (auto ev = executor.poll()) {
+                if (auto* ready = std::get_if<rt::ResultReady<q4::ExecutionTypes>>(&*ev)) {
+                    p.operation->result.emplace(std::get<q4::ContextResult>(std::move(ready->result)));
+                    saw_result = true;
+                } else if (std::holds_alternative<rt::DeviceRetired>(*ev)) {
+                    require(saw_result, "reclaim-mtp: context op retired before result");
+                    const auto done = p.complete_context();
+                    require(!done.complete || (done.published && !p.operation),
+                            "reclaim-mtp: demotion did not publish cleanly");
+                }
+            }
+        }
+    };
+
+    const auto make_two_pool_cp = [&](std::uint32_t seed, std::uint32_t frontier) {
+        std::array<models::context::HistoryOwner, 2> owners;
+        {
+            auto tx = p.directory.begin_transaction();
+            models::context::ContextDemand d;
+            std::array<models::context::ContextDemandId, 2> ids;
+            for (std::uint16_t pool = 0; pool < 2; ++pool) {
+                ids[pool] = d.add_history(
+                    pool, p.directory.pool(pool).histories().binding_demand(
+                              nullptr, 0, frontier - pool));
+            }
+            auto res = p.directory.reserve(d);
+            require(res && res.reservation->ready(), "reclaim-mtp: history reserve failed");
+            for (std::uint16_t pool = 0; pool < 2; ++pool) {
+                tx.add_binding(pool, p.directory.pool(pool).histories().prepare_binding(
+                                         nullptr, 0, frontier - pool, 0,
+                                         res.reservation->take(ids[pool])));
+            }
+            run_tx(tx);
+            for (std::uint16_t pool = 0; pool < 2; ++pool) owners[pool] = tx.binding(pool)->commit();
+        }
+        {
+            auto tx = p.directory.begin_transaction();
+            for (std::uint16_t pool = 0; pool < 2; ++pool)
+                p.directory.pool(pool).histories().prepare_write(owners[pool], 0, frontier - pool,
+                                                                 tx);
+            run_tx(tx);
+            for (std::uint16_t pool = 0; pool < 2; ++pool)
+                p.directory.pool(pool).histories().commit_frontier(owners[pool].handle(),
+                                                                   frontier - pool);
+        }
+        const auto img = p.directory.states().reserve_destination();
+        require(img.has_value(), "reclaim-mtp: state reserve failed");
+        p.directory.states().complete_initialization(*img);
+        p.directory.states().freeze(*img);
+        std::vector<models::context::HistoryPrefix> h_prefixes;
+        for (std::uint16_t pool = 0; pool < 2; ++pool)
+            h_prefixes.push_back(p.directory.pool(pool).histories().retain_prefix(
+                owners[pool].handle(), frontier - pool));
+        const auto tokens = make_seq(frontier, seed);
+        auto identity =
+            p.prefixes.prepare(0, {.tokens = models::context::TokenView(tokens)}, frontier);
+        const auto handle = *p.checkpoints.reserve();
+        p.checkpoints.publish(
+            handle,
+            {q4::detail::Snapshot(
+                 p.directory.states(),
+                 {*img, {.main_frontier = frontier, .mtp_frontier = frontier - 1}},
+                 std::move(h_prefixes), std::move(identity)),
+             rt::CheckpointRole::Continuation});
+        return handle;
+    };
+
+    // Two cold 2-pool checkpoints of 1536 tokens (24 MainKV + 24 MTP + 1 State each).
+    const auto cp0 = make_two_pool_cp(10, 1536);
+    const auto cp1 = make_two_pool_cp(20, 1536);
+
+    // One pinned active history + state (1024 tokens: 1 State + 16 MainKV + 16 MTP) saturating
+    // Device at 8/8 blocks (3 States, 64/64 MainKV, 64/128 MTP -> 0 free MainKV, 64 free MTP).
+    std::array<models::context::HistoryOwner, 2> filler_owners;
+    {
+        auto tx = p.directory.begin_transaction();
+        models::context::ContextDemand d;
+        std::array<models::context::ContextDemandId, 2> ids;
+        for (std::uint16_t pool = 0; pool < 2; ++pool) {
+            ids[pool] = d.add_history(
+                pool, p.directory.pool(pool).histories().binding_demand(nullptr, 0, 1024 - pool));
+        }
+        auto res = p.directory.reserve(d);
+        require(res && res.reservation->ready(), "reclaim-mtp: filler history reserve failed");
+        for (std::uint16_t pool = 0; pool < 2; ++pool) {
+            tx.add_binding(pool, p.directory.pool(pool).histories().prepare_binding(
+                                     nullptr, 0, 1024 - pool, 1,
+                                     res.reservation->take(ids[pool])));
+        }
+        run_tx(tx);
+        for (std::uint16_t pool = 0; pool < 2; ++pool)
+            filler_owners[pool] = tx.binding(pool)->commit();
+    }
+    {
+        auto tx = p.directory.begin_transaction();
+        for (std::uint16_t pool = 0; pool < 2; ++pool)
+            p.directory.pool(pool).histories().prepare_write(filler_owners[pool], 0, 1024 - pool,
+                                                             tx);
+        run_tx(tx);
+        for (std::uint16_t pool = 0; pool < 2; ++pool)
+            p.directory.pool(pool).histories().commit_frontier(filler_owners[pool].handle(),
+                                                               1024 - pool);
+    }
+    const auto filler_state = p.directory.states().reserve_destination();
+    require(filler_state.has_value(), "reclaim-mtp: filler state reserve failed");
+    p.directory.states().complete_initialization(*filler_state);
+
+    models::context::ContextDemand main_demand;
+    main_demand.add_history(0, 1, models::context::ContextMemory::Device);
+    const auto assess_before = p.directory.assess(main_demand);
+    require(assess_before.status == models::context::ContextAvailability::NeedsReclaim,
+            "reclaim-mtp: Device MainKV was not saturated as expected");
+
+    // 1. Direct plan_reclaim under MainKV deficit: every demotion must be single-class with
+    //    ZERO collateral MTP pages (both MainKV direct-deficit candidates and whole-block State
+    //    donors are clean single-class quotes; MTP pool is completely untouched).
+    const std::array allowed{cp0, cp1};
+    const auto direct_plan = p.plan_reclaim(allowed, {}, main_demand);
+    require(!direct_plan.demotions.empty(), "reclaim-mtp: plan_reclaim returned no demotions");
+    std::size_t main_kv_candidates = 0;
+    const q4::ContextDemotion* first_main_dm = nullptr;
+    for (const auto& dm : direct_plan.demotions) {
+        const auto hreq = p.host_requirements(*dm.impl);
+        require(hreq.kv_pages.size() == 2 && hreq.kv_pages[1] == 0,
+                "reclaim-mtp: MainKV deficit quoted collateral MTP pages");
+        const int classes = (hreq.kv_pages[0] > 0 ? 1 : 0) + (hreq.kv_pages[1] > 0 ? 1 : 0) +
+                            (hreq.state_images > 0 ? 1 : 0);
+        require(classes == 1, "reclaim-mtp: demotion mixed multiple physical record classes");
+        if (hreq.kv_pages[0] > 0) {
+            require(hreq.kv_pages[0] == 1,
+                    "reclaim-mtp: MainKV deficit quote did not target exact 1-page deficit");
+            ++main_kv_candidates;
+            if (!first_main_dm) first_main_dm = &dm;
+        }
+    }
+    require(main_kv_candidates == 2 && first_main_dm != nullptr,
+            "reclaim-mtp: expected 2 MainKV-only demotion candidates (one per cold cohort)");
+
+    // 1b. Multi-block deficit check (1 State + 1 MainKV -> max_excess_blocks = 2, rpb = 16):
+    //     plan_reclaim must quote 1 + 16 = 17 MainKV pages for a 24-page cohort so a single cohort
+    //     satisfies the entire 2-block demand (assess(two_block_demand, dm.released).feasible()).
+    {
+        models::context::ContextDemand two_block_demand;
+        two_block_demand.add_state({.count = 1});
+        two_block_demand.add_history(0, 1, models::context::ContextMemory::Device);
+        const auto two_plan = p.plan_reclaim(allowed, {}, two_block_demand);
+        std::size_t feasible_17pg_cohorts = 0;
+        for (const auto& dm : two_plan.demotions) {
+            const auto hreq = p.host_requirements(*dm.impl);
+            require(hreq.kv_pages.size() == 2 && hreq.kv_pages[1] == 0,
+                    "reclaim-mtp: 2-block demand quoted collateral MTP pages");
+            if (hreq.kv_pages[0] > 0) {
+                require(hreq.kv_pages[0] == 17,
+                        "reclaim-mtp: 1-State+1-MainKV demand did not quote 1+16=17 MainKV pages");
+                require(p.directory.assess(two_block_demand, dm.released).feasible(),
+                        "reclaim-mtp: 17-page single-cohort quote did not satisfy 2-block demand");
+                ++feasible_17pg_cohorts;
+            }
+        }
+        require(feasible_17pg_cohorts == 2,
+                "reclaim-mtp: expected 2 feasible 17-page MainKV cohorts for 2-block demand");
+    }
+
+    // 2. Expand winning MainKV cohort for execution headroom (target=32, cohort has 24 MainKV pages)
+    //    and execute real start_demote: verify 24 MainKV pages D2H, 0 MTP pages D2H, 0 State D2H.
+    executor.last_context_actions.clear();
+    const auto expanded = p.expand_demotion_for_headroom(*first_main_dm, 32, {});
+    require(p.start_demote(expanded, {}) == rt::ContextStart::Started,
+            "reclaim-mtp: start_demote failed on MainKV headroom-expanded quote");
+    settle_demote();
+
+    std::uint32_t d2h_main_pages = 0, d2h_mtp_pages = 0, d2h_states = 0;
+    if (const auto it = executor.last_context_actions.find(0);
+        it != executor.last_context_actions.end()) {
+        for (const auto& op : it->second.operations) {
+            const auto* copy = std::get_if<models::context::RecordCopy>(&op);
+            if (!copy || copy->source.memory != models::context::ContextMemory::Device ||
+                copy->destination.memory != models::context::ContextMemory::Host)
+                continue;
+            d2h_states += copy->image_count;
+            if (copy->page_groups != 0) {
+                if (copy->source.bytes == kMainBytes)
+                    d2h_main_pages += copy->page_groups;
+                else if (copy->source.bytes == kMtpBytes)
+                    d2h_mtp_pages += copy->page_groups;
+            }
+        }
+    }
+    require(d2h_main_pages == 24,
+            "reclaim-mtp: expected P0-B1 headroom to spill all 24 MainKV pages of winning cohort");
+    require(d2h_mtp_pages == 0, "reclaim-mtp: MainKV demotion spilled collateral MTP pages");
+    require(d2h_states == 0, "reclaim-mtp: MainKV demotion unexpectedly spilled State images");
+    require(p.directory.assess(main_demand).ready(),
+            "reclaim-mtp: MainKV demand was not satisfied after demotion");
+
+    // 3. Also verify already_ready contract (matching test_reclaim_real.cpp): when demand is
+    //    already satisfied, plan_reclaim emits partial KV demotions and leaves State images on
+    //    Device so combine_demotions + demotion(all) still finds remaining State images!
+    const auto ready_plan = p.plan_reclaim(allowed, {}, main_demand);
+    require(!ready_plan.demotions.empty(), "reclaim-mtp: already_ready plan emitted no demotions");
+    const auto combined = p.combine_demotions(ready_plan.demotions);
+    require(combined.impl && combined.impl->images.empty(),
+            "reclaim-mtp: already_ready combine_demotions unexpectedly included State images");
+    require(p.start_demote(combined, {}) == rt::ContextStart::Started,
+            "reclaim-mtp: already_ready combined KV demotion failed");
+    settle_demote();
+    const auto remaining = p.demotion(allowed);
+    require(remaining && !remaining->images.empty(),
+            "reclaim-mtp: State images were lost during already_ready partial KV demotion");
+
+    // Cleanly release fixture owners/state before SessionImpl destruction.
+    for (auto& o : filler_owners) o.reset();
+    require(p.directory.states().release(*filler_state), "reclaim-mtp: filler state release failed");
+    p.checkpoints.clear();
+}
+
+void qwen4_exp_execution_headroom_batching_and_capture_exactness(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::size_t kBlockBytes = 65536;
+    constexpr std::size_t kMainBytes  = 4096; // 16 MainKV pages per block
+    constexpr std::uint32_t kMaxCtx   = 4096;
+    constexpr std::uint32_t kChunk    = 3072;
+
+    const auto run_headroom_case = [&](std::size_t cp_main_blocks, std::size_t host_blocks,
+                                       rt::ReclaimPurpose purpose,
+                                       std::uint32_t expected_main_d2h) {
+        q4::WorkContract spec{{.max_context     = kMaxCtx,
+                               .max_concurrency = batch,
+                               .prefill_chunk   = kChunk,
+                               .draft_tokens    = 0,
+                               .kv_storage      = KvCacheStorage::BFloat16,
+                               .purpose         = EnginePurpose::Generation,
+                               .context_cache   = true},
+                              257,
+                              257,
+                              false,
+                              false,
+                              kMaxCtx,
+                              std::make_shared<const models::BatchExecutionPlan>(
+                                  models::make_batch_execution_spec(batch, 1, false))};
+        q4::SessionPlan plan{spec.shape, spec.batches};
+        // Device blocks = 2 States + (cp_main_blocks + 1) MainKV = cp_main_blocks + 3.
+        const std::size_t dev_blocks = cp_main_blocks + 3;
+        plan.context = {.ranks                 = {{0, dev_blocks * kBlockBytes,
+                                                   host_blocks * kBlockBytes}},
+                        .state                 = {32, {{0, {{0, kBlockBytes, 256}}}}},
+                        .pools                 = {{.pool_id       = 0,
+                                                   .logical_pages = 256,
+                                                   .histories     = 32,
+                                                   .page_capacity = kMaxCtx / 64,
+                                                   .table_rows    = batch,
+                                                   .parts         = {{0, {kMainBytes, 256}}}}},
+                        .metadata_budget_bytes = 32ULL << 20};
+        Executor executor(spec);
+        q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+        rt::ResourceManager<q4::RuntimeTypes> rm(true, rt::generic_context_machine_cost_model());
+
+        // Capture one cold checkpoint of cp_main_blocks * 16 pages (= cp_main_blocks * 1024 tokens).
+        const auto cp_tokens = static_cast<std::uint32_t>(cp_main_blocks * 1024);
+        auto base = session.plan_request(CoreFixture::make_prompt(make_seq(cp_tokens, 55)),
+                                         {.requested_output_tokens  = 2,
+                                          .allow_prefix_reuse       = true,
+                                          .allow_prefix_publication = true});
+        const auto src = session.inspect_source(base, {});
+        require(src && session.start_binding(base, {0}, *src, nullptr,
+                                             q4::ExecutionUnitKind::Prefill, cp_tokens),
+                "headroom: cold binding failed");
+        const auto bound = next<q4::ContextProgress>(session);
+        const auto seq   = *bound.sequence;
+        const q4::ExecutionUnit u{seq, q4::ExecutionUnitKind::Prefill, cp_tokens};
+        require(bool(session.reserve_units({&u, 1})), "headroom: reserve_units failed");
+        const auto cap = session.prepare_capture(seq, {}, rt::CaptureStorage::Device);
+        require(cap && cap->reserved, "headroom: prepare_capture failed");
+        require(session.start_prefill(seq).has_value(), "headroom: start_prefill failed");
+        const auto pf = next<q4::PrefillProgress>(session);
+        require(pf.rows.size() == 1 && pf.rows[0].capture_ready, "headroom: capture not ready");
+        require(session.start_capture(seq) == rt::ContextStart::Started,
+                "headroom: start_capture failed");
+        const auto cap_done = next<q4::ContextProgress>(session);
+        const auto cp       = cap_done.captured_checkpoints.front();
+        const auto owner    = rm.adopt(session, {.source = *src}, base, 1, false);
+        rm.publish(session, owner, cp);
+        rm.finish(session, owner, base, 1);
+        require(session.abort(seq).status == rt::ConsumeStatus::Consumed,
+                "headroom: abort cold failed");
+
+        // Bind pinned filler (1 State + 16 MainKV) to saturate Device at 100%.
+        auto fill_base = session.plan_request(CoreFixture::make_prompt(make_seq(1024, 66)),
+                                              {.requested_output_tokens = 2});
+        const auto fill_src = session.inspect_source(fill_base, {});
+        require(fill_src && session.start_binding(fill_base, {1}, *fill_src, nullptr,
+                                                  q4::ExecutionUnitKind::Prefill, 1024),
+                "headroom: filler bind failed");
+        const auto fill_bound = next<q4::ContextProgress>(session);
+        const auto fill_seq   = *fill_bound.sequence;
+
+        models::context::ContextDemand demand;
+        demand.add_history(0, 1, models::context::ContextMemory::Device);
+        const auto assess = session.assess(demand);
+        require(assess.status == models::context::ContextAvailability::NeedsReclaim,
+                "headroom: Device MainKV not saturated");
+
+        executor.last_context_actions.clear();
+        auto cursor           = rm.begin_reclaim(session);
+        cursor.rights.purpose = purpose;
+        const auto progress   = rm.reclaim(session, assess, {}, cursor);
+        require(progress == rt::ReclaimProgress::Transferring,
+                "headroom: reclaim did not start demotion");
+        const auto settled = next<q4::ContextProgress>(session);
+        require(settled.published, "headroom: demotion did not publish");
+
+        std::uint32_t d2h_main = 0, d2h_states = 0;
+        if (const auto it = executor.last_context_actions.find(0);
+            it != executor.last_context_actions.end()) {
+            for (const auto& op : it->second.operations) {
+                const auto* copy = std::get_if<models::context::RecordCopy>(&op);
+                if (!copy || copy->source.memory != models::context::ContextMemory::Device ||
+                    copy->destination.memory != models::context::ContextMemory::Host)
+                    continue;
+                d2h_states += copy->image_count;
+                if (copy->page_groups != 0 && copy->source.bytes == kMainBytes)
+                    d2h_main += copy->page_groups;
+            }
+        }
+        require(d2h_main == expected_main_d2h,
+                "headroom: demoted MainKV page count differed from expected batching policy");
+        require(d2h_states == 0,
+                "headroom: unexpected State spill during MainKV headroom batching");
+        require(session.valid_checkpoint(cp),
+                "headroom: cold checkpoint was evicted instead of demoted");
+        require(session.abort(fill_seq).status == rt::ConsumeStatus::Consumed,
+                "headroom: filler abort failed");
+    };
+
+    // A: 32 MainKV pages on Device, 1 Host block (= 16 free MainKV slots) -> expands 1 -> 16 pages.
+    run_headroom_case(/*cp_main_blocks=*/2, /*host_blocks=*/1, rt::ReclaimPurpose::Execution, 16);
+    // B: 48 MainKV pages on Device, 8 Host blocks (128 free slots) -> caps at kExecutionHeadroomPages=32.
+    run_headroom_case(/*cp_main_blocks=*/3, /*host_blocks=*/8, rt::ReclaimPurpose::Execution, 32);
+    // C: OptionalWrite preserves exact-minimum 1-page demotion even with 128 free Host slots.
+    run_headroom_case(/*cp_main_blocks=*/3, /*host_blocks=*/8, rt::ReclaimPurpose::OptionalWrite, 1);
+}
+
+void qwen4_exp_valid_demotion_non_catalog_holders_and_foreign_catalog(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::size_t kBlockBytes = 65536;
+    constexpr std::size_t kMainBytes  = 4096;
+    constexpr std::uint32_t kMaxCtx   = 2048;
+    constexpr std::uint32_t kChunk    = 1024;
+
+    q4::WorkContract spec{{.max_context     = kMaxCtx,
+                           .max_concurrency = batch,
+                           .prefill_chunk   = kChunk,
+                           .draft_tokens    = 0,
+                           .kv_storage      = KvCacheStorage::BFloat16,
+                           .purpose         = EnginePurpose::Generation,
+                           .context_cache   = true},
+                          257,
+                          257,
+                          false,
+                          false,
+                          kMaxCtx,
+                          std::make_shared<const models::BatchExecutionPlan>(
+                              models::make_batch_execution_spec(batch, 1, false))};
+    q4::SessionPlan plan{spec.shape, spec.batches};
+    plan.context = {.ranks                 = {{0, 8ULL * kBlockBytes, 8ULL * kBlockBytes}},
+                    .state                 = {32, {{0, {{0, kBlockBytes, 256}}}}},
+                    .pools                 = {{.pool_id       = 0,
+                                               .logical_pages = 256,
+                                               .histories     = 32,
+                                               .page_capacity = kMaxCtx / 64,
+                                               .table_rows    = batch,
+                                               .parts         = {{0, {kMainBytes, 256}}}}},
+                    .metadata_budget_bytes = 32ULL << 20};
+    Executor executor(spec);
+    q4::detail::SessionImpl p(definition, std::move(plan));
+    p.executor            = &executor;
+    p.identity_generation = executor.epoch().value;
+
+    const auto run_tx = [](models::context::ContextTransaction& tx) {
+        tx.prepare_actions();
+        tx.mark_submitted();
+        tx.mark_completed();
+        tx.publish();
+    };
+    const auto settle_demote = [&] {
+        while (p.operation) {
+            bool saw_result = false;
+            while (auto ev = executor.poll()) {
+                if (auto* ready = std::get_if<rt::ResultReady<q4::ExecutionTypes>>(&*ev)) {
+                    p.operation->result.emplace(std::get<q4::ContextResult>(std::move(ready->result)));
+                    saw_result = true;
+                } else if (std::holds_alternative<rt::DeviceRetired>(*ev)) {
+                    require(saw_result, "valid-demote: retired before result");
+                    const auto done = p.complete_context();
+                    require(!done.complete || (done.published && !p.operation),
+                            "valid-demote: demotion did not publish");
+                }
+            }
+        }
+    };
+
+    // Build a history whose HistoryOwner stays ALIVE (owned == true, active_references == 0) and
+    // whose StateId also has an extra non-catalog ContextSnapshot reference (paused ResumeState).
+    models::context::HistoryOwner kept_owner;
+    {
+        auto tx = p.directory.begin_transaction();
+        models::context::ContextDemand d;
+        const auto id =
+            d.add_history(0, p.directory.pool(0).histories().binding_demand(nullptr, 0, 256));
+        auto res = p.directory.reserve(d);
+        require(res && res.reservation->ready(), "valid-demote: reserve failed");
+        tx.add_binding(0, p.directory.pool(0).histories().prepare_binding(
+                              nullptr, 0, 256, 0, res.reservation->take(id)));
+        run_tx(tx);
+        kept_owner = tx.binding(0)->commit();
+    }
+    {
+        auto tx = p.directory.begin_transaction();
+        p.directory.pool(0).histories().prepare_write(kept_owner, 0, 256, tx);
+        run_tx(tx);
+        p.directory.pool(0).histories().commit_frontier(kept_owner.handle(), 256);
+    }
+    {
+        auto tx = p.directory.begin_transaction();
+        p.directory.pool(0).histories().deactivate(kept_owner.handle(), tx);
+        run_tx(tx);
+    }
+    const auto img0 = p.directory.states().reserve_destination();
+    require(img0.has_value(), "valid-demote: state reserve failed");
+    p.directory.states().complete_initialization(*img0);
+    p.directory.states().freeze(*img0);
+    const auto tok0 = make_seq(256, 71);
+    auto make_snap0 = [&] {
+        std::vector<models::context::HistoryPrefix> hp;
+        hp.push_back(p.directory.pool(0).histories().retain_prefix(kept_owner.handle(), 256));
+        auto id = p.prefixes.prepare(0, {.tokens = models::context::TokenView(tok0)}, 256);
+        return q4::detail::Snapshot(p.directory.states(), {*img0, {.main_frontier = 256}},
+                                    std::move(hp), std::move(id));
+    };
+    const auto cp0 = *p.checkpoints.reserve();
+    p.checkpoints.publish(cp0, {make_snap0(), rt::CheckpointRole::Continuation});
+    // Non-catalog external snapshot holder (simulating a paused ResumeState) + kept_owner (owned=true).
+    std::optional<q4::detail::Snapshot> external_holder(make_snap0());
+    require(p.directory.states().checkpoint_references(*img0) == 2,
+            "valid-demote: expected 2 state refs (catalog + external)");
+
+    // Unrestricted plan_reclaim quotes BOTH KV pages and State image for {cp0}.
+    const std::array only_cp0{cp0};
+    const auto plan0 = p.plan_reclaim(only_cp0, {}, {});
+    const q4::ContextDemotion* kv_dm0    = nullptr;
+    const q4::ContextDemotion* state_dm0 = nullptr;
+    for (const auto& dm : plan0.demotions) {
+        if (dm.impl && !dm.impl->pages[0].empty()) kv_dm0 = &dm;
+        if (dm.impl && !dm.impl->images.empty()) state_dm0 = &dm;
+    }
+    require(kv_dm0 && state_dm0, "valid-demote: missing KV or State demotion for cp0");
+    // Both MUST succeed despite kept_owner (hist.owned==true) and external_holder!
+    require(p.start_demote(*kv_dm0, {}) == rt::ContextStart::Started,
+            "valid-demote: rejected valid KV demotion with deactivated owned history");
+    settle_demote();
+    require(p.start_demote(*state_dm0, {}) == rt::ContextStart::Started,
+            "valid-demote: rejected valid State demotion with non-catalog ContextSnapshot holder");
+    settle_demote();
+    external_holder.reset();
+    kept_owner.reset();
+
+    // Now test the negative case: a newly published FOREIGN catalog checkpoint sharing State + KV
+    // MUST cause start_demote() to return ContextStart::Stale!
+    models::context::HistoryOwner owner1;
+    {
+        auto tx = p.directory.begin_transaction();
+        models::context::ContextDemand d;
+        const auto id =
+            d.add_history(0, p.directory.pool(0).histories().binding_demand(nullptr, 0, 256));
+        auto res = p.directory.reserve(d);
+        tx.add_binding(0, p.directory.pool(0).histories().prepare_binding(
+                              nullptr, 0, 256, 0, res.reservation->take(id)));
+        run_tx(tx);
+        owner1 = tx.binding(0)->commit();
+    }
+    {
+        auto tx = p.directory.begin_transaction();
+        p.directory.pool(0).histories().prepare_write(owner1, 0, 256, tx);
+        run_tx(tx);
+        p.directory.pool(0).histories().commit_frontier(owner1.handle(), 256);
+    }
+    const auto img1 = p.directory.states().reserve_destination();
+    p.directory.states().complete_initialization(*img1);
+    p.directory.states().freeze(*img1);
+    const auto tok1 = make_seq(256, 82);
+    auto make_snap1 = [&] {
+        std::vector<models::context::HistoryPrefix> hp;
+        hp.push_back(p.directory.pool(0).histories().retain_prefix(owner1.handle(), 256));
+        auto id = p.prefixes.prepare(0, {.tokens = models::context::TokenView(tok1)}, 256);
+        return q4::detail::Snapshot(p.directory.states(), {*img1, {.main_frontier = 256}},
+                                    std::move(hp), std::move(id));
+    };
+    const auto cp1 = *p.checkpoints.reserve();
+    p.checkpoints.publish(cp1, {make_snap1(), rt::CheckpointRole::Continuation});
+    owner1.reset();
+    const std::array only_cp1{cp1};
+    const auto plan1 = p.plan_reclaim(only_cp1, {}, {});
+    const q4::ContextDemotion* kv_dm1    = nullptr;
+    const q4::ContextDemotion* state_dm1 = nullptr;
+    for (const auto& dm : plan1.demotions) {
+        if (dm.impl && !dm.impl->pages[0].empty()) kv_dm1 = &dm;
+        if (dm.impl && !dm.impl->images.empty()) state_dm1 = &dm;
+    }
+    require(kv_dm1 && state_dm1, "valid-demote: missing KV or State demotion for cp1");
+
+    // Publish foreign catalog checkpoint sharing the same State + KV pages.
+    const auto cp1_foreign = *p.checkpoints.reserve();
+    p.checkpoints.publish(cp1_foreign, p.checkpoints.at(cp1));
+    require(p.start_demote(*kv_dm1, {}) == rt::ContextStart::Stale,
+            "valid-demote: accepted KV demotion shared with foreign catalog checkpoint");
+    require(p.start_demote(*state_dm1, {}) == rt::ContextStart::Stale,
+            "valid-demote: accepted State demotion shared with foreign catalog checkpoint");
+    p.checkpoints.clear();
+}
+
+void qwen4_exp_state_shortage_hot_state_uses_cold_partial_main_kv_donors(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::size_t kBlockBytes = 65536;
+    constexpr std::size_t kMainBytes  = 4096; // 16 MainKV pages per 64 KiB block
+    constexpr std::uint32_t kMaxCtx   = 2048;
+    constexpr std::uint32_t kChunk    = 2048;
+
+    q4::WorkContract spec{{.max_context     = kMaxCtx,
+                           .max_concurrency = batch,
+                           .prefill_chunk   = kChunk,
+                           .draft_tokens    = 0,
+                           .kv_storage      = KvCacheStorage::BFloat16,
+                           .purpose         = EnginePurpose::Generation,
+                           .context_cache   = true},
+                          257,
+                          257,
+                          false,
+                          false,
+                          kMaxCtx,
+                          std::make_shared<const models::BatchExecutionPlan>(
+                              models::make_batch_execution_spec(batch, 1, false))};
+    q4::SessionPlan plan{spec.shape, spec.batches};
+    // Device = 5 blocks: we'll end up with 2 State blocks (cp_hot + active filler) + 3 MainKV blocks
+    // (cp_hot 1pg + cp_cold_0 8pg + cp_cold_1 8pg + cp_cold_2 8pg + filler 23pg = 48/48 MainKV).
+    // The 3 cold checkpoints will have their States captured on Host (Device-only KV pages), so the
+    // ONLY checkpoint State on Device belongs to cp_hot (HOT), while each cold cohort holds only
+    // 8 MainKV pages (< 16 free_block_records)!
+    plan.context = {.ranks                 = {{0, 5ULL * kBlockBytes, 12ULL * kBlockBytes}},
+                    .state                 = {32, {{0, {{0, kBlockBytes, 256}}}}},
+                    .pools                 = {{.pool_id       = 0,
+                                               .logical_pages = 256,
+                                               .histories     = 32,
+                                               .page_capacity = kMaxCtx / 64,
+                                               .table_rows    = batch,
+                                               .parts         = {{0, {kMainBytes, 256}}}}},
+                    .metadata_budget_bytes = 32ULL << 20};
+    Executor executor(spec);
+    q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+    rt::ResourceManager<q4::RuntimeTypes> rm(true, rt::generic_context_machine_cost_model());
+
+    const auto capture_cp = [&](std::uint32_t seed, std::uint32_t tokens, std::uint64_t order,
+                                rt::CaptureStorage storage, bool make_hot) {
+        const auto prompt_len = make_hot ? tokens + 1 : tokens;
+        const auto seq_ids    = make_seq(prompt_len, seed);
+        std::vector<CoreFixture::Opportunity> opps;
+        if (make_hot) {
+            opps.push_back({.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+                            .evidence = SharedCandidateEvidence::EngineStructural,
+                            .frontier = tokens});
+        }
+        auto base = session.plan_request(CoreFixture::make_prompt(seq_ids, std::move(opps)),
+                                         {.requested_output_tokens  = 2,
+                                          .allow_prefix_reuse       = true,
+                                          .allow_prefix_publication = true});
+        const auto src = session.inspect_source(base, {});
+        require(src && session.start_binding(base, {0}, *src, nullptr,
+                                             q4::ExecutionUnitKind::Prefill, prompt_len),
+                "hot-state-donor: bind failed");
+        const auto bound = next<q4::ContextProgress>(session);
+        const auto seq   = *bound.sequence;
+        const q4::ExecutionUnit u{seq, q4::ExecutionUnitKind::Prefill, tokens};
+        require(bool(session.reserve_units({&u, 1})), "hot-state-donor: reserve_units failed");
+        const auto cap = session.prepare_capture(seq, {}, storage);
+        require(cap && cap->reserved, "hot-state-donor: prepare_capture failed");
+        require(session.start_prefill(seq).has_value(), "hot-state-donor: start_prefill failed");
+        const auto pf = next<q4::PrefillProgress>(session);
+        require(pf.rows.size() == 1 && pf.rows[0].capture_ready,
+                "hot-state-donor: capture not ready");
+        require(session.start_capture(seq) == rt::ContextStart::Started,
+                "hot-state-donor: start_capture failed");
+        const auto done  = next<q4::ContextProgress>(session);
+        const auto cp    = done.captured_checkpoints.front();
+        const auto owner = rm.adopt(session, {.source = *src}, base, order, false);
+        rm.publish(session, owner, cp);
+        rm.finish(session, owner, base, order);
+        require(session.abort(seq).status == rt::ConsumeStatus::Consumed,
+                "hot-state-donor: abort failed");
+        if (make_hot) {
+            auto hot_ids = std::vector<TokenId>(seq_ids.begin(), seq_ids.begin() + tokens);
+            auto suffix  = make_seq(32, seed + 500);
+            hot_ids.insert(hot_ids.end(), suffix.begin(), suffix.end());
+            auto hot_base = session.plan_request(CoreFixture::make_prompt(hot_ids),
+                                                 {.requested_output_tokens = 2,
+                                                  .allow_prefix_reuse      = true});
+            const auto cands = rm.candidates(session, hot_base);
+            require(!cands.empty() && cands.front().source.checkpoint == cp,
+                    "hot-state-donor: hot adoption candidate missing");
+            const auto hot_owner = rm.adopt(session, cands.front(), hot_base, order + 100, false);
+            rm.finish(session, hot_owner, hot_base, order + 100);
+            require(session.valid_checkpoint(cp), "hot-state-donor: cp_hot was retired by hot adopt");
+        }
+        return cp;
+    };
+
+    // Capture 3 cold checkpoints with State on Host (CaptureStorage::Host -> State lives on Host,
+    // KV pages live on Device!) each owning 8 MainKV pages (< 16 free_block_records).
+    const auto cp_cold0 = capture_cp(11, 512, 1, rt::CaptureStorage::Host, false);
+    const auto cp_cold1 = capture_cp(22, 512, 2, rt::CaptureStorage::Host, false);
+    const auto cp_cold2 = capture_cp(33, 512, 3, rt::CaptureStorage::Host, false);
+    // Capture 1 HOT checkpoint with State on Device (1 State + 1 MainKV page).
+    const auto cp_hot = capture_cp(44, 64, 4, rt::CaptureStorage::Device, true);
+
+    // Active filler sequence occupying 1 State + 23 MainKV pages (1472 tokens) fills Device to
+    // 5/5 blocks (2 State blocks + 48/48 MainKV pages = 3 MainKV blocks -> 0 free blocks).
+    auto fill_base = session.plan_request(CoreFixture::make_prompt(make_seq(1472, 99)),
+                                          {.requested_output_tokens = 2});
+    const auto fill_src = session.inspect_source(fill_base, {});
+    require(fill_src && session.start_binding(fill_base, {1}, *fill_src, nullptr,
+                                              q4::ExecutionUnitKind::Prefill, 1472),
+            "hot-state-donor: filler bind failed");
+    const auto fill_bound = next<q4::ContextProgress>(session);
+    const auto fill_seq   = *fill_bound.sequence;
+    const q4::ExecutionUnit fu{fill_seq, q4::ExecutionUnitKind::Prefill, 1472};
+    require(bool(session.reserve_units({&fu, 1})), "hot-state-donor: filler reserve failed");
+    require(session.start_prefill(fill_seq).has_value(), "hot-state-donor: filler prefill failed");
+    auto fpf = next<q4::PrefillProgress>(session);
+    require(fpf.pending.has_value(), "hot-state-donor: filler prefill did not complete");
+    const std::array fdec{rt::CommitDecision{.accepted_tokens = 1}};
+    (void)session.commit(std::move(*fpf.pending), fdec);
+    (void)next<rt::ExecutionComplete>(session);
+
+    // Verify Device is saturated (5/5 blocks) and cp_hot is fully Device-resident.
+    models::context::ContextDemand state_demand;
+    state_demand.add_state({.count = 1});
+    const auto assess_before = session.assess(state_demand);
+    require(assess_before.status == models::context::ContextAvailability::NeedsReclaim,
+            "hot-state-donor: Device was not saturated for State demand");
+    require(session.checkpoint_restore_requirements(cp_hot).empty(),
+            "hot-state-donor: cp_hot was not Device-resident before reclaim");
+
+    // Reclaim for 1 State: MUST combine cold partial MainKV donors (8+8=16 pages = 1 full block)
+    // and leave cp_hot completely untouched & Device-resident!
+    auto cursor         = rm.begin_reclaim(session);
+    const auto progress = rm.reclaim(session, assess_before, {}, cursor);
+    require(progress == rt::ReclaimProgress::Transferring,
+            "hot-state-donor: reclaim did not start cold partial MainKV demotion");
+    const auto settled = next<q4::ContextProgress>(session);
+    require(settled.published, "hot-state-donor: cold partial MainKV demotion did not settle");
+    require(session.assess(state_demand).ready(),
+            "hot-state-donor: combined cold partial MainKV demotion did not satisfy State demand");
+    require(session.valid_checkpoint(cp_hot) &&
+                session.checkpoint_restore_requirements(cp_hot).empty(),
+            "hot-state-donor: HOT State checkpoint was demoted/evicted instead of cold partial MainKV donors");
+    require(session.valid_checkpoint(cp_cold0) && session.valid_checkpoint(cp_cold1) &&
+                session.valid_checkpoint(cp_cold2),
+            "hot-state-donor: cold checkpoints were evicted instead of demoted");
+    require(session.abort(fill_seq).status == rt::ConsumeStatus::Consumed,
+            "hot-state-donor: filler abort failed");
+}
+void qwen4_exp_a3_540_history_saturated_host_reclaim_admit(
+    const std::shared_ptr<const q4::ModelDefinition>& definition) {
+    constexpr std::size_t kBlockBytes = 65536;
+    constexpr std::size_t kMainBytes  = 4096; // 16 MainKV pages per 64 KiB block
+    constexpr std::uint32_t kMaxCtx   = 6144;
+    constexpr std::uint32_t kChunk    = 6144;
+
+    enum class ScenarioKind { SingleCohort48Host, TailHeadroom18to32, FragmentedMultiCohort };
+    const auto run_540_scenario = [&](const char* label, ScenarioKind kind,
+                                      std::uint32_t min_expected_d2h) {
+        const bool fragmented_device = (kind == ScenarioKind::FragmentedMultiCohort);
+        constexpr std::size_t kHotHost  = 16;
+        constexpr std::size_t kDevTotal = 140;
+        std::vector<std::uint32_t> cold_host_pages;
+        if (kind == ScenarioKind::SingleCohort48Host) {
+            // 384 cold Host x 48pg (18,432 Host KV pages) + 16 hot Host x 16pg (256 pages).
+            cold_host_pages.assign(384, 48);
+        } else if (kind == ScenarioKind::TailHeadroom18to32) {
+            // 200 cold Host x 64pg + 184 cold Host x 2pg (1 victim frees 1 State block + 2 MainKV
+            // = 18 MainKV slots -> Call #1 expands 1->18pg, Call #2 uses carried headroom_extra_pages
+            // to expand 18->32pg in one step instead of 14 Loop-C combines).
+            cold_host_pages.reserve(384);
+            cold_host_pages.insert(cold_host_pages.end(), 200, 64);
+            cold_host_pages.insert(cold_host_pages.end(), 184, 2);
+        } else {
+            // 200 cold Host x 64pg (12,800 Host KV pages) + 184 cold Host x 4pg (256-tok cheap
+            // victims, so demoting 6..12pg Device cohorts beats direct Device eviction).
+            cold_host_pages.reserve(384);
+            cold_host_pages.insert(cold_host_pages.end(), 200, 64);
+            cold_host_pages.insert(cold_host_pages.end(), 184, 4);
+        }
+        const std::uint32_t hot_host_pages =
+            (kind == ScenarioKind::SingleCohort48Host) ? 16U : 2U;
+        std::size_t total_host_kv_pages = kHotHost * hot_host_pages;
+        for (const auto p : cold_host_pages) total_host_kv_pages += p;
+        require(total_host_kv_pages % 16 == 0, "A.3 540-history: Host KV pages must fill blocks");
+        const std::size_t host_blocks =
+            (cold_host_pages.size() + kHotHost) + (total_host_kv_pages / 16);
+
+        std::vector<std::uint32_t> dev_pages(kDevTotal);
+        std::size_t dev_kv_pages = 0;
+        if (kind == ScenarioKind::SingleCohort48Host) {
+            // 140 Device x 80..96pg (5120..6144 tokens > 3072 tokens of 48pg cold Host victims).
+            dev_pages[0] = 80; // excluded
+            for (std::size_t i = 1; i < kDevTotal; ++i) dev_pages[i] = (i % 2 == 0) ? 80 : 96;
+        } else if (kind == ScenarioKind::TailHeadroom18to32) {
+            // 140 Device x 48pg (3072 tokens >> 128 tokens of 2pg cold Host victims).
+            dev_pages.assign(kDevTotal, 48);
+        } else {
+            // 140 fragmented Device cohorts (6, 8, 10, 12pg -> 384..768 tokens > 256-tok cold Host).
+            dev_pages[0] = 12; // excluded
+            constexpr std::array<std::uint32_t, 4> kFrag{6, 8, 10, 12};
+            for (std::size_t i = 1; i < kDevTotal; ++i) dev_pages[i] = kFrag[(i - 1) % kFrag.size()];
+            std::size_t sum = 0;
+            for (const auto p : dev_pages) sum += p;
+            if (sum % 16 != 0) dev_pages[kDevTotal - 1] += static_cast<std::uint32_t>(16 - (sum % 16));
+        }
+        for (const auto p : dev_pages) dev_kv_pages += p;
+        // Exact full Device blocks + 2 blocks for active filler (1 State + 16 MainKV pages).
+        require(dev_kv_pages % 16 == 0, "A.3 540-history fixture: dev_kv_pages must fill blocks");
+        const std::size_t dev_blocks = kDevTotal + (dev_kv_pages / 16) + 2;
+
+        q4::WorkContract spec{{.max_context     = kMaxCtx,
+                               .max_concurrency = batch,
+                               .prefill_chunk   = kChunk,
+                               .draft_tokens    = 0,
+                               .kv_storage      = KvCacheStorage::BFloat16,
+                               .purpose         = EnginePurpose::Generation,
+                               .context_cache   = true},
+                              257,
+                              257,
+                              false,
+                              false,
+                              kMaxCtx,
+                              std::make_shared<const models::BatchExecutionPlan>(
+                                  models::make_batch_execution_spec(batch, 1, false))};
+        q4::SessionPlan plan{spec.shape, spec.batches};
+        plan.context = {.ranks                 = {{0, dev_blocks * kBlockBytes,
+                                                   host_blocks * kBlockBytes}},
+                        .state                 = {600, {{0, {{0, kBlockBytes, 256}}}}},
+                        .pools                 = {{.pool_id       = 0,
+                                                   .logical_pages = 40000,
+                                                   .histories     = 600,
+                                                   .page_capacity = kMaxCtx / 64,
+                                                   .table_rows    = batch,
+                                                   .parts         = {{0, {kMainBytes, 256}}}}},
+                        .metadata_budget_bytes = 256ULL << 20};
+        Executor executor(spec);
+        q4::Session session(q4::prepare_session(definition, std::move(plan)), executor);
+        auto costs = rt::generic_context_machine_cost_model();
+        // Scale byte transfer cost for synthetic 4 KiB KV / 64 KiB State sizes so KV demotions
+        // strictly outrank larger State demotions (matching real multi-MB State vs KV ratios).
+        costs.transfer[0].batch_ns        = 0;
+        costs.transfer[0].operation_ns    = 0;
+        costs.transfer[0].ns_per_byte_q32 = 2 * rt::kContextCostQ32One;
+        costs.transfer[1].batch_ns        = 0;
+        costs.transfer[1].operation_ns    = 0;
+        costs.transfer[1].ns_per_byte_q32 = 2 * rt::kContextCostQ32One;
+        rt::ResourceManager<q4::RuntimeTypes> rm(true, costs);
+
+        const auto make_unique_seq = [](std::uint32_t len, std::uint32_t seed) {
+            auto out = make_seq(len, seed);
+            if (len >= 4) {
+                out[0] = static_cast<TokenId>(1 + (seed % 240));
+                out[1] = static_cast<TokenId>(1 + ((seed / 240) % 240));
+                out[2] = static_cast<TokenId>(1 + ((seed / 57600) % 240));
+                out[3] = static_cast<TokenId>(1 + ((seed * 7 + 19) % 240));
+            }
+            return out;
+        };
+
+        std::uint64_t pub_order = 1;
+        const auto capture_cp = [&](std::uint32_t seed, std::uint32_t pages,
+                                    rt::CaptureStorage storage, bool make_hot) {
+            const std::uint32_t tokens     = pages * 64;
+            const std::uint32_t prompt_len = make_hot ? tokens + 1 : tokens;
+            const auto seq_ids             = make_unique_seq(prompt_len, seed);
+            std::vector<CoreFixture::Opportunity> opps;
+            if (make_hot) {
+                opps.push_back({.kind     = PromptCacheMarkerKind::SharedStablePrefix,
+                                .evidence = SharedCandidateEvidence::EngineStructural,
+                                .frontier = tokens});
+            }
+            auto base = session.plan_request(CoreFixture::make_prompt(seq_ids, std::move(opps)),
+                                             {.requested_output_tokens  = 2,
+                                              .allow_prefix_reuse       = true,
+                                              .allow_prefix_publication = true});
+            const auto src = session.inspect_source(base, {});
+            require(src && session.start_binding(base, {0}, *src, nullptr,
+                                                 q4::ExecutionUnitKind::Prefill, prompt_len),
+                    "A.3 540-history: bind failed");
+            const auto bound = next<q4::ContextProgress>(session);
+            const auto seq   = *bound.sequence;
+            const q4::ExecutionUnit u{seq, q4::ExecutionUnitKind::Prefill, tokens};
+            require(bool(session.reserve_units({&u, 1})), "A.3 540-history: reserve_units failed");
+            const auto cap = session.prepare_capture(seq, {}, storage);
+            require(cap && cap->reserved, "A.3 540-history: prepare_capture failed");
+            require(session.start_prefill(seq).has_value(), "A.3 540-history: start_prefill failed");
+            const auto pf = next<q4::PrefillProgress>(session);
+            require(pf.rows.size() == 1 && pf.rows[0].capture_ready,
+                    "A.3 540-history: capture not ready");
+            require(session.start_capture(seq) == rt::ContextStart::Started,
+                    "A.3 540-history: start_capture failed");
+            const auto done  = next<q4::ContextProgress>(session);
+            const auto cp    = done.captured_checkpoints.front();
+            const auto order = pub_order++;
+            const auto owner = rm.adopt(session, {.source = *src}, base, order, false);
+            rm.publish(session, owner, cp);
+            rm.finish(session, owner, base, order);
+            require(session.abort(seq).status == rt::ConsumeStatus::Consumed,
+                    "A.3 540-history: abort failed");
+            return cp;
+        };
+
+        const auto demote_batch_to_host = [&](std::span<const q4::CheckpointHandle> batch_cps) {
+            const auto rp = session.plan_reclaim(batch_cps, {}, {}, false);
+            require(!rp.demotions.empty(), "A.3 540-history: setup demotions empty");
+            const auto combined = session.combine_demotions(rp.demotions);
+            require(session.start_demote(combined, {}) == rt::ContextStart::Started,
+                    "A.3 540-history: setup start_demote failed");
+            const auto settled = next<q4::ContextProgress>(session);
+            require(settled.published, "A.3 540-history: setup demote did not settle");
+        };
+
+        // Populate 384 cold Host + 16 hot Host checkpoints, demoting in batches of 16.
+        std::vector<q4::CheckpointHandle> all_cps;
+        std::vector<q4::CheckpointHandle> hot_host;
+        std::vector<std::uint32_t> hot_seeds;
+        std::vector<q4::CheckpointHandle> setup_batch;
+        all_cps.reserve(cold_host_pages.size() + kHotHost + kDevTotal);
+        hot_host.reserve(kHotHost);
+        hot_seeds.reserve(kHotHost);
+        setup_batch.reserve(16);
+        for (std::size_t i = 0; i < cold_host_pages.size(); ++i) {
+            const auto cp = capture_cp(static_cast<std::uint32_t>(1000 + i * 3), cold_host_pages[i],
+                                       rt::CaptureStorage::Host, false);
+            all_cps.push_back(cp);
+            setup_batch.push_back(cp);
+            if (setup_batch.size() == 16) {
+                demote_batch_to_host(setup_batch);
+                setup_batch.clear();
+            }
+        }
+        for (std::size_t i = 0; i < kHotHost; ++i) {
+            const auto seed = static_cast<std::uint32_t>(50000 + i * 5);
+            const auto cp   = capture_cp(seed, hot_host_pages, rt::CaptureStorage::Host, true);
+            all_cps.push_back(cp);
+            hot_host.push_back(cp);
+            hot_seeds.push_back(seed);
+            setup_batch.push_back(cp);
+            if (setup_batch.size() == 16) {
+                demote_batch_to_host(setup_batch);
+                setup_batch.clear();
+            }
+        }
+        if (!setup_batch.empty()) {
+            demote_batch_to_host(setup_batch);
+            setup_batch.clear();
+        }
+
+        // Populate 140 Device checkpoints (index 0 is excluded_cp).
+        std::vector<q4::CheckpointHandle> dev_cps;
+        dev_cps.reserve(kDevTotal);
+        for (std::size_t i = 0; i < kDevTotal; ++i) {
+            const auto cp = capture_cp(static_cast<std::uint32_t>(100000 + i * 7), dev_pages[i],
+                                       rt::CaptureStorage::Device, false);
+            all_cps.push_back(cp);
+            dev_cps.push_back(cp);
+        }
+        const auto excluded_cp = dev_cps.front();
+
+        // Heat the 16 hot Host checkpoints AFTER publishing the 140 Device checkpoints so
+        // they stay hot within CacheRetentionPriority::request_window.
+        for (std::size_t i = 0; i < kHotHost; ++i) {
+            auto hot_ids = make_unique_seq(hot_host_pages * 64, hot_seeds[i]);
+            auto suffix  = make_seq(32, hot_seeds[i] + 950000);
+            hot_ids.insert(hot_ids.end(), suffix.begin(), suffix.end());
+            auto hot_base = session.plan_request(CoreFixture::make_prompt(hot_ids),
+                                                 {.requested_output_tokens = 2,
+                                                  .allow_prefix_reuse      = true});
+            const auto cands = rm.candidates(session, hot_base);
+            const auto it    = std::find_if(cands.begin(), cands.end(), [&](const auto& c) {
+                return c.source.checkpoint == hot_host[i];
+            });
+            require(it != cands.end(), "A.3 540-history: hot re-touch candidate missing");
+            const auto hot_order = pub_order++;
+            const auto hot_owner = rm.adopt(session, *it, hot_base, hot_order, false);
+            rm.finish(session, hot_owner, hot_base, hot_order);
+            require(session.valid_checkpoint(hot_host[i]), "A.3 540-history: hot re-touch retired cp");
+        }
+
+        // Bind pinned active filler (1 State + 16 MainKV pages = 2 blocks) -> Device 100% full.
+        auto fill_base = session.plan_request(CoreFixture::make_prompt(make_seq(1024, 777777)),
+                                              {.requested_output_tokens = 2});
+        const auto fill_src = session.inspect_source(fill_base, {});
+        require(fill_src && session.start_binding(fill_base, {1}, *fill_src, nullptr,
+                                                  q4::ExecutionUnitKind::Prefill, 1024),
+                "A.3 540-history: filler bind failed");
+        const auto fill_bound = next<q4::ContextProgress>(session);
+        const auto fill_seq   = *fill_bound.sequence;
+
+        // Verify HostReleaseMeasureTable == per-object release_measure bit-for-bit across all objects!
+        if (kind == ScenarioKind::SingleCohort48Host) {
+            models::context::ContextDemand dev_d;
+            dev_d.add_history(0, 1, models::context::ContextMemory::Device);
+            const auto rp = session.plan_reclaim(all_cps, {}, dev_d, false);
+            if constexpr (requires { session.build_host_release_measure_table(*rp.inventory); }) {
+                const auto table = session.build_host_release_measure_table(*rp.inventory);
+                const auto& objs = rp.inventory->objects();
+                require(table.objects.size() == objs.size(),
+                        "A.3 HostReleaseMeasureTable size mismatch");
+                const std::array<models::context::HostWriteRequirements, 3> probes{
+                    models::context::HostWriteRequirements{.state_images = 0, .kv_pages = {1}},
+                    models::context::HostWriteRequirements{.state_images = 0, .kv_pages = {32}},
+                    models::context::HostWriteRequirements{.state_images = 1, .kv_pages = {0}}};
+                for (const auto& w : probes) {
+                    const auto ha   = session.assess(session.host_demand(w));
+                    const auto fast = session.release_measures(table, ha);
+                    require(fast.size() == objs.size(), "A.3 release_measures size mismatch");
+                    for (std::size_t oi = 0; oi < objs.size(); ++oi) {
+                        const auto slow = session.release_measure(objs[oi].released, ha);
+                        require(fast[oi].bytes == slow.bytes &&
+                                    fast[oi].metadata_objects == slow.metadata_objects,
+                                "A.3 HostReleaseMeasureTable diverged from release_measure()");
+                    }
+                }
+            }
+        }
+
+        models::context::ContextDemand demand;
+        demand.add_history(0, fragmented_device ? 2U : 1U, models::context::ContextMemory::Device);
+        const auto run_reclaim_once = [&](const char* pass_tag, bool check_cohort_count) {
+            const auto assess = session.assess(demand);
+            require(assess.status == models::context::ContextAvailability::NeedsReclaim,
+                    "A.3 540-history: Device was not saturated");
+            {
+                models::context::HostWriteRequirements one_pg{.kv_pages = {1}};
+                require(!session.can_place_host(one_pg),
+                        "A.3 540-history: Host was not saturated");
+            }
+
+            executor.last_context_actions.clear();
+            const auto t0 = std::chrono::steady_clock::now();
+            auto cursor = rm.begin_reclaim(session, std::nullopt,
+                                           rt::ReclaimRights{rt::ReclaimPurpose::FreshAdmission, 1});
+            const auto progress = rm.reclaim(
+                session, assess, std::span<const q4::CheckpointHandle>(&excluded_cp, 1), cursor);
+            const auto t1   = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            require(progress == rt::ReclaimProgress::Transferring,
+                    "A.3 540-history: reclaim_admit did not start demotion");
+            const auto settled = next<q4::ContextProgress>(session);
+            require(settled.published, "A.3 540-history: demotion did not publish");
+
+            std::uint32_t d2h_main = 0;
+            if (const auto it = executor.last_context_actions.find(0);
+                it != executor.last_context_actions.end()) {
+                for (const auto& op : it->second.operations) {
+                    const auto* copy = std::get_if<models::context::RecordCopy>(&op);
+                    if (!copy || copy->source.memory != models::context::ContextMemory::Device ||
+                        copy->destination.memory != models::context::ContextMemory::Host)
+                        continue;
+                    if (copy->page_groups != 0 && copy->source.bytes == kMainBytes)
+                        d2h_main += copy->page_groups;
+                }
+            }
+            const auto& rc         = rm.reclaim_counters();
+            std::size_t alive_host = 0, alive_dev = 0, demoted_dev_cohorts = 0;
+            for (std::size_t i = 0; i < cold_host_pages.size() + kHotHost; ++i)
+                alive_host += session.valid_checkpoint(all_cps[i]) ? 1 : 0;
+            for (const auto cp : dev_cps) {
+                if (session.valid_checkpoint(cp)) {
+                    ++alive_dev;
+                    if (!session.checkpoint_restore_requirements(cp).empty())
+                        ++demoted_dev_cohorts;
+                }
+            }
+            std::cout << "[A3-qwen4-540] " << label << "/" << pass_tag << ": " << ms
+                      << " ms/call, d2h_main=" << d2h_main
+                      << " pg, demoted_cohorts=" << demoted_dev_cohorts
+                      << ", tier_stops=" << rc.demotion_tier_stops
+                      << ", wait_stops=" << rc.demotion_waiting_stops
+                      << ", demotes=" << rc.start_demote_started
+                      << ", host_evicted=" << ((cold_host_pages.size() + kHotHost) - alive_host)
+                      << ", dev_evicted=" << (kDevTotal - alive_dev) << "\n";
+            require(d2h_main >= min_expected_d2h && d2h_main <= 32,
+                    "A.3 540-history: unexpected demoted MainKV page count");
+            if (check_cohort_count) {
+                if (fragmented_device) {
+                    require(demoted_dev_cohorts >= 8,
+                            "A.3 540-history fragmented scenario did not combine multiple cohorts");
+                } else if constexpr (requires {
+                                         session.build_host_release_measure_table(
+                                             std::declval<const models::context::ReleaseInventory<
+                                                 q4::ContextReleaseSet>&>());
+                                     }) {
+                    require(demoted_dev_cohorts == 1,
+                            "A.3 540-history single-cohort scenario unexpectedly split across cohorts");
+                }
+            }
+            require(session.assess(demand).ready(),
+                    "A.3 540-history: Device demand not ready after demotion");
+            require(session.valid_checkpoint(excluded_cp) &&
+                        session.checkpoint_restore_requirements(excluded_cp).empty(),
+                    "A.3 540-history: excluded checkpoint was modified or evicted");
+            for (const auto h : hot_host) {
+                require(session.valid_checkpoint(h),
+                        "A.3 540-history: HOT/reused Host checkpoint was evicted!");
+            }
+        };
+
+        // Call #1: cold cached_relations_.
+        run_reclaim_once("call1-cold", true);
+        // Re-saturate Device (1 State + 16 MainKV = 2 blocks freed by demoting 32pg -> bind a
+        // 2-block filler: 1 State + 16 MainKV pages = 1024 tokens) and measure warm steady-state
+        // Call #2 (exercises CachedRelations subset-projection hit after Host eviction).
+        auto fill2_base = session.plan_request(CoreFixture::make_prompt(make_unique_seq(1024, 888888)),
+                                               {.requested_output_tokens = 2});
+        const auto fill2_src = session.inspect_source(fill2_base, {});
+        require(fill2_src && session.start_binding(fill2_base, {2}, *fill2_src, nullptr,
+                                                   q4::ExecutionUnitKind::Prefill, 1024),
+                "A.3 540-history: filler2 bind failed");
+        const auto fill2_bound = next<q4::ContextProgress>(session);
+        const auto fill2_seq   = *fill2_bound.sequence;
+        // Re-saturate Host as well only if Call #1 freed excess Host space (only run Call #2 if
+        // both Device and Host are saturated).
+        {
+            models::context::HostWriteRequirements one_pg{.kv_pages = {1}};
+            if (session.assess(demand).status == models::context::ContextAvailability::NeedsReclaim &&
+                !session.can_place_host(one_pg)) {
+                run_reclaim_once("call2-warm", false);
+            }
+        }
+        require(session.abort(fill2_seq).status == rt::ConsumeStatus::Consumed,
+                "A.3 540-history: filler2 abort failed");
+        require(session.abort(fill_seq).status == rt::ConsumeStatus::Consumed,
+                "A.3 540-history: filler abort failed");
+    };
+
+    // 1. Single-cohort 32pg cold headroom (48pg Host victims -> Call #1 expands 1->32pg).
+    run_540_scenario("single-cohort-32pg", ScenarioKind::SingleCohort48Host, 32);
+    // 2. Single-cohort 1->18->32pg headroom tail carry-over (Call #1 1->18pg, Call #2 18->32pg).
+    run_540_scenario("tail-headroom-18to32", ScenarioKind::TailHeadroom18to32, 32);
+    // 3. Fragmented 6..12pg cohorts (P5 saturated sort + Host-loss LB + Loop C binary search).
+    run_540_scenario("fragmented-multi-cohort", ScenarioKind::FragmentedMultiCohort, 24);
+}
 } // namespace
 
 int main(int argc, char** argv) {
     try {
         require(argc == 2, "expected a synthetic definition path");
-        work_contract();
         const artifact::Reader reader(argv[1]);
         const auto definition = q4::read_definition(reader);
+        work_contract();
         mixed_session(definition);
         discovered_prefix_gate_follows_inserted_points(definition);
+        hidden_capture_accumulates_windows(definition);
+        dflash2_kv_copied_on_fork_and_device_capture(definition);
+        intra_message_shared_prefix_discovery(definition);
+        one_hit_structural_admission_preserves_turn_chain(definition);
+        single_flight_prefix_warming(definition);
+        qwen4_exp_main_kv_demotion_zero_collateral_mtp(definition);
+        qwen4_exp_execution_headroom_batching_and_capture_exactness(definition);
+        qwen4_exp_valid_demotion_non_catalog_holders_and_foreign_catalog(definition);
+        qwen4_exp_state_shortage_hot_state_uses_cold_partial_main_kv_donors(definition);
+        qwen4_exp_a3_540_history_saturated_host_reclaim_admit(definition);
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

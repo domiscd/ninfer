@@ -4,7 +4,9 @@
 #include "ninfer/ops/indexing.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
+#include <limits>
 
 namespace ninfer::models::qwen4_exp::detail {
 
@@ -45,18 +47,25 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
     };
     const auto batch = frame.sequence ? 1U : frame.physical.rows;
     std::memset(resources.ingress().data, 0, buffers.ingress.bytes);
+    auto* overlay_dst = static_cast<ops::RowOverlayBinding*>(host_tensor(io.row_overlays).data);
     for (std::size_t b = 0; b < batch; ++b) {
         offsets(io.source_offsets)[b]      = -1;
         offsets(io.destination_offsets)[b] = -1;
         offsets(io.raw_tail_offsets)[b]    = -1;
         host(io.main_tables)[b]            = -1;
         host(io.count_slots)[b]            = -1;
+        overlay_dst[b]                     = ops::RowOverlayBinding{};
     }
     frame.visible               = 1;
     std::uint32_t active_tokens = 0;
     for (std::size_t b = 0; b < rows.size(); ++b) {
         host(io.live_rows)[b]     = 1;
         const auto& row           = rows[b];
+        host(buffers.penalty_flags)[b] =
+            row.sampling.presence_penalty || row.sampling.frequency_penalty ||
+                    row.sampling.repetition_penalty != 1.0F
+                ? 1
+                : 0;
         const auto valid          = frame.verify ? frame.verify->extents[b] + 1 : row.ids.size();
         host(io.valid_columns)[b] = valid;
         active_tokens += valid;
@@ -67,9 +76,12 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
         host(io.base_positions)[b]     = row.main_frontier;
         host(io.record_offsets)[b]     = 0;
         host(io.sampling_positions)[b] = row.sampling_position;
+        overlay_dst[b]                 = row.overlay;
         if (!frame.sequence) host(buffers.anchors)[b] = row.ids.front();
+        if (buffers.speculative && !frame.sequence)
+            host(buffers.speculative->extents)[b] = frame.verify ? frame.verify->extents[b] : 0;
         if (buffers.mtp && !frame.sequence) {
-            host(buffers.mtp->extents)[b] = frame.verify ? frame.verify->extents[b] : 0;
+            host(buffers.mtp->frontiers)[b] = row.mtp_frontier;
             host(buffers.mtp->draft_steps.front().table_rows)[b] = row.mtp_table.index;
             std::copy(row.previous_rope.begin(), row.previous_rope.end(),
                       host(buffers.mtp->previous_rope) + 3 * b);
@@ -99,8 +111,8 @@ void RankProgramImpl::prepare_main_inputs(std::span<const WorkRow> rows, std::ui
         upload(io.ids, tokens * batch * sizeof(TokenId));
         upload(io.positions, tokens * batch * sizeof(std::int32_t));
         upload(io.rope_positions, tokens * batch * 3 * sizeof(std::int32_t));
-        upload(io.live_rows, io.sampling_positions.region.offset +
-                                 io.sampling_positions.region.bytes - io.live_rows.region.offset);
+        upload(io.live_rows, io.row_overlays.region.offset + io.row_overlays.region.bytes -
+                                 io.live_rows.region.offset);
     }
     if (buffers.sampling) {
         auto* configs = static_cast<ops::SamplingConfig*>(host_tensor(*buffers.sampling).data);
@@ -147,11 +159,13 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLay
     auto table_rows       = i32(io.table_rows);
     auto sources          = host.operator()<std::int64_t>(io.source_offsets);
     auto destinations     = host.operator()<std::int64_t>(io.destination_offsets);
+    auto* overlay_dst     = static_cast<ops::RowOverlayBinding*>(host_tensor(io.row_overlays).data);
     const auto rank       = parameters.profile->local.rank;
     std::uint32_t visible = 1;
     std::int32_t column   = 0;
     for (std::size_t s = 0; s < members.size(); ++s) {
         const auto& row   = f.rows[members[s]];
+        overlay_dst[s]    = row.overlay;
         const auto skip   = history && row.main_frontier == 0 ? 1U : 0U;
         const auto first  = history ? row.mtp_frontier : row.main_frontier;
         const auto length = static_cast<std::uint32_t>(row.ids.size()) - skip;
@@ -201,7 +215,45 @@ execution::BatchView RankProgramImpl::prepare_packed_inputs(const PackedInputLay
             .record_offsets      = ragged.cu_seqlens.slice(0, 0, 1),
             .max_visible_tokens  = visible,
             .live_rows           = {},
-            .active_tokens       = static_cast<std::uint32_t>(tokens)};
+            .active_tokens       = static_cast<std::uint32_t>(tokens),
+            .row_overlays        = device_tensor(io.row_overlays)};
+}
+
+PrefillGraphSupport RankProgramImpl::prefill_graph_support() const noexcept {
+    return {.cuda_graph         = shape.cuda_graph && !prefill_graph_env_disabled(),
+            .generation_purpose = shape.purpose == EnginePurpose::Generation &&
+                                  resources.buffers().packed_main.has_value(),
+            .device_ple         = !host_ple && resources.buffers().ple_embedding.has_value(),
+            .resident_experts   = !resources.experts,
+            .single_rank        = !parallel,
+            .prefill_chunk      = shape.prefill_chunk,
+            .max_context        = shape.max_context};
+}
+
+PrefillGraphSuite::Entry* RankProgramImpl::select_prefill_graph() noexcept {
+    if (!compute || !prefill_graphs) return nullptr;
+    const auto& f       = *compute;
+    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+    const bool any_subspace = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.subspace_slot >= 0 && r.overlay.subspace_scale != 0.0F;
+    });
+    const bool any_lora = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.lora_slot >= 0 && r.overlay.lora_scale != 0.0F;
+    });
+    const PrefillGraphRequest request{
+        .graphs_ready      = prefill_graphs != nullptr && prefill_graphs->graph_count() > 0,
+        .is_prefill        = forward != nullptr && forward->kind == ForwardKind::Prefill,
+        .packed_mode       = f.packed.has_value(),
+        .host_ple          = host_ple != nullptr,
+        .offloaded_experts = resources.experts != nullptr,
+        .parallel          = parallel.has_value(),
+        .any_subspace      = any_subspace,
+        .any_lora          = any_lora,
+        .segments = f.packed ? static_cast<std::uint32_t>(f.packed->segments.size()) : 0U,
+        .tokens   = f.tokens,
+        .visible  = f.batch.max_visible_tokens};
+    const auto key = select_prefill_graph_key(request, prefill_graphs->widths(), shape.max_context);
+    return key ? prefill_graphs->find(*key) : nullptr;
 }
 
 void RankProgramImpl::prepare_packed_prefill() {
@@ -226,7 +278,8 @@ void RankProgramImpl::prepare_packed_prefill() {
     const auto layout = packed_input_view(*resources.buffers().packed_main, dimension(f.tokens),
                                           dimension(packed.segments.size()));
     f.batch = prepare_packed_inputs(layout, packed.segments, f.tokens, false, packed.ragged);
-    if (!host_ple) prepare_packed_device_ple(layout);
+    f.prefill_graph = select_prefill_graph();
+    if (!host_ple && !f.prefill_graph) prepare_packed_device_ple(layout);
     prepare_main();
     request_decision();
 }
@@ -255,14 +308,15 @@ void RankProgramImpl::prepare_forward() {
         request_decision();
         return;
     }
-    auto& inputs = input_rows;
-    for (std::size_t b = 0; b < f.rows.size(); ++b) {
-        const auto& row = f.rows[b];
-        inputs[b] = {{row.member.sequence.value, row.member.sequence.generation, row.main_frontier,
-                      row.ple_raw_tail},
-                     row.ids};
-    }
-    if (host_ple) {
+    // Graph dispatch admits known IDs at the captured handoff, before or within the target.
+    if (host_ple && (!f.graph_route || f.sequence)) {
+        auto& inputs = input_rows;
+        for (std::size_t b = 0; b < f.rows.size(); ++b) {
+            const auto& row = f.rows[b];
+            inputs[b] = {{row.member.sequence.value, row.member.sequence.generation,
+                          row.main_frontier, row.ple_raw_tail},
+                         row.ids};
+        }
         f.ple = host_ple->try_require(f.request.ticket, f.tokens, f.sequence ? 1 : f.physical.rows,
                                       {inputs.data(), f.rows.size()});
         if (!f.ple) return;
@@ -272,6 +326,45 @@ void RankProgramImpl::prepare_forward() {
     if (!host_ple && (!f.graph_route || f.sequence)) prepare_device_ple(f.batch);
     prepare_main();
     request_decision();
+}
+
+std::optional<cudaAccessPolicyWindow>
+RankProgramImpl::compute_gdn_l2_window(std::span<const WorkRow> rows) const {
+    if (!l2_persistence_enabled || rows.empty() || rows.size() > 2) return {};
+    const auto max_persisting = device.max_persisting_l2_cache_size();
+    const auto max_window     = device.max_access_policy_window_size();
+    const auto budget         = std::min(max_persisting, max_window);
+    if (budget == 0) return {};
+    const auto recurrent  = resources.states->gdn().all_layers_view().recurrent;
+    const auto rec_offset = recurrent.field.tensor.region.offset;
+    const auto rec_bytes =
+        static_cast<std::size_t>(recurrent.field.layer_stride) * recurrent.field.layers;
+    if (rec_bytes == 0 || rec_bytes > budget) return {};
+    const auto base_addr =
+        reinterpret_cast<std::uintptr_t>(resources.states->storage().backing().data);
+    const auto rank   = parameters.profile->local.rank;
+    std::uintptr_t lo = std::numeric_limits<std::uintptr_t>::max();
+    std::uintptr_t hi = 0;
+    for (const auto& row : rows) {
+        const auto src_offset = row.states.at(rank).source;
+        const auto begin      = base_addr + static_cast<std::uintptr_t>(src_offset) + rec_offset;
+        const auto end        = begin + rec_bytes;
+        lo                    = std::min(lo, begin);
+        hi                    = std::max(hi, end);
+    }
+    if (hi <= lo || (hi - lo) > budget) return {};
+    return cudaAccessPolicyWindow{reinterpret_cast<void*>(lo), hi - lo, 1.0F,
+                                  cudaAccessPropertyPersisting, cudaAccessPropertyStreaming};
+}
+
+void RankProgramImpl::apply_gdn_l2_persistence(
+    const std::optional<cudaAccessPolicyWindow>& window) {
+    if (window && window->num_bytes > 0) {
+        device.set_persisting_l2_cache_size(window->num_bytes);
+        device.set_stream_access_policy_window(*window);
+    } else {
+        device.reset_stream_access_policy_window();
+    }
 }
 
 void RankProgramImpl::prepare_main() {
@@ -285,9 +378,11 @@ void RankProgramImpl::prepare_main() {
                                    .partition(t, parameters.profile->local.rank)
                              : TokenPartition(t * batch);
     if (f.verify) {
-        const auto channels = dimension(parameters.profile->config.text.residual_width());
-        f.sample            = packed_tensor(layout.pending_sample, {hidden, t, batch});
-        f.conditioning      = packed_tensor(*layout.pending_conditioning, {channels, t, batch});
+        f.sample = packed_tensor(layout.pending_sample, {hidden, t, batch});
+        if (layout.pending_conditioning) {
+            const auto channels = dimension(parameters.profile->config.text.residual_width());
+            f.conditioning      = packed_tensor(*layout.pending_conditioning, {channels, t, batch});
+        }
     } else {
         f.sample = f.sequence ? device_tensor(layout.prefill_sample).slice(1, 0, columns.padded)
                               : packed_tensor(layout.pending_sample, {hidden, t, batch});
@@ -313,8 +408,15 @@ void RankProgramImpl::prepare_main() {
             }
         }
     }
+    const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
+    const bool need_dflash_context = !forward || forward->need_speculative_context;
+    f.features = parameters.draft && need_dflash_context &&
+                         !std::holds_alternative<ScoreWork>(f.request.work.operation)
+                     ? draft_features(f.batch)
+                     : Tensor{};
     if (f.sequence) {
-        if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation))
+        apply_gdn_l2_persistence(std::nullopt);
+        if (forward)
             f.visual = prepare_vision(forward->visual, f.rows.front().main_frontier, f.tokens);
         prefill_timer.start();
         f.timer_started = true;
@@ -326,29 +428,68 @@ void RankProgramImpl::prepare_main() {
         for (auto extent : f.verify->extents) f.attention.valid_positions += extent + 1;
     else
         for (const auto& row : f.rows) f.attention.valid_positions += row.ids.size();
+    const auto l2_window = f.sequence ? std::optional<cudaAccessPolicyWindow>{}
+                                      : compute_gdn_l2_window(f.rows);
+    if (!f.sequence) apply_gdn_l2_persistence(l2_window);
+    if (f.prefill_graph) {
+        prefill_graphs->launch(*f.prefill_graph, cuda);
+        f.graph_main = true;
+        f.phase      = ComputePhase::AfterMain;
+        return;
+    }
     if (f.graph_route && !f.sequence) {
-        const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation);
-        const auto& route   = *f.graph_route;
-        f.graph             = &graphs->target(route);
-        f.target_replay     = {.bucket        = ops::select_context_bucket(f.visible),
-                               .head          = f.verify || forward->sample != SampleKind::None,
-                               .active_tokens = dimension(f.batch.active_tokens)};
+        const auto& route      = *f.graph_route;
+        f.graph                = &f.active_graphs->target(route);
+        f.target_replay        = {.bucket        = ops::select_context_bucket(f.visible),
+                                  .head          = f.verify || forward->sample != SampleKind::None,
+                                  .active_tokens = dimension(f.batch.active_tokens)};
+        const bool constrained = std::ranges::any_of(f.rows, &WorkRow::constrained);
+        if (f.target_replay.head && !f.first_sample && !constrained &&
+            f.graph->supports_decision()) {
+            request_decision();
+            install_sampling(f.verify.has_value());
+            f.target_replay.decision = true;
+        }
         if (!host_ple) {
+            const bool mtp_aligned = std::ranges::all_of(f.rows, [](const WorkRow& row) {
+                return row.mtp_frontier == (row.main_frontier ? row.main_frontier - 1 : 0);
+            });
+            f.optimistic_commit =
+                f.target_replay.decision && shape.draft_tokens > 0 &&
+                ((parameters.mtp.has_value() && mtp_aligned) || parameters.draft.has_value());
+            *static_cast<std::int32_t*>(host_tensor(layout.optimistic_commit_enabled).data) =
+                f.optimistic_commit ? 1 : 0;
             if (f.verify) {
-                f.target_replay.readback = std::ranges::any_of(f.rows, &WorkRow::constrained);
-                const ProposalReplay proposal{.buckets = f.draft_buckets};
-                if (graphs->topology() == ProposalTopology::SplitProposal)
-                    graphs->launch_proposal(route, proposal);
+                f.target_replay.readback = constrained;
+                const bool mtp_lookup =
+                    parameters.mtp.has_value() &&
+                    !std::get<MtpWork>(f.request.work.operation).lookup_drafts.empty();
+                const ProposalReplay proposal{.buckets = f.draft_buckets, .lookup = mtp_lookup};
+                if (f.active_graphs->topology() == ProposalTopology::SplitProposal)
+                    f.active_graphs->launch_proposal(route, proposal);
                 else
                     f.target_replay.proposal = proposal;
             }
-            (void)graphs->start_target(route, f.target_replay);
+            const auto progress = f.active_graphs->start_target(route, f.target_replay);
             request_decision();
             f.graph_main = true;
-            f.phase      = ComputePhase::AfterMain;
+            f.phase      = progress == TargetProgress::Complete ? ComputePhase::AfterMain
+                                                                : ComputePhase::Suffix;
         } else {
-            gpu_timer.begin_target();
-            if (f.graph->hook_layer()) {
+            f.graph_main = !resources.experts;
+            if (!f.graph_main) gpu_timer.begin_target();
+            if (f.verify && f.active_graphs->topology() == ProposalTopology::FusedMtpPrefix) {
+                f.target_replay.proposal = {.buckets = f.draft_buckets, .slot = f.ple->slot};
+                (void)f.active_graphs->start_target(route, f.target_replay);
+                for (std::uint32_t step = 0; step < route.mtp_steps; ++step)
+                    host_ple->append_submitted(*f.ple, f.verify->extents, step);
+                auto& valid = valid_rows;
+                for (std::size_t b = 0; b < f.rows.size(); ++b)
+                    valid[b] = f.verify->extents[b] + 1;
+                host_ple->seal(*f.ple, {valid.data(), f.rows.size()});
+                host_ple->progress();
+                f.phase = ComputePhase::AwaitPle;
+            } else if (f.graph->hook_layer()) {
                 f.graph->begin_prefix(cuda, f.target_replay);
                 f.phase = ComputePhase::Prefix;
             } else {
@@ -359,6 +500,29 @@ void RankProgramImpl::prepare_main() {
     }
     if (!f.sequence) gpu_timer.begin_target();
     const auto records = f.sequence ? Resources::MainRecords{} : resources.main_records(t, batch);
+    bind_hidden_taps();
+    const bool any_subspace = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.subspace_slot >= 0 && r.overlay.subspace_scale != 0.0F;
+    });
+    const bool any_lora = std::ranges::any_of(f.rows, [](const WorkRow& r) {
+        return r.overlay.lora_slot >= 0 && r.overlay.lora_scale != 0.0F;
+    });
+    const auto* subspace_slots =
+        parameters.model.overlays() ? parameters.model.overlays()->subspace_device_slots() : nullptr;
+    const auto* lora_slots =
+        parameters.model.overlays() ? parameters.model.overlays()->lora_device_slots() : nullptr;
+    const SubspaceLayerPlan subspace_plan =
+        any_subspace && parameters.model.overlays()
+            ? parameters.model.overlays()->subspace_layer_plan()
+            : SubspaceLayerPlan{};
+    const LoraLayerPlan lora_plan =
+        any_lora && parameters.model.overlays()
+            ? parameters.model.overlays()->lora_layer_plan()
+            : LoraLayerPlan{};
+    const HiddenStateTapPoint tap_point =
+        (forward && forward->readout) ? forward->readout->hidden_tap_point
+                                      : HiddenStateTapPoint::PostLayer;
+    const Tensor overlay_masks = device_tensor(layout.overlay_expert_masks);
     const execution::TextExecution execution{resources.workspace,
                                              *resources.states,
                                              *resources.main,
@@ -368,7 +532,17 @@ void RankProgramImpl::prepare_main() {
                                              records.ple,
                                              route_trace ? &*route_trace : nullptr,
                                              parallel ? &*parallel : nullptr,
-                                             parallel && !host_ple ? &ple_ready : nullptr};
+                                             parallel && !host_ple ? &ple_ready : nullptr,
+                                             f.hidden_taps,
+                                             tap_point,
+                                             f.features,
+                                             subspace_slots,
+                                             overlay_masks,
+                                             any_subspace,
+                                             subspace_plan,
+                                             lora_slots,
+                                             any_lora,
+                                             lora_plan};
     execution::StateUpdate update = execution::StepUpdate{};
     if (f.verify)
         update.emplace<execution::VerifyRecords>(resources.replay(t).records);
@@ -387,7 +561,12 @@ void RankProgramImpl::prepare_main() {
 bool RankProgramImpl::advance_layers(std::uint32_t end) {
     auto& f = *compute;
     std::optional<nvtx::ScopedRange> range;
-    if (f.verify) range.emplace(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp);
+    if (f.verify) {
+        if (parameters.draft)
+            range.emplace(nvtx::Name::DecodeDFlashTarget, nvtx::Category::DFlash);
+        else
+            range.emplace(nvtx::Name::DecodeMtpTarget, nvtx::Category::Mtp);
+    }
     while (f.layer < end) {
         if (!f.run->advance_layer(f.layer)) return false;
         ++f.layer;
@@ -400,16 +579,29 @@ void RankProgramImpl::after_main() {
     if (!f.sequence && !f.graph_main) gpu_timer.end_target();
     f.run.reset();
     if (route_trace && f.tokens && !std::holds_alternative<ScoreWork>(f.request.work.operation))
-        route_trace->download_text(static_cast<int>(f.tokens * f.rows.size()), cuda.stream());
+        route_trace->download_text(
+            static_cast<int>(f.packed ? f.tokens : f.tokens * f.rows.size()), cuda.stream());
     enqueue_prompt_readout();
-    const auto* source    = std::get_if<ForwardWork>(&f.request.work.operation);
-    const bool mtp_decode = parameters.mtp && source && source->kind == ForwardKind::Ordinary;
+    const auto* source     = std::get_if<ForwardWork>(&f.request.work.operation);
+    const bool spec_decode = shape.draft_tokens && source && source->kind == ForwardKind::Ordinary;
     if (f.packed) {
-        ops::scatter_ragged_last_columns(
-            f.sample.slice(1, 0, f.tokens), f.packed->ragged,
-            resources.states->sample_hidden(f.batch.destination_offsets), cuda);
+        if (!f.prefill_graph) {
+            ops::scatter_ragged_last_columns(
+                f.sample.slice(1, 0, f.tokens), f.packed->ragged,
+                resources.states->sample_hidden(f.batch.destination_offsets), cuda);
+        }
         if (parameters.mtp) align_packed_mtp();
-    } else if (!f.verify && !mtp_decode) {
+        if (parameters.draft && f.tokens && source && source->need_speculative_context) {
+            if (f.packed->ragged.num_seqs() == 1)
+                append_dflash_context(f.batch, f.batch.valid_columns, {f.tokens, f.tokens});
+            else
+                append_packed_dflash_context(*f.packed);
+        }
+    } else if (!f.verify && !spec_decode) {
+        if (parameters.draft && f.tokens && (!source || source->need_speculative_context) &&
+            !std::holds_alternative<ScoreWork>(f.request.work.operation))
+            append_dflash_context(f.batch, f.batch.valid_columns,
+                                  {f.sequence ? f.tokens : 0U, f.tokens});
         if (parameters.mtp)
             align_mtp(f.rows, f.tokens, f.previous_conditioning, f.conditioning, f.visual);
         if (f.sequence) {
@@ -418,7 +610,7 @@ void RankProgramImpl::after_main() {
                 f.rows[0].states.at(parameters.profile->local.rank).destination);
             copy_bytes_async({destination.data, destination.bytes(), cuda.device()},
                              {last.data, last.bytes(), cuda.device()}, cuda);
-        } else {
+        } else if (!(f.graph && !resources.experts)) {
             auto sample =
                 f.sample.view({dimension(parameters.profile->config.text.hidden),
                                static_cast<std::int32_t>(f.sequence ? 1 : f.physical.rows)});
@@ -427,15 +619,12 @@ void RankProgramImpl::after_main() {
         }
     }
     if (f.timer_started) prefill_timer.record_stop();
-    if (const auto* forward = std::get_if<ForwardWork>(&f.request.work.operation)) {
-        if (forward->sample == SampleKind::None) {
-            gpu_timer.record_result();
-            compute_done.record(cuda.stream());
-            f.phase = ComputePhase::AwaitResult;
-            return;
-        }
-    }
-    if (std::holds_alternative<ScoreWork>(f.request.work.operation)) {
+    if (f.target_replay.decision || (source && source->sample == SampleKind::None)) {
+        if (f.target_replay.decision) enqueue_round_readout();
+        gpu_timer.record_result();
+        compute_done.record(cuda.stream());
+        f.phase = ComputePhase::AwaitResult;
+    } else if (std::holds_alternative<ScoreWork>(f.request.work.operation)) {
         gpu_timer.record_result();
         compute_done.record(cuda.stream());
         f.phase = ComputePhase::Score;
@@ -501,31 +690,52 @@ void RankProgramImpl::request_decision() {
 }
 
 void RankProgramImpl::install_sampling(bool speculative) {
+    (void)speculative;
     auto& f             = *compute;
     const auto& buffers = resources.buffers();
     const auto batch    = f.packed ? f.packed->sampled_members.size() : f.rows.size();
     const auto member   = [&](std::size_t slot) {
         return f.packed ? std::size_t(f.packed->sampled_members[slot]) : slot;
     };
-    const auto words = (parameters.profile->public_tokens + 31) / 32;
-    const auto width = speculative ? f.verify->width : 1;
-    auto* masks      = static_cast<std::uint32_t*>(resources.sampling_ingress().data);
+    const auto words     = (parameters.profile->public_tokens + 31) / 32;
+    const auto max_width = static_cast<std::size_t>(buffers.grammar_masks->shape[1]);
+    auto* masks          = static_cast<std::uint32_t*>(resources.sampling_ingress().data);
     f.dead_positions.assign(f.rows.size(), 0);
+    f.row_mask_modes.assign(batch, models::GrammarMaskMode::Unconstrained);
+    std::vector<ops::SamplingMask> row_masks(batch);
+    bool any_constrained = false;
     runtime::DecisionConsumed consumed{f.request.ticket, f.decision->stage, {}};
     for (std::size_t b = 0; b < batch; ++b) {
         const auto m = member(b);
         if (f.rows[m].constrained) {
+            any_constrained  = true;
             const auto found = std::find_if(f.decision->rows.begin(), f.decision->rows.end(),
                                             [&](const auto& row) { return row.member == m; });
             if (found == f.decision->rows.end())
                 throw std::logic_error("missing sampling mask row");
-            auto* destination = masks + b * width * words;
-            std::copy(found->words.begin(), found->words.end(), destination);
-            auto mask = device_tensor(*buffers.grammar_masks).slice(2, b, 1);
-            copy_bytes_async({mask.data, found->words.size() * 4, cuda.device()},
-                             {destination, found->words.size() * 4, Device::cpu(), true}, cuda);
+            auto device_row = device_tensor(*buffers.grammar_masks).slice(2, b, 1);
+            auto* host_row  = masks + b * max_width * words;
+            const auto applied = mask_cache.apply(
+                b, *found, static_cast<const std::uint32_t*>(device_row.data), words,
+                [&](std::size_t start_pos, std::size_t count, std::span<const std::uint32_t> src) {
+                    auto* dst_host = host_row + start_pos * words;
+                    std::copy(src.begin(), src.end(), dst_host);
+                    auto dst_dev = device_row.slice(1, static_cast<int>(start_pos),
+                                                    static_cast<int>(count));
+                    copy_bytes_async({dst_dev.data, src.size_bytes(), cuda.device()},
+                                     {dst_host, src.size_bytes(), Device::cpu(), true}, cuda);
+                },
+                [&](std::size_t start_pos, std::size_t count) {
+                    auto dst_dev = device_row.slice(1, static_cast<int>(start_pos),
+                                                    static_cast<int>(count));
+                    CUDA_CHECK(cudaMemsetAsync(dst_dev.data, 0xFF,
+                                               count * words * sizeof(std::uint32_t),
+                                               cuda.stream()));
+                });
+            f.row_mask_modes[b] = applied.mode;
+            row_masks[b]        = applied.mask;
             f.dead_positions[m] = found->dead_positions;
-            consumed.rows.push_back({static_cast<std::uint32_t>(m), found->words.size() * 4});
+            consumed.rows.push_back({static_cast<std::uint32_t>(m), applied.uploaded_bytes});
         }
     }
     if (!consumed.rows.empty()) events.emplace_back(std::move(consumed));
@@ -555,10 +765,7 @@ void RankProgramImpl::install_sampling(bool speculative) {
                     device_tensor(*buffers.prompt_presence)
                         .slice(1, row.member.residency.lane.value, 1)
                         .data);
-            if (row.constrained)
-                configs[b].mask = {static_cast<const std::uint32_t*>(
-                                       device_tensor(*buffers.grammar_masks).slice(2, b, 1).data),
-                                   static_cast<int>(words)};
+            if (row.constrained) configs[b].mask = row_masks[b];
             positions[b] = row.sampling_position;
             static_cast<int*>(host_tensor(buffers.batch.count_slots).data)[b] =
                 row.member.residency.lane.value;
@@ -582,6 +789,24 @@ void RankProgramImpl::install_sampling(bool speculative) {
                                                   buffers.batch.sampling_positions.region.bytes -
                                                   buffers.batch.count_slots.region.offset);
         }
+    } else if (any_constrained && buffers.sampling) {
+        // Stage updated SamplingConfig masks in the dedicated sampling_ingress tail (disjoint from
+        // resources.ingress(), which the target graph's install_decode DMA may still read) and
+        // enqueue before decide() on the same stream.
+        const auto mask_bytes =
+            (resources.plan.persistent.buffers.grammar_masks->region.bytes + 255U) &
+            ~std::size_t{255};
+        auto* staged = reinterpret_cast<ops::SamplingConfig*>(
+            static_cast<std::byte*>(resources.sampling_ingress().data) + mask_bytes);
+        const auto* base =
+            static_cast<const ops::SamplingConfig*>(host_tensor(*buffers.sampling).data);
+        std::copy_n(base, batch, staged);
+        for (std::size_t b = 0; b < batch; ++b) {
+            if (f.rows[member(b)].constrained) staged[b].mask = row_masks[b];
+        }
+        const auto bytes = batch * sizeof(ops::SamplingConfig);
+        copy_bytes_async({device_tensor(*buffers.sampling).data, bytes, cuda.device()},
+                         {staged, bytes, Device::cpu(), true}, cuda);
     }
 }
 
@@ -595,10 +820,11 @@ void RankProgramImpl::prepare_decision() {
                           : f.sequence ? 1
                                        : dimension(f.physical.rows);
     if (f.graph && !f.first_sample) {
-        graphs->decide(*f.graph_route);
+        if (!f.target_replay.decision) f.active_graphs->decide(*f.graph_route);
     } else {
         if (f.verify) {
-            accept_forward(batch, f.verify->width);
+            const auto& work = std::get<MtpWork>(f.request.work.operation);
+            accept_forward(batch, f.verify->width, dimension(work.speculative->head_columns));
         } else {
             if (f.first_sample) {
                 Tensor sample;

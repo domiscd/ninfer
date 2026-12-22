@@ -5,6 +5,12 @@
 
 namespace ninfer::ops {
 
+/** Weightless RMS norm over width D, contiguous BF16 [D,M]. D is a multiple of 8.
+ * Uses FP32 reduction. Input and output may alias exactly or be disjoint.
+ * No auxiliary storage. Empty batches perform no device work. */
+void unweighted_rmsnorm(const Tensor& x, float epsilon, Tensor& out, CudaExecutionView execution);
+
+
 /**
  * Applies RMSNorm over the fastest dimension D=ne[0]. For each logical row r:
  *
@@ -26,6 +32,22 @@ void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset,
              CudaExecutionView execution);
 void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset, Tensor& out,
              Tensor& inverse, CudaExecutionView execution);
+
+/**
+ * Pre-scaled RMSNorm over ne[0] = D:
+ *
+ *   s[d,r]     = FP32(x[d,r]) * input_scale
+ *   inv_r      = 1 / sqrt((1/D) * sum_d s[d,r]^2 + eps)
+ *   gain[d]    = unit_offset ? 1 + weight[d] : weight[d]
+ *   ideal[d,r] = s[d,r] * inv_r * gain[d].
+ *
+ * No intermediate BF16 rounding occurs between scaling by input_scale and the RMS reduction.
+ * `input_scale` must be finite; `eps` must be positive and finite. `out` may either be disjoint
+ * from `x` or exactly alias `x` (same address, shape, and strides); overlapping `weight` is
+ * forbidden. Other operand, alignment, empty-shape, and zero-workspace rules match rmsnorm().
+ */
+void rmsnorm(const Tensor& x, const Tensor& weight, float eps, bool unit_offset, float input_scale,
+             Tensor& out, CudaExecutionView execution);
 
 /**
  * Applies RMS normalization over ne[0] and an elementwise SiLU gate. For each logical row r:

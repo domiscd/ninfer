@@ -3,7 +3,7 @@
 
 namespace ninfer::ops::detail::topk_keys {
 Plan select(QType type, int rows, int k, LinearPolicy policy, int columns) {
-    if (!valid_linear_policy(policy) || columns < 1 || columns > kLinearTopKMaxChunkColumns)
+    if (!valid_linear_policy(policy) || columns < 1 || columns > kLinearTopKKeysMaxChunkColumns)
         throw std::invalid_argument("linear_topk keys: invalid policy or internal extent");
 #if NINFER_TARGET_SPARK
     if (rows == 77440 && k == 4096) {

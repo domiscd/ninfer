@@ -4,7 +4,10 @@
 #include "serve/device_snapshot_cache.h"
 #include "serve/http_transport.h"
 #include "serve/llamacpp_props.h"
+#include "serve/ollama_embed.h"
 #include "serve/openai_common.h"
+#include "serve/openai_embeddings.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/request_log.h"
 #include "serve/ninfer_rerank.h"
 #include "serve/typesafe_systemone.h"
@@ -63,6 +66,24 @@ bool is_openai_path(std::string_view path) {
 
 bool is_systemone_path(std::string_view path) {
     return path == "/v1/systemone" || path == "/systemone";
+}
+
+bool is_ollama_path(std::string_view path) { return path == "/api/embed"; }
+
+void write_ollama_error(httplib::Response& response, const ApiError& error) {
+    response.status = error.status;
+    response.set_content(make_ollama_error_body(error), "application/json");
+}
+
+ApiError unsupported_endpoint_error(bool server_is_embedding) {
+    ApiError error;
+    error.status  = 400;
+    error.type    = "invalid_request_error";
+    error.code    = "unsupported_endpoint";
+    error.message = server_is_embedding
+                        ? "this server is serving an embedding model; use /v1/embeddings or /api/embed"
+                        : "this server is serving a generation model; embedding endpoints require an embedding model";
+    return error;
 }
 
 void ensure_http_request_id(const httplib::Request& request, httplib::Response& response) {
@@ -142,7 +163,13 @@ bool report_has_activity(const ThroughputReport& report) {
 
 const char* endpoint_name(std::string_view path) noexcept {
     if (path == "/v1/chat/completions") { return "openai_chat_completions"; }
+    if (path == "/v1/embeddings") { return "openai_embeddings"; }
+    if (path == "/api/embed") { return "ollama_embed"; }
     if (path == "/v1/hidden_states") { return "ninfer_hidden_states"; }
+    if (path == "/v1/overlays/patch-ple") { return "ninfer_overlays_patch_ple"; }
+    if (path == "/admin/overlays" || path.starts_with("/admin/overlays/")) {
+        return "ninfer_admin_overlays";
+    }
     if (path == "/v1/score") { return "ninfer_score"; }
     if (path == "/v1/rerank") { return "ninfer_rerank"; }
     if (path == "/v1/systemone" || path == "/systemone") { return "typesafe_systemone"; }
@@ -189,6 +216,8 @@ void write_route_error(const httplib::Request& request, httplib::Response& respo
         write_anthropic_error(response, error, response.get_header_value("request-id"));
     } else if (is_systemone_path(request.path)) {
         write_typesafe_error(response, error);
+    } else if (is_ollama_path(request.path)) {
+        write_ollama_error(response, error);
     } else {
         write_openai_error(response, error);
     }
@@ -218,6 +247,8 @@ void write_authentication_failure(std::string_view path, httplib::Response& resp
     // object for both a missing and a wrong key.
     if (path.rfind("/v1/messages", 0) == 0) {
         write_anthropic_error(response, error, new_anthropic_request_id());
+    } else if (is_ollama_path(path)) {
+        write_ollama_error(response, error);
     } else {
         write_openai_error(response, error);
     }
@@ -430,6 +461,12 @@ void HttpServer::run_stats_reporter() {
         std::uint64_t load = 0;
     };
     const auto sample = [this]() -> std::optional<Sample> {
+        if (purpose_ == EnginePurpose::Embedding) {
+            const auto model = embedding_residency_->peek();
+            if (!model) return std::nullopt;
+            return Sample{.snapshot = embedding_service_->snapshot(),
+                          .load     = embedding_residency_->status().loads};
+        }
         const auto model = residency_->peek();
         if (!model) return std::nullopt;
         return Sample{.snapshot = service_->snapshot(), .load = residency_->status().loads};
@@ -528,6 +565,8 @@ void HttpServer::register_routes() {
                     write_anthropic_error(res, e.error(), res.get_header_value("request-id"));
                 } else if (is_systemone_path(req.path)) {
                     write_typesafe_error(res, e.error());
+                } else if (is_ollama_path(req.path)) {
+                    write_ollama_error(res, e.error());
                 } else {
                     write_openai_error(res, e.error());
                 }
@@ -547,6 +586,12 @@ void HttpServer::register_routes() {
                     error.type    = "internal_error";
                     error.message = e.what();
                     write_typesafe_error(res, error);
+                } else if (is_ollama_path(req.path)) {
+                    ApiError error;
+                    error.status  = 500;
+                    error.type    = "internal_error";
+                    error.message = e.what();
+                    write_ollama_error(res, error);
                 } else {
                     write_exception(res, e);
                 }
@@ -563,6 +608,8 @@ void HttpServer::register_routes() {
                     write_anthropic_error(res, error, res.get_header_value("request-id"));
                 } else if (is_systemone_path(req.path)) {
                     write_typesafe_error(res, error);
+                } else if (is_ollama_path(req.path)) {
+                    write_ollama_error(res, error);
                 } else {
                     write_openai_error(res, error);
                 }
@@ -576,7 +623,13 @@ void HttpServer::register_routes() {
     server_.Get("/health", [this](const httplib::Request&, httplib::Response& res) {
         nlohmann::json body = residency_json(false);
         bool available      = true;
-        if (const auto model = residency_->peek()) available = service_->is_available();
+        if (purpose_ == EnginePurpose::Embedding) {
+            if (const auto model = embedding_residency_->peek()) {
+                available = embedding_service_->is_available();
+            }
+        } else {
+            if (const auto model = residency_->peek()) available = service_->is_available();
+        }
         body["status"] = available ? "ok" : "unavailable";
         res.status     = available ? 200 : 503;
         res.set_content(body.dump(), "application/json");
@@ -587,7 +640,16 @@ void HttpServer::register_routes() {
     server_.Get("/metrics", [this](const httplib::Request&, httplib::Response& res) {
         std::string body;
         bool resident = false;
-        if (const auto model = residency_->peek()) {
+        if (purpose_ == EnginePurpose::Embedding) {
+            if (const auto model = embedding_residency_->peek()) {
+                resident = true;
+                body     = metrics_.render(observations_.normalize(embedding_service_->snapshot()),
+                                           observations_.snapshot(),
+                                           embedding_service_->is_available());
+            } else {
+                body = metrics_.render(ninfer::EngineSnapshot{}, observations_.snapshot(), false);
+            }
+        } else if (const auto model = residency_->peek()) {
             resident = true;
             body     = metrics_.render(observations_.normalize(service_->snapshot()),
                                        observations_.snapshot(), service_->is_available());
@@ -622,12 +684,45 @@ void HttpServer::register_routes() {
             std::invoke(handler, this, req, res);
         });
     };
-    post("/v1/chat/completions", &HttpServer::handle_chat_completions);
-    post("/v1/hidden_states", &HttpServer::handle_hidden_states);
-    post("/v1/score", &HttpServer::handle_score);
-    post("/v1/rerank", &HttpServer::handle_rerank);
-    post("/v1/systemone", &HttpServer::handle_systemone);
-    post("/systemone", &HttpServer::handle_systemone);
+    const auto post_generation = [this](const std::string& path, auto handler) {
+        handler_authenticated_posts_.insert(path);
+        server_.Post(path, [this, handler](const httplib::Request& req, httplib::Response& res) {
+            if (reject_unauthenticated(req, res)) { return; }
+            if (const std::optional<ApiError> error = unsupported_content_encoding(req)) {
+                write_route_error(req, res, *error);
+                return;
+            }
+            if (purpose_ == EnginePurpose::Embedding) {
+                write_route_error(req, res, unsupported_endpoint_error(true));
+                return;
+            }
+            std::invoke(handler, this, req, res);
+        });
+    };
+    const auto post_embedding = [this](const std::string& path, auto handler) {
+        handler_authenticated_posts_.insert(path);
+        server_.Post(path, [this, handler](const httplib::Request& req, httplib::Response& res) {
+            if (reject_unauthenticated(req, res)) { return; }
+            if (const std::optional<ApiError> error = unsupported_content_encoding(req)) {
+                write_route_error(req, res, *error);
+                return;
+            }
+            if (purpose_ != EnginePurpose::Embedding) {
+                write_route_error(req, res, unsupported_endpoint_error(false));
+                return;
+            }
+            std::invoke(handler, this, req, res);
+        });
+    };
+    post_embedding("/v1/embeddings", &HttpServer::handle_openai_embeddings);
+    post_embedding("/api/embed", &HttpServer::handle_ollama_embed);
+    post_generation("/v1/chat/completions", &HttpServer::handle_chat_completions);
+    post_generation("/v1/hidden_states", &HttpServer::handle_hidden_states);
+    post_generation("/v1/overlays/patch-ple", &HttpServer::handle_patch_ple);
+    post_generation("/v1/score", &HttpServer::handle_score);
+    post_generation("/v1/rerank", &HttpServer::handle_rerank);
+    post_generation("/v1/systemone", &HttpServer::handle_systemone);
+    post_generation("/systemone", &HttpServer::handle_systemone);
     for (const char* path : {"/v1/systemone", "/systemone"}) {
         const auto not_allowed = [](const httplib::Request&, httplib::Response& res) {
             write_typesafe_failure(res, systemone_method_not_allowed());
@@ -637,41 +732,80 @@ void HttpServer::register_routes() {
         server_.Patch(path, not_allowed);
         server_.Delete(path, not_allowed);
     }
-    post("/v1/responses", &HttpServer::handle_responses);
-    post("/v1/responses/input_tokens", &HttpServer::handle_response_input_tokens);
-    post("/v1/responses/compact", &HttpServer::handle_response_compact);
+    post_generation("/v1/responses", &HttpServer::handle_responses);
+    post_generation("/v1/responses/input_tokens", &HttpServer::handle_response_input_tokens);
+    post_generation("/v1/responses/compact", &HttpServer::handle_response_compact);
     server_.Post(R"(/v1/responses/([^/]+)/cancel)",
                  [this](const httplib::Request& req, httplib::Response& res) {
+                     if (purpose_ == EnginePurpose::Embedding) {
+                         write_openai_error(res, unsupported_endpoint_error(true));
+                         return;
+                     }
                      handle_response_cancel(req, res);
                  });
     server_.Get(R"(/v1/responses/([^/]+)/input_items)",
                 [this](const httplib::Request& req, httplib::Response& res) {
+                    if (purpose_ == EnginePurpose::Embedding) {
+                        write_openai_error(res, unsupported_endpoint_error(true));
+                        return;
+                    }
                     handle_response_input_items(req, res);
                 });
     server_.Get(R"(/v1/responses/([^/]+))",
                 [this](const httplib::Request& req, httplib::Response& res) {
+                    if (purpose_ == EnginePurpose::Embedding) {
+                        write_openai_error(res, unsupported_endpoint_error(true));
+                        return;
+                    }
                     handle_response_get(req, res);
                 });
     server_.Delete(R"(/v1/responses/([^/]+))",
                    [this](const httplib::Request& req, httplib::Response& res) {
+                       if (purpose_ == EnginePurpose::Embedding) {
+                           write_openai_error(res, unsupported_endpoint_error(true));
+                           return;
+                       }
                        handle_response_delete(req, res);
                    });
-    post("/v1/messages/count_tokens", &HttpServer::handle_count_tokens);
-    post("/v1/messages", &HttpServer::handle_messages);
+    post_generation("/v1/messages/count_tokens", &HttpServer::handle_count_tokens);
+    post_generation("/v1/messages", &HttpServer::handle_messages);
     server_.Get("/admin/vram", [this](const httplib::Request& req, httplib::Response& res) {
         handle_admin_vram(req, res);
     });
+    post_generation("/admin/vram/release", &HttpServer::handle_admin_vram_release);
+    post_generation("/admin/vram/reclaim", &HttpServer::handle_admin_vram_reclaim);
     server_.Get("/admin/stats", [this](const httplib::Request& req, httplib::Response& res) {
         handle_admin_stats(req, res);
     });
     server_.Get("/admin/experts", [this](const httplib::Request& req, httplib::Response& res) {
+        if (purpose_ == EnginePurpose::Embedding) {
+            write_openai_error(res, unsupported_endpoint_error(true));
+            return;
+        }
         handle_admin_experts(req, res);
     });
-    post("/admin/quiesce", &HttpServer::handle_admin_quiesce);
+    post_generation("/admin/quiesce", &HttpServer::handle_admin_quiesce);
     server_.Get("/admin/residency", [this](const httplib::Request& req, httplib::Response& res) {
         handle_admin_residency_get(req, res);
     });
     post("/admin/residency", &HttpServer::handle_admin_residency_set);
+    server_.Get("/admin/overlays", [this](const httplib::Request& req, httplib::Response& res) {
+        if (purpose_ == EnginePurpose::Embedding) {
+            write_openai_error(res, unsupported_endpoint_error(true));
+            return;
+        }
+        handle_admin_overlays_get(req, res);
+    });
+    post_generation("/admin/overlays", &HttpServer::handle_admin_overlays_load);
+    post_generation("/admin/overlays/default", &HttpServer::handle_admin_overlays_default);
+    server_.Delete(R"(/admin/overlays/([^/]+))",
+                   [this](const httplib::Request& req, httplib::Response& res) {
+                       if (purpose_ == EnginePurpose::Embedding) {
+                           write_openai_error(res, unsupported_endpoint_error(true));
+                           return;
+                       }
+                       handle_admin_overlays_unload(req, res);
+                   });
 }
 
 bool HttpServer::reject_unauthenticated(const httplib::Request& req, httplib::Response& res) const {
@@ -730,8 +864,11 @@ std::optional<DeviceSnapshotReading> device_snapshot(int device) {
 //      overshoot; free memory falling without that gap moving is somebody else's doing, and
 //      the two must never be conflated when deciding whether to shed load.
 void HttpServer::handle_admin_vram(const httplib::Request&, httplib::Response& res) const {
-    const auto model = residency_->peek();
-    if (!model) {
+    const auto gen_model = purpose_ == EnginePurpose::Embedding ? GenerationResidency::Lease{}
+                                                                : residency_->peek();
+    const auto emb_model = purpose_ == EnginePurpose::Embedding ? embedding_residency_->peek()
+                                                                : EmbeddingResidency::Lease{};
+    if (!gen_model && !emb_model) {
         write_model_not_resident(res);
         return;
     }
@@ -740,11 +877,15 @@ void HttpServer::handle_admin_vram(const httplib::Request&, httplib::Response& r
     static std::mutex memory_cache_mu;
     static std::optional<EngineSnapshot> memory_cached;
     EngineSnapshot snapshot;
+    const StartupReport& startup_rep = purpose_ == EnginePurpose::Embedding
+                                           ? embedding_service_->startup_report()
+                                           : service_->startup_report();
     {
-        auto fresh = service_->try_snapshot();
+        auto fresh = purpose_ == EnginePurpose::Embedding ? embedding_service_->try_snapshot()
+                                                          : service_->try_snapshot();
         std::lock_guard lock(memory_cache_mu);
         if (fresh) memory_cached = std::move(*fresh);
-        if (!memory_cached || memory_cached->ranks.empty() || service_->startup_report().ranks.empty()) {
+        if (!memory_cached || memory_cached->ranks.empty() || startup_rep.ranks.empty()) {
             ApiError error;
             error.status = 503;
             error.type = "service_unavailable";
@@ -754,14 +895,18 @@ void HttpServer::handle_admin_vram(const httplib::Request&, httplib::Response& r
         }
         snapshot = *memory_cached;
     }
-    const auto& description = service_->description();
-    const auto& budget = service_->startup_report().ranks.front();
+    const auto& description = purpose_ == EnginePurpose::Embedding
+                                  ? embedding_service_->description()
+                                  : service_->description();
+    const auto& budget = startup_rep.ranks.front();
     const auto& memory = snapshot.ranks.front().memory;
     const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     const auto memory_age_ms = snapshot.stamp.sampled_ns && now_ns > snapshot.stamp.sampled_ns
         ? (now_ns - snapshot.stamp.sampled_ns) / 1000000 : 0;
-    const EngineOptions& engine = service_->engine_options();
+    const EngineOptions& engine = purpose_ == EnginePurpose::Embedding
+                                      ? embedding_service_->engine_options()
+                                      : service_->engine_options();
     const auto reading          = device_snapshot(engine.device);
     if (!reading) {
         ApiError error;
@@ -809,6 +954,27 @@ void HttpServer::handle_admin_vram(const httplib::Request&, httplib::Response& r
     plan["context_capacity_automatic"] = engine.context_capacity.mode == ContextCapacityMode::Automatic;
     plan["requested_concurrency"] = budget.requested_concurrency;
     plan["effective_concurrency"] = engine.max_concurrency;
+    const auto ple_status = purpose_ == EnginePurpose::Embedding
+                                ? embedding_service_->ple_residency_status()
+                                : service_->ple_residency_status();
+    nlohmann::json tiers  = nlohmann::json::array();
+    if (ple_status.supported || ple_status.max_bytes > 0 || ple_status.host_bytes > 0) {
+        tiers.push_back(
+            {{"name", "ple"},
+             {"released", ple_status.released},
+             {"held_bytes", ple_status.held_bytes},
+             {"min_bytes", 0},
+             {"max_bytes", ple_status.max_bytes},
+             {"reclaimable_bytes",
+              (ple_status.supported && !ple_status.released) ? ple_status.held_bytes : 0},
+             {"host_bytes", ple_status.host_bytes}});
+    }
+    std::string last_transition, last_reason;
+    {
+        std::lock_guard lock(vram_transition_mutex_);
+        last_transition = last_vram_transition_;
+        last_reason     = last_vram_reason_;
+    }
     nlohmann::json body = {
         {"schema_version", 2},
         {"model_id", served_model_names_.id},
@@ -835,14 +1001,111 @@ void HttpServer::handle_admin_vram(const httplib::Request&, httplib::Response& r
         {"context", std::move(context)},
         {"options",
          {{"max_concurrency", engine.max_concurrency}, {"vision", engine.enable_vision}}},
-        // Stated rather than implied: nothing here frees memory. A caller that wants device
-        // memory back has one option today, which is to stop the process.
+        {"tiers", std::move(tiers)},
+        {"last_transition", last_transition},
+        {"last_reason", last_reason},
         {"release",
-         {{"supported", false},
-          {"reason", "this build allocates device memory once at startup and holds it; no "
-                     "residency path exists to release and rebuild it"}}}};
+         {{"supported", ple_status.supported},
+          {"reason", ple_status.supported ? std::string{} : ple_status.reason}}}};
 
     res.set_content(body.dump(), "application/json");
+}
+
+void HttpServer::handle_admin_vram_release(const httplib::Request& req, httplib::Response& res) {
+    handle_admin_vram_transition(req, res, true);
+}
+
+void HttpServer::handle_admin_vram_reclaim(const httplib::Request& req, httplib::Response& res) {
+    handle_admin_vram_transition(req, res, false);
+}
+
+void HttpServer::handle_admin_vram_transition(const httplib::Request& req, httplib::Response& res,
+                                              bool release) {
+    const auto model = residency_->peek();
+    if (!model) {
+        write_model_not_resident(res);
+        return;
+    }
+    std::string tier   = "ple";
+    std::string reason = release ? "manual_release" : "manual_reclaim";
+    if (!req.body.empty()) {
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            if (!body.is_object()) throw std::invalid_argument("body must be a JSON object");
+            if (body.contains("tier")) {
+                if (!body["tier"].is_string())
+                    throw std::invalid_argument("tier must be a string");
+                tier = body["tier"].get<std::string>();
+            }
+            if (body.contains("reason")) {
+                if (!body["reason"].is_string())
+                    throw std::invalid_argument("reason must be a string");
+                reason = body["reason"].get<std::string>();
+            }
+        } catch (const std::exception& e) {
+            ApiError error;
+            error.status  = 400;
+            error.type    = "invalid_request_error";
+            error.message = e.what();
+            write_openai_error(res, error);
+            return;
+        }
+    }
+    if (tier != "ple") {
+        ApiError error;
+        error.status  = 400;
+        error.type    = "invalid_request_error";
+        error.param   = "tier";
+        error.message = "unsupported VRAM tier '" + tier + "'; supported tiers: ple";
+        write_openai_error(res, error);
+        return;
+    }
+    const auto placement_name = [](PlePlacement p) -> const char* {
+        switch (p) {
+        case PlePlacement::Device:
+            return "device";
+        case PlePlacement::Host:
+            return "host";
+        case PlePlacement::Disk:
+            return "disk";
+        default:
+            return "auto";
+        }
+    };
+    try {
+        const auto tr = service_->set_ple_residency(release ? PlePlacement::Host
+                                                            : PlePlacement::Device);
+        if (tr.changed) {
+            std::lock_guard lock(vram_transition_mutex_);
+            last_vram_transition_ = release ? "release" : "reclaim";
+            last_vram_reason_     = reason;
+        }
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(nlohmann::json{{"ok", true},
+                                       {"tier", "ple"},
+                                       {"transition", release ? "release" : "reclaim"},
+                                       {"changed", tr.changed},
+                                       {"previous", placement_name(tr.previous)},
+                                       {"current", placement_name(tr.current)},
+                                       {"held_bytes", tr.held_bytes},
+                                       {"host_bytes", tr.host_bytes},
+                                       {"elapsed_ms", tr.elapsed_ms},
+                                       {"reason", reason}}
+                            .dump(),
+                        "application/json");
+    } catch (const std::invalid_argument& e) {
+        ApiError error;
+        error.status  = 400;
+        error.type    = "invalid_request_error";
+        error.message = e.what();
+        write_openai_error(res, error);
+    } catch (const std::exception& e) {
+        ApiError error;
+        error.status  = 409;
+        error.type    = "conflict_error";
+        error.message = e.what();
+        write_openai_error(res, error);
+    }
 }
 
 void HttpServer::handle_admin_experts(const httplib::Request& req, httplib::Response& res) const {
@@ -865,12 +1128,17 @@ void HttpServer::handle_admin_experts(const httplib::Request& req, httplib::Resp
 }
 
 void HttpServer::handle_admin_stats(const httplib::Request&, httplib::Response& res) const {
-    const auto model = residency_->peek();
-    if (!model) {
+    const auto gen_model = purpose_ == EnginePurpose::Embedding ? GenerationResidency::Lease{}
+                                                                : residency_->peek();
+    const auto emb_model = purpose_ == EnginePurpose::Embedding ? embedding_residency_->peek()
+                                                                : EmbeddingResidency::Lease{};
+    if (!gen_model && !emb_model) {
         write_model_not_resident(res);
         return;
     }
-    const ninfer::RuntimeStats s = service_->snapshot().runtime;
+    const ninfer::RuntimeStats s = purpose_ == EnginePurpose::Embedding
+                                       ? embedding_service_->snapshot().runtime
+                                       : service_->snapshot().runtime;
     const auto ns                = [](std::uint64_t value) { return value; };
     nlohmann::json body          = {
         {"schema_version", 2},
@@ -891,7 +1159,25 @@ void HttpServer::handle_admin_stats(const httplib::Request&, httplib::Response& 
                    {"stats_publication_ns", ns(s.host_work.stats_publication_ns)},
                    {"prefill_units", s.host_work.prefill_units},
                    {"control_units", s.host_work.control_units},
-                   {"stats_publication_invocations", s.host_work.stats_publication_invocations}}},
+                   {"stats_publication_invocations", s.host_work.stats_publication_invocations},
+                   {"reclaim_exec_ns", ns(s.host_work.reclaim_exec_ns)},
+                   {"reclaim_exec_invocations", s.host_work.reclaim_exec_invocations},
+                   {"reclaim_admit_ns", ns(s.host_work.reclaim_admit_ns)},
+                   {"reclaim_admit_invocations", s.host_work.reclaim_admit_invocations},
+                   {"prepare_semantic_capture_ns", ns(s.host_work.prepare_semantic_capture_ns)},
+                   {"prepare_semantic_capture_invocations",
+                    s.host_work.prepare_semantic_capture_invocations},
+                   {"candidates_ns", ns(s.host_work.candidates_ns)},
+                   {"candidates_invocations", s.host_work.candidates_invocations},
+                   {"reclaim_calls", s.host_work.reclaim_calls},
+                   {"capture_probes", s.host_work.capture_probes},
+                   {"capture_rejected", s.host_work.capture_rejected},
+                   {"capture_preserve_calls", s.host_work.capture_preserve_calls},
+                   {"start_demote_started", s.host_work.start_demote_started},
+                   {"start_demote_deferred", s.host_work.start_demote_deferred},
+                   {"start_demote_stale", s.host_work.start_demote_stale},
+                   {"demotion_tier_stops", s.host_work.demotion_tier_stops},
+                   {"demotion_waiting_stops", s.host_work.demotion_waiting_stops}}},
         {"computed_prefill_tokens", s.computed_prefill_tokens},
         {"committed_decode_tokens", s.committed_decode_tokens},
         {"active_captures_completed", s.active_captures_completed},
@@ -975,19 +1261,83 @@ void HttpServer::handle_admin_quiesce(const httplib::Request& req, httplib::Resp
 }
 
 void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) const {
+    if (purpose_ == EnginePurpose::Embedding) {
+        res.set_content(make_models_list(served_model_names_, unix_time_now(),
+                                         options_.launch.engine.max_context),
+                        "application/json");
+        return;
+    }
     // One body serves OpenAI clients (`data`) and TypeSafe SDKs (`models`), which both request
     // this path and ignore the other's key. `data` also lists the advertised rerank id.
-    const nlohmann::ordered_json payload =
+    nlohmann::ordered_json payload =
         make_service_models_list(served_model_names_, options_.rerank_model_id, unix_time_now(),
                                  loaded_unix_seconds_, options_.launch.engine.max_context);
+    if (const auto resident = residency_->peek()) {
+        const auto overlays = list_all_overlays();
+        bool has_default_overlays = false;
+        {
+            std::lock_guard lock(overlays_mutex_);
+            has_default_overlays = !default_overlays_.empty();
+        }
+        const auto alias_ids =
+            overlay_model_alias_ids(served_model_names_.id, overlays, has_default_overlays);
+        if (!alias_ids.empty() && payload.contains("data") && payload["data"].is_array() &&
+            !payload["data"].empty()) {
+            const nlohmann::ordered_json base_entry = payload["data"].front();
+            for (const auto& alias_id : alias_ids) {
+                nlohmann::ordered_json alias_entry = base_entry;
+                alias_entry["id"]                  = alias_id;
+                payload["data"].push_back(std::move(alias_entry));
+            }
+        }
+    }
     res.set_content(payload.dump(), "application/json");
 }
 
 void HttpServer::handle_model(const httplib::Request& req, httplib::Response& res) const {
     const std::string id = req.matches.size() > 1 ? req.matches[1].str() : std::string();
-    // Any accepted name resolves, including the reserved `default`, so a client can retrieve
-    // the model it is configured with before using it.
-    if (!served_model_names_.accepts(id) && id != options_.rerank_model_id) {
+    if (purpose_ == EnginePurpose::Embedding) {
+        if (!served_model_names_.accepts(id)) {
+            ApiError error;
+            error.status  = 404;
+            error.type    = "invalid_request_error";
+            error.code    = "model_not_found";
+            error.message = "model '" + id + "' not found";
+            write_openai_error(res, error);
+            return;
+        }
+        res.set_content(make_model_object(id, unix_time_now(), options_.launch.engine.max_context),
+                        "application/json");
+        return;
+    }
+    // Any accepted name resolves, including the reserved `default` and loaded overlay aliases,
+    // so a client can retrieve the model it is configured with before using it.
+    bool accepted = served_model_names_.accepts(id) || id == options_.rerank_model_id;
+    if (!accepted) {
+        try {
+            const auto resolved = resolve_model_and_overlays(id, served_model_names_);
+            if (resolved.explicit_overlays.has_value()) {
+                accepted = true;
+                if (!resolved.explicit_overlays->empty()) {
+                    if (const auto resident = residency_->peek()) {
+                        const auto loaded = list_all_overlays();
+                        for (const auto& req_ov : *resolved.explicit_overlays) {
+                            const bool found = std::any_of(
+                                loaded.begin(), loaded.end(),
+                                [&](const auto& info) { return info.id == req_ov.id; });
+                            if (!found) {
+                                accepted = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        accepted = false;
+                    }
+                }
+            }
+        } catch (const ApiException&) { accepted = false; }
+    }
+    if (!accepted) {
         ApiError error;
         error.status  = 404;
         error.type    = "invalid_request_error";
@@ -1010,11 +1360,13 @@ bool HttpServer::bind() { return server_.bind_to_port(options_.host, options_.po
 
 HttpServer::~HttpServer() {
     // The service goes before the observers its Engine callbacks report to.
+    embedding_residency_.reset();
     residency_.reset();
 }
 
 void HttpServer::attach(ServiceLoader loader) {
-    if (residency_) { throw std::logic_error("HTTP generation service is already attached"); }
+    if (has_residency()) { throw std::logic_error("HTTP service is already attached"); }
+    purpose_ = EnginePurpose::Generation;
     GenerationResidency::Hooks hooks{
         .attach = [this](GenerationService& service,
                          LoadCause cause) { attach_service(service, cause); },
@@ -1040,6 +1392,36 @@ void HttpServer::attach(ServiceLoader loader) {
     residency_ = std::make_unique<GenerationResidency>(std::move(loader), std::move(hooks),
                                                        options_.idle_unload_ms);
     residency_->load_at_startup();
+}
+
+void HttpServer::attach_embedding(EmbeddingServiceLoader loader) {
+    if (has_residency()) { throw std::logic_error("HTTP service is already attached"); }
+    purpose_ = EnginePurpose::Embedding;
+    EmbeddingResidency::Hooks hooks{
+        .attach = [this](EmbeddingService& service,
+                         LoadCause cause) { attach_embedding_service(service, cause); },
+        .detach = [this](EmbeddingService& service) { detach_embedding_service(service); },
+        .load_started =
+            [this](LoadCause cause) {
+                if (cause == LoadCause::Request) operational_log_.model_reload_started();
+            },
+        .loaded =
+            [this](LoadCause cause, double seconds) {
+                if (cause == LoadCause::Request) operational_log_.model_reloaded(seconds);
+            },
+        .load_failed =
+            [this](LoadCause cause, double seconds, const std::string& error) {
+                if (cause == LoadCause::Request)
+                    operational_log_.model_reload_failure(seconds, error);
+            },
+        .unloaded =
+            [this](double idle_seconds, double unload_seconds) {
+                operational_log_.model_unloaded(idle_seconds, unload_seconds);
+            },
+    };
+    embedding_residency_ = std::make_unique<EmbeddingResidency>(std::move(loader), std::move(hooks),
+                                                                options_.idle_unload_ms);
+    embedding_residency_->load_at_startup();
 }
 
 void HttpServer::attach_service(GenerationService& service, LoadCause cause) {
@@ -1084,9 +1466,121 @@ void HttpServer::attach_service(GenerationService& service, LoadCause cause) {
         recorder->configure(request_jsonl_.server_instance_id(), served_model_names_.id,
                             options_.launch.engine.artifact_path.string());
     }
+    mount_configured_overlays(service, cause);
 }
 
 void HttpServer::detach_service(GenerationService&) { service_ = nullptr; }
+
+void HttpServer::attach_embedding_service(EmbeddingService& service, LoadCause cause) {
+    if (cause == LoadCause::Startup) {
+        const ninfer::LoadSummary load = service.startup_report().load;
+        if (!options_.model_id_override && load.model_name.empty()) {
+            throw std::logic_error("loaded artifact model name must not be empty");
+        }
+        served_model_names_.id = options_.model_id_override.value_or(load.model_name);
+        served_model_names_.aliases.clear();
+        for (const std::string& alias : options_.model_aliases) {
+            if (alias != served_model_names_.id) { served_model_names_.aliases.push_back(alias); }
+        }
+        const ninfer::EngineOptions& engine = service.engine_options();
+        props_body_                         = nlohmann::json{
+            {"model_alias", served_model_names_.id},
+            {"model_path",
+             std::filesystem::path(options_.launch.engine.artifact_path).filename().string()},
+            {"purpose", "embedding"},
+            {"embedding_dim", service.native_output_dim()},
+            {"modalities",
+             {{"vision", service.supports_vision()},
+              {"video", service.supports_vision()},
+              {"audio", service.supports_audio()}}},
+            {"default_generation_settings", {{"n_ctx", engine.max_context}}},
+            {"total_slots", 1},
+            {"role", "model"}}.dump();
+    } else if (const std::string& name = service.startup_report().load.model_name;
+               !options_.model_id_override && name != served_model_names_.id) {
+        throw std::runtime_error("reloaded artifact is named '" + name + "', not '" +
+                                 served_model_names_.id + "'");
+    }
+    embedding_service_          = &service;
+    const auto initial_snapshot = service.snapshot();
+    observations_.attach(initial_snapshot);
+    metrics_.configure(served_model_names_.id, service.engine_options(), service.startup_report(),
+                       observations_.start_seconds());
+    if (cause == LoadCause::Startup) {
+        request_jsonl_.write_server_start(options_, service.engine_options(),
+                                          ninfer::ModelSamplingDefaults{}, served_model_names_.id,
+                                          service.description(), service.startup_report(),
+                                          initial_snapshot);
+    }
+}
+
+void HttpServer::detach_embedding_service(EmbeddingService&) { embedding_service_ = nullptr; }
+
+std::shared_ptr<EmbeddingResidency::Lease> HttpServer::acquire_embedding_model() {
+    try {
+        return std::make_shared<EmbeddingResidency::Lease>(embedding_residency_->acquire());
+    } catch (const ModelUnavailable& exception) {
+        ApiError error;
+        error.status  = 503;
+        error.type    = "service_unavailable";
+        error.code    = "model_unavailable";
+        error.message = exception.what();
+        throw ApiException(std::move(error));
+    }
+}
+
+void HttpServer::handle_openai_embeddings(const httplib::Request& req, httplib::Response& res) {
+    try {
+        const RequestJson body = parse_json_body(req);
+        const auto model       = acquire_embedding_model();
+        const EmbeddingValidationLimits limits{.native_output_dim =
+                                                   embedding_service_->native_output_dim()};
+        OpenAIEmbeddingRequest request = parse_openai_embedding_request(body, limits);
+        const std::string& public_model =
+            request.model.empty() ? served_model_names_.id
+                                  : resolve_openai_model(request.model, served_model_names_);
+        const auto cancelled = [&req] { return client_disconnected(req); };
+        embedding_service_->acquire_media(request, cancelled,
+                                          is_loopback_remote_addr(req.remote_addr));
+        const ninfer::EmbeddingResult result =
+            embedding_service_->embed(std::move(request.engine_request), cancelled);
+        res.set_content(
+            make_openai_embedding_response(public_model, result, request.encoding_format),
+            "application/json");
+    } catch (const ApiException& exception) {
+        write_openai_error(res, exception.error());
+    }
+}
+
+void HttpServer::handle_ollama_embed(const httplib::Request& req, httplib::Response& res) {
+    using Clock                 = std::chrono::steady_clock;
+    const Clock::time_point t0  = Clock::now();
+    try {
+        const RequestJson body = parse_json_body(req);
+        const auto model       = acquire_embedding_model();
+        const EmbeddingValidationLimits limits{.native_output_dim =
+                                                   embedding_service_->native_output_dim()};
+        OllamaEmbedRequest request = parse_ollama_embed_request(body, limits);
+        const std::string& public_model =
+            request.model.empty() ? served_model_names_.id
+                                  : resolve_openai_model(request.model, served_model_names_);
+        const ninfer::EmbeddingResult result = embedding_service_->embed(
+            std::move(request.engine_request), [&req] { return client_disconnected(req); });
+        const auto elapsed_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
+        res.set_content(make_ollama_embed_response(
+                            public_model, result,
+                            static_cast<std::uint64_t>(elapsed_ns > 0 ? elapsed_ns : 0)),
+                        "application/json");
+    } catch (const ApiException& exception) {
+        write_ollama_error(res, exception.error());
+    }
+}
+
+ResidencyStatus HttpServer::residency_status() const {
+    if (purpose_ == EnginePurpose::Embedding) { return embedding_residency_->status(); }
+    return residency_->status();
+}
 
 std::shared_ptr<GenerationResidency::Lease> HttpServer::acquire_model() {
     try {
@@ -1102,7 +1596,7 @@ std::shared_ptr<GenerationResidency::Lease> HttpServer::acquire_model() {
 }
 
 nlohmann::json HttpServer::residency_json(bool include_load_error) const {
-    const ResidencyStatus status = residency_->status();
+    const ResidencyStatus status = residency_status();
     nlohmann::json body          = {{"model", residency_state_name(status.state)},
                                     {"idle_unload_ms", status.idle_unload_ms},
                                     {"loads", status.loads},
@@ -1121,7 +1615,7 @@ void HttpServer::write_model_not_resident(httplib::Response& res) const {
     error.type    = "service_unavailable";
     error.code    = "model_not_resident";
     error.message = std::string("the model is ") +
-                    residency_state_name(residency_->status().state) +
+                    residency_state_name(residency_status().state) +
                     "; the next inference request loads it";
     write_openai_error(res, error);
 }
@@ -1151,14 +1645,18 @@ void HttpServer::handle_admin_residency_set(const httplib::Request& req, httplib
         write_openai_error(res, error);
         return;
     }
-    residency_->set_idle_unload_ms(idle_unload_ms);
+    if (purpose_ == EnginePurpose::Embedding) {
+        embedding_residency_->set_idle_unload_ms(idle_unload_ms);
+    } else {
+        residency_->set_idle_unload_ms(idle_unload_ms);
+    }
     operational_log_.idle_unload_changed(idle_unload_ms);
     res.set_header("Cache-Control", "no-store");
     res.set_content(residency_json(true).dump(), "application/json");
 }
 
 bool HttpServer::listen() {
-    if (!residency_) { throw std::logic_error("HTTP generation service is not attached"); }
+    if (!has_residency()) { throw std::logic_error("HTTP service is not attached"); }
     if (served_model_names_.id.empty()) {
         throw std::logic_error("HTTP public model id is not resolved");
     }
@@ -1179,9 +1677,12 @@ bool HttpServer::listen() {
 }
 
 void HttpServer::stop() {
-    // Wake generation handlers before cpp-httplib joins its HTTP worker queue. Requests waiting
-    // for a reload are refused instead.
+    // Wake generation/embedding handlers before cpp-httplib joins its HTTP worker queue. Requests
+    // waiting for a reload are refused instead.
     if (residency_) residency_->stop([](GenerationService& service) { service.request_stop(); });
+    if (embedding_residency_) {
+        embedding_residency_->stop([](EmbeddingService& service) { service.request_stop(); });
+    }
     observations_.stop();
     server_.stop();
 }

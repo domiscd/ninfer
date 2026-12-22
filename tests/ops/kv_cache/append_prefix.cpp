@@ -964,34 +964,6 @@ int ragged_d128_admission_case() {
         Tensor bad(dk.span().subspan(2, bytes), DType::BF16, {kHeadDim, kKVHeads, tokens});
         ops::kv_cache_append(bad, v, ragged.view, p, view, exec);
     });
-    expect_ia("cyclic segment exceeds capacity", [&] {
-        RaggedFixture too_long({kDFlash2Window + 1});
-        const auto big_bytes =
-            static_cast<std::size_t>(kHeadDim) * kKVHeads * (kDFlash2Window + 1) * 2;
-        DeviceBuffer bk(dev, big_bytes), bv(dev, big_bytes), bp(dev, (kDFlash2Window + 1) * 4);
-        std::vector<int> one{0};
-        CyclicFixture one_fix(ck, cv, kDFlash2Window, segments, one);
-        ops::kv_cache_append(Tensor(bk.span(), DType::BF16, {kHeadDim, kKVHeads, kDFlash2Window + 1}),
-                             Tensor(bv.span(), DType::BF16, {kHeadDim, kKVHeads, kDFlash2Window + 1}),
-                             too_long.view, Tensor(bp.span(), DType::I32, {kDFlash2Window + 1}),
-                             one_fix.view(), exec);
-    });
-    expect_ia("cyclic 1024 segment exceeds capacity", [&] {
-        constexpr int cap1024 = 1024;
-        RaggedFixture too_long({cap1024 + 1});
-        const auto big_bytes =
-            static_cast<std::size_t>(kHeadDim) * kKVHeads * (cap1024 + 1) * 2;
-        DeviceBuffer bk(dev, big_bytes), bv(dev, big_bytes), bp(dev, (cap1024 + 1) * 4);
-        const auto cap_elems =
-            static_cast<std::size_t>(kHeadDim) * cap1024 * kKVHeads * segments;
-        GuardedDeviceBuffer ck1024(cap_elems * 2), cv1024(cap_elems * 2);
-        std::vector<int> one{0};
-        CyclicFixture one_fix(ck1024, cv1024, cap1024, segments, one);
-        ops::kv_cache_append(Tensor(bk.span(), DType::BF16, {kHeadDim, kKVHeads, cap1024 + 1}),
-                             Tensor(bv.span(), DType::BF16, {kHeadDim, kKVHeads, cap1024 + 1}),
-                             too_long.view, Tensor(bp.span(), DType::I32, {cap1024 + 1}),
-                             one_fix.view(), exec);
-    });
     expect_ia("cyclic aliasing storage", [&] {
         Tensor aliased(view.k.records.storage.subspan(0, bytes), DType::BF16,
                        {kHeadDim, kKVHeads, tokens});
@@ -1085,6 +1057,16 @@ void add_prefix_append_cases(ninfer::test::OpSuite& suite) {
               },
               {{"format", "bf16"}, {"execution", "eager"}, {"suite", "concurrency"}});
     for (int capacity : {1024, kDFlash2Window, kDFlashWindow}) {
+        // A segment may be longer than the ring. The serial reference writes in
+        // logical order, so only the newest occurrence of each slot may survive.
+        for (bool graph : {false, true})
+            suite.add("append/ragged/d128/cyclic/capacity" + std::to_string(capacity) +
+                          (graph ? "/wrap-graph" : "/wrap-eager"),
+                      [=] {
+                          return ragged_d128_case({capacity + 1, 5, capacity * 2 + 3}, true,
+                                                  capacity, graph);
+                      },
+                      {{"format", "bf16"}, {"execution", graph ? "graph" : "eager"}});
         suite.add("append/ragged/d128/cyclic/capacity" + std::to_string(capacity) + "/multi-graph",
                   [=] { return ragged_d128_case({1, 5, 65, 3}, true, capacity, true); },
                   {{"format", "bf16"}, {"execution", "graph"}});

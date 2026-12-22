@@ -1,11 +1,13 @@
 #pragma once
 
 #include "models/common/qwen/vision/parameters.h"
+#include "models/common/dflash/config.h"
 #include "models/load_options.h"
 
 #include <array>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <optional>
 #include <vector>
 
@@ -91,6 +93,13 @@ struct TextConfig {
     PleConfig ple;
     std::vector<LayerConfig> layers;
     std::uint32_t gdn_layers = 0, qsa_layers = 0;
+    std::string model_type;
+    std::string chat_protocol;
+
+    [[nodiscard]] bool tight_reasoning_close() const noexcept {
+        return chat_protocol == "encoding_qwen4" || model_type == "qwen4_moe_text" ||
+               model_type == "qwen4_moe";
+    }
 
     [[nodiscard]] std::uint64_t residual_width() const {
         return std::uint64_t(hidden) * hc.streams;
@@ -101,6 +110,7 @@ struct Config {
     TextConfig text;
     std::optional<qwen::VisionConfig> vision;
     bool mtp = false;
+    std::optional<dflash::Config> draft;
 };
 
 [[nodiscard]] Config parse_config(const artifact::Directory&, const LoadOptions&);

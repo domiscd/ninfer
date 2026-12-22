@@ -189,6 +189,8 @@ void add_rmsnorm_pack_tail_cases(ninfer::test::OpSuite& suite) {
               [] { return run_case(8, 8, 1801U, true, 4096, 1.e-5F); }, {{"execution", "graph"}});
     suite.add("rmsnorm_pack_tail/glm/prefix3",
               [] { return run_case(8, 4, 1820, true, 4096, 1.e-5F, 2.F, 3); });
+    suite.add("rmsnorm_pack_tail/muse/graph",
+              [] { return run_case(16, 8, 1866U, true, 6656, 1.e-5F); }, {{"execution", "graph"}});
     suite.add("rmsnorm_pack_tail/prefix1",
               [] { return run_case(16, 3, 1821, false, 5120, 1.e-6F, 2.F, 1); });
     suite.add("rmsnorm_pack_tail/glm/epsilon",
@@ -212,5 +214,19 @@ void add_rmsnorm_pack_tail_cases(ninfer::test::OpSuite& suite) {
               [] { return run_case(16, 8, 1902U, true, 2304); }, {{"execution", "graph"}});
     suite.add("rmsnorm_pack_tail/h2304/epsilon",
               [] { return run_case(2, 1, 1903U, false, 2304, 1.e-6F, 1.e-4F); });
+    for (int width : {2, 8, 16}) {
+        for (int columns : {1, 7, 15}) {
+            if (columns >= width) continue;
+            for (int batch : {1, 4, 8, 32}) {
+                suite.add("rmsnorm_pack_tail/h2048/w" + std::to_string(width) + "/b" +
+                              std::to_string(batch) + "/g" + std::to_string(columns),
+                          [=] {
+                              return run_case(width, batch, 2000U + width * 64 + batch + columns,
+                                              false, 2048, 1.e-6F, 2.F, columns);
+                          },
+                          {{"execution", "eager"}});
+            }
+        }
+    }
     suite.add("rmsnorm_pack_tail/contract", contract);
 }

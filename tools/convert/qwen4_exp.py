@@ -8,16 +8,26 @@ from pathlib import Path
 
 import torch
 
+from .dflash import add_draft, draft_config
 from .model import Model, Parameter
 from .qwen_resources import load_qwen_resources
 from .sources.logical import LogicalSource, select_rows, transpose_source
 from .sources.safetensors import SafetensorsSource, tensor_source
 
 
+_QWEN4_EXP_ARCHITECTURES = (
+    ["Qwen4ExpForConditionalGeneration"],
+    ["Qwen4ExpForCausalLM"],
+)
+_QWEN4_MOE_ARCHITECTURES = (
+    ["Qwen4MoeForConditionalGeneration"],
+    ["Qwen4MoeForCausalLM"],
+)
+_SUPPORTED_ARCHITECTURES = _QWEN4_EXP_ARCHITECTURES + _QWEN4_MOE_ARCHITECTURES
+
+
 def accepts(config):
-    return config.get("architectures") in (
-        ["Qwen4ExpForConditionalGeneration"], ["Qwen4ExpForCausalLM"]
-    )
+    return config.get("architectures") in _SUPPORTED_ARCHITECTURES
 
 
 def _positive(raw, key):
@@ -28,11 +38,9 @@ def _positive(raw, key):
 
 
 def text_config(source):
-    if source.get("architectures") not in (
-        ["Qwen4ExpForConditionalGeneration"],
-        ["Qwen4ExpForCausalLM"],
-    ):
-        raise ValueError("expected Qwen4Exp architecture")
+    architectures = source.get("architectures")
+    if architectures not in _SUPPORTED_ARCHITECTURES:
+        raise ValueError("expected Qwen4Exp or Qwen4Moe architecture")
     raw = source.get("text_config", source)
     if raw.get("mlp_only_layers"):
         raise ValueError("qwen4_exp: mixed dense and MoE layers are unsupported")
@@ -68,6 +76,8 @@ def text_config(source):
     )
     cfg = {key: _positive(raw, key) for key in keys}
     cfg.update(architectures=["Qwen4ExpForCausalLM"], model_type="qwen4_exp_text")
+    if architectures in _QWEN4_MOE_ARCHITECTURES or raw.get("model_type") == "qwen4_moe_text":
+        cfg["chat_protocol"] = "encoding_qwen4"
     for key, expected in (
         ("hidden_act", "silu"),
         ("output_gate_type", "sigmoid"),
@@ -533,15 +543,56 @@ class Builder:
             )
             self.add(p + role + "_bias", s + "linear_" + role + ".bias", (n,))
 
+    def draft(self, store, config):
+        consumed = set()
+
+        def add(name, source, field, shape, *, inputs=()):
+            shape = tuple(shape)
+
+            def factory(selected, format=None):
+                if format not in (None, "bf16"):
+                    raise ValueError(f"{name}: DFlash2 preserves its BF16 source")
+                info = selected.describe(field)
+                if info.shape != shape or info.dtype != "BF16":
+                    raise ValueError(f"{field}: expected BF16 {shape}")
+                return tensor_source(selected, field, shape)
+
+            consumed.add(field)
+            self.model.add(
+                Parameter(
+                    name,
+                    shape,
+                    factory(source),
+                    source_factory=factory,
+                    inputs=tuple(inputs),
+                    residency="dflash2",
+                )
+            )
+
+        add_draft(self.model, add, store, config, self.cfg, "dflash2")
+        if consumed != set(store.weight_map):
+            raise ValueError(
+                f"DFlash2 source coverage differs: missing {sorted(set(store.weight_map) - consumed)}, "
+                f"extra {sorted(consumed - set(store.weight_map))}"
+            )
+
 
 def build_model(
     base, *, components=("text",), companions=None, resource_overrides=None
 ):
     selected = set(components)
-    if "text" not in selected or selected - {"text", "vision", "mtp"}:
-        raise ValueError("Qwen4Exp supports text, vision and mtp components")
+    companions = companions or {}
+    if "text" not in selected or selected - {"text", "vision", "mtp", "dflash2"}:
+        raise ValueError("Qwen4Exp supports text, vision, mtp and dflash2 components")
     cfg = text_config(base.config)
     records = {"text": {"config": cfg}}
+    if "dflash2" in selected:
+        if "dflash2" not in companions:
+            raise ValueError("selected dflash2 requires its companion source")
+        records["dflash2"] = {
+            "config": draft_config(companions["dflash2"].config, cfg, "dflash2"),
+            "target": "text",
+        }
     if "vision" in selected:
         v = deepcopy(base.config["vision_config"])
         v["model_type"] = "qwen4_exp_vision"
@@ -566,12 +617,15 @@ def build_model(
             layer_types=["indexed_attention"],
         )
         records["mtp"] = {"config": m, "target": "text"}
-    overrides = {
-        "chat_template.jinja": Path(__file__).resolve().parents[1]
-        / "chat_templates"
-        / "qwen3_8_flash_next.jinja",
-        **(resource_overrides or {}),
-    }
+    if cfg.get("chat_protocol") == "encoding_qwen4":
+        overrides = dict(resource_overrides or {})
+    else:
+        overrides = {
+            "chat_template.jinja": Path(__file__).resolve().parents[1]
+            / "chat_templates"
+            / "qwen3_8_flash_next.jinja",
+            **(resource_overrides or {}),
+        }
     refs, res, count, special = load_qwen_resources(
         base.root,
         vocab_size=cfg["vocab_size"],
@@ -648,6 +702,26 @@ def build_model(
         b.hc(p + "moe_hc/", s + "mlp_hyper_connection.")
         b.qsa(p, s, True)
         b.moe(p, s)
+    if "dflash2" in selected:
+        for role, target in [
+            ("token_embedding", "text/token_embedding"),
+            ("output_head", "text/output_head"),
+        ]:
+            original = model.parameters[target]
+            model.add(
+                Parameter(
+                    "dflash2/" + role,
+                    original.shape,
+                    original.source,
+                    inputs=("dflash2/final_hidden",) if role == "output_head" else (),
+                    direct_format=original.direct_format,
+                    residency="dflash2",
+                )
+            )
+        draft = records["dflash2"]["config"]
+        if draft["dflash_config"]["selector_top_k"] > count:
+            raise ValueError("DFlash2 selector_top_k exceeds public token domain")
+        b.draft(companions["dflash2"], draft)
     if "vision" in selected:
         b.vision(records["vision"]["config"])
     expected = {

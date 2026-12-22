@@ -14,7 +14,7 @@ struct BatchLayout {
     std::optional<TensorRegion> visual_indices;
     TensorRegion live_rows, valid_columns, source_offsets, destination_offsets, main_tables;
     TensorRegion base_positions, record_offsets, accepted_columns, count_columns;
-    TensorRegion raw_tail, raw_tail_offsets, count_slots, sampling_positions;
+    TensorRegion raw_tail, raw_tail_offsets, count_slots, sampling_positions, row_overlays;
     std::uint32_t max_positions;
 };
 
@@ -31,8 +31,24 @@ struct MtpBufferLayout {
     std::vector<MtpBatchLayout> draft_steps;
     TensorRegion base_conditioning, alignment_conditioning, hidden, sample;
     TensorRegion tail_keys, tail_coordinates, tail_key_offsets, tail_coordinate_offsets;
-    TensorRegion drafts, extents, verify_ids;
+    TensorRegion frontiers;
     TensorRegion last_columns, active_columns, skip_first, previous_rope, history_base_positions;
+};
+
+struct SpeculativeBufferLayout {
+    TensorRegion drafts, extents, verify_ids;
+};
+
+struct PackedDraftLayout {
+    TensorRegion source_indices, cu_seqlens, seq_lengths, token_to_seq;
+    LayoutRegion ingress;
+};
+
+struct DFlashBufferLayout {
+    TensorRegion features, valid_columns, proposal_rows, ids, positions;
+    TensorRegion candidate_ids, proposal_q, window_count, last_columns;
+    TensorRegion lookup_ids, lookup_lengths, skip_proposal;
+    std::optional<PackedDraftLayout> packed;
 };
 
 struct PackedInputLayout {
@@ -40,14 +56,16 @@ struct PackedInputLayout {
     TensorRegion cu_seqlens, seq_lengths, token_to_seq;
     TensorRegion source_offsets, destination_offsets, table_rows;
     std::optional<TensorRegion> raw_tail, raw_tail_offsets;
+    TensorRegion row_overlays;
     LayoutRegion ingress;
 };
 
 struct BufferLayout {
     BatchLayout batch, decode;
     TensorRegion anchors;
+    TensorRegion optimistic_commit_enabled, penalty_flags;
     LayoutRegion ingress, commit_ingress, host_region;
-    TensorRegion commit_destination_offsets;
+    TensorRegion commit_destination_offsets, commit_live_rows;
     TensorRegion prefill_sample;
     std::optional<TensorRegion> prefill_conditioning;
     std::optional<PackedInputLayout> packed_main, packed_history;
@@ -56,9 +74,13 @@ struct BufferLayout {
     std::optional<TensorRegion> pending_conditioning;
     QsaRecordLayout main_qsa;
     TensorRegion ple_records;
+    TensorRegion overlay_expert_masks;
     std::optional<GdnReplayRecordLayout> gdn_records;
     std::optional<MtpBufferLayout> mtp;
-    std::optional<TensorRegion> logits;
+    std::optional<SpeculativeBufferLayout> speculative;
+    std::optional<DFlashBufferLayout> dflash;
+    std::optional<TensorRegion> shortlist_ids, logits;
+    std::optional<TensorRegion> shortlist_lane_tails, shortlist_lane_seen, shortlist_lane_meta;
     std::optional<TensorRegion> ple_embedding, vocabulary_local, vocabulary_gathered;
     std::optional<TensorRegion> sampled_ids, output_counts;
     std::optional<TensorRegion> top1_probabilities, draft_confidences;
@@ -76,5 +98,6 @@ void select_buffer_rows(BufferLayout&, const BufferLayout& backing, std::uint32_
 [[nodiscard]] BufferLayout plan_buffers(LayoutBuilder&, const Config&, const EngineOptions&,
                                         std::uint32_t chunk, std::uint32_t public_tokens,
                                         const GdnConfig&, std::uint32_t local_vocabulary,
-                                        std::uint32_t ranks, bool device_ple);
+                                        std::uint32_t ranks, bool device_ple,
+                                        bool runtime_shortlist = false);
 } // namespace ninfer::models::qwen4_exp

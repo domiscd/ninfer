@@ -97,6 +97,7 @@ struct Sequence {
     std::uint32_t permitted_frontier = 0;
     std::size_t next_capture         = 0;
     std::vector<CapturePoint> captures;
+    std::optional<std::uint32_t> discovered_shared_frontier;
     std::uint32_t last_saved = 0, last_intermediate_attempt = 0;
     std::optional<std::uint32_t> retry_frontier;
     std::unique_ptr<CaptureReservation> capture;
@@ -307,10 +308,11 @@ public:
                                               bool released) const;
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&,
+                                                  bool materialize_releases = true) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
-                  const ContextDemand&) const;
+                  const ContextDemand&, bool materialize_releases = true) const;
     [[nodiscard]] PhysicalUsageSnapshot usage() const noexcept;
 
     const SessionPlan plan;

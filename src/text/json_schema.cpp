@@ -21,10 +21,6 @@ namespace {
 using Json = nlohmann::ordered_json;
 using Kind = RequestErrorKind;
 
-// Structural whitespace stays legal at every JSON site, but each run is bounded: a sampled
-// whitespace run otherwise has no terminal state and can consume the whole output budget.
-constexpr int kMaxJsonWhitespace = 128;
-
 [[noreturn]] void fail(Kind kind, const std::string& path, const std::string& message) {
     throw RequestError(kind, message + " at " + (path.empty() ? "/" : path), path);
 }

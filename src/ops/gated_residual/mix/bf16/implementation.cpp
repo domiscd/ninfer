@@ -11,10 +11,10 @@ void execute(Weights weights, const Tensor& normalized, MemoryArena& workspace, 
         throw std::invalid_argument("hc_mix: workspace belongs to another device");
     }
     const auto o = validate(weights, normalized, output, injection, execution);
-    const auto p = select_plan(weights.kind, o.columns);
+    const auto p = select_plan(o.geometry, weights.kind, o.columns);
     auto scope   = workspace.scope();
     const auto scratch =
-        allocate_workspace(workspace, layout(weights.kind, o.columns, split_factor(p.down)));
+        allocate_workspace(workspace, layout(o.geometry, weights.kind, o.columns, split_factor(p.down)));
     validate_scratch(weights, normalized, output, injection, scratch.storage);
     launch(weights.kind, o, p, scratch, execution);
 }

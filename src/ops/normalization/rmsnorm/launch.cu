@@ -14,6 +14,61 @@ namespace ninfer::ops::detail::rmsnorm {
 namespace {
 
 template <Epilogue Kind, int Block, bool SaveInverse>
+__launch_bounds__(Block) __global__
+    void rmsnorm_d512_warp_vec8_kernel(const uint4* __restrict__ x,
+                                       const uint4* __restrict__ weight, uint4* __restrict__ out,
+                                       std::int64_t rows, float eps, float* inverse_output) {
+    static_assert(!is_gated<Kind>);
+    constexpr int kWarpsPerBlock = Block / 32;
+    const int warp               = static_cast<int>(threadIdx.x) >> 5;
+    const int lane               = static_cast<int>(threadIdx.x) & 31;
+    const std::int64_t row       = static_cast<std::int64_t>(blockIdx.x) * kWarpsPerBlock + warp;
+    if (row >= rows) { return; }
+
+    constexpr int kVecsPerRow = 64;
+    const std::int64_t base   = row * kVecsPerRow;
+    common::Bf16x8Bits x0, x1;
+    x0.raw = x[base + lane];
+    x1.raw = x[base + lane + 32];
+
+    float f0[8], f1[8];
+    float sum = 0.0f;
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 a = __bfloat1622float2(x0.pair[p]);
+        const float2 b = __bfloat1622float2(x1.pair[p]);
+        f0[2 * p]      = a.x;
+        f0[2 * p + 1]  = a.y;
+        f1[2 * p]      = b.x;
+        f1[2 * p + 1]  = b.y;
+        sum            = fmaf(a.x, a.x, sum);
+        sum            = fmaf(a.y, a.y, sum);
+        sum            = fmaf(b.x, b.x, sum);
+        sum            = fmaf(b.y, b.y, sum);
+    }
+    sum             = common::warp_reduce_sum(sum);
+    const float inv = __shfl_sync(common::kFullWarpMask, rsqrtf(sum * (1.0f / 512.0f) + eps), 0);
+    if constexpr (SaveInverse) {
+        if (lane == 0) { inverse_output[row] = inv; }
+    }
+
+    common::Bf16x8Bits w0, w1, o0, o1;
+    w0.raw = weight[lane];
+    w1.raw = weight[lane + 32];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float2 g0 = __bfloat1622float2(w0.pair[p]);
+        const float2 g1 = __bfloat1622float2(w1.pair[p]);
+        o0.pair[p]      = __floats2bfloat162_rn(apply_epilogue<Kind>(f0[2 * p], inv, g0.x, 0.0f),
+                                                apply_epilogue<Kind>(f0[2 * p + 1], inv, g0.y, 0.0f));
+        o1.pair[p]      = __floats2bfloat162_rn(apply_epilogue<Kind>(f1[2 * p], inv, g1.x, 0.0f),
+                                                apply_epilogue<Kind>(f1[2 * p + 1], inv, g1.y, 0.0f));
+    }
+    out[base + lane]      = o0.raw;
+    out[base + lane + 32] = o1.raw;
+}
+
+template <Epilogue Kind, int Block, bool SaveInverse>
 void launch_d128(const __nv_bfloat162* x, const __nv_bfloat162* weight, const __nv_bfloat162* gate,
                  __nv_bfloat162* out, std::int64_t rows, float eps, float* inverse,
                  cudaStream_t stream) {
@@ -86,6 +141,15 @@ void launch_instance(const Tensor& x, const Tensor& weight, const Tensor* gate, 
             return;
         }
         break;
+    case Instance::D512Warp:
+        if constexpr (!is_gated<Kind>) {
+            rmsnorm_d512_warp_vec8_kernel<Kind, 128, SaveInverse>
+                <<<static_cast<unsigned>((rows + 3) / 4), 128, 0, stream>>>(
+                    static_cast<const uint4*>(x.data), static_cast<const uint4*>(weight.data),
+                    static_cast<uint4*>(out.data), rows, eps, saved);
+            return;
+        }
+        break;
     case Instance::D2048:
         if constexpr (Kind == Epilogue::Plain) {
             rmsnorm_d2048_bf16x2_kernel<Kind, SaveInverse>
@@ -102,6 +166,16 @@ void launch_instance(const Tensor& x, const Tensor& weight, const Tensor* gate, 
             return;
         }
         break;
+    case Instance::D6656:
+        if constexpr (!is_gated<Kind>) {
+            rmsnorm_d6656_kernel<Kind, SaveInverse>
+                <<<static_cast<unsigned>(rows), 256, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data),
+                    static_cast<const __nv_bfloat16*>(weight.data),
+                    static_cast<__nv_bfloat16*>(out.data), eps, saved);
+            return;
+        }
+        break;
     case Instance::D10240:
         if constexpr (Kind == Epilogue::Offset) {
             rmsnorm_cta_bf16x2_kernel<Kind, 512, 10, true, 10240, SaveInverse>
@@ -110,27 +184,26 @@ void launch_instance(const Tensor& x, const Tensor& weight, const Tensor* gate, 
             return;
         }
         break;
+    case Instance::D2048Vector:
+    case Instance::D8192Vector:
     case Instance::D20480Block512:
-#if NINFER_TARGET_RTX5090
-        if constexpr (!is_gated<Kind>) {
-            rmsnorm_vector_cta_kernel<Kind, 20480, 512, 4, SaveInverse>
-                <<<static_cast<unsigned>(rows), 512, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(x.data),
-                    static_cast<const __nv_bfloat16*>(weight.data),
-                    static_cast<__nv_bfloat16*>(out.data), eps, saved);
-            return;
-        }
-#endif
-        break;
     case Instance::D20480Block1024:
 #if NINFER_TARGET_RTX5090
         if constexpr (!is_gated<Kind>) {
-            rmsnorm_vector_cta_kernel<Kind, 20480, 1024, 2, SaveInverse>
-                <<<static_cast<unsigned>(rows), 1024, 0, stream>>>(
-                    static_cast<const __nv_bfloat16*>(x.data),
-                    static_cast<const __nv_bfloat16*>(weight.data),
-                    static_cast<__nv_bfloat16*>(out.data), eps, saved);
-            return;
+            const auto vector_cta = [&]<int D, int Block, int Words>() {
+                rmsnorm_vector_cta_kernel<Kind, D, Block, Words, SaveInverse>
+                    <<<static_cast<unsigned>(rows), Block, 0, stream>>>(
+                        static_cast<const __nv_bfloat16*>(x.data),
+                        static_cast<const __nv_bfloat16*>(weight.data),
+                        static_cast<__nv_bfloat16*>(out.data), eps, saved);
+            };
+            if (instance == Instance::D2048Vector)
+                return vector_cta.template operator()<2048, 256, 4>();
+            if (instance == Instance::D8192Vector)
+                return vector_cta.template operator()<8192, 512, 4>();
+            if (instance == Instance::D20480Block512)
+                return vector_cta.template operator()<20480, 512, 4>();
+            return vector_cta.template operator()<20480, 1024, 2>();
         }
 #endif
         break;

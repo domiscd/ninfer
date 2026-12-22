@@ -40,6 +40,8 @@ std::string_view format_name(QType type) {
         return "q8";
     case QType::FP8_E4M3FN_ROW_BF16:
         return "fp8";
+    case QType::FP8_E4M3FN_ROW_FP32:
+        return "fp8_fp32";
     case QType::NVFP4:
         return "nvfp4";
     case QType::MXFP8:

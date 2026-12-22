@@ -1,4 +1,5 @@
 #include "serve/openai_responses.h"
+#include "serve/ninfer_overlays.h"
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
@@ -706,7 +707,8 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
         if (!item.at("parameters").is_object()) {
             bad_request("function parameters must be a JSON object", "tools");
         }
-        parameters = item.at("parameters");
+        parameters                          = item.at("parameters");
+        parsed.definition.input_schema_json = parameters.dump();
     }
     if (item.contains("strict") && !item.at("strict").is_null()) {
         if (!item.at("strict").is_boolean()) {
@@ -745,11 +747,35 @@ parse_function_tool(const Json& item, std::optional<std::string> wire_namespace,
                     "tool_output_schema_not_supported");
     }
 
-    parsed.definition.input_schema_json = parameters.dump();
-    parsed.canonical                    = {{"type", "function"},
-                                           {"name", identity.name},
-                                           {"parameters", parameters},
-                                           {"strict", parsed.definition.strict}};
+    bool has_description = false;
+    for (const auto& [key, value] : item.items()) {
+        if (value.is_null()) continue;
+        if (key == "name") {
+            parsed.definition.prompt_fields.push_back(ToolPromptField::Name);
+        } else if (key == "description") {
+            parsed.definition.prompt_fields.push_back(ToolPromptField::Description);
+            has_description = true;
+        } else if (key == "parameters") {
+            parsed.definition.prompt_fields.push_back(ToolPromptField::Parameters);
+        } else if (key == "strict") {
+            parsed.definition.prompt_fields.push_back(ToolPromptField::Strict);
+        }
+    }
+    if (!has_description && !parsed.definition.description.empty()) {
+        const auto name_it =
+            std::find(parsed.definition.prompt_fields.begin(),
+                      parsed.definition.prompt_fields.end(), ToolPromptField::Name);
+        parsed.definition.prompt_fields.insert(
+            name_it == parsed.definition.prompt_fields.end()
+                ? parsed.definition.prompt_fields.end()
+                : name_it + 1,
+            ToolPromptField::Description);
+    }
+
+    parsed.canonical = {{"type", "function"},
+                        {"name", identity.name},
+                        {"parameters", parameters},
+                        {"strict", parsed.definition.strict}};
     if (!function_description.empty()) {
         parsed.canonical["description"] = std::move(function_description);
     }
@@ -940,8 +966,8 @@ void parse_reasoning(const Json& body, OpenAIResponsesPromptRequest& out) {
     const std::string value = reasoning.at("effort").get<std::string>();
     const std::optional<RequestedReasoningEffort> effort = parse_requested_reasoning_effort(value);
     if (!effort) {
-        bad_request("reasoning.effort must be one of none, minimal, low, medium, high, xhigh, or "
-                    "max",
+        bad_request("reasoning.effort must be one of none, off, minimal, low, medium, high, "
+                    "xhigh, or max",
                     "reasoning");
     }
     out.generation.reasoning_effort = *effort;
@@ -985,19 +1011,46 @@ void parse_preserve_thinking(const Json& body, OpenAIResponsesPromptRequest& out
         bad_request("chat_template_kwargs must be an object", "chat_template_kwargs");
     }
     out.generation.chat_template_kwargs_json = kwargs.dump();
-    if (!kwargs.contains("preserve_thinking") || kwargs.at("preserve_thinking").is_null()) {
-        return;
+    if (kwargs.contains("enable_thinking") && !kwargs.at("enable_thinking").is_null()) {
+        if (!kwargs.at("enable_thinking").is_boolean()) {
+            bad_request("enable_thinking must be a boolean", "enable_thinking",
+                        "invalid_template_option");
+        }
+        const bool nested = kwargs.at("enable_thinking").get<bool>();
+        if (out.generation.enable_thinking && *out.generation.enable_thinking != nested) {
+            bad_request("conflicting enable_thinking values", "enable_thinking",
+                        "conflicting_template_option");
+        }
+        out.generation.enable_thinking = nested;
     }
-    if (!kwargs.at("preserve_thinking").is_boolean()) {
-        bad_request("chat_template_kwargs.preserve_thinking must be a boolean or null",
-                    "chat_template_kwargs");
+    if (kwargs.contains("preserve_thinking") && !kwargs.at("preserve_thinking").is_null()) {
+        if (!kwargs.at("preserve_thinking").is_boolean()) {
+            bad_request("chat_template_kwargs.preserve_thinking must be a boolean or null",
+                        "chat_template_kwargs");
+        }
+        const bool nested = kwargs.at("preserve_thinking").get<bool>();
+        if (out.generation.preserve_thinking && *out.generation.preserve_thinking != nested) {
+            bad_request("conflicting preserve_thinking values", "preserve_thinking",
+                        "conflicting_template_option");
+        }
+        out.generation.preserve_thinking = nested;
     }
-    const bool nested = kwargs.at("preserve_thinking").get<bool>();
-    if (out.generation.preserve_thinking && *out.generation.preserve_thinking != nested) {
-        bad_request("conflicting preserve_thinking values", "preserve_thinking",
-                    "conflicting_template_option");
+    if (kwargs.contains("reasoning_effort") && !kwargs.at("reasoning_effort").is_null()) {
+        if (!kwargs.at("reasoning_effort").is_string()) {
+            bad_request("reasoning_effort must be a string", "reasoning_effort",
+                        "invalid_template_option");
+        }
+        const auto nested =
+            parse_requested_reasoning_effort(kwargs.at("reasoning_effort").get<std::string>());
+        if (!nested) {
+            bad_request("invalid reasoning_effort", "reasoning_effort", "invalid_template_option");
+        }
+        if (out.generation.reasoning_effort && *out.generation.reasoning_effort != *nested) {
+            bad_request("conflicting reasoning_effort values", "reasoning_effort",
+                        "conflicting_template_option");
+        }
+        out.generation.reasoning_effort = *nested;
     }
-    out.generation.preserve_thinking = nested;
 }
 
 void parse_truncation(const Json& body) {
@@ -1103,6 +1156,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "metadata",
                                                                   "model",
                                                                   "moderation",
+                                                                  "ninfer_overlays",
                                                                   "parallel_tool_calls",
                                                                   "previous_response_id",
                                                                   "preserve_thinking",
@@ -1161,6 +1215,10 @@ OpenAIResponsesCreateRequest parse_openai_responses_create_request(const Json& b
     parsed.prompt.cache_policy = cache_policy;
     OpenAIResponsesCreateRequest out;
     out.prompt = std::move(parsed.prompt);
+    if (auto overlays = parse_ninfer_overlays_json(body)) {
+        out.prompt.generation.overlays          = std::move(*overlays);
+        out.prompt.generation.overlays_explicit = true;
+    }
     if (body.contains("text") && body["text"].is_object() && body["text"].contains("format") &&
         !body["text"]["format"].is_null())
         out.text_format = body["text"]["format"];

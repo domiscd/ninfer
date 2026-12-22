@@ -79,6 +79,14 @@ struct ContentPart {
     std::optional<CacheBoundary> cache_boundary_after;
 };
 
+enum class ToolPromptField : std::uint8_t {
+    Name,
+    Description,
+    Parameters,
+    Strict,
+    InputExamples,
+};
+
 struct ToolDefinition {
     std::string name;
     std::string description;
@@ -87,6 +95,8 @@ struct ToolDefinition {
     bool strict = false;
     std::optional<std::string> input_examples_json;
     std::optional<CacheBoundary> cache_boundary_after;
+    // Received non-null prompt field order; empty falls back to canonical order in translate.cpp.
+    std::vector<ToolPromptField> prompt_fields;
 };
 
 struct ToolCall {
@@ -147,7 +157,7 @@ enum class RequestedReasoningEffort : std::uint8_t {
 
 [[nodiscard]] constexpr std::optional<RequestedReasoningEffort>
 parse_requested_reasoning_effort(std::string_view value) noexcept {
-    if (value == "none") { return RequestedReasoningEffort::None; }
+    if (value == "none" || value == "off") { return RequestedReasoningEffort::None; }
     if (value == "minimal") { return RequestedReasoningEffort::Minimal; }
     if (value == "low") { return RequestedReasoningEffort::Low; }
     if (value == "medium") { return RequestedReasoningEffort::Medium; }
@@ -185,20 +195,30 @@ struct LogprobCandidate {
     std::optional<std::int64_t> token_id;
 };
 
+struct KbCartridgeStats {
+    std::uint32_t matched_chunks = 0;
+    double top_score             = 0.0;
+    std::size_t injected_chars   = 0;
+    std::uint64_t elapsed_us     = 0;
+};
+
 struct GenerationRequest {
     std::optional<OutputConstraint> constraint;
     std::string constraint_param;
     // Read published prefixes but publish nothing: for one-shot requests that must not displace
     // other conversations' cached state.
     bool prompt_cache_read_only = false;
+    // Opt-in multi-sequence packed prefill coalescing (System One, /v1/rerank, token /v1/score).
+    bool allow_packed_prefill   = false;
     bool logprobs               = false;
     int top_logprobs            = 0;
     std::vector<LogprobCandidate> logprob_candidates;
     // Ascending prompt token positions whose next-token distribution is read during prefill.
     std::vector<std::uint32_t> logprob_prompt_positions;
     // Prompt-wide BF16 hidden-state readout for external encoders (empty defaults to {-1} final norm).
-    bool capture_prompt_hidden_states = false;
+    bool capture_prompt_hidden_states           = false;
     std::vector<std::int32_t> hidden_states_layers;
+    ninfer::HiddenStateTapPoint hidden_states_tap_point = ninfer::HiddenStateTapPoint::PostLayer;
     std::vector<ChatTurn> messages;
     std::vector<ToolDefinition> tools;
     std::size_t tool_name_max_length = 64;
@@ -208,12 +228,23 @@ struct GenerationRequest {
     std::uint32_t max_tokens             = 0; // resolved budget; zero means immediate output limit
     std::optional<bool> enable_thinking;      // unset => use the server default
     std::optional<std::uint32_t> thinking_budget;
+    bool thinking_loop_guard = false;
     std::optional<RequestedReasoningEffort> reasoning_effort;
     std::optional<bool> preserve_thinking;
     std::string chat_template_kwargs_json;
     ninfer::PromptContinuationMode continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
     bool allow_engine_automatic_shared_prefixes = true;
     SamplingParams sampling;
+    // Per-request GPU runtime overlays (subspace_v1, lora_v1, ple_engram_v1) passed to Engine.
+    // Empty with overlays_explicit=true forces Stock even when a default overlay is configured.
+    std::vector<ninfer::OverlayRequestBinding> overlays;
+    // All bound overlays (GPU + host-CPU kb_cartridge_v1) preserved for observability logging.
+    std::vector<ninfer::OverlayRequestBinding> logged_overlays;
+    // Host-CPU kb_cartridge_v1 bindings resolved in serve layer (never sent to GPU Engine).
+    std::vector<ninfer::OverlayRequestBinding> kb_cartridge_overlays;
+    // Retrieval telemetry populated when >= 1 kb_cartridge_v1 overlay is bound on this request.
+    std::optional<KbCartridgeStats> kb_cartridge;
+    bool overlays_explicit = false;
 
     [[nodiscard]] bool uses_tools() const noexcept {
         return !tools.empty() && tool_choice.mode != ToolChoiceMode::None &&

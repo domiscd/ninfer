@@ -1,15 +1,22 @@
 #pragma once
 
+#include "models/qwen4_exp/shortlist.h"
+#include "models/common/speculative/lookup.h"
+
 #include "models/qwen4_exp/session/session.h"
 #include "models/common/speculative/round_plan.h"
 #include "models/qwen4_exp/state/continuation.h"
 #include "models/qwen4_exp/definition.h"
 #include "models/common/context/snapshot.h"
 #include "models/common/context/prefix.h"
+#include "ninfer/ops/overlay.h"
 #include "models/common/qwen/vision/control.h"
 
+#include <array>
 #include <deque>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <unordered_map>
 
 namespace ninfer::models::qwen4_exp::detail {
@@ -40,8 +47,15 @@ struct RequestPlan {
     ResolvedSamplingParameters sampling;
     TokenLogprobOptions logprobs;
     std::optional<std::uint32_t> reasoning_feature_position;
+    // Requested hidden taps in output order; empty requests no capture.
+    std::vector<std::int32_t> hidden_layers;
+    HiddenStateTapPoint hidden_tap_point = HiddenStateTapPoint::PostLayer;
+    ops::RowOverlayBinding overlay_binding{};
+    std::array<std::uint64_t, 2> overlay_signature{0, 0};
+    std::shared_ptr<void> overlay_lease;
     std::uint32_t maximum_reuse = std::numeric_limits<std::uint32_t>::max();
-    bool reuse = true;
+    bool reuse                  = true;
+    bool allow_packed_prefill   = false;
 
     [[nodiscard]] bool can_checkpoint(std::uint32_t frontier) const;
 };
@@ -83,11 +97,20 @@ struct CaptureReservation {
 struct Sequence {
     std::vector<TokenLogprobs> round_logprobs, prompt_logprobs;
     std::vector<float> reasoning_features;
+    // Token-major BF16 [captured prompt tokens, hidden taps, prompt_hidden_size].
+    std::uint32_t prompt_hidden_size = 0;
+    std::vector<std::uint16_t> prompt_hidden_rows;
     std::uint64_t id = 0, epoch = 1;
     std::uint32_t lane               = 0;
     std::uint64_t binding_generation = 0;
     std::shared_ptr<const RequestPlan> request;
     context::RequestLedger ledger;
+    shortlist::History proposal_history;
+    std::uint32_t shortlist_synced_frontier   = 0;
+    std::uint32_t shortlist_synced_lane       = 0;
+    std::uint64_t shortlist_synced_generation = 0;
+    bool skip_continuation_publish            = false;
+    std::optional<speculative::LookupDraftState> lookup;
     context::PrefixBuilder prefix;
     Continuation continuation;
     Image write_destination;
@@ -98,6 +121,7 @@ struct Sequence {
     std::uint32_t permitted_frontier = 0;
     std::size_t next_capture         = 0;
     std::vector<CapturePoint> captures;
+    std::optional<std::uint32_t> discovered_shared_frontier;
     std::uint32_t last_saved = 0, last_intermediate_attempt = 0;
     std::optional<std::uint32_t> retry_frontier;
     std::unique_ptr<CaptureReservation> capture;
@@ -129,6 +153,8 @@ struct Demotion {
     std::array<std::vector<context::PageId>, 2> pages;
     std::array<std::vector<PageVersion>, 2> page_versions;
     std::vector<CheckpointHandle> records;
+    // Same-cohort eligible overflow pages (single-pool) for bounded Execution headroom expansion.
+    std::vector<context::PageId> headroom_extra_pages;
 
     [[nodiscard]] bool empty() const {
         return images.empty() && pages[0].empty() && pages[1].empty();
@@ -231,6 +257,9 @@ struct ComputeTransaction {
     std::vector<std::uint8_t> could_speculate;
     std::optional<speculative::CostQuery> cost_query;
     bool record_online_cost = true;
+    bool used_lookup        = false;
+    std::vector<std::uint32_t> row_lookup_lengths;
+    std::vector<speculative::LookupChoice> lookup_choices;
     std::optional<ComputeResult> result;
     ExecutionSample observed_result;
     std::vector<runtime::CommitDecision> decisions;
@@ -274,6 +303,8 @@ public:
     [[nodiscard]] std::uint32_t pool_count() const noexcept;
     [[nodiscard]] std::uint32_t window_end(const Sequence&, std::uint32_t begin,
                                            std::uint32_t end) const;
+    [[nodiscard]] std::uint32_t prefetch_window_end(const Sequence&, std::uint32_t begin,
+                                                    std::uint32_t end) const;
     [[nodiscard]] std::uint32_t unit_end(const Sequence&, ExecutionUnitKind, std::uint32_t) const;
     [[nodiscard]] BindingPlan plan_binding(const RequestBasePlan&, runtime::LaneId,
                                            const SourceCandidate&, const ResumeState*,
@@ -328,10 +359,16 @@ public:
     [[nodiscard]] ContextDemotion combine_demotions(std::span<const ContextDemotion>) const;
     [[nodiscard]] ContextReclaimPlan plan_reclaim(std::span<const CheckpointHandle>,
                                                   std::span<const CheckpointHandle>,
-                                                  const ContextDemand&) const;
+                                                  const ContextDemand&,
+                                                  bool materialize_releases = true) const;
     [[nodiscard]] context::ReleasePlan<ContextRelease, ContextReleaseSet>
     plan_releases(std::span<const CheckpointHandle>, std::span<const CheckpointHandle>,
-                  const ContextDemand&) const;
+                  const ContextDemand&, bool materialize_releases = true) const;
+    [[nodiscard]] ContextDemotion
+    expand_demotion_for_headroom(const ContextDemotion&, std::uint32_t target_pages,
+                                 const ContextReleaseSet& host_released = {},
+                                 bool allow_extra_host = false) const;
+    [[nodiscard]] std::uint32_t demotion_kv_pages(const ContextDemotion&) const;
     [[nodiscard]] runtime::ContextStart
     start_demote(const ContextDemotion&, std::span<const CheckpointHandle> host_victims);
     [[nodiscard]] PhysicalUsageSnapshot usage() const noexcept;
@@ -381,6 +418,9 @@ public:
     std::optional<runtime::ExecutionTicket> release_ticket;
     std::uint64_t next_sequence       = 1;
     std::uint64_t identity_generation = 0;
+    mutable std::mutex overlay_domains_mutex;
+    std::map<std::array<std::uint64_t, 2>, std::uint32_t> overlay_domains;
+    std::uint32_t next_overlay_domain = 1;
 };
 
 } // namespace ninfer::models::qwen4_exp::detail

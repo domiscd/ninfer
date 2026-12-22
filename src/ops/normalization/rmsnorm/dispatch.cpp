@@ -10,8 +10,13 @@ namespace {
 
 Instance select_instance(Epilogue kind, Operands operands, std::int32_t sms) {
     const auto [d, rows, aligned] = operands;
+    if (!gated(kind) && d == 6656) return Instance::D6656;
     if (aligned < 4) return Instance::Generic;
 #if NINFER_TARGET_RTX5090
+    if (!gated(kind) && aligned >= 16) {
+        if (d == 2048) return Instance::D2048Vector;
+        if (d == 8192) return Instance::D8192Vector;
+    }
     if (!gated(kind) && d == 20480 && aligned >= 8) {
         // One CTA per row: widen each CTA once a row wave covers the device. The small
         // route uses wider transfers; naturally aligned operands keep their fallback.
@@ -37,6 +42,7 @@ Instance select_instance(Epilogue kind, Operands operands, std::int32_t sms) {
         return gated(kind) && blocks > sms ? Instance::Warp : Instance::WarpPrefetch;
     }
     if (kind == Epilogue::Plain && d == 2048) return Instance::D2048;
+    if (!gated(kind) && d == 512 && aligned >= 16) return Instance::D512Warp;
     if (d >= 512 && d <= 3072 && d % 512 == 0) return Instance::CtaMedium;
     if (d > 3072 && d <= 8192 && d % 1024 == 0)
         return gated(kind) && rows > sms ? Instance::CtaWide : Instance::CtaWidePrefetch;

@@ -54,14 +54,16 @@ speculative_length_policy_name(SpeculativeLengthPolicy policy) noexcept {
 inline void validate_speculative_cli_options(const SpeculativeOptions& options) {
     switch (options.backend) {
     case SpeculativeBackend::None:
-        if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full) {
-            throw std::invalid_argument("nonzero drafts or an optimized proposal head require an "
-                                        "enabled speculative backend");
+        if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Full ||
+            !options.draft_model_path.empty()) {
+            throw std::invalid_argument("nonzero drafts, an optimized proposal head, or a draft "
+                                        "model require an enabled speculative backend");
         }
         return;
     case SpeculativeBackend::Mtp:
-        if (options.draft_tokens == 0 || options.draft_tokens > 5) {
-            throw std::invalid_argument("--spec mtp requires --draft-tokens in [1,5]");
+        if (options.draft_tokens == 0 || options.draft_tokens > 7) {
+            throw std::invalid_argument(
+                "--spec mtp requires --draft-tokens in [1,7] (Qwen3_5 supports up to 5)");
         }
         return;
     case SpeculativeBackend::DFlash:

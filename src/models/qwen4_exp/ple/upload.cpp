@@ -50,15 +50,19 @@ struct UploadSlots::Impl {
 
     Device device;
     std::uint32_t max_positions;
+    std::uint32_t embedding_elements;
+    std::size_t embedding_bytes;
     std::uint64_t uploaded_bytes = 0;
     std::vector<Slot> slots;
     std::vector<MemorySpan> outputs;
 
-    Impl(const DeviceContext& context, std::uint32_t positions, std::uint32_t count)
-        : device(context.device()), max_positions(positions) {
-        (void)UploadSlots::memory(positions, count);
+    Impl(const DeviceContext& context, std::uint32_t positions, std::uint32_t count,
+         std::uint32_t elements)
+        : device(context.device()), max_positions(positions), embedding_elements(elements),
+          embedding_bytes(std::size_t(elements) * sizeof(std::uint16_t)) {
+        (void)UploadSlots::memory(positions, count, elements);
         CudaDeviceScope scope(device);
-        const auto bytes = std::size_t(positions) * kEmbeddingBytes;
+        const auto bytes = std::size_t(positions) * embedding_bytes;
         slots.reserve(count);
         outputs.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -103,7 +107,7 @@ struct UploadSlots::Impl {
         if (!tokens || !batch || std::uint64_t(tokens) * batch > max_positions) {
             throw std::invalid_argument("invalid PLE upload shape");
         }
-        return std::size_t(tokens) * batch * kEmbeddingBytes;
+        return std::size_t(tokens) * batch * embedding_bytes;
     }
 
     [[noreturn]] void submission_failed(Slot& slot) {
@@ -120,14 +124,16 @@ struct UploadSlots::Impl {
 };
 
 UploadSlots::UploadSlots(const DeviceContext& context, std::uint32_t max_positions,
-                         std::uint32_t slots)
-    : impl_(std::make_unique<Impl>(context, max_positions, slots)) {}
+                         std::uint32_t slots, std::uint32_t embedding_elements)
+    : impl_(std::make_unique<Impl>(context, max_positions, slots, embedding_elements)) {}
 
-UploadMemory UploadSlots::memory(std::uint32_t positions, std::uint32_t slots) {
-    if (!positions || positions > INT32_MAX || !slots ||
-        std::size_t(slots) > SIZE_MAX / kEmbeddingBytes / positions)
+UploadMemory UploadSlots::memory(std::uint32_t positions, std::uint32_t slots,
+                                 std::uint32_t embedding_elements) {
+    const auto row_bytes = std::size_t(embedding_elements) * sizeof(std::uint16_t);
+    if (!positions || positions > INT32_MAX || !slots || !embedding_elements ||
+        embedding_elements > INT32_MAX || std::size_t(slots) > SIZE_MAX / row_bytes / positions)
         throw std::invalid_argument("invalid PLE upload capacity");
-    const auto bytes = std::size_t(positions) * slots * kEmbeddingBytes;
+    const auto bytes = std::size_t(positions) * slots * row_bytes;
     return {sizeof(Impl) + std::size_t(slots) * (sizeof(Impl::Slot) + sizeof(MemorySpan)), bytes,
             bytes};
 }
@@ -227,9 +233,9 @@ Tensor UploadSlots::device_slot(std::uint32_t slot, std::uint32_t tokens,
                                 std::uint32_t batch) const {
     auto& p          = *impl_;
     const auto bytes = p.bytes(tokens, batch);
-    return Tensor(
-        p.slots.at(slot).device.span().subspan(0, bytes), DType::BF16,
-        {kEmbeddingElements, static_cast<std::int32_t>(tokens), static_cast<std::int32_t>(batch)});
+    return Tensor(p.slots.at(slot).device.span().subspan(0, bytes), DType::BF16,
+                  {static_cast<std::int32_t>(p.embedding_elements),
+                   static_cast<std::int32_t>(tokens), static_cast<std::int32_t>(batch)});
 }
 
 DeviceEmbedding UploadSlots::binding(std::uint32_t slot, std::uint32_t tokens,
@@ -240,7 +246,8 @@ DeviceEmbedding UploadSlots::binding(std::uint32_t slot, std::uint32_t tokens,
 
 UploadMemory UploadSlots::memory() const noexcept {
     const auto& p = *impl_;
-    return memory(p.max_positions, static_cast<std::uint32_t>(p.slots.size()));
+    return memory(p.max_positions, static_cast<std::uint32_t>(p.slots.size()),
+                  p.embedding_elements);
 }
 
 } // namespace ninfer::models::qwen4_exp::ple

@@ -5,7 +5,7 @@
 
 namespace ninfer::ops::detail::hc {
 // A CTA owns every read and write of one (stream,column), including exact in-place updates.
-template <int Width, Form Kind, int Block>
+template <int Width, Form Kind, int Block, bool Dependent = false, bool TriggerPdl = false>
 __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t first) {
     constexpr int kPairs  = Width / 2;
     constexpr int kValues = kPairs / Block;
@@ -19,18 +19,26 @@ __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t fi
     const auto* weight     = static_cast<const __nv_bfloat162*>(o.weight) + s * kPairs;
     auto* residual         = static_cast<__nv_bfloat162*>(o.residual);
     auto* normalized       = static_cast<__nv_bfloat162*>(o.normalized);
-    const float j          = Kind == Form::CombineNorm ? o.injection[row] : 1.0f;
     __nv_bfloat162 values[kValues];
     __nv_bfloat162 weights[kValues];
-    float sum = 0;
+    if constexpr (Dependent) {
+#pragma unroll
+        for (int v = 0; v < kValues; ++v) weights[v] = weight[threadIdx.x + v * Block];
+        pdl::wait_for_dependencies();
+    }
+    if constexpr (TriggerPdl) {
+        if (threadIdx.x == 0) pdl::trigger_dependents();
+    }
+    const float j = Kind == Form::CombineNorm ? o.injection[row] : 1.0f;
+    float sum     = 0;
 #pragma unroll
     for (int v = 0; v < kValues; ++v) {
         const int d = threadIdx.x + v * Block;
         auto value  = input[(Kind == Form::ExpandNorm ? m * kPairs : base) + d];
         if constexpr (Kind == Form::CombineNorm || Kind == Form::AddNorm)
             value = update<Kind>(value, block[m * kPairs + d], j);
-        values[v]    = value;
-        weights[v]   = weight[d];
+        values[v] = value;
+        if constexpr (!Dependent) weights[v] = weight[d];
         const auto x = __bfloat1622float2(value);
         sum += x.x * x.x + x.y * x.y;
     }
@@ -52,7 +60,8 @@ __launch_bounds__(Block) __global__ void norm_kernel(Operands o, std::int64_t fi
 
 // One CTA owns a complete stream/column. Vector slots stay in registers across
 // reduction; tail slots contribute zero and never touch another row.
-template <int Width, Form Kind, int Block, bool StreamingInput>
+template <int Width, Form Kind, int Block, bool StreamingInput, bool Dependent = false,
+          bool TriggerPdl = false>
 __launch_bounds__(Block) __global__ void norm_vector_kernel(Operands o, std::int64_t first) {
     constexpr int kVectors = Width / 8, kWarps = Block / common::kWarpSize;
     constexpr int kSlots = (kVectors + Block - 1) / Block;
@@ -61,6 +70,10 @@ __launch_bounds__(Block) __global__ void norm_vector_kernel(Operands o, std::int
     const int s = int(row % kStreams);
     const auto* input =
         static_cast<const uint4*>(o.input) + (Kind == Form::ExpandNorm ? m : row) * kVectors;
+    if constexpr (Dependent) pdl::wait_for_dependencies();
+    if constexpr (TriggerPdl) {
+        if (threadIdx.x == 0) pdl::trigger_dependents();
+    }
     common::Bf16x8Pack values[kSlots];
     float sum = 0;
 #pragma unroll

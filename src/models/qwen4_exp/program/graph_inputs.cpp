@@ -2,6 +2,7 @@
 
 #include "core/transfer.h"
 #include "models/qwen4_exp/program/internal.h"
+#include "ninfer/ops/overlay.h"
 
 #include <algorithm>
 
@@ -18,6 +19,7 @@ void write_values(const Tensor& target, std::span<const T> values, CudaExecution
 
 void GraphInputs::prepare() {
     auto& r            = owner_.resources;
+    r.select_batch(owner_.shape.max_concurrency);
     const auto& images = r.plan.persistent.state.images;
     std::vector<RecordSpec> specs{{images.image_bytes, images.alignment}};
     for (std::uint32_t history = 0; history < r.pool_count(); ++history) {
@@ -66,7 +68,16 @@ void GraphInputs::prepare() {
     if (buffers.mtp) {
         for (const auto* region :
              {&buffers.mtp->base_conditioning, &buffers.mtp->hidden, &buffers.mtp->tail_keys,
-              &buffers.mtp->tail_coordinates, &buffers.mtp->drafts}) {
+              &buffers.mtp->tail_coordinates, &buffers.speculative->drafts}) {
+            const auto value = r.tensor(*region);
+            CUDA_CHECK(cudaMemsetAsync(value.data, 0, value.bytes(), owner_.cuda.stream()));
+        }
+    } else if (buffers.dflash) {
+        for (const auto* region :
+             {&buffers.dflash->features, &buffers.dflash->ids, &buffers.dflash->positions,
+              &buffers.speculative->drafts, &buffers.dflash->candidate_ids,
+              &buffers.dflash->proposal_q, &buffers.dflash->lookup_ids,
+              &buffers.dflash->lookup_lengths, &buffers.dflash->skip_proposal}) {
             const auto value = r.tensor(*region);
             CUDA_CHECK(cudaMemsetAsync(value.data, 0, value.bytes(), owner_.cuda.stream()));
         }
@@ -76,6 +87,8 @@ void GraphInputs::prepare() {
     const auto target = r.tensor(*buffers.sampling);
     copy_bytes({target.data, target.bytes(), owner_.cuda.device()},
                {configs.data(), configs.size() * sizeof(configs[0]), Device::cpu()}, owner_.cuda);
+    const auto masks_tensor = r.tensor(buffers.overlay_expert_masks);
+    CUDA_CHECK(cudaMemsetAsync(masks_tensor.data, 0, masks_tensor.bytes(), owner_.cuda.stream()));
 }
 
 GraphInputs::~GraphInputs() {
@@ -90,23 +103,49 @@ void GraphInputs::stage() {
     copy_bytes(r.ingress().subspan(0, ingress.bytes), ingress.bind(r.persistent()), owner_.cuda);
 }
 
-void GraphInputs::stage_proposal(std::uint32_t rows, std::uint32_t depth, std::uint32_t visible) {
-    auto& r           = owner_.resources;
-    auto call         = r.main_batch(owner_.shape.draft_tokens + 1, rows, visible);
-    const auto extent = std::min(depth, visible - 1);
-    for (std::size_t s = 0; s < r.buffers().mtp->draft_steps.size(); ++s) {
-        const auto bound = s < extent ? visible : 0U;
-        batch(r.mtp_batch(r.buffers().mtp->draft_steps[s], 1, rows, bound), bound);
+void GraphInputs::stage_proposal(execution::BatchView call, std::uint32_t depth,
+                                 std::uint32_t visible) {
+    auto& r                 = owner_.resources;
+    const auto& io          = r.buffers();
+    const auto window       = owner_.shape.draft_tokens + 1;
+    const auto extent       = std::min(depth, visible - 1);
+    const auto target_width = static_cast<std::uint32_t>(call.tokens);
+    if (io.mtp) {
+        for (std::size_t s = 0; s < io.mtp->draft_steps.size(); ++s) {
+            const auto bound = s < extent ? visible : 0U;
+            batch(r.mtp_batch(io.mtp->draft_steps[s], 1, call.batch, bound), bound);
+        }
+        batch(call, visible);
+    } else {
+        const auto base = visible - std::min(visible, window);
+        batch(call, base + std::min(visible, target_width));
     }
-    batch(call, visible);
-    const auto live = r.plan.batches->minimum_rows(rows);
-    std::vector<std::int32_t> extents(rows), columns(rows);
+    const auto live = r.plan.batches->minimum_rows(call.batch);
+    std::vector<std::int32_t> extents(call.batch), columns(call.batch);
     for (std::uint32_t b = 0; b < live; ++b) {
-        extents[b] = std::min(depth, visible - 1);
-        columns[b] = extents[b] + 1;
+        extents[b] = extent;
+        columns[b] = extent + 1;
     }
-    write_values<std::int32_t>(r.tensor(r.buffers().mtp->extents).slice(0, 0, rows), extents,
-                               owner_.cuda);
+    const auto write = [&](const TensorRegion& region, std::span<const std::int32_t> values) {
+        write_values<std::int32_t>(r.tensor(region).slice(0, 0, call.batch), values, owner_.cuda);
+    };
+    if (io.dflash) {
+        std::vector<std::int32_t> block_columns(call.batch), proposal_rows(call.batch);
+        if (visible >= window && extent) {
+            std::fill_n(block_columns.begin(), live, dimension(window));
+            std::fill_n(proposal_rows.begin(), live, 1);
+        } else {
+            std::fill(extents.begin(), extents.end(), 0);
+            std::fill_n(columns.begin(), live, 1);
+        }
+        write(io.dflash->valid_columns, block_columns);
+        write(io.dflash->proposal_rows, proposal_rows);
+        write(io.dflash->lookup_lengths, std::vector<std::int32_t>(call.batch, 0));
+        const std::int32_t skip_zero = 0;
+        write_values<std::int32_t>(r.tensor(io.dflash->skip_proposal), {&skip_zero, 1},
+                                   owner_.cuda);
+    }
+    write(io.speculative->extents, extents);
     write_values<std::int32_t>(call.valid_columns, columns, owner_.cuda);
     stage();
 }
@@ -160,12 +199,41 @@ void GraphInputs::batch(execution::BatchView call, std::uint32_t visible) {
                                owner_.cuda);
     write_values<std::int32_t>(owner_.resources.tensor(io.sampling_positions).slice(0, 0, b),
                                sampling_positions, owner_.cuda);
+    {
+        std::vector<ops::RowOverlayBinding> overlay_bindings(b);
+        const auto overlay_target = owner_.resources.packed(
+            io.row_overlays,
+            {static_cast<std::int32_t>(sizeof(ops::RowOverlayBinding) / 4), b});
+        copy_bytes({overlay_target.data, overlay_target.bytes(), owner_.cuda.device()},
+                   {overlay_bindings.data(),
+                    overlay_bindings.size() * sizeof(ops::RowOverlayBinding), Device::cpu()},
+                   owner_.cuda);
+    }
+    const std::int32_t opt_disabled = 0;
+    write_values<std::int32_t>(owner_.resources.tensor(buffers.optimistic_commit_enabled),
+                               {&opt_disabled, 1}, owner_.cuda);
+    write_values<std::int32_t>(owner_.resources.tensor(buffers.penalty_flags).slice(0, 0, b),
+                               std::vector<std::int32_t>(b, 0), owner_.cuda);
     write_values<std::int32_t>(
         owner_.resources.tensor(buffers.anchors).slice(0, 0, b),
         std::vector<std::int32_t>(b, owner_.parameters.profile->config.text.ple.eos), owner_.cuda);
-    if (buffers.mtp)
-        write_values<std::int32_t>(owner_.resources.tensor(buffers.mtp->extents).slice(0, 0, b),
-                                   extents, owner_.cuda);
+    if (buffers.speculative)
+        write_values<std::int32_t>(
+            owner_.resources.tensor(buffers.speculative->extents).slice(0, 0, b), extents,
+            owner_.cuda);
+    if (buffers.mtp) {
+        std::vector<std::int32_t> mtp_frontiers(b, 0);
+        for (std::uint32_t row = 0; row < live; ++row) mtp_frontiers[row] = base ? base - 1 : 0;
+        write_values<std::int32_t>(owner_.resources.tensor(buffers.mtp->frontiers).slice(0, 0, b),
+                                   mtp_frontiers, owner_.cuda);
+    } else if (buffers.dflash) {
+        write_values<std::int32_t>(
+            owner_.resources.tensor(buffers.dflash->lookup_lengths).slice(0, 0, b),
+            std::vector<std::int32_t>(b, 0), owner_.cuda);
+        const std::int32_t skip_zero = 0;
+        write_values<std::int32_t>(owner_.resources.tensor(buffers.dflash->skip_proposal),
+                                   {&skip_zero, 1}, owner_.cuda);
+    }
     write_values<std::int32_t>(
         owner_.resources.packed(io.raw_tail, {2, b}),
         std::vector<std::int32_t>(2 * b, owner_.parameters.profile->config.text.ple.eos),
@@ -181,14 +249,17 @@ void GraphInputs::stage_commit(std::uint32_t rows, std::uint32_t width) {
     auto& r             = p.resources;
     const auto& io      = r.buffers();
     const auto live     = r.plan.batches->minimum_rows(rows);
-    const auto valid    = std::min(width, p.shape.max_context);
+    const auto valid = io.dflash && width > 1 && p.shape.max_context <= p.shape.draft_tokens
+                           ? 1U
+                           : std::min(width, p.shape.max_context);
     const auto frontier = p.shape.max_context - valid;
     std::vector<std::int32_t> bases(rows), previous_rope(3 * rows), accepted(rows), skip(rows),
-        last(rows, -1), active(rows, -1);
+        live_rows(rows), last(rows, -1), active(rows, -1);
     for (std::uint32_t b = 0; b < live; ++b) {
-        accepted[b] = valid;
-        skip[b]     = !frontier || width > 1;
-        bases[b]    = frontier ? frontier - 1 + (width > 1) : 0;
+        accepted[b]  = valid;
+        live_rows[b] = 1;
+        skip[b]      = !frontier || width > 1;
+        bases[b]     = frontier ? frontier - 1 + (width > 1) : 0;
         std::fill_n(previous_rope.begin() + 3 * b, 3, frontier ? frontier - 1 : 0);
         last[b]   = valid - 1;
         active[b] = 0;
@@ -196,17 +267,89 @@ void GraphInputs::stage_commit(std::uint32_t rows, std::uint32_t width) {
     const auto write = [&](const TensorRegion& region, std::span<const std::int32_t> values) {
         write_values<std::int32_t>(r.tensor(region), values, p.cuda);
     };
+    write(io.commit_live_rows, live_rows);
     write(io.batch.accepted_columns, accepted);
-    write(io.mtp->skip_first, skip);
-    write(io.mtp->last_columns, last);
-    write(io.mtp->active_columns, active);
     write(io.batch.count_columns, std::vector<std::int32_t>(rows, 0));
-    write(io.mtp->history_base_positions, bases);
-    write(io.mtp->previous_rope, previous_rope);
+    if (io.mtp) {
+        write(io.mtp->skip_first, skip);
+        write(io.mtp->last_columns, last);
+        write(io.mtp->active_columns, active);
+        write(io.mtp->history_base_positions, bases);
+        write(io.mtp->previous_rope, previous_rope);
+    } else if (io.dflash) {
+        write(io.dflash->last_columns, last);
+    }
     const auto destination = r.tensor(io.commit_destination_offsets).slice(0, 0, rows);
     const auto source      = r.tensor(io.batch.destination_offsets).slice(0, 0, rows);
     copy_bytes({destination.data, destination.bytes(), p.cuda.device()},
                {source.data, source.bytes(), p.cuda.device()}, p.cuda);
+}
+
+execution::BatchView GraphInputs::stage_packed_prefill(std::uint32_t tokens, std::uint32_t visible,
+                                                       ops::RaggedSequenceView& ragged) {
+    auto& r           = owner_.resources;
+    const auto count  = dimension(tokens);
+    const auto layout = packed_input_view(*r.buffers().packed_main, count, 1);
+    const auto host   = [&]<typename T>(const TensorRegion& region) {
+        const auto tensor = owner_.host_tensor(region);
+        return std::span(static_cast<T*>(tensor.data), tensor.numel());
+    };
+    const auto i32 = [&](const TensorRegion& region) {
+        return host.operator()<std::int32_t>(region);
+    };
+    auto ids          = i32(layout.ids);
+    auto positions    = i32(layout.positions);
+    auto rope         = i32(layout.rope_positions);
+    auto offsets      = i32(layout.cu_seqlens);
+    auto lengths      = i32(layout.seq_lengths);
+    auto table_rows   = i32(layout.table_rows);
+    auto sources      = host.operator()<std::int64_t>(layout.source_offsets);
+    auto destinations = host.operator()<std::int64_t>(layout.destination_offsets);
+    auto* overlay_dst =
+        static_cast<ops::RowOverlayBinding*>(owner_.host_tensor(layout.row_overlays).data);
+
+    const auto eos  = owner_.parameters.profile->config.text.ple.eos;
+    const auto base = visible > tokens ? visible - tokens : 0U;
+    lengths[0]      = count;
+    sources[0]      = state_offsets_.at(0);
+    destinations[0] = state_offsets_.at(0);
+    table_rows[0]   = 0;
+    overlay_dst[0]  = ops::RowOverlayBinding{};
+    if (layout.raw_tail) {
+        auto tail = i32(*layout.raw_tail);
+        tail[0]   = eos;
+        tail[1]   = eos;
+        host.operator()<std::int64_t>(*layout.raw_tail_offsets)[0] = 0;
+    }
+    for (std::uint32_t j = 0; j < tokens; ++j) {
+        const auto position = static_cast<std::int32_t>(base + j);
+        ids[j]              = eos;
+        positions[j]        = position;
+        for (std::size_t axis = 0; axis < 3; ++axis) rope[j + count * axis] = position;
+    }
+    ops::populate_ragged_host_metadata(lengths, offsets, lengths, i32(layout.token_to_seq));
+    copy_bytes(
+        layout.ingress.bind(r.persistent()),
+        r.ingress().subspan(layout.ingress.offset - r.buffers().host_region.offset,
+                            layout.ingress.bytes),
+        owner_.cuda);
+    ragged = {r.tensor(layout.cu_seqlens), r.tensor(layout.seq_lengths),
+              r.tensor(layout.token_to_seq), offsets};
+    return {.tokens              = count,
+            .batch               = 1,
+            .ids                 = r.tensor(layout.ids),
+            .positions           = r.tensor(layout.positions),
+            .rope_positions      = r.tensor(layout.rope_positions),
+            .valid_columns       = ragged.cu_seqlens.slice(0, 1, 1),
+            .source_offsets      = r.tensor(layout.source_offsets),
+            .destination_offsets = r.tensor(layout.destination_offsets),
+            .table_rows          = r.tensor(layout.table_rows),
+            .base_positions      = {},
+            .record_offsets      = ragged.cu_seqlens.slice(0, 0, 1),
+            .max_visible_tokens  = std::max(visible, tokens),
+            .live_rows           = {},
+            .active_tokens       = tokens,
+            .row_overlays        = r.tensor(layout.row_overlays)};
 }
 
 } // namespace ninfer::models::qwen4_exp::detail

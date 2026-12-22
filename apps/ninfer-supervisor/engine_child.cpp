@@ -2,7 +2,18 @@
 #include "tray_prefs.hpp"
 #include "reserve_budget.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#include "child_process.hpp"
+#else
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <system_error>
+#include <unistd.h>
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -20,6 +31,7 @@ std::int64_t unix_ms() {
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
 }
 
+#ifdef _WIN32
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) { return {}; }
     const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
@@ -47,15 +59,69 @@ void close_handle(void*& h) {
     }
 }
 
+#else
+struct Pipe {
+    int fd[2];
+    Pipe() {
+        if (pipe2(fd, O_CLOEXEC) != 0)
+            throw std::system_error(errno, std::generic_category(), "engine output pipe");
+    }
+    ~Pipe() {
+        if (fd[0] >= 0) close(fd[0]);
+        if (fd[1] >= 0) close(fd[1]);
+    }
+};
+
+void check_spawn(int error, const char* operation) {
+    if (error) throw std::system_error(error, std::generic_category(), operation);
+}
+
+pid_t spawn_engine(const EngineSpec& spec, const std::vector<std::string>& args, int output) {
+    std::vector<char*> argv{const_cast<char*>(spec.executable.c_str())};
+    for (const auto& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t files;
+    check_spawn(posix_spawn_file_actions_init(&files), "initialize child file actions");
+    struct FileGuard {
+        posix_spawn_file_actions_t* files;
+        ~FileGuard() { posix_spawn_file_actions_destroy(files); }
+    } file_guard{&files};
+    check_spawn(posix_spawn_file_actions_addopen(&files, STDIN_FILENO, "/dev/null", O_RDONLY, 0), "open stdin");
+    check_spawn(posix_spawn_file_actions_adddup2(&files, output, STDOUT_FILENO), "redirect stdout");
+    check_spawn(posix_spawn_file_actions_adddup2(&files, output, STDERR_FILENO), "redirect stderr");
+    if (!spec.workdir.empty())
+        check_spawn(posix_spawn_file_actions_addchdir_np(&files, spec.workdir.c_str()), "set child working directory");
+    check_spawn(posix_spawn_file_actions_addclosefrom_np(&files, 3), "close inherited descriptors");
+
+    posix_spawnattr_t attrs;
+    check_spawn(posix_spawnattr_init(&attrs), "initialize child attributes");
+    struct AttrGuard {
+        posix_spawnattr_t* attrs;
+        ~AttrGuard() { posix_spawnattr_destroy(attrs); }
+    } attr_guard{&attrs};
+    check_spawn(posix_spawnattr_setpgroup(&attrs, 0), "set child process group");
+    check_spawn(posix_spawnattr_setflags(&attrs, POSIX_SPAWN_SETPGROUP), "enable child process group");
+    pid_t pid;
+    check_spawn(posix_spawnp(&pid, spec.executable.c_str(), &files, &attrs, argv.data(), environ), "start engine");
+    return pid;
+}
+#endif
+
 } // namespace
 
-EngineChild::EngineChild(SupervisorConfig cfg) : cfg_(std::move(cfg)), gate_(cfg_.restart) {
+EngineChild::EngineChild(SupervisorConfig cfg, std::string log_filename, bool start_automatically)
+    : cfg_(std::move(cfg)), gate_(cfg_.restart) {
     if (cfg_.logs_dir.empty()) { cfg_.logs_dir = "ninfer-supervisor-logs"; }
     std::filesystem::create_directories(cfg_.logs_dir);
-    log_path_ = (std::filesystem::path(cfg_.logs_dir) / "engine.log").string();
+    if (log_filename.empty()) { log_filename = "engine.log"; }
+    log_path_ = (std::filesystem::path(cfg_.logs_dir) / log_filename).string();
     if (!manages_engine_process(cfg_)) {
         auto_restart_  = false;
         st_.last_event = "monitor-only: not managing engine process";
+    } else if (!start_automatically) {
+        auto_restart_  = false;
+        st_.last_event = "stopped (auto_start disabled)";
     }
 }
 
@@ -69,7 +135,9 @@ EngineChild::~EngineChild() {
     // members it locks and mutates are destroyed -- is the point: TerminateProcess
     // is asynchronous, so without this there is a window on every shutdown where
     // the reader sits inside note_engine_output holding a mutex being destroyed.
+#ifdef _WIN32
     close_handle(job_handle_);
+#endif
     join_reader();
 }
 
@@ -199,42 +267,39 @@ void EngineChild::rotate_logs_if_needed() {
 }
 
 void EngineChild::start() {
-    {
-        // Started by hand: memory conditions may have changed, try the configured plan.
-        std::lock_guard lock(mu_);
-    }
-    if (!manages_engine_process(cfg_)) { return; }
-    auto_restart_ = true;
-    // RestartGate holds a deque; every other toucher takes mu_, so this one must
-    // too or a concurrent note_exit() is a data race on its nodes.
     std::lock_guard lock(mu_);
+    if (!manages_engine_process(cfg_)) return;
+    auto_restart_ = true;
     gate_.reset_halt();
     if (st_.state == EngineState::Running || st_.state == EngineState::Starting) { return; }
     st_.last_event = "start requested";
 }
 
 void EngineChild::stop() {
-    if (!manages_engine_process(cfg_)) { return; }
+    std::lock_guard lock(mu_);
+    if (!manages_engine_process(cfg_)) return;
     auto_restart_ = false;
-    stop_child_   = true;
-    HANDLE proc   = nullptr;
-    {
-        std::lock_guard lock(mu_);
-        proc = static_cast<HANDLE>(process_handle_);
-        // Only a live process has an exit to wait for. Setting Stopping with no
-        // process left the tray amber forever, because capture_wait -- the only
-        // path back to Stopped -- returns immediately when there is nothing to
-        // wait on. Stop from Halted or BackingOff hit this every time.
-        st_.state      = proc != nullptr ? EngineState::Stopping : EngineState::Stopped;
-        st_.last_event = "stop requested";
-        st_.ready      = false;
+    stop_child_ = true;
+    st_.state = st_.pid ? EngineState::Stopping : EngineState::Stopped;
+    st_.last_event = "stop requested";
+    st_.ready = false;
+    terminate_locked();
+}
+
+void EngineChild::terminate_locked() {
+#ifdef _WIN32
+    if (process_handle_) TerminateProcess(static_cast<HANDLE>(process_handle_), 1);
+#else
+    if (child_pid_ > 0 && !stop_deadline_) {
+        kill(-child_pid_, SIGTERM);
+        stop_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     }
-    if (proc != nullptr) { TerminateProcess(proc, 1); }
+#endif
 }
 
 void EngineChild::observe_health(int http_status) {
+    std::unique_lock lock(mu_);
     if (!manages_engine_process(cfg_)) {
-        std::lock_guard lock(mu_);
         st_.ready = http_status == 200;
         if (http_status == 200) {
             st_.health     = "ok";
@@ -253,7 +318,6 @@ void EngineChild::observe_health(int http_status) {
     }
     bool restart_now = false;
     {
-        std::lock_guard lock(mu_);
         if (http_status == 200) {
             gate_.note_healthy();
             st_.health = "ok";
@@ -288,6 +352,7 @@ void EngineChild::observe_health(int http_status) {
             }
         }
     }
+    lock.unlock();
     if (restart_now) { restart(); }
 }
 
@@ -321,25 +386,17 @@ void EngineChild::note_restart_reason(const std::string& reason) {
 }
 
 void EngineChild::restart() {
-    if (!manages_engine_process(cfg_)) { return; }
-    {
-        std::lock_guard lock(mu_);
-        note_restart_reason(st_.last_event.empty() ? "no reason recorded" : st_.last_event);
-    }
+    std::lock_guard lock(mu_);
+    if (!manages_engine_process(cfg_)) return;
+    note_restart_reason(st_.last_event.empty() ? "no reason recorded" : st_.last_event);
     auto_restart_ = true;
-    stop_child_   = true;
-    HANDLE proc   = nullptr;
-    {
-        std::lock_guard lock(mu_);
-        gate_.reset_halt(); // see start(): the gate's deque is mu_-protected state
-        proc           = static_cast<HANDLE>(process_handle_);
-        st_.last_event = "restart requested";
-    }
-    if (proc != nullptr) { TerminateProcess(proc, 1); }
+    stop_child_ = true;
+    gate_.reset_halt();
+    st_.last_event = "restart requested";
+    terminate_locked();
 }
 
 void EngineChild::spawn() {
-    stop_child_ = false;
     // The previous spawn's reader may still be draining its pipe. Two readers
     // append to one line_buf_, which interleaves two engines' stderr into one
     // half-parsed line; joining first makes a spawn a clean boundary.
@@ -369,7 +426,8 @@ void EngineChild::spawn() {
 
 
 
-    std::wstring cmd = quote_arg(cfg_.engine.executable);
+#ifdef _WIN32
+    std::wstring cmd = quote_arg(launch_spec.executable);
     for (const auto& a : args) {
         cmd += L' ';
         cmd += quote_arg(a);
@@ -377,34 +435,13 @@ void EngineChild::spawn() {
     std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
     cmd_buf.push_back(L'\0');
 
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength        = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
     HANDLE out_r = nullptr;
-    HANDLE out_w = nullptr;
-    if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
-        throw std::runtime_error("CreatePipe failed");
-    }
-    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si{};
-    si.cb          = sizeof(si);
-    si.dwFlags     = STARTF_USESTDHANDLES;
-    si.hStdOutput  = out_w;
-    si.hStdError   = out_w;
-    si.hStdInput   = GetStdHandle(STD_INPUT_HANDLE);
-
     PROCESS_INFORMATION pi{};
-    const std::wstring cwd = utf8_to_wide(cfg_.engine.workdir);
+    const std::wstring cwd = utf8_to_wide(launch_spec.workdir);
     const wchar_t* cwd_ptr = cwd.empty() ? nullptr : cwd.c_str();
-    if (!CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-                        nullptr, cwd_ptr, &si, &pi)) {
-        CloseHandle(out_r);
-        CloseHandle(out_w);
-        throw std::runtime_error("CreateProcessW failed");
+    if (!spawn_captured_process(cmd_buf.data(), cwd_ptr, out_r, pi)) {
+        throw std::runtime_error("could not launch engine with isolated log handles");
     }
-    CloseHandle(out_w);
     CloseHandle(pi.hThread);
 
     if (job_handle_ == nullptr) {
@@ -415,11 +452,23 @@ void EngineChild::spawn() {
         job_handle_ = job;
     }
     AssignProcessToJobObject(static_cast<HANDLE>(job_handle_), pi.hProcess);
+#else
+    Pipe pipe;
+    const pid_t pid = spawn_engine(launch_spec, args, pipe.fd[1]);
+    const int out_r = pipe.fd[0];
+#endif
 
     {
         std::lock_guard lock(mu_);
+#ifdef _WIN32
         process_handle_      = pi.hProcess;
         st_.pid              = static_cast<std::uint64_t>(pi.dwProcessId);
+#else
+        child_pid_ = pid;
+        stop_deadline_.reset();
+        st_.pid = static_cast<std::uint64_t>(pid);
+#endif
+        if (quit_ || stop_child_ || !auto_restart_) terminate_locked();
         st_.launch_args      = args;
         launched_spec_       = std::move(launch_spec);
         st_.state            = EngineState::Running;
@@ -431,18 +480,42 @@ void EngineChild::spawn() {
         st_.last_event = "engine started";
     }
 
-    reader_ = std::thread([this, out_r] {
-        char buf[4096];
-        DWORD n = 0;
-        while (ReadFile(out_r, buf, sizeof(buf), &n, nullptr) && n > 0) {
-            append_log(buf, n);
-            note_engine_output(buf, n);
-        }
+    try {
+        reader_ = std::thread([this, out_r] {
+            char buf[4096];
+#ifdef _WIN32
+            DWORD n = 0;
+            while (ReadFile(out_r, buf, sizeof(buf), &n, nullptr) && n > 0) {
+                append_log(buf, n);
+                note_engine_output(buf, n);
+            }
+            CloseHandle(out_r);
+#else
+            for (;;) {
+                const auto n = read(out_r, buf, sizeof(buf));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                append_log(buf, n);
+                note_engine_output(buf, n);
+            }
+            close(out_r);
+#endif
+        });
+#ifndef _WIN32
+        pipe.fd[0] = -1; // now owned by the reader
+#endif
+    } catch (...) {
+        std::lock_guard lock(mu_);
+        terminate_locked();
+#ifdef _WIN32
         CloseHandle(out_r);
-    });
+#endif
+        throw;
+    }
 }
 
 void EngineChild::capture_wait() {
+#ifdef _WIN32
     HANDLE proc = nullptr;
     {
         std::lock_guard lock(mu_);
@@ -452,16 +525,52 @@ void EngineChild::capture_wait() {
     WaitForSingleObject(proc, INFINITE);
     DWORD code = 0;
     GetExitCodeProcess(proc, &code);
+#else
+    int pid;
     {
         std::lock_guard lock(mu_);
-        st_.last_exit_code = static_cast<int>(code);
-        st_.pid            = 0;
+        pid = child_pid_;
+    }
+    if (pid <= 0) return;
+    // Keep the leader waitable until the lock is held, so stop/restart cannot signal a recycled PID.
+    siginfo_t info{};
+    int waited;
+    for (;;) {
+        waited = waitid(P_PID, pid, &info, WEXITED | WNOWAIT | WNOHANG);
+        if (waited < 0 && errno == EINTR) continue;
+        if (waited < 0 || info.si_pid != 0) break;
+        {
+            std::lock_guard lock(mu_);
+            if (stop_deadline_ && std::chrono::steady_clock::now() >= *stop_deadline_) {
+                kill(-pid, SIGKILL);
+                stop_deadline_.reset();
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+#endif
+    {
+        std::lock_guard lock(mu_);
+#ifdef _WIN32
         process_handle_    = nullptr;
+        st_.last_exit_code = static_cast<int>(code);
+#else
+        int status = 0;
+        if (waited == 0) {
+            kill(-pid, SIGKILL); // descendants can still hold the output pipe open
+            do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+        }
+        st_.last_exit_code = waited < 0 ? -1 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        child_pid_ = -1;
+#endif
+        st_.pid            = 0;
         st_.state          = EngineState::Stopped;
         st_.ready          = false;
         st_.last_event     = "engine exited";
     }
+#ifdef _WIN32
     CloseHandle(proc);
+#endif
     // The process is gone, so its end of the pipe is closed and the reader is
     // finishing the last buffered bytes. Joining here does three things: the
     // final stderr line (usually the reason it died) is parsed before run_loop
@@ -474,7 +583,7 @@ void EngineChild::run_loop() {
     while (!quit_.load()) {
         const bool running = [&] {
             std::lock_guard lock(mu_);
-            return process_handle_ != nullptr;
+            return st_.pid != 0;
         }();
         if (running) {
             capture_wait();
@@ -504,18 +613,20 @@ void EngineChild::run_loop() {
                 st_.last_event = "backing off";
             }
             for (int i = 0; i < wait_s * 10 && !quit_.load() && auto_restart_.load(); ++i) {
-                Sleep(100);
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
             continue;
         }
-        const bool halted = [&] {
+        const bool should_launch = [&] {
             std::lock_guard lock(mu_);
-            return gate_.halted();
+            return manages_engine_process(cfg_) && auto_restart_ && !gate_.halted() && !quit_;
         }();
-        if (manages_engine_process(cfg_) && auto_restart_.load() && !halted && !quit_.load()) {
+        if (should_launch) {
             try {
                 {
                     std::lock_guard lock(mu_);
+                    if (!auto_restart_ || quit_) continue;
+                    stop_child_ = false;
                     st_.state = EngineState::Starting;
                 }
                 spawn();
@@ -527,9 +638,10 @@ void EngineChild::run_loop() {
             }
             continue;
         }
-        Sleep(200);
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
     stop();
+    capture_wait();
 }
 
 } // namespace ninfer::supervisor

@@ -262,6 +262,57 @@ void verify_invariance(const char* path, int draft_tokens) {
     }
 }
 
+// A publishing request cuts its prefill after the leading system block, which leaves a short
+// launch for the question. The read-only requests prefill the prompt whole, then resume from the
+// state it published.
+void verify_prefix_routes(const char* path) {
+    EngineOptions options;
+    options.artifact_path    = path;
+    options.max_context      = 8192;
+    options.prefill_chunk    = 3072;
+    options.max_concurrency  = 1;
+    options.context_capacity = ContextCapacityPolicy::explicit_capacity(1ULL << 30);
+    Engine engine(options);
+    auto read_only                                = request(16, true);
+    read_only.execution.logprobs.enabled          = true;
+    read_only.stop.include_model_defaults         = false;
+    read_only.output.raw                          = true;
+    read_only.execution.allow_prefix_publication  = false;
+    auto publishing                               = read_only;
+    publishing.execution.allow_prefix_publication = true;
+    for (int rows : {30, 120, 200}) {
+        std::string text = "Answer from this log of " + std::to_string(rows) + " entries.\n";
+        for (int i = 0; i < rows; ++i)
+            text += "Entry " + std::to_string(i) + ": " + std::to_string(i * 7 % 90) +
+                    " valves for site " + std::to_string(i * 11 % 40) + ".\n";
+        auto prompt = chat("Which site received the most valves? Explain briefly.");
+        prompt.messages.insert(prompt.messages.begin(),
+                               {.role = ChatRole::System, .parts = {{.text = text}}});
+        const auto whole = engine.generate(engine.prepare(prompt), read_only);
+        const auto cut   = engine.generate(engine.prepare(prompt), publishing);
+        const auto hit   = engine.generate(engine.prepare(prompt), read_only);
+        require(!whole.stats.reused_prompt_tokens && !cut.stats.reused_prompt_tokens &&
+                    hit.stats.reused_prompt_tokens,
+                "prefix route case did not cover whole, cut and resumed prefills");
+        for (const auto* other : {&cut, &hit}) {
+            require(whole.token_logprobs.size() == 16 && other->token_logprobs.size() == 16,
+                    "missing prefix route logprobs");
+            for (std::size_t i = 0; i < 16; ++i) {
+                const auto before = whole.token_logprobs[i].sampled.raw_logprob;
+                const auto after  = other->token_logprobs[i].sampled.raw_logprob;
+                if (whole.generated_token_ids[i] == other->generated_token_ids[i] &&
+                    before == after)
+                    continue;
+                std::cerr << "prompt " << whole.prompt.prompt_tokens << ", token " << i << ": "
+                          << before << " vs " << after << '\n';
+                throw std::runtime_error("output depends on the prefix route");
+            }
+        }
+        std::cout << "prefix routes, prompt " << whole.prompt.prompt_tokens << ", reused "
+                  << hit.stats.reused_prompt_tokens << ": PASS" << std::endl;
+    }
+}
+
 void verify_scoring(const char* path) {
     EngineOptions options;
     options.artifact_path    = path;
@@ -353,6 +404,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc >= 2 && std::string_view(argv[1]) == "invariance") {
+            verify_prefix_routes(path);
             verify_invariance(path, argc >= 3 ? std::stoi(argv[2]) : 0);
             return 0;
         }

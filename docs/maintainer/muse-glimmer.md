@@ -47,6 +47,10 @@ drafts, external draft artifact or host context backing is implemented for this 
   enables A4 on the target MLP. The quantizer divides by that multiplier and uses the
   rounded E4M3 block scale to form E2M1 codes. Other text projections, embedding
   lookups, the output head and the assistant retain BF16 activation inputs.
+  This holds at every launch width. An FP8-activation route exists for the packed attention
+  and attention output projections, but only above 128 columns, so a token's result would
+  depend on where its prompt was cut and on what shared the launch. `NINFER_MUSE_W4A8=1`
+  enables it for experiments. It is off by default.
 - For narrow NVFP4 projections with BF16 input, groups of one, two or four warps
   share one staged activation tile, depending on the output row count and alignment.
   The 19,968-wide MLP down projection uses 32-row tiles on its short A4 path.

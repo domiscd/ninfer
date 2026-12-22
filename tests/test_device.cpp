@@ -244,8 +244,8 @@ int main(int argc, char** argv) {
     if (std::string_view(ctx.sync_mode()) != "level_zero_in_order") {
         failures += fail("SYCL sync_mode mismatch");
     }
-    if (ninfer::decode_graphs_supported()) {
-        failures += fail("arc_b70 Phase 1 must report decode_graphs_supported() == false");
+    if (!ninfer::decode_graphs_supported()) {
+        failures += fail("arc_b70 SYCL backend must report decode_graphs_supported() == true");
     }
     failures += check_context(ctx, "ctx");
 
@@ -353,18 +353,34 @@ int main(int argc, char** argv) {
         return fail("admitted borrowed stream lost its handle");
 
     ninfer::DeviceBuffer timed_work(moved.device(), 1 << 20);
-    timer.start_external();
-    ninfer::fill_bytes_async(timed_work.span(), 0, moved.execution_view());
-    timer.record_stop_external();
-    moved.synchronize();
-    if (timer.elapsed_ms() < 0.0f) return fail("external timer elapsed_ms was negative");
-
-    bool rejected_graph = false;
-    try {
-        ninfer::DecodeGraphDefinition graph;
-        graph.capture(moved.stream(), [] {});
-    } catch (const std::logic_error&) { rejected_graph = true; }
-    if (!rejected_graph) return fail("SYCL Phase 1 DecodeGraphDefinition::capture did not throw");
+    ninfer::DecodeGraphDefinition timed_def;
+    {
+        ninfer::DecodeGraphCapture capture(moved.stream());
+        if (moved.execution_view().stream() != moved.stream() ||
+            moved.transfer_view().stream() != moved.transfer_stream()) {
+            return fail("owned execution views changed during stream capture");
+        }
+        bool rejected_capturing_stream = false;
+        try {
+            (void)moved.execution_view(moved.stream());
+        } catch (const std::logic_error&) { rejected_capturing_stream = true; }
+        if (!rejected_capturing_stream) {
+            return fail("execution_view(stream) admitted a stream while it was capturing");
+        }
+        timer.start_external();
+        ninfer::fill_bytes_async(timed_work.span(), 0, moved.execution_view());
+        timer.record_stop_external();
+        timed_def = capture.finish();
+    }
+    ninfer::DecodeGraphExecutable timed_exec;
+    timed_exec.instantiate(timed_def);
+    for (int replay = 0; replay < 2; ++replay) {
+        timed_exec.launch(moved.stream());
+        moved.synchronize();
+        if (timer.elapsed_ms() < 0.0f) {
+            return fail("Graph timing events lost their replay interval");
+        }
+    }
 
     return failures == 0 ? 0 : fail("device test failed");
 #endif

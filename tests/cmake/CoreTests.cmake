@@ -47,6 +47,11 @@ if(NINFER_BACKEND_CUDA)
 
   ninfer_add_test(ninfer_decode_graph_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_decode_graph.cu"
     LIBRARIES ninfer_core)
+elseif(NINFER_BACKEND_SYCL)
+  ninfer_add_test(ninfer_sycl_decode_graph_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_sycl_decode_graph.cpp"
+    LIBRARIES ninfer_core)
+  ninfer_sycl_library(ninfer_sycl_decode_graph_test)
 endif()
 
 ninfer_add_test(ninfer_device_memory_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_memory.cpp"
@@ -98,6 +103,8 @@ set_tests_properties(
   PROPERTIES SKIP_RETURN_CODE 77)
 if(NINFER_BACKEND_CUDA)
   set_tests_properties(ninfer_decode_graph_test PROPERTIES SKIP_RETURN_CODE 77)
+elseif(NINFER_BACKEND_SYCL)
+  set_tests_properties(ninfer_sycl_decode_graph_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 ninfer_add_test(ninfer_weight_bank_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_weight_bank.cpp"

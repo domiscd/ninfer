@@ -55,7 +55,8 @@ private:
     std::vector<cudaGraphNode_t> nodes_;
     std::vector<CooperativeKernel> cooperative_;
 #elif NINFER_BACKEND_SYCL
-    std::vector<void*> nodes_;
+    std::size_t section_id_ = static_cast<std::size_t>(-1);
+    void* active_capture_   = nullptr;
 #endif
     bool enabled_ = true;
 };
@@ -135,6 +136,9 @@ public:
     void reset() noexcept;
 
 private:
+#if NINFER_BACKEND_SYCL
+    friend class DecodeGraphExecutable;
+#endif
     DecodeGraphDefinition definition_;
     std::vector<KernelNodeParams> params_;
 };
@@ -163,8 +167,9 @@ private:
     cudaGraph_t capture_ = nullptr;
     std::vector<cudaGraphNode_t> before_, nodes_;
 #elif NINFER_BACKEND_SYCL
-    void* capture_ = nullptr;
-    std::vector<void*> before_, nodes_;
+    void* capture_          = nullptr;
+    std::size_t slice_slot_ = static_cast<std::size_t>(-1);
+    std::vector<void*> nodes_;
 #endif
 };
 
@@ -193,6 +198,7 @@ private:
     std::vector<PendingConditional> pending_conditionals_;
 #elif NINFER_BACKEND_SYCL
     GpuStreamHandle stream_ = nullptr;
+    void* state_            = nullptr;
 #endif
 };
 

@@ -179,7 +179,18 @@ void execute(Launch launch, Reset reset, bool graph) {
     }
     cuda_check(cudaStreamDestroy(stream), "destroy stream");
 #else
-    (void)reset;
+    CudaStream owned_stream(ninfer::test::cuda_environment().context);
+    const auto stream           = owned_stream.stream();
+    const auto stream_execution = ninfer::test::cuda_environment().context.execution_view(stream);
+    DecodeGraphDefinition definition;
+    DecodeGraphExecutable executable;
+    definition.capture(stream, [&] { launch(stream_execution); });
+    executable.instantiate(definition);
+    for (int i = 0; i < 2; ++i) {
+        reset(stream_execution);
+        executable.launch(stream);
+        stream_synchronize(stream);
+    }
 #endif
 }
 

@@ -24,6 +24,11 @@ if(WIN32)
     target_sources(${app} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/windows/app.rc")
   endforeach()
   set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
+  if(CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM")
+    # CMake's InstallRequiredSystemLibraries probes removed classic ICC DLLs
+    # (cilkrts20.dll, libchkp.dll, etc.) whenever the compiler ID matches Intel*.
+    set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_NO_WARNINGS TRUE)
+  endif()
   include(InstallRequiredSystemLibraries)
   get_filename_component(ninfer_linker_dir "${CMAKE_LINKER}" DIRECTORY)
   find_program(NINFER_DUMPBIN_EXECUTABLE

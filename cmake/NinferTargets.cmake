@@ -31,6 +31,6 @@ function(ninfer_sycl_library target)
   target_link_options(${target} PUBLIC
     -fsycl
     -fsycl-targets=${NINFER_SYCL_TARGET}
-    "SHELL:-Xs \"-device bmg_g31 -options -cl-intel-greater-than-4GB-buffer-required\"")
+    "SHELL:-Xs \"-options -cl-intel-greater-than-4GB-buffer-required\"")
   target_link_libraries(${target} PRIVATE IntelSYCL::SYCL_CXX)
 endfunction()

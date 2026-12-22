@@ -1,3 +1,12 @@
+ninfer_add_test(ninfer_context_bucket_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/context_bucket.cpp")
+target_include_directories(ninfer_context_bucket_test PRIVATE ${PROJECT_SOURCE_DIR}/bench/ops)
+set_tests_properties(ninfer_context_bucket_test PROPERTIES LABELS "ops")
+
+if(NOT NINFER_BACKEND_CUDA)
+  # Phase 2-4 SYCL op families register their qualification suites explicitly here as they land.
+  return()
+endif()
+
 add_library(ninfer_op_suite STATIC "${CMAKE_CURRENT_LIST_DIR}/suite.cpp")
 ninfer_test_includes(ninfer_op_suite)
 ninfer_op_oracle_options(ninfer_op_suite)
@@ -100,10 +109,6 @@ set_tests_properties(
 ninfer_add_op_test(ninfer_prepare_masked_block_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prepare_masked_block.cpp"
   LIBRARIES ninfer_ops)
-
-ninfer_add_test(ninfer_context_bucket_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/context_bucket.cpp")
-target_include_directories(ninfer_context_bucket_test PRIVATE ${PROJECT_SOURCE_DIR}/bench/ops)
-set_tests_properties(ninfer_context_bucket_test PROPERTIES LABELS "ops")
 
 ninfer_add_test(ninfer_graph_patch_check_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/graph_patch_check.cu"

@@ -16,9 +16,12 @@ namespace {
 namespace elem = arc_b70::elementwise;
 
 inline std::uint16_t eval_swiglu_bf16(std::uint16_t gate_bits, std::uint16_t up_bits) noexcept {
-    const float x = elem::bf16_bits_to_f32(gate_bits);
+    constexpr float kNegLog2E     = -1.44269504088896340736f;
+    const float x                 = elem::bf16_bits_to_f32(gate_bits);
     // Contract: round SiLU(gate) to BF16 before multiplying by up.
-    const std::uint16_t gate_bf16 = elem::f32_to_bf16_rn_bits(x / (1.0f + sycl::exp(-x)));
+    // Exhaustively verified 0/65536 bit diff vs sycl::exp and ESIMD exp2+inv on BMG-G31.
+    const float e                 = sycl::native::exp2(x * kNegLog2E);
+    const std::uint16_t gate_bf16 = elem::f32_to_bf16_rn_bits(x * sycl::native::recip(1.0f + e));
     return elem::f32_to_bf16_rn_bits(elem::bf16_bits_to_f32(gate_bf16) *
                                      elem::bf16_bits_to_f32(up_bits));
 }

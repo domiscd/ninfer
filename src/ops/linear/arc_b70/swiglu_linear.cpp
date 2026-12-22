@@ -16,8 +16,7 @@ void packed_swiglu_linear(const Tensor& gate_up, Tensor& activated_scratch, cons
     const int total_t   = out.ne[1];
     if (valid_linear_policy(policy) && allows_a8(policy) &&
         (weight.qtype == QType::Q4_G64_FP16 || weight.qtype == QType::Q8_G32_FP16) &&
-        weight.n > 0 && weight.k > 0 && (weight.k % 2) == 0 && total_t >= 5 &&
-        total_t <= arc_b70_linear::kMaxScratchTokens) {
+        weight.n > 0 && weight.k > 0 && (weight.k % 2) == 0 && total_t >= 5) {
         if (weight.device != execution.device() || workspace.device() != execution.device()) {
             throw std::invalid_argument("packed_swiglu_linear: operand device mismatch");
         }
@@ -30,12 +29,38 @@ void packed_swiglu_linear(const Tensor& gate_up, Tensor& activated_scratch, cons
         op::disjoint(op::range(gate_up, name), op::range(out, name), name);
         op::disjoint(op::range(activated_scratch, name), op::range(out, name), name);
 
-        if (weight.qtype == QType::Q4_G64_FP16) {
-            arc_b70_linear::q4_g64_dispatch_fused_swiglu(gate_up, weight, out, workspace,
-                                                         execution);
-        } else {
-            arc_b70_linear::q8_g32_dispatch_fused_swiglu(gate_up, weight, out, workspace,
-                                                         execution);
+        const auto dispatch_chunk = [&](const Tensor& gu_t, Tensor& out_t) {
+            if (weight.qtype == QType::Q4_G64_FP16) {
+                arc_b70_linear::q4_g64_dispatch_fused_swiglu(gu_t, weight, out_t, workspace,
+                                                             execution);
+            } else {
+                arc_b70_linear::q8_g32_dispatch_fused_swiglu(gu_t, weight, out_t, workspace,
+                                                             execution);
+            }
+        };
+
+        if (total_t <= arc_b70_linear::kMaxScratchTokens) {
+            dispatch_chunk(gate_up, out);
+            return;
+        }
+
+        const auto* gu_bytes = static_cast<const std::byte*>(gate_up.data);
+        auto* out_bytes      = static_cast<std::byte*>(out.data);
+        const std::size_t gu_col_stride =
+            static_cast<std::size_t>(2) * static_cast<std::size_t>(weight.k) *
+            sizeof(std::uint16_t);
+        const std::size_t out_col_stride =
+            static_cast<std::size_t>(weight.n) * sizeof(std::uint16_t);
+        for (int col = 0; col < total_t;) {
+            const int chunk = arc_b70_linear::next_token_chunk(
+                total_t - col, arc_b70_linear::kMaxScratchTokens);
+            Tensor gu_slice(
+                const_cast<std::byte*>(gu_bytes + static_cast<std::size_t>(col) * gu_col_stride),
+                gate_up.device, DType::BF16, {2 * weight.k, chunk});
+            Tensor out_slice(out_bytes + static_cast<std::size_t>(col) * out_col_stride,
+                             out.device, DType::BF16, {weight.n, chunk});
+            dispatch_chunk(gu_slice, out_slice);
+            col += chunk;
         }
         return;
     }

@@ -109,4 +109,18 @@ inline float reduce_wg256_inv_rms(sycl::nd_item<1> item, float* smem16, float lo
 inline constexpr std::int32_t kSg16MaxVecWidth = 512;  // <= 64 uint4 (<= 4 uint4 / lane)
 inline constexpr std::int32_t kRegCacheMaxD    = 8192; // <= 1024 uint4 (<= 4 uint4 / thread @ WG256)
 
+// Fused D=6656 RMSNorm + token-major Group-64 INT8 activation quantization launchers
+// (implemented in post_rmsnorm_residual_add.cpp for zero-copy Q4_G64 AllowA8 pipelines).
+void launch_post_rmsnorm_residual_add_rmsnorm_quant64_6656(
+    sycl::queue& q, const std::uint16_t* residual, const std::uint16_t* branch,
+    const std::uint16_t* post_weight, float post_eps, bool post_unit_offset,
+    const std::uint16_t* next_weight, float next_eps, bool next_unit_offset,
+    std::uint16_t* residual_out, std::int8_t* x_i8_out, float* x_scale_out, int cols,
+    int k_stride, int t_scale_stride);
+
+void launch_rmsnorm_quant64_6656(sycl::queue& q, const std::uint16_t* x,
+                                 const std::uint16_t* weight, float eps, bool unit_offset,
+                                 std::int8_t* x_i8_out, float* x_scale_out, int cols, int k_stride,
+                                 int t_scale_stride);
+
 } // namespace ninfer::ops::arc_b70::norm

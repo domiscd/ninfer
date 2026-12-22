@@ -5,15 +5,314 @@
 #include "ops/common/numeric/math.h"
 #include "ops/normalization/arc_b70/rmsnorm_common.h"
 
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/math.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
+
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 
 namespace ninfer::ops {
 namespace {
 
-namespace nrm = arc_b70::norm;
+namespace nrm       = arc_b70::norm;
+namespace esimd     = sycl::ext::intel::esimd;
+namespace esimd_lsc = sycl::ext::intel::experimental::esimd;
+
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<float, N> esimd_bf16_to_f32_n(
+    esimd::simd<std::uint16_t, N> bits) noexcept {
+    esimd::simd<std::uint32_t, N> u = esimd::convert<std::uint32_t>(bits) << 16;
+    return u.template bit_cast_view<float>().read();
+}
+
+template <int N>
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::uint16_t, N> esimd_f32_to_bf16_n(
+    esimd::simd<float, N> v) noexcept {
+    esimd::simd<std::uint32_t, N> u       = v.template bit_cast_view<std::uint32_t>().read();
+    esimd::simd_mask<N> is_nan            = (u & 0x7fffffffu) > 0x7f800000u;
+    esimd::simd<std::uint32_t, N> rounded = (u + 0x7fffu + ((u >> 16) & 1u)) >> 16;
+    esimd::simd<std::uint32_t, N> qnan    = (u >> 16) | 0x0040u;
+    rounded.merge(qnan, is_nan);
+    return esimd::convert<std::uint16_t>(rounded);
+}
+
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::int8_t, 32> esimd_nonfin_q32_n(
+    esimd::simd<std::uint16_t, 32> w, esimd::simd_mask<32> nf,
+    esimd::simd_mask<32> is_nan) noexcept {
+    esimd::simd<std::int8_t, 32> q(0);
+    esimd::simd_mask<32> is_inf = nf & (!is_nan);
+    esimd::simd_mask<32> neg    = (w & 0x8000u) != 0u;
+    q.merge(static_cast<std::int8_t>(127), is_inf & (!neg));
+    q.merge(static_cast<std::int8_t>(-127), is_inf & neg);
+    q.merge(static_cast<std::int8_t>(1), is_nan);
+    return q;
+}
+
+inline SYCL_ESIMD_FUNCTION esimd::simd<std::int8_t, 64> esimd_quant64_n(
+    esimd::simd<std::uint16_t, 32> w0, esimd::simd<std::uint16_t, 32> w1, float& sx_out) noexcept {
+    esimd::simd_mask<32> nf0 = (w0 & 0x7f80u) == 0x7f80u;
+    esimd::simd_mask<32> nf1 = (w1 & 0x7f80u) == 0x7f80u;
+    esimd::simd<std::int8_t, 64> q_out;
+    if ((nf0 | nf1).any()) {
+        esimd::simd_mask<32> nan0 = nf0 & ((w0 & 0x007fu) != 0u);
+        esimd::simd_mask<32> nan1 = nf1 & ((w1 & 0x007fu) != 0u);
+        q_out.template select<32, 1>(0)  = esimd_nonfin_q32_n(w0, nf0, nan0);
+        q_out.template select<32, 1>(32) = esimd_nonfin_q32_n(w1, nf1, nan1);
+        sx_out = (nan0 | nan1).any() ? sycl::bit_cast<float>(0x7fc00000u)
+                                     : sycl::bit_cast<float>(0x7f800000u);
+        return q_out;
+    }
+    auto v0                   = esimd_bf16_to_f32_n<32>(w0);
+    auto v1                   = esimd_bf16_to_f32_n<32>(w1);
+    const float amax          = esimd::hmax<float>(esimd::max<float>(esimd::abs(v0), esimd::abs(v1)));
+    sx_out                    = (amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+    const float inv_s         = (amax > 0.0f) ? esimd::div_ieee(127.0f, amax) : 0.0f;
+    esimd::simd<float, 32> s0 = v0 * inv_s;
+    esimd::simd<float, 32> s1 = v1 * inv_s;
+    q_out.template select<32, 1>(0) =
+        esimd::convert<std::int8_t>(esimd::clamp(esimd::rnde<float>(s0), -127.0f, 127.0f));
+    q_out.template select<32, 1>(32) =
+        esimd::convert<std::int8_t>(esimd::clamp(esimd::rnde<float>(s1), -127.0f, 127.0f));
+    return q_out;
+}
+
+template <bool PostUnitOffset, bool NextUnitOffset>
+struct ArcB70PostRmsNormResAddRmsNormQuant64K;
+
+template <bool UnitOffset>
+struct ArcB70RmsNormQuant64K;
+
+template <bool PostUnitOffset, bool NextUnitOffset>
+void launch_post_norm_quant64_6656_impl(sycl::queue& q, const std::uint16_t* res,
+                                        const std::uint16_t* br, const std::uint16_t* pw,
+                                        float post_eps, const std::uint16_t* nw, float next_eps,
+                                        std::uint16_t* rout, std::int8_t* x_i8, float* x_scale,
+                                        int cols, int k_stride, int t_scale_stride) {
+    static constexpr int kD           = 6656;
+    static constexpr int kWgThreads   = 26;
+    static constexpr int kGPerThr     = 4;
+    static constexpr std::uint32_t kP = 32u;
+    static_assert(kWgThreads * kGPerThr * 64 == kD);
+
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<ArcB70PostRmsNormResAddRmsNormQuant64K<PostUnitOffset, NextUnitOffset>>(
+            sycl::nd_range<1>{static_cast<std::size_t>(cols) * kWgThreads, kWgThreads},
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                esimd::slm_init<2u * kP * sizeof(float)>();
+                const int col          = static_cast<int>(it.get_group(0));
+                const int tid          = static_cast<int>(it.get_local_id(0));
+                const std::size_t base = static_cast<std::size_t>(col) * kD;
+                const std::size_t i8_b = static_cast<std::size_t>(col) * static_cast<std::size_t>(k_stride);
+                const int g_base       = tid * kGPerThr;
+
+                esimd::simd<std::uint16_t, 64> reg[kGPerThr];
+                esimd::simd<float, 32> sum1_v(0.0f);
+#pragma unroll
+                for (int c = 0; c < kGPerThr; ++c) {
+                    const int off = (g_base + c) * 64;
+                    auto raw      = esimd_lsc::lsc_block_load<
+                        std::uint32_t, 32, esimd_lsc::lsc_data_size::default_size,
+                        esimd_lsc::cache_hint::cached, esimd_lsc::cache_hint::cached>(
+                        reinterpret_cast<const std::uint32_t*>(br + base + off));
+                    reg[c]  = raw.template bit_cast_view<std::uint16_t>().read();
+                    auto f0 = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(0).read());
+                    auto f1 = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(32).read());
+                    sum1_v  = esimd_lsc::fma(f0, f0, sum1_v);
+                    sum1_v  = esimd_lsc::fma(f1, f1, sum1_v);
+                }
+                const float s1 = esimd::reduce<float>(sum1_v, std::plus<>{});
+                esimd::slm_scalar_store<float>(static_cast<std::uint32_t>(tid * 4), s1);
+                if (tid < static_cast<int>(kP) - kWgThreads) {
+                    esimd::slm_scalar_store<float>(
+                        static_cast<std::uint32_t>((kWgThreads + tid) * 4), 0.0f);
+                }
+                esimd::barrier();
+                const float tot1 = esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{});
+                const float inv1 =
+                    esimd::div_ieee(1.0f, esimd::sqrt_ieee(esimd::div_ieee(tot1, float(kD)) + post_eps));
+
+                esimd::simd<float, 32> sum2_v(0.0f);
+#pragma unroll
+                for (int c = 0; c < kGPerThr; ++c) {
+                    const int off = (g_base + c) * 64;
+                    auto res_raw  = esimd_lsc::lsc_block_load<
+                        std::uint32_t, 32, esimd_lsc::lsc_data_size::default_size,
+                        esimd_lsc::cache_hint::cached, esimd_lsc::cache_hint::cached>(
+                        reinterpret_cast<const std::uint32_t*>(res + base + off));
+                    auto pw_raw = esimd_lsc::lsc_block_load<
+                        std::uint32_t, 32, esimd_lsc::lsc_data_size::default_size,
+                        esimd_lsc::cache_hint::cached, esimd_lsc::cache_hint::cached>(
+                        reinterpret_cast<const std::uint32_t*>(pw + off));
+                    auto res16 = res_raw.template bit_cast_view<std::uint16_t>();
+                    auto pw16  = pw_raw.template bit_cast_view<std::uint16_t>();
+
+                    auto b0 = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(0).read());
+                    auto b1 = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(32).read());
+                    auto p0 = esimd_bf16_to_f32_n<32>(pw16.template select<32, 1>(0).read());
+                    auto p1 = esimd_bf16_to_f32_n<32>(pw16.template select<32, 1>(32).read());
+                    auto g0 = PostUnitOffset ? (1.0f + p0) : p0;
+                    auto g1 = PostUnitOffset ? (1.0f + p1) : p1;
+                    auto n0 = esimd_bf16_to_f32_n<32>(esimd_f32_to_bf16_n<32>((b0 * inv1) * g0));
+                    auto n1 = esimd_bf16_to_f32_n<32>(esimd_f32_to_bf16_n<32>((b1 * inv1) * g1));
+                    auto r0 = esimd_bf16_to_f32_n<32>(res16.template select<32, 1>(0).read());
+                    auto r1 = esimd_bf16_to_f32_n<32>(res16.template select<32, 1>(32).read());
+                    auto rn0 = esimd_f32_to_bf16_n<32>(r0 + n0);
+                    auto rn1 = esimd_f32_to_bf16_n<32>(r1 + n1);
+                    reg[c].template select<32, 1>(0)  = rn0;
+                    reg[c].template select<32, 1>(32) = rn1;
+                    esimd_lsc::lsc_block_store<std::uint32_t, 32,
+                                               esimd_lsc::lsc_data_size::default_size,
+                                               esimd_lsc::cache_hint::write_back,
+                                               esimd_lsc::cache_hint::write_back>(
+                        reinterpret_cast<std::uint32_t*>(rout + base + off),
+                        reg[c].template bit_cast_view<std::uint32_t>().read());
+                    auto rf0 = esimd_bf16_to_f32_n<32>(rn0);
+                    auto rf1 = esimd_bf16_to_f32_n<32>(rn1);
+                    sum2_v   = esimd_lsc::fma(rf0, rf0, sum2_v);
+                    sum2_v   = esimd_lsc::fma(rf1, rf1, sum2_v);
+                }
+                const float s2 = esimd::reduce<float>(sum2_v, std::plus<>{});
+                esimd::slm_scalar_store<float>(static_cast<std::uint32_t>((kP + tid) * 4), s2);
+                if (tid < static_cast<int>(kP) - kWgThreads) {
+                    esimd::slm_scalar_store<float>(
+                        static_cast<std::uint32_t>((kP + kWgThreads + tid) * 4), 0.0f);
+                }
+                esimd::barrier();
+                const float tot2 =
+                    esimd::reduce<float>(esimd::slm_block_load<float, 32>(kP * 4), std::plus<>{});
+                const float inv2 =
+                    esimd::div_ieee(1.0f, esimd::sqrt_ieee(esimd::div_ieee(tot2, float(kD)) + next_eps));
+
+#pragma unroll
+                for (int c = 0; c < kGPerThr; ++c) {
+                    const int g   = g_base + c;
+                    const int off = g * 64;
+                    auto nw_raw   = esimd_lsc::lsc_block_load<
+                        std::uint32_t, 32, esimd_lsc::lsc_data_size::default_size,
+                        esimd_lsc::cache_hint::cached, esimd_lsc::cache_hint::cached>(
+                        reinterpret_cast<const std::uint32_t*>(nw + off));
+                    auto nw16 = nw_raw.template bit_cast_view<std::uint16_t>();
+                    auto r0   = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(0).read());
+                    auto r1   = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(32).read());
+                    auto w0   = esimd_bf16_to_f32_n<32>(nw16.template select<32, 1>(0).read());
+                    auto w1   = esimd_bf16_to_f32_n<32>(nw16.template select<32, 1>(32).read());
+                    auto g0   = NextUnitOffset ? (1.0f + w0) : w0;
+                    auto g1   = NextUnitOffset ? (1.0f + w1) : w1;
+                    auto o0   = esimd_f32_to_bf16_n<32>((r0 * inv2) * g0);
+                    auto o1   = esimd_f32_to_bf16_n<32>((r1 * inv2) * g1);
+
+                    float sx = 0.0f;
+                    auto q64 = esimd_quant64_n(o0, o1, sx);
+                    esimd_lsc::lsc_block_store<std::uint32_t, 16,
+                                               esimd_lsc::lsc_data_size::default_size,
+                                               esimd_lsc::cache_hint::write_back,
+                                               esimd_lsc::cache_hint::write_back>(
+                        reinterpret_cast<std::uint32_t*>(x_i8 + i8_b + off),
+                        q64.template bit_cast_view<std::uint32_t>().read());
+                    x_scale[static_cast<std::size_t>(g) * static_cast<std::size_t>(t_scale_stride) +
+                            static_cast<std::size_t>(col)] = sx;
+                    if (col == 0 && cols < t_scale_stride) {
+                        for (int p = cols; p < t_scale_stride; ++p) {
+                            x_scale[static_cast<std::size_t>(g) *
+                                        static_cast<std::size_t>(t_scale_stride) +
+                                    static_cast<std::size_t>(p)] = 0.0f;
+                        }
+                    }
+                }
+            });
+    });
+}
+
+template <bool UnitOffset>
+void launch_rmsnorm_quant64_6656_impl(sycl::queue& q, const std::uint16_t* x,
+                                      const std::uint16_t* weight, float eps, std::int8_t* x_i8,
+                                      float* x_scale, int cols, int k_stride, int t_scale_stride) {
+    static constexpr int kD           = 6656;
+    static constexpr int kWgThreads   = 26;
+    static constexpr int kGPerThr     = 4;
+    static constexpr std::uint32_t kP = 32u;
+    static_assert(kWgThreads * kGPerThr * 64 == kD);
+
+    q.submit([&](sycl::handler& h) {
+        h.parallel_for<ArcB70RmsNormQuant64K<UnitOffset>>(
+            sycl::nd_range<1>{static_cast<std::size_t>(cols) * kWgThreads, kWgThreads},
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+                esimd::slm_init<kP * sizeof(float)>();
+                const int col          = static_cast<int>(it.get_group(0));
+                const int tid          = static_cast<int>(it.get_local_id(0));
+                const std::size_t base = static_cast<std::size_t>(col) * kD;
+                const std::size_t i8_b = static_cast<std::size_t>(col) * static_cast<std::size_t>(k_stride);
+                const int g_base       = tid * kGPerThr;
+
+                esimd::simd<std::uint16_t, 64> reg[kGPerThr];
+                esimd::simd<float, 32> sum_v(0.0f);
+#pragma unroll
+                for (int c = 0; c < kGPerThr; ++c) {
+                    const int off = (g_base + c) * 64;
+                    auto raw      = esimd_lsc::lsc_block_load<
+                        std::uint32_t, 32, esimd_lsc::lsc_data_size::default_size,
+                        esimd_lsc::cache_hint::cached, esimd_lsc::cache_hint::cached>(
+                        reinterpret_cast<const std::uint32_t*>(x + base + off));
+                    reg[c]  = raw.template bit_cast_view<std::uint16_t>().read();
+                    auto f0 = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(0).read());
+                    auto f1 = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(32).read());
+                    sum_v   = esimd_lsc::fma(f0, f0, sum_v);
+                    sum_v   = esimd_lsc::fma(f1, f1, sum_v);
+                }
+                const float s1 = esimd::reduce<float>(sum_v, std::plus<>{});
+                esimd::slm_scalar_store<float>(static_cast<std::uint32_t>(tid * 4), s1);
+                if (tid < static_cast<int>(kP) - kWgThreads) {
+                    esimd::slm_scalar_store<float>(
+                        static_cast<std::uint32_t>((kWgThreads + tid) * 4), 0.0f);
+                }
+                esimd::barrier();
+                const float tot = esimd::reduce<float>(esimd::slm_block_load<float, 32>(0), std::plus<>{});
+                const float inv =
+                    esimd::div_ieee(1.0f, esimd::sqrt_ieee(esimd::div_ieee(tot, float(kD)) + eps));
+
+#pragma unroll
+                for (int c = 0; c < kGPerThr; ++c) {
+                    const int g   = g_base + c;
+                    const int off = g * 64;
+                    auto w_raw    = esimd_lsc::lsc_block_load<
+                        std::uint32_t, 32, esimd_lsc::lsc_data_size::default_size,
+                        esimd_lsc::cache_hint::cached, esimd_lsc::cache_hint::cached>(
+                        reinterpret_cast<const std::uint32_t*>(weight + off));
+                    auto w16 = w_raw.template bit_cast_view<std::uint16_t>();
+                    auto x0  = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(0).read());
+                    auto x1  = esimd_bf16_to_f32_n<32>(reg[c].template select<32, 1>(32).read());
+                    auto w0  = esimd_bf16_to_f32_n<32>(w16.template select<32, 1>(0).read());
+                    auto w1  = esimd_bf16_to_f32_n<32>(w16.template select<32, 1>(32).read());
+                    auto g0  = UnitOffset ? (1.0f + w0) : w0;
+                    auto g1  = UnitOffset ? (1.0f + w1) : w1;
+                    auto o0  = esimd_f32_to_bf16_n<32>((x0 * inv) * g0);
+                    auto o1  = esimd_f32_to_bf16_n<32>((x1 * inv) * g1);
+
+                    float sx = 0.0f;
+                    auto q64 = esimd_quant64_n(o0, o1, sx);
+                    esimd_lsc::lsc_block_store<std::uint32_t, 16,
+                                               esimd_lsc::lsc_data_size::default_size,
+                                               esimd_lsc::cache_hint::write_back,
+                                               esimd_lsc::cache_hint::write_back>(
+                        reinterpret_cast<std::uint32_t*>(x_i8 + i8_b + off),
+                        q64.template bit_cast_view<std::uint32_t>().read());
+                    x_scale[static_cast<std::size_t>(g) * static_cast<std::size_t>(t_scale_stride) +
+                            static_cast<std::size_t>(col)] = sx;
+                    if (col == 0 && cols < t_scale_stride) {
+                        for (int p = cols; p < t_scale_stride; ++p) {
+                            x_scale[static_cast<std::size_t>(g) *
+                                        static_cast<std::size_t>(t_scale_stride) +
+                                    static_cast<std::size_t>(p)] = 0.0f;
+                        }
+                    }
+                }
+            });
+    });
+}
 
 // Fused post-norm (with BF16 intermediate rounding), residual add, and chained next norm.
 // Shares the EXACT same reduction & epilogue helpers from rmsnorm_common.h as ops::rmsnorm(),
@@ -637,5 +936,51 @@ void post_rmsnorm_residual_add_rmsnorm(const Tensor& residual, const Tensor& bra
                                                   normalized_out, d, m, aligned16, q);
     }
 }
+
+namespace arc_b70::norm {
+
+void launch_post_rmsnorm_residual_add_rmsnorm_quant64_6656(
+    sycl::queue& q, const std::uint16_t* residual, const std::uint16_t* branch,
+    const std::uint16_t* post_weight, float post_eps, bool post_unit_offset,
+    const std::uint16_t* next_weight, float next_eps, bool next_unit_offset,
+    std::uint16_t* residual_out, std::int8_t* x_i8_out, float* x_scale_out, int cols,
+    int k_stride, int t_scale_stride) {
+    if (post_unit_offset && next_unit_offset) {
+        launch_post_norm_quant64_6656_impl<true, true>(q, residual, branch, post_weight, post_eps,
+                                                       next_weight, next_eps, residual_out,
+                                                       x_i8_out, x_scale_out, cols, k_stride,
+                                                       t_scale_stride);
+    } else if (post_unit_offset && !next_unit_offset) {
+        launch_post_norm_quant64_6656_impl<true, false>(q, residual, branch, post_weight, post_eps,
+                                                        next_weight, next_eps, residual_out,
+                                                        x_i8_out, x_scale_out, cols, k_stride,
+                                                        t_scale_stride);
+    } else if (!post_unit_offset && next_unit_offset) {
+        launch_post_norm_quant64_6656_impl<false, true>(q, residual, branch, post_weight, post_eps,
+                                                        next_weight, next_eps, residual_out,
+                                                        x_i8_out, x_scale_out, cols, k_stride,
+                                                        t_scale_stride);
+    } else {
+        launch_post_norm_quant64_6656_impl<false, false>(q, residual, branch, post_weight, post_eps,
+                                                         next_weight, next_eps, residual_out,
+                                                         x_i8_out, x_scale_out, cols, k_stride,
+                                                         t_scale_stride);
+    }
+}
+
+void launch_rmsnorm_quant64_6656(sycl::queue& q, const std::uint16_t* x,
+                                 const std::uint16_t* weight, float eps, bool unit_offset,
+                                 std::int8_t* x_i8_out, float* x_scale_out, int cols, int k_stride,
+                                 int t_scale_stride) {
+    if (unit_offset) {
+        launch_rmsnorm_quant64_6656_impl<true>(q, x, weight, eps, x_i8_out, x_scale_out, cols,
+                                               k_stride, t_scale_stride);
+    } else {
+        launch_rmsnorm_quant64_6656_impl<false>(q, x, weight, eps, x_i8_out, x_scale_out, cols,
+                                                k_stride, t_scale_stride);
+    }
+}
+
+} // namespace arc_b70::norm
 
 } // namespace ninfer::ops

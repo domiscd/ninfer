@@ -10,9 +10,6 @@
 namespace ninfer::ops::arc_b70_linear {
 namespace {
 
-template <int TUnroll>
-struct ArcB70Bf16AluGemvKernel;
-
 struct ArcB70Bf16DpasGemvKernel;
 
 template <int Bm, int Bn, int SgM, int SgN>
@@ -22,131 +19,7 @@ template <int Bm, int Bn, int SgM, int SgN>
 struct ArcB70Bf16SlmXmxGemmKernel;
 
 // ---------------------------------------------------------------------------
-// 1. Decode ALU GEMV (T in [1, 4]): 97% of 608 GB/s GDDR6
-// ---------------------------------------------------------------------------
-template <int TUnroll>
-void launch_bf16_alu_gemv(sycl::queue& q, const bf16* w, const std::uint16_t* x, std::uint16_t* out,
-                          int n, int k, int t) {
-    static constexpr int kSgsPerWg  = 8;
-    static constexpr int kWgThreads = kSgsPerWg * kSubGroupSize; // 128
-    static constexpr int kRowsPerSg = 2;
-    static constexpr int kRowsPerWg = kSgsPerWg * kRowsPerSg;    // 16
-    static constexpr int kStepK     = 128;                       // 16 lanes * 8 BF16s (16B uint4)
-    const std::size_t num_wgs       = static_cast<std::size_t>((n + kRowsPerWg - 1) / kRowsPerWg);
-    const auto* w_bits              = reinterpret_cast<const std::uint16_t*>(w);
-
-    q.submit([&](sycl::handler& cgh) {
-        cgh.parallel_for<ArcB70Bf16AluGemvKernel<TUnroll>>(
-            sycl::nd_range<1>{num_wgs * static_cast<std::size_t>(kWgThreads),
-                              static_cast<std::size_t>(kWgThreads)},
-            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                auto sg         = it.get_sub_group();
-                const int tid   = static_cast<int>(it.get_local_linear_id());
-                const int sg_id = tid >> 4;
-                const int lane  = tid & 15;
-                const int row0  = static_cast<int>(it.get_group_linear_id()) * kRowsPerWg +
-                                  sg_id * kRowsPerSg;
-                if (row0 >= n) return;
-                const int row1            = row0 + 1;
-                const int r1              = (row1 < n) ? row1 : row0;
-                const std::size_t row0_off =
-                    static_cast<std::size_t>(row0) * static_cast<std::size_t>(k);
-                const std::size_t row1_off =
-                    static_cast<std::size_t>(r1) * static_cast<std::size_t>(k);
-
-                float acc0[TUnroll];
-                float acc1[TUnroll];
-#pragma unroll
-                for (int col = 0; col < TUnroll; ++col) {
-                    acc0[col] = 0.0f;
-                    acc1[col] = 0.0f;
-                }
-
-                const bool k_aligned8 = (k & 7) == 0;
-                int k0                = 0;
-                for (; k_aligned8 && k0 + kStepK <= k; k0 += kStepK) {
-                    const std::size_t k_off = static_cast<std::size_t>(k0 + lane * 8);
-                    const auto wv0 = *reinterpret_cast<const sycl::uint4*>(w + row0_off + k_off);
-                    const auto wv1 = *reinterpret_cast<const sycl::uint4*>(w + row1_off + k_off);
-                    const std::uint32_t ww0[4] = {wv0.x(), wv0.y(), wv0.z(), wv0.w()};
-                    const std::uint32_t ww1[4] = {wv1.x(), wv1.y(), wv1.z(), wv1.w()};
-                    float wf0[8], wf1[8];
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        wf0[2 * i + 0] =
-                            bf16_bits_to_f32(static_cast<std::uint16_t>(ww0[i] & 0xffffu));
-                        wf0[2 * i + 1] = bf16_bits_to_f32(static_cast<std::uint16_t>(ww0[i] >> 16));
-                        wf1[2 * i + 0] =
-                            bf16_bits_to_f32(static_cast<std::uint16_t>(ww1[i] & 0xffffu));
-                        wf1[2 * i + 1] = bf16_bits_to_f32(static_cast<std::uint16_t>(ww1[i] >> 16));
-                    }
-
-#pragma unroll
-                    for (int col = 0; col < TUnroll; ++col) {
-                        if (col < t) {
-                            const auto xv = *reinterpret_cast<const sycl::uint4*>(
-                                x + static_cast<std::size_t>(col) * static_cast<std::size_t>(k) +
-                                k_off);
-                            const std::uint32_t xw[4] = {xv.x(), xv.y(), xv.z(), xv.w()};
-                            float d0                  = 0.0f;
-                            float d1                  = 0.0f;
-#pragma unroll
-                            for (int i = 0; i < 4; ++i) {
-                                const float xf0 =
-                                    bf16_bits_to_f32(static_cast<std::uint16_t>(xw[i] & 0xffffu));
-                                const float xf1 =
-                                    bf16_bits_to_f32(static_cast<std::uint16_t>(xw[i] >> 16));
-                                d0 = sycl::fma(wf0[2 * i + 0], xf0, d0);
-                                d0 = sycl::fma(wf0[2 * i + 1], xf1, d0);
-                                d1 = sycl::fma(wf1[2 * i + 0], xf0, d1);
-                                d1 = sycl::fma(wf1[2 * i + 1], xf1, d1);
-                            }
-                            acc0[col] += d0;
-                            acc1[col] += d1;
-                        }
-                    }
-                }
-
-                // Tail loop for K % 128 != 0 (e.g. Vision patch K = 1176) or arbitrary K.
-                for (; k0 < k; k0 += 16) {
-                    const int kk = k0 + lane;
-                    if (kk < k) {
-                        const float wf0 = bf16_bits_to_f32(w_bits[row0_off + kk]);
-                        const float wf1 = bf16_bits_to_f32(w_bits[row1_off + kk]);
-#pragma unroll
-                        for (int col = 0; col < TUnroll; ++col) {
-                            if (col < t) {
-                                const float xf = bf16_bits_to_f32(
-                                    x[static_cast<std::size_t>(col) * static_cast<std::size_t>(k) +
-                                      static_cast<std::size_t>(kk)]);
-                                acc0[col] = sycl::fma(wf0, xf, acc0[col]);
-                                acc1[col] = sycl::fma(wf1, xf, acc1[col]);
-                            }
-                        }
-                    }
-                }
-
-#pragma unroll
-                for (int col = 0; col < TUnroll; ++col) {
-                    if (col < t) {
-                        const float s0 = sycl::reduce_over_group(sg, acc0[col], sycl::plus<float>());
-                        const float s1 = sycl::reduce_over_group(sg, acc1[col], sycl::plus<float>());
-                        if (lane == 0) {
-                            const std::size_t col_off =
-                                static_cast<std::size_t>(col) * static_cast<std::size_t>(n);
-                            out[col_off + static_cast<std::size_t>(row0)] = f32_to_bf16_bits(s0);
-                            if (row1 < n) {
-                                out[col_off + static_cast<std::size_t>(row1)] = f32_to_bf16_bits(s1);
-                            }
-                        }
-                    }
-                }
-            });
-    });
-}
-
-// ---------------------------------------------------------------------------
-// 2. DPAS GEMV (T in [5, 16], zero workspace, requires n % 32 == 0 && k % 64 == 0)
+// 1. DPAS GEMV (T in [1, 16], zero workspace, requires n % 32 == 0 && k % 64 == 0)
 // ---------------------------------------------------------------------------
 void launch_bf16_dpas_gemv(sycl::queue& q, const bf16* w, const std::uint16_t* x,
                            std::uint16_t* out, int n, int k, int t) {
@@ -566,17 +439,6 @@ void launch_bf16_slm_xmx_gemm(sycl::queue& q, const bf16* w, const std::uint16_t
 
 void run_bf16_chunk(sycl::queue& q, const bf16* w_ptr, const std::uint16_t* x_ptr,
                     std::uint16_t* out_ptr, int n, int k, int t, MemoryArena* workspace) {
-    if (t <= 4) {
-        if (t == 1) {
-            launch_bf16_alu_gemv<1>(q, w_ptr, x_ptr, out_ptr, n, k, t);
-        } else if (t == 2) {
-            launch_bf16_alu_gemv<2>(q, w_ptr, x_ptr, out_ptr, n, k, t);
-        } else {
-            launch_bf16_alu_gemv<4>(q, w_ptr, x_ptr, out_ptr, n, k, t);
-        }
-        return;
-    }
-
     if (t <= 16) {
         if ((n % 32) == 0 && (k % 64) == 0) {
             launch_bf16_dpas_gemv(q, w_ptr, x_ptr, out_ptr, n, k, t);

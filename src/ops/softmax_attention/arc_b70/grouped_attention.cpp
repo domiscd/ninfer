@@ -40,37 +40,13 @@ constexpr float kScaleLog2E  = 1.4426950408889634074f * 0.08838834764831845f;
 constexpr float kNegInf      = -std::numeric_limits<float>::infinity();
 constexpr const char* kName  = "grouped_attention";
 
-// Fixed per-layer max split counts keep decode reduction order independent of batch size.
-// Sliding (W=2048): max 32 parts (<=64 keys/part; 64 WGs at C=1, 128 WGs at C=2 -> full 256-GRF).
-// Global T>=2 (ESIMD XMX GRF-256, 4 WGs/core = 128 WGs/wave): max 64 parts (hides GDDR6 at 16K-21K).
-// Global T=1 (GRF-128, 4 WGs/core = 128 WGs/wave): max 64 parts (hides GDDR6 latency at 16K-64K).
-// Inside each kernel, active_parts adapts purely from each row's own past length so
-// DecodeGraph replays stay optimal across context lengths with 0-bit batch & chunk-prefix invariance.
-constexpr int kGlobalSingleDecodeParts   = 64;
-constexpr int kGlobalGroupedDecodeParts  = 64;
-constexpr int kSlidingSingleDecodeParts  = 16;
-constexpr int kSlidingGroupedDecodeParts = 16;
-constexpr int kMaxDecodeParts            = 64;
-static_assert(kGlobalSingleDecodeParts <= kMaxDecodeParts &&
-              kGlobalGroupedDecodeParts <= kMaxDecodeParts &&
-              kSlidingSingleDecodeParts <= kMaxDecodeParts &&
-              kSlidingGroupedDecodeParts <= kMaxDecodeParts);
-
-inline int decode_single_active_parts(int tiles, int max_parts) noexcept {
-    int p = 64;
-    if (tiles <= 4) {
-        p = 1;
-    } else if (tiles <= 16) {
-        p = 4;
-    } else if (tiles <= 64) {
-        p = 8;
-    } else if (tiles <= 256) {
-        p = 16;
-    } else if (tiles <= 512) {
-        p = 32;
-    }
-    return sycl::min(p, max_parts);
-}
+// Fixed per-layer max split counts keep decode reduction order independent of batch size and
+// speculative verify width (width=1 and width=2..16 share the exact same ESIMD XMX kernel and
+// split-KV partition so solo vs paired decode stays 0-bit identical even at the last token).
+constexpr int kGlobalDecodeParts  = 64;
+constexpr int kSlidingDecodeParts = 16;
+constexpr int kMaxDecodeParts     = 64;
+static_assert(kGlobalDecodeParts <= kMaxDecodeParts && kSlidingDecodeParts <= kMaxDecodeParts);
 
 inline int decode_grouped_active_parts(int tiles32, int max_parts) noexcept {
     int p = 64;
@@ -100,14 +76,6 @@ struct Batch {
 
     int start(int r) const noexcept { return cu ? cu[r] : r * width; }
 };
-
-template <bool Sliding>
-inline int decode_single_col_active_parts(const Batch& batch, int col, int max_parts) noexcept {
-    const int end   = batch.pos[col] + 1;
-    const int begin = Sliding ? sycl::max(0, end - kWindow) : 0;
-    const int tiles = (end - begin + 15) / 16;
-    return decode_single_active_parts(tiles, max_parts);
-}
 
 template <bool Sliding>
 inline int decode_grouped_row_active_parts(const Batch& batch, int r, int max_parts) noexcept {
@@ -767,8 +735,8 @@ template <bool Sliding, bool Aligned64, bool StagedLive, esimd_lsc::cache_hint L
           esimd_lsc::cache_hint L2H>
 inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
     const Bf16* data, const KvStore& cache, const Bf16* staged_k, const Fp16* staged_v,
-    int staged_n, int r, int first, int past, int kv_h, int begin, int tile_begin, int tile_end,
-    int end, int wg_lane, const esimd::simd<std::uint32_t, 64> (&q_reg)[8],
+    int staged_stride, int r, int first, int past, int kv_h, int begin, int tile_begin,
+    int tile_end, int end, int wg_lane, const esimd::simd<std::uint32_t, 64> (&q_reg)[8],
     esimd::simd<float, 128> (&o_reg)[8], esimd::simd<float, 8>& m_vec,
     esimd::simd<float, 8>& z_vec) noexcept {
     const std::int64_t ring_off_bytes = Sliding ? cache.offsets[r] : 0;
@@ -785,10 +753,11 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
                                             : nullptr;
     const std::uint32_t* k_live_base  = nullptr;
     const std::uint16_t* v_live_base  = nullptr;
+    const int eff_past                = (Sliding && StagedLive) ? (past & ~(kPage - 1)) : past;
     if constexpr (Sliding) {
         if constexpr (StagedLive) {
             const std::int64_t sbase =
-                (static_cast<std::int64_t>(kv_h) * staged_n + first) * kDim;
+                (static_cast<std::int64_t>(kv_h) * staged_stride + first + r * kPage) * kDim;
             k_live_base = reinterpret_cast<const std::uint32_t*>(staged_k + sbase);
             v_live_base = reinterpret_cast<const std::uint16_t*>(staged_v + sbase);
         } else {
@@ -801,7 +770,7 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
     constexpr std::uint32_t kLivePitchM1 =
         StagedLive ? 255u : static_cast<std::uint32_t>(kStride * 2 - 1);
     const std::uint32_t live_h_m1 =
-        static_cast<std::uint32_t>((end > past ? (end - past) : 1) - 1);
+        static_cast<std::uint32_t>((end > eff_past ? (end - eff_past) : 1) - 1);
 
     const std::int64_t table_base =
         Sliding ? 0 : static_cast<std::int64_t>(cache.tables[r]) * cache.pitch;
@@ -854,7 +823,7 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
             }
         } else if (ring_2d_ok) {
             const int next_tile = tile + 32;
-            if (tile + 32 <= past) {
+            if (tile + 32 <= eff_past) {
                 const int r0 = tile & (kWindow - 1);
                 if (full_block) {
                     const std::uint32_t* nk_ptr = nullptr;
@@ -862,14 +831,14 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
                     std::uint32_t nk_pitch_m1   = 255u;
                     int nk_y                    = 0;
                     if (next_tile < eff_end) {
-                        if (next_tile + 32 <= past) {
+                        if (next_tile + 32 <= eff_past) {
                             nk_ptr = k_ring_base;
                             nk_y   = next_tile & (kWindow - 1);
-                        } else if (next_tile >= past) {
+                        } else if (next_tile >= eff_past) {
                             nk_ptr      = k_live_base;
                             nk_h_m1     = live_h_m1;
                             nk_pitch_m1 = kLivePitchM1;
-                            nk_y        = next_tile - past;
+                            nk_y        = next_tile - eff_past;
                         }
                     }
                     esimd_attend_full32_2d_m8<true, L1H, L2H>(
@@ -886,26 +855,26 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
                 }
                 continue;
             }
-            if (tile >= past) {
-                const int y0 = tile - past;
+            if (tile >= eff_past) {
+                const int y0 = tile - eff_past;
                 if (full_block) {
                     const std::uint32_t* nk_ptr =
                         (next_tile < eff_end) ? k_live_base : nullptr;
                     esimd_attend_full32_2d_m8<StagedLive, L1H, L2H>(
                         k_live_base, v_live_base, live_h_m1, kLivePitchM1, y0, y0 + 16, wg_lane,
                         q_reg, o_reg, m_vec, z_vec, nk_ptr, live_h_m1, kLivePitchM1,
-                        next_tile - past);
+                        next_tile - eff_past);
                 } else {
                     const std::uint32_t lh_m1 =
-                        static_cast<std::uint32_t>((block_end - past) - 1);
+                        static_cast<std::uint32_t>((block_end - eff_past) - 1);
                     esimd_attend_masked_2d_m8<StagedLive, L1H, L2H>(
                         k_live_base, v_live_base, lh_m1, kLivePitchM1, y0, y0 + 16, tile, begin,
                         block_end, q_reg, o_reg, m_vec, z_vec);
                 }
                 continue;
             }
-            // Straddling tile (tile < past < tile + 32): split cleanly into two 2D HW passes!
-            const int hist_end = past < block_end ? past : block_end;
+            // Straddling tile (tile < eff_past < tile + 32): only reachable when !StagedLive (decode).
+            const int hist_end = eff_past < block_end ? eff_past : block_end;
             if (hist_end > begin) {
                 const int r0              = tile & (kWindow - 1);
                 const std::uint32_t rh_m1 = static_cast<std::uint32_t>(r0 + (hist_end - tile) - 1);
@@ -913,11 +882,11 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_range_m8(
                     k_ring_base, v_ring_base, rh_m1, 255u, r0, r0 + 16, tile, begin, hist_end,
                     q_reg, o_reg, m_vec, z_vec);
             }
-            if (block_end > past) {
-                const std::uint32_t lh_m1 = static_cast<std::uint32_t>((block_end - past) - 1);
+            if (block_end > eff_past) {
+                const std::uint32_t lh_m1 = static_cast<std::uint32_t>((block_end - eff_past) - 1);
                 esimd_attend_masked_2d_m8<StagedLive, L1H, L2H>(
-                    k_live_base, v_live_base, lh_m1, kLivePitchM1, 0, 16, past, begin, block_end,
-                    q_reg, o_reg, m_vec, z_vec);
+                    k_live_base, v_live_base, lh_m1, kLivePitchM1, 0, 16, eff_past, begin,
+                    block_end, q_reg, o_reg, m_vec, z_vec);
             }
             continue;
         }
@@ -1050,15 +1019,12 @@ template <bool Rotate, NormPublish Publish, bool Aligned16>
 struct NormalizeKernel {};
 
 template <bool Sliding, bool Aligned16>
-struct AttendDecodeSingleKernel {};
-
-template <bool Sliding, bool Aligned16>
 struct AttendDecodeGroupedKernel {};
 
 template <bool Sliding, bool Aligned64, bool StagedLive, int Bq>
 struct AttendPrefillKernel {};
 
-template <bool Sliding, bool Grouped, bool Aligned16>
+template <bool Sliding, bool Aligned16>
 struct MergeKernel {};
 
 template <bool Sliding, bool Commit, bool Staged, bool Aligned16>
@@ -1071,7 +1037,7 @@ struct PublishKernel {};
 template <bool Rotate, NormPublish Publish, bool Aligned16>
 void launch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttentionNorm norm,
                       InvFreqTable inv_freq, KvStore cache, Bf16* aux_k, Bf16* aux_v_bf16,
-                      Fp16* aux_v_fp16) {
+                      Fp16* aux_v_fp16, int staged_stride) {
     constexpr int kTotalHeads = kQueries + kHeads; // 34
     const int wgs_per_tok     = batch.n < 32 ? 4 : 1;
     const int heads_per_wg    = (kTotalHeads + wgs_per_tok - 1) / wgs_per_tok; // 9 (decode) or 34
@@ -1091,7 +1057,8 @@ void launch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttent
                 const int col   = wg_id / wgs_per_tok;
                 const int part  = wg_id - col * wgs_per_tok;
                 const int r     = batch.row(col);
-                if (col - batch.start(r) >= batch.lengths[r]) { return; }
+                const int first = batch.start(r);
+                if (col - first >= batch.lengths[r]) { return; }
 
                 const int tid = static_cast<int>(item.get_local_id(0));
                 if constexpr (Rotate) {
@@ -1113,6 +1080,43 @@ void launch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttent
                 const int elem0  = lane * 8;
                 const int half0  = (lane & 7) * 8;
                 const bool is_hi = (lane >= 8);
+
+                // For StagedSliding, prepend the <64 historical ring rows [past & ~63 .. past) so
+                // every Bc=64 attention tile stays 100% in ring or 100% in staged (0-bit chunk invariance).
+                int stage_row_base = 0;
+                if constexpr (Publish == NormPublish::StagedSliding) {
+                    const int past       = batch.pos[first];
+                    const int rem        = past & (kPage - 1);
+                    const int seq_sbase  = first + r * kPage;
+                    stage_row_base       = seq_sbase + rem + (col - first);
+                    if (col == first && part == 0 && rem > 0) {
+                        const int eff_past = past - rem;
+                        for (int j = sg_id; j < rem; j += kSgsPerWg) {
+                            const int hist_pos = eff_past + j;
+#pragma unroll
+                            for (int kv_h = 0; kv_h < kHeads; ++kv_h) {
+                                const auto src_off = cache.offset<true>(r, kv_h, hist_pos) + elem0;
+                                const auto dst_off =
+                                    (static_cast<std::int64_t>(kv_h) * staged_stride + seq_sbase +
+                                     j) *
+                                        kDim +
+                                    elem0;
+                                if constexpr (Aligned16) {
+                                    *reinterpret_cast<sycl::uint4*>(aux_k + dst_off) =
+                                        *reinterpret_cast<const sycl::uint4*>(cache.k + src_off);
+                                    *reinterpret_cast<sycl::uint4*>(aux_v_fp16 + dst_off) =
+                                        *reinterpret_cast<const sycl::uint4*>(cache.v + src_off);
+                                } else {
+#pragma unroll
+                                    for (int jj = 0; jj < 8; ++jj) {
+                                        aux_k[dst_off + jj]      = cache.k[src_off + jj];
+                                        aux_v_fp16[dst_off + jj] = cache.v[src_off + jj];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 Bf16* tok_ptr = data + static_cast<std::int64_t>(col) * kStride;
                 for (int h_i = h_beg + sg_id; h_i < h_end; h_i += kSgsPerWg) {
@@ -1161,7 +1165,8 @@ void launch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttent
                             dst_base = static_cast<std::int64_t>(col) * kKvDim + kv_h * kDim;
                         } else if constexpr (Publish == NormPublish::StagedSliding) {
                             dst_base =
-                                (static_cast<std::int64_t>(kv_h) * batch.n + col) * kDim;
+                                (static_cast<std::int64_t>(kv_h) * staged_stride + stage_row_base) *
+                                kDim;
                         } else if constexpr (Publish == NormPublish::CacheSliding) {
                             dst_base = cache.offset<true>(r, kv_h, batch.pos[col]);
                         } else if constexpr (Publish == NormPublish::CachePaged) {
@@ -1236,329 +1241,32 @@ void launch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttent
 template <NormPublish Publish>
 void dispatch_normalize(sycl::queue& queue, Bf16* data, Batch batch, GroupedAttentionNorm norm,
                         KvStore cache, Bf16* aux_k, Bf16* aux_v_bf16, Fp16* aux_v_fp16,
-                        bool aligned16) {
+                        int staged_stride, bool aligned16) {
     const InvFreqTable inv_freq = make_inv_freq(norm.theta);
     if (norm.theta > 0.0f) {
         if (aligned16) {
             launch_normalize<true, Publish, true>(queue, data, batch, norm, inv_freq, cache, aux_k,
-                                                  aux_v_bf16, aux_v_fp16);
+                                                  aux_v_bf16, aux_v_fp16, staged_stride);
         } else {
             launch_normalize<true, Publish, false>(queue, data, batch, norm, inv_freq, cache, aux_k,
-                                                   aux_v_bf16, aux_v_fp16);
+                                                   aux_v_bf16, aux_v_fp16, staged_stride);
         }
     } else {
         if (aligned16) {
             launch_normalize<false, Publish, true>(queue, data, batch, norm, inv_freq, cache, aux_k,
-                                                   aux_v_bf16, aux_v_fp16);
+                                                   aux_v_bf16, aux_v_fp16, staged_stride);
         } else {
             launch_normalize<false, Publish, false>(queue, data, batch, norm, inv_freq, cache,
-                                                    aux_k, aux_v_bf16, aux_v_fp16);
+                                                    aux_k, aux_v_bf16, aux_v_fp16, staged_stride);
         }
     }
 }
 
-// High-bandwidth Single-Query Split-KV Decode (width == 1):
-// 16 SG16s (256 threads) per WG = 1 SG16 per Q head (all 16 Q heads sharing 1 KV head).
-// - 128-GRF mode (~32 GRFs -> 0 spills, max 64 SGs/Xe2-Core occupancy!).
-// - Cooperative StepK=64 (1 full KV page!) 256B coalesced uint4 loads into native uint4 SLM (4x MLP
-//   per SG, half the barriers, 16x SLM reuse).
-// - Lane-distributed 1x exp2 + select_from_group cuts SFU exp2 count by 16x and saves 15 GRFs!
-template <bool Sliding, bool Aligned16>
-void launch_attend_decode_single(sycl::queue& queue, const Bf16* data, Batch batch, KvStore cache,
-                                 int parts, float* scratch, Bf16* out) {
-    constexpr int kSgs     = kGroup;    // 16 SG16s = 1 per Q head
-    constexpr int kThreads = kSgs * 16; // 256
-    constexpr int kStepK   = 64;        // 1 full page (4 rows per SG per barrier, 32 KiB SLM)
-
-    queue.submit([&](sycl::handler& h) {
-        sycl::local_accessor<sycl::uint4, 1> k_slm(sycl::range<1>(kStepK * 16), h);
-        sycl::local_accessor<sycl::uint4, 1> v_slm(sycl::range<1>(kStepK * 16), h);
-
-        h.parallel_for<AttendDecodeSingleKernel<Sliding, Aligned16>>(
-            sycl::nd_range<3>(sycl::range<3>(static_cast<std::size_t>(batch.n),
-                                             static_cast<std::size_t>(kHeads),
-                                             static_cast<std::size_t>(parts) * kThreads),
-                              sycl::range<3>(1, 1, kThreads)),
-            [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
-                const int col   = static_cast<int>(item.get_group(0));
-                const int kv_h  = static_cast<int>(item.get_group(1));
-                const int part  = static_cast<int>(item.get_group(2));
-                const int r     = batch.row(col);
-                const int first = batch.start(r);
-                if (col - first >= batch.lengths[r]) { return; }
-
-                const int past         = batch.pos[first];
-                const int end          = batch.pos[col] + 1;
-                const int begin        = Sliding ? sycl::max(0, end - kWindow) : 0;
-                const int tiles        = (end - begin + 15) / 16;
-                const int active_parts = decode_single_active_parts(tiles, parts);
-                if (part >= active_parts) { return; }
-
-                auto sg              = item.get_sub_group();
-                const int sg_id      = static_cast<int>(sg.get_group_linear_id());
-                const int lane       = static_cast<int>(sg.get_local_linear_id());
-                const int tile_begin = begin + 16 * (tiles * part / active_parts);
-                const int tile_end   = begin + 16 * (tiles * (part + 1) / active_parts);
-
-                const int hh    = kv_h * kGroup + sg_id;
-                const auto base = static_cast<std::int64_t>(col) * kQueries + hh;
-                float* dest     = scratch + (base * parts + part) * kPartialStride;
-
-                if (tile_begin >= tile_end) {
-                    if (active_parts > 1 && lane == 0) {
-                        dest[kDim]     = kNegInf;
-                        dest[kDim + 1] = 0.0f;
-                    }
-                    return;
-                }
-
-                const Bf16* q_ptr =
-                    data + static_cast<std::int64_t>(col) * kStride + hh * kDim + lane * 8;
-                float q_reg[8];
-                if constexpr (Aligned16) {
-                    const sycl::uint4 qv = *reinterpret_cast<const sycl::uint4*>(q_ptr);
-                    const auto qu        = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(qv);
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) { q_reg[i] = bf16_bits_to_f32(qu[i]); }
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) { q_reg[i] = bf16_to_f32(q_ptr[i]); }
-                }
-
-                float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-                float m      = kNegInf;
-                float z      = 0.0f;
-
-                auto load_kv_u4 = [&](int pos, sycl::uint4& k_out, sycl::uint4& v_out) {
-                    if (pos < past) {
-                        const auto off = cache.offset<Sliding>(r, kv_h, pos);
-                        if constexpr (Aligned16) {
-                            k_out = *reinterpret_cast<const sycl::uint4*>(cache.k + off + lane * 8);
-                            v_out = *reinterpret_cast<const sycl::uint4*>(cache.v + off + lane * 8);
-                        } else {
-                            sycl::vec<std::uint16_t, 8> ku, vu;
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) {
-                                ku[i] = sycl::bit_cast<std::uint16_t>(cache.k[off + lane * 8 + i]);
-                                vu[i] = sycl::bit_cast<std::uint16_t>(cache.v[off + lane * 8 + i]);
-                            }
-                            k_out = sycl::bit_cast<sycl::uint4>(ku);
-                            v_out = sycl::bit_cast<sycl::uint4>(vu);
-                        }
-                    } else {
-                        const Bf16* ks =
-                            data + static_cast<std::int64_t>(first + pos - past) * kStride +
-                            kQDim + kv_h * kDim + lane * 8;
-                        const Bf16* vs = ks + kKvDim;
-                        sycl::vec<std::uint16_t, 8> ku, vu;
-                        if constexpr (Aligned16) {
-                            k_out          = *reinterpret_cast<const sycl::uint4*>(ks);
-                            const auto vbf = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
-                                *reinterpret_cast<const sycl::uint4*>(vs));
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) {
-                                vu[i] = sycl::bit_cast<std::uint16_t>(
-                                    static_cast<Fp16>(bf16_bits_to_f32(vbf[i])));
-                            }
-                        } else {
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) {
-                                ku[i] = sycl::bit_cast<std::uint16_t>(ks[i]);
-                                vu[i] = sycl::bit_cast<std::uint16_t>(
-                                    static_cast<Fp16>(bf16_to_f32(vs[i])));
-                            }
-                            k_out = sycl::bit_cast<sycl::uint4>(ku);
-                        }
-                        v_out = sycl::bit_cast<sycl::uint4>(vu);
-                    }
-                };
-
-                for (int tile = tile_begin; tile < tile_end; tile += kStepK) {
-                    const int keys_this = sycl::min(kStepK, tile_end - tile);
-                    const bool all_hist_contig =
-                        Aligned16 && (tile + keys_this <= past) &&
-                        (Sliding ? (((tile & (kWindow - 1)) + keys_this) <= kWindow)
-                                 : (keys_this <= kPage && ((tile % kPage) + keys_this) <= kPage));
-
-                    if (all_hist_contig) {
-                        const auto base_off = cache.offset<Sliding>(r, kv_h, tile);
-                        const Bf16* kb      = cache.k + base_off + lane * 8;
-                        const Fp16* vb      = cache.v + base_off + lane * 8;
-                        for (int kr = sg_id; kr < keys_this; kr += kSgs) {
-                            k_slm[kr * 16 + lane] =
-                                *reinterpret_cast<const sycl::uint4*>(kb + kr * kDim);
-                            v_slm[kr * 16 + lane] =
-                                *reinterpret_cast<const sycl::uint4*>(vb + kr * kDim);
-                        }
-                    } else {
-                        for (int kr = sg_id; kr < keys_this; kr += kSgs) {
-                            const int pos = sycl::min(end - 1, tile + kr);
-                            sycl::uint4 kv_k, kv_v;
-                            load_kv_u4(pos, kv_k, kv_v);
-                            k_slm[kr * 16 + lane] = kv_k;
-                            v_slm[kr * 16 + lane] = kv_v;
-                        }
-                    }
-                    sycl::group_barrier(item.get_group());
-
-                    for (int sub = 0; sub < keys_this; sub += 16) {
-                        const bool full_sub = (sub + 16 <= keys_this) && (tile + sub + 16 <= end);
-                        float my_score      = kNegInf;
-                        float bmax          = kNegInf;
-
-                        if (full_sub) {
-                            // 4-way ILP unrolled QK dot products + 1-GRF lane-distributed scores!
-#pragma unroll
-                            for (int g = 0; g < 16; g += 4) {
-                                const auto ku0 = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
-                                    k_slm[(sub + g + 0) * 16 + lane]);
-                                const auto ku1 = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
-                                    k_slm[(sub + g + 1) * 16 + lane]);
-                                const auto ku2 = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
-                                    k_slm[(sub + g + 2) * 16 + lane]);
-                                const auto ku3 = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
-                                    k_slm[(sub + g + 3) * 16 + lane]);
-                                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-#pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    const float qi = q_reg[i];
-                                    d0             = sycl::fma(qi, bf16_bits_to_f32(ku0[i]), d0);
-                                    d1             = sycl::fma(qi, bf16_bits_to_f32(ku1[i]), d1);
-                                    d2             = sycl::fma(qi, bf16_bits_to_f32(ku2[i]), d2);
-                                    d3             = sycl::fma(qi, bf16_bits_to_f32(ku3[i]), d3);
-                                }
-                                const float s0 =
-                                    sycl::reduce_over_group(sg, d0, sycl::plus<float>()) *
-                                    kScaleLog2E;
-                                const float s1 =
-                                    sycl::reduce_over_group(sg, d1, sycl::plus<float>()) *
-                                    kScaleLog2E;
-                                const float s2 =
-                                    sycl::reduce_over_group(sg, d2, sycl::plus<float>()) *
-                                    kScaleLog2E;
-                                const float s3 =
-                                    sycl::reduce_over_group(sg, d3, sycl::plus<float>()) *
-                                    kScaleLog2E;
-                                if (lane == g + 0) { my_score = s0; }
-                                if (lane == g + 1) { my_score = s1; }
-                                if (lane == g + 2) { my_score = s2; }
-                                if (lane == g + 3) { my_score = s3; }
-                                bmax = sycl::fmax(bmax, sycl::fmax(sycl::fmax(s0, s1),
-                                                                   sycl::fmax(s2, s3)));
-                            }
-                        } else {
-                            const int sub_n = sycl::min(16, keys_this - sub);
-                            for (int k = 0; k < sub_n && (tile + sub + k) < end; ++k) {
-                                const auto ku = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
-                                    k_slm[(sub + k) * 16 + lane]);
-                                float dot = 0.0f;
-#pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    dot = sycl::fma(q_reg[i], bf16_bits_to_f32(ku[i]), dot);
-                                }
-                                const float s =
-                                    sycl::reduce_over_group(sg, dot, sycl::plus<float>()) *
-                                    kScaleLog2E;
-                                if (lane == k) { my_score = s; }
-                                bmax = sycl::fmax(bmax, s);
-                            }
-                        }
-
-                        const float prev   = m;
-                        const float next_m = sycl::fmax(prev, bmax);
-                        const float alpha  = (prev == kNegInf)
-                                                 ? 0.0f
-                                                 : (next_m > prev ? sycl::native::exp2(prev - next_m)
-                                                                  : 1.0f);
-                        m                  = next_m;
-                        if (alpha != 1.0f) {
-#pragma unroll
-                            for (int i = 0; i < 8; ++i) { acc[i] *= alpha; }
-                        }
-
-                        // 1x exp2 per lane instead of 16x per lane!
-                        const float p_lane =
-                            (my_score > kNegInf) ? sycl::native::exp2(my_score - next_m) : 0.0f;
-                        const float bsum = sycl::reduce_over_group(sg, p_lane, sycl::plus<float>());
-                        if (full_sub) {
-#pragma unroll
-                            for (int g = 0; g < 16; g += 2) {
-                                const float p0 = sycl::select_from_group(sg, p_lane, g + 0);
-                                const float p1 = sycl::select_from_group(sg, p_lane, g + 1);
-                                const auto vh0 = sycl::bit_cast<sycl::vec<Fp16, 8>>(
-                                    v_slm[(sub + g + 0) * 16 + lane]);
-                                const auto vh1 = sycl::bit_cast<sycl::vec<Fp16, 8>>(
-                                    v_slm[(sub + g + 1) * 16 + lane]);
-#pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    acc[i] = sycl::fma(p0, static_cast<float>(vh0[i]), acc[i]);
-                                    acc[i] = sycl::fma(p1, static_cast<float>(vh1[i]), acc[i]);
-                                }
-                            }
-                        } else {
-                            const int sub_n = sycl::min(16, keys_this - sub);
-                            for (int k = 0; k < sub_n && (tile + sub + k) < end; ++k) {
-                                const float p = sycl::select_from_group(sg, p_lane, k);
-                                const auto vh = sycl::bit_cast<sycl::vec<Fp16, 8>>(
-                                    v_slm[(sub + k) * 16 + lane]);
-#pragma unroll
-                                for (int i = 0; i < 8; ++i) {
-                                    acc[i] = sycl::fma(p, static_cast<float>(vh[i]), acc[i]);
-                                }
-                            }
-                        }
-                        z = sycl::fma(z, alpha, bsum);
-                    }
-
-                    if (tile + kStepK < tile_end) { sycl::group_barrier(item.get_group()); }
-                }
-
-                if (active_parts == 1) {
-                    const float inv_z = z > 0.0f ? (1.0f / z) : 0.0f;
-                    const Bf16* g_ptr = data + static_cast<std::int64_t>(col) * kStride + kGateOff +
-                                        hh * kDim + lane * 8;
-                    Bf16* out_ptr = out + base * kDim + lane * 8;
-                    if constexpr (Aligned16) {
-                        const auto gu = sycl::bit_cast<sycl::vec<std::uint16_t, 8>>(
-                            *reinterpret_cast<const sycl::uint4*>(g_ptr));
-                        sycl::vec<std::uint16_t, 8> ou;
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            ou[i] = sycl::bit_cast<std::uint16_t>(
-                                gated_bf16(acc[i] * inv_z, sycl::bit_cast<Bf16>(gu[i])));
-                        }
-                        *reinterpret_cast<sycl::uint4*>(out_ptr) = sycl::bit_cast<sycl::uint4>(ou);
-                    } else {
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) {
-                            out_ptr[i] = gated_bf16(acc[i] * inv_z, g_ptr[i]);
-                        }
-                    }
-                    return;
-                }
-
-                if (lane == 0) {
-                    dest[kDim]     = m;
-                    dest[kDim + 1] = z;
-                }
-                if constexpr (Aligned16) {
-                    *reinterpret_cast<sycl::float4*>(dest + lane * 8 + 0) =
-                        sycl::float4(acc[0], acc[1], acc[2], acc[3]);
-                    *reinterpret_cast<sycl::float4*>(dest + lane * 8 + 4) =
-                        sycl::float4(acc[4], acc[5], acc[6], acc[7]);
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) { dest[lane * 8 + i] = acc[i]; }
-                }
-            });
-    });
-}
-
-// Multi-token shared-KV split decode (width >= 2, e.g., DFlash2 verify T=2..16):
+// Unified Single- & Multi-token Split-KV Decode (width >= 1: T=1 decode & DFlash2 verify T=2..16):
 // Pure Xe2 ESIMD XMX kernel (M=8 per thread -> GRF-256, 0 spills, 0 SLM, 0 barriers):
-// - 2 ESIMD HW threads per token cover all 16 Q heads; wg_toks (up to 8) tokens = up to 16 threads
-//   sharing 1 KV head & 1 split-KV part in 256 KiB L1 cache.
-// - 0-bit batch invariance, 0-bit chunk-prefix invariance, 100% SYCL DecodeGraph-safe.
+// - 2 ESIMD HW threads per token cover all 16 Q heads; wg_toks (1..8) tokens share 1 KV head &
+//   1 split-KV part in 256 KiB L1 cache.
+// - 0-bit batch, width (1 vs 2..16), and DecodeGraph invariance.
 template <bool Sliding, bool Aligned64>
 void launch_attend_decode_grouped(sycl::queue& queue, const Bf16* data, Batch batch, KvStore cache,
                                   int num_rows, int parts, float* scratch, Bf16* out) {
@@ -1895,7 +1603,8 @@ inline SYCL_ESIMD_FUNCTION void esimd_attend_full64_2d_m8(
 //   boundary/straddling/unaligned tiles delegate cleanly to esimd_attend_range_m8 (Bc=32).
 template <bool Sliding, bool Aligned64, bool StagedLive>
 void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, KvStore cache,
-                           const Bf16* staged_k, const Fp16* staged_v, Bf16* out) {
+                           const Bf16* staged_k, const Fp16* staged_v, int staged_stride,
+                           Bf16* out) {
     constexpr int kBq        = 8;
     constexpr int kWgThreads = kBq * 2;
     const int num_q_blocks   = (batch.n + kBq - 1) / kBq;
@@ -1953,10 +1662,13 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
                                 : nullptr;
                     const std::uint32_t* k_live_base = nullptr;
                     const std::uint16_t* v_live_base = nullptr;
+                    const int eff_past = (Sliding && StagedLive) ? (past & ~(kPage - 1)) : past;
                     if constexpr (Sliding) {
                         if constexpr (StagedLive) {
                             const std::int64_t sbase =
-                                (static_cast<std::int64_t>(kv_h) * batch.n + first) * kDim;
+                                (static_cast<std::int64_t>(kv_h) * staged_stride + first +
+                                 r * kPage) *
+                                kDim;
                             k_live_base = reinterpret_cast<const std::uint32_t*>(staged_k + sbase);
                             v_live_base = reinterpret_cast<const std::uint16_t*>(staged_v + sbase);
                         } else {
@@ -1971,7 +1683,7 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
                     constexpr std::uint32_t kLivePitchM1 =
                         StagedLive ? 255u : static_cast<std::uint32_t>(kStride * 2 - 1);
                     const std::uint32_t live_h_m1 =
-                        static_cast<std::uint32_t>((end > past ? (end - past) : 1) - 1);
+                        static_cast<std::uint32_t>((end > eff_past ? (end - eff_past) : 1) - 1);
                     const std::int64_t table_base =
                         Sliding ? 0 : static_cast<std::int64_t>(cache.tables[r]) * cache.pitch;
 
@@ -1980,8 +1692,8 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
                     if (tile < end && (tile & 63) != 0) {
                         const int next64 = tile + 32;
                         esimd_attend_range_m8<Sliding, true, StagedLive, L1H, L2H>(
-                            data, cache, staged_k, staged_v, batch.n, r, first, past, kv_h, begin,
-                            tile, next64, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
+                            data, cache, staged_k, staged_v, staged_stride, r, first, past, kv_h,
+                            begin, tile, next64, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
                         tile = next64;
                     }
                     // Main Bc=64 interior loop!
@@ -2015,21 +1727,21 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
                                 continue;
                             }
                         } else if (ring_2d_ok && full64) {
-                            if (tile + 64 <= past) {
+                            if (tile + 64 <= eff_past) {
                                 const int r0                = tile & (kWindow - 1);
                                 const std::uint32_t* nk_ptr = nullptr;
                                 std::uint32_t nk_h_m1 = static_cast<std::uint32_t>(kWindow - 1);
                                 std::uint32_t nk_pm1  = 255u;
                                 int nk_y              = 0;
                                 if (tile + 128 <= end) {
-                                    if (tile + 128 <= past) {
+                                    if (tile + 128 <= eff_past) {
                                         nk_ptr = k_ring_base;
                                         nk_y   = (tile + 64) & (kWindow - 1);
-                                    } else if (tile + 64 >= past) {
+                                    } else if (tile + 64 >= eff_past) {
                                         nk_ptr  = k_live_base;
                                         nk_h_m1 = live_h_m1;
                                         nk_pm1  = kLivePitchM1;
-                                        nk_y    = (tile + 64) - past;
+                                        nk_y    = (tile + 64) - eff_past;
                                     }
                                 }
                                 esimd_attend_full64_2d_m8<true, L1H, L2H>(
@@ -2038,8 +1750,8 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
                                     q_reg, o_reg, m_vec, z_vec, nk_ptr, nk_h_m1, nk_pm1, nk_y);
                                 continue;
                             }
-                            if (tile >= past) {
-                                const int y0 = tile - past;
+                            if (tile >= eff_past) {
+                                const int y0 = tile - eff_past;
                                 const std::uint32_t* nk_ptr =
                                     (tile + 128 <= end) ? k_live_base : nullptr;
                                 esimd_attend_full64_2d_m8<StagedLive, L1H, L2H>(
@@ -2050,18 +1762,18 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
                             }
                         }
                         esimd_attend_range_m8<Sliding, true, StagedLive, L1H, L2H>(
-                            data, cache, staged_k, staged_v, batch.n, r, first, past, kv_h, begin,
-                            tile, tile + 64, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
+                            data, cache, staged_k, staged_v, staged_stride, r, first, past, kv_h,
+                            begin, tile, tile + 64, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
                     }
                     // Trailing <64 causal keys.
                     if (tile < end) {
                         esimd_attend_range_m8<Sliding, true, StagedLive, L1H, L2H>(
-                            data, cache, staged_k, staged_v, batch.n, r, first, past, kv_h, begin,
-                            tile, end, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
+                            data, cache, staged_k, staged_v, staged_stride, r, first, past, kv_h,
+                            begin, tile, end, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
                     }
                 } else {
                     esimd_attend_range_m8<Sliding, false, StagedLive, L1H, L2H>(
-                        data, cache, staged_k, staged_v, batch.n, r, first, past, kv_h, begin,
+                        data, cache, staged_k, staged_v, staged_stride, r, first, past, kv_h, begin,
                         align_beg, end, end, wg_lane, q_reg, o_reg, m_vec, z_vec);
                 }
 
@@ -2070,7 +1782,7 @@ void launch_attend_prefill(sycl::queue& queue, const Bf16* data, Batch batch, Kv
     });
 }
 
-template <bool Sliding, bool Grouped, bool Aligned16>
+template <bool Sliding, bool Aligned16>
 void launch_merge(sycl::queue& queue, const Bf16* data, Batch batch, int parts,
                   const float* scratch, Bf16* out) {
     constexpr int kSgsPerWg = 4;
@@ -2079,7 +1791,7 @@ void launch_merge(sycl::queue& queue, const Bf16* data, Batch batch, int parts,
     const int num_wgs       = (total_heads + kSgsPerWg - 1) / kSgsPerWg;
 
     queue.submit([&](sycl::handler& h) {
-        h.parallel_for<MergeKernel<Sliding, Grouped, Aligned16>>(
+        h.parallel_for<MergeKernel<Sliding, Aligned16>>(
             sycl::nd_range<1>(sycl::range<1>(static_cast<std::size_t>(num_wgs) * kThreads),
                               sycl::range<1>(kThreads)),
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
@@ -2094,13 +1806,8 @@ void launch_merge(sycl::queue& queue, const Bf16* data, Batch batch, int parts,
                 const int row_len_cols = batch.lengths[r];
                 if (col - first >= row_len_cols) { return; }
 
-                int active_parts = parts;
-                if constexpr (Grouped) {
-                    active_parts =
-                        decode_grouped_row_active_parts<Sliding>(batch, r, parts);
-                } else {
-                    active_parts = decode_single_col_active_parts<Sliding>(batch, col, parts);
-                }
+                const int active_parts =
+                    decode_grouped_row_active_parts<Sliding>(batch, r, parts);
                 if (active_parts <= 1) { return; }
 
                 const int lane = static_cast<int>(sg.get_local_linear_id());
@@ -2187,7 +1894,8 @@ void launch_merge(sycl::queue& queue, const Bf16* data, Batch batch, int parts,
 
 template <bool Sliding, bool Commit, bool Staged, bool Aligned16>
 void launch_publish(sycl::queue& queue, const Bf16* data, Batch batch, KvStore cache,
-                    const Bf16* keys, const Bf16* values_bf16, const Fp16* values_fp16) {
+                    const Bf16* keys, const Bf16* values_bf16, const Fp16* values_fp16,
+                    int staged_stride) {
     constexpr int kThreads = kHeads * 16; // 32 threads = 2 SG16s = 1 token (8 elems/lane)
     queue.submit([&](sycl::handler& h) {
         h.parallel_for<PublishKernel<Sliding, Commit, Staged, Aligned16>>(
@@ -2199,7 +1907,8 @@ void launch_publish(sycl::queue& queue, const Bf16* data, Batch batch, KvStore c
                 const int kv_h  = tid >> 4; // 0..1
                 const int lane  = tid & 15; // 0..15
                 const int r     = batch.row(col);
-                const int local = col - batch.start(r);
+                const int first = batch.start(r);
+                const int local = col - first;
                 if (local >= batch.lengths[r]) { return; }
                 if constexpr (Sliding) {
                     if (local + kWindow < batch.lengths[r]) { return; }
@@ -2207,8 +1916,11 @@ void launch_publish(sycl::queue& queue, const Bf16* data, Batch batch, KvStore c
                 const int elem_off = lane * 8;
                 const auto off     = cache.offset<Sliding>(r, kv_h, batch.pos[col]) + elem_off;
                 if constexpr (Staged) {
-                    const auto base =
-                        (static_cast<std::int64_t>(kv_h) * batch.n + col) * kDim + elem_off;
+                    const int rem   = batch.pos[first] & (kPage - 1);
+                    const auto base = (static_cast<std::int64_t>(kv_h) * staged_stride + col +
+                                       r * kPage + rem) *
+                                          kDim +
+                                      elem_off;
                     if constexpr (Aligned16) {
                         *reinterpret_cast<sycl::uint4*>(cache.k + off) =
                             *reinterpret_cast<const sycl::uint4*>(keys + base);
@@ -2304,13 +2016,7 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
     const auto device = execution.device();
     auto& queue       = sycl_detail::queue_from(execution);
     const int n       = x.ne[1];
-    const int parts   = b.ragged
-                            ? 1
-                            : (b.width >= 2
-                                   ? (Sliding ? kSlidingGroupedDecodeParts
-                                              : kGlobalGroupedDecodeParts)
-                                   : (Sliding ? kSlidingSingleDecodeParts
-                                              : kGlobalSingleDecodeParts));
+    const int parts   = b.ragged ? 1 : (Sliding ? kSlidingDecodeParts : kGlobalDecodeParts);
     const auto batch  = check_batch(b, n, device);
     op::tensor(x, DType::BF16, {kStride, n}, 4, kName, "QKVG", device);
     op::tensor(y, DType::BF16, {kQDim, n}, 4, kName, "output", device);
@@ -2332,11 +2038,14 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
     auto* scratch =
         parts == 1 ? nullptr : static_cast<float*>(workspace.alloc_bytes(scratch_bytes).data);
 
-    // For sliding prefill, stage compact 256B-pitch [kDim, n, kHeads] K(BF16) & V(FP16) whenever
-    // the caller's arena has spare capacity (always true in model prefill; gracefully skipped for
-    // minimal 256B unit-test arenas). Eliminates 17.4 KB-strided live K/V reads & L2/TLB thrashing!
+    // For sliding prefill, stage compact 256B-pitch [kDim, n + num_seqs * 64, kHeads] K(BF16) &
+    // V(FP16) whenever the caller's arena has spare capacity (always true in model prefill).
+    // Prepending each sequence's <64 ring prefix rows aligns the live boundary to 64 keys so
+    // Bc=64 tiles never split at `past`, giving 0-bit chunk invariance at full 2D HW speed.
+    const int num_seqs        = batch_rows(b);
+    const int staged_stride   = n + num_seqs * kPage;
     const std::size_t stage_plane_bytes =
-        static_cast<std::size_t>(kHeads) * n * kDim * sizeof(std::uint16_t);
+        static_cast<std::size_t>(kHeads) * staged_stride * kDim * sizeof(std::uint16_t);
     const bool use_staged_kv =
         Sliding && b.ragged &&
         (workspace.capacity() >= workspace.used() + 2 * stage_plane_bytes + 512);
@@ -2364,71 +2073,63 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
     // - Sliding deferred (DFlash2 verify): writes only disjoint pending_k/pending_v buffers.
     // - Sliding single-token decode (width == 1): live slot (past & 2047) never aliases history
     //   [max(0, past - 2047), past - 1].
-    // - Sliding prefill with arena headroom: stages compact K(BF16) & V(FP16) during normalize,
-    //   then copies the trailing window straight from staged buffers in post-attend publish.
+    // - Sliding prefill with arena headroom: stages compact K(BF16) & V(FP16) with 64-key-aligned
+    //   ring prefix during normalize, then copies trailing window in post-attend publish.
     bool published_in_norm = false;
     if constexpr (!Sliding) {
         dispatch_normalize<NormPublish::CachePaged>(queue, projected, batch, norm, cache, nullptr,
-                                                    nullptr, nullptr, aligned16);
+                                                    nullptr, nullptr, 0, aligned16);
         published_in_norm = true;
     } else if (pk.data) {
         dispatch_normalize<NormPublish::Pending>(queue, projected, batch, norm, cache,
                                                  static_cast<Bf16*>(pk.data),
-                                                 static_cast<Bf16*>(pv.data), nullptr, aligned16);
+                                                 static_cast<Bf16*>(pv.data), nullptr, 0, aligned16);
         published_in_norm = true;
     } else if (!b.ragged && b.width == 1) {
         dispatch_normalize<NormPublish::CacheSliding>(queue, projected, batch, norm, cache, nullptr,
-                                                      nullptr, nullptr, aligned16);
+                                                      nullptr, nullptr, 0, aligned16);
         published_in_norm = true;
     } else if (use_staged_kv) {
         dispatch_normalize<NormPublish::StagedSliding>(queue, projected, batch, norm, cache,
-                                                       staged_k, nullptr, staged_v, aligned16);
+                                                       staged_k, nullptr, staged_v, staged_stride,
+                                                       aligned16);
     } else {
         dispatch_normalize<NormPublish::None>(queue, projected, batch, norm, cache, nullptr,
-                                              nullptr, nullptr, aligned16);
+                                              nullptr, nullptr, 0, aligned16);
     }
 
     if (parts > 1) {
-        if (b.width >= 2) {
-            if (aligned64) {
-                launch_attend_decode_grouped<Sliding, true>(queue, projected, batch, cache,
-                                                            batch_rows(b), parts, scratch, output);
-            } else {
-                launch_attend_decode_grouped<Sliding, false>(queue, projected, batch, cache,
-                                                             batch_rows(b), parts, scratch, output);
-            }
-            if (aligned16) {
-                launch_merge<Sliding, true, true>(queue, projected, batch, parts, scratch, output);
-            } else {
-                launch_merge<Sliding, true, false>(queue, projected, batch, parts, scratch, output);
-            }
+        if (aligned64) {
+            launch_attend_decode_grouped<Sliding, true>(queue, projected, batch, cache, num_seqs,
+                                                        parts, scratch, output);
         } else {
-            if (aligned16) {
-                launch_attend_decode_single<Sliding, true>(queue, projected, batch, cache, parts,
-                                                           scratch, output);
-                launch_merge<Sliding, false, true>(queue, projected, batch, parts, scratch, output);
-            } else {
-                launch_attend_decode_single<Sliding, false>(queue, projected, batch, cache, parts,
-                                                            scratch, output);
-                launch_merge<Sliding, false, false>(queue, projected, batch, parts, scratch, output);
-            }
+            launch_attend_decode_grouped<Sliding, false>(queue, projected, batch, cache, num_seqs,
+                                                         parts, scratch, output);
+        }
+        if (aligned16) {
+            launch_merge<Sliding, true>(queue, projected, batch, parts, scratch, output);
+        } else {
+            launch_merge<Sliding, false>(queue, projected, batch, parts, scratch, output);
         }
     } else {
         if (use_staged_kv) {
             if (aligned64) {
                 launch_attend_prefill<Sliding, true, true>(queue, projected, batch, cache, staged_k,
-                                                           staged_v, output);
+                                                           staged_v, staged_stride, output);
             } else {
                 launch_attend_prefill<Sliding, false, true>(queue, projected, batch, cache,
-                                                            staged_k, staged_v, output);
+                                                            staged_k, staged_v, staged_stride,
+                                                            output);
             }
         } else {
-            if (aligned64) {
+            // Unstaged sliding prefill routes through the unified per-key FP16 Bc=32 path so
+            // ring and live keys never split tiles at `past` or mix BF16/FP16 P@V.
+            if (aligned64 && !Sliding) {
                 launch_attend_prefill<Sliding, true, false>(queue, projected, batch, cache, nullptr,
-                                                            nullptr, output);
+                                                            nullptr, 0, output);
             } else {
                 launch_attend_prefill<Sliding, false, false>(queue, projected, batch, cache,
-                                                             nullptr, nullptr, output);
+                                                             nullptr, nullptr, 0, output);
             }
         }
     }
@@ -2437,18 +2138,19 @@ void run_grouped(Tensor& x, const GroupedAttentionBatch& b, GroupedAttentionNorm
         if (use_staged_kv) {
             if (aligned16) {
                 launch_publish<Sliding, false, true, true>(queue, projected, batch, cache, staged_k,
-                                                           nullptr, staged_v);
+                                                           nullptr, staged_v, staged_stride);
             } else {
                 launch_publish<Sliding, false, true, false>(queue, projected, batch, cache,
-                                                            staged_k, nullptr, staged_v);
+                                                            staged_k, nullptr, staged_v,
+                                                            staged_stride);
             }
         } else {
             if (aligned16) {
                 launch_publish<Sliding, false, false, true>(queue, projected, batch, cache, nullptr,
-                                                            nullptr, nullptr);
+                                                            nullptr, nullptr, 0);
             } else {
                 launch_publish<Sliding, false, false, false>(queue, projected, batch, cache,
-                                                             nullptr, nullptr, nullptr);
+                                                             nullptr, nullptr, nullptr, 0);
             }
         }
     }
@@ -2515,10 +2217,10 @@ void commit_sliding_kv(const Tensor& k, const Tensor& v, const Tensor& positions
           15U) == 0);
     if (aligned16) {
         launch_publish<true, true, false, true>(sycl_detail::queue_from(execution), nullptr, batch,
-                                                dest, k_p, v_p, nullptr);
+                                                dest, k_p, v_p, nullptr, 0);
     } else {
         launch_publish<true, true, false, false>(sycl_detail::queue_from(execution), nullptr, batch,
-                                                 dest, k_p, v_p, nullptr);
+                                                 dest, k_p, v_p, nullptr, 0);
     }
 }
 

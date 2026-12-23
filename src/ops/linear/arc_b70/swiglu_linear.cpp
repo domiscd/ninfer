@@ -49,7 +49,7 @@ void packed_swiglu_linear(const Tensor& gate_up, Tensor& activated_scratch, cons
     const int total_t   = out.ne[1];
     if (valid_linear_policy(policy) && allows_a8(policy) &&
         (weight.qtype == QType::Q4_G64_FP16 || weight.qtype == QType::Q8_G32_FP16) &&
-        weight.n > 0 && weight.k > 0 && (weight.k % 2) == 0 && total_t >= 5) {
+        weight.n > 0 && weight.k > 0 && (weight.k % 2) == 0 && total_t >= 1) {
         if (weight.device != execution.device() || workspace.device() != execution.device()) {
             throw std::invalid_argument("packed_swiglu_linear: operand device mismatch");
         }
@@ -178,7 +178,7 @@ void rmsnorm_linear(const Tensor& x, const Tensor& norm_weight, float epsilon, b
         (total_t > 0) ? arc_b70_linear::next_token_chunk(total_t, arc_b70_linear::kMaxScratchTokens)
                       : 0;
     if (valid_linear_policy(policy) && allows_a8(policy) && weight.k == kD6656 &&
-        total_t >= 5 && epsilon > 0.0f && std::isfinite(epsilon) &&
+        total_t >= 1 && epsilon > 0.0f && std::isfinite(epsilon) &&
         arc_b70_linear::q4_g64_supports_esimd_prequantized(weight, first_chunk) &&
         x.dtype == DType::BF16 && norm_weight.dtype == DType::BF16 &&
         norm_scratch.dtype == DType::BF16 && out.dtype == DType::BF16 &&
@@ -257,7 +257,7 @@ void post_rmsnorm_residual_add_rmsnorm_linear(
         (total_t > 0) ? arc_b70_linear::next_token_chunk(total_t, arc_b70_linear::kMaxScratchTokens)
                       : 0;
     if (valid_linear_policy(policy) && allows_a8(policy) && weight.k == kD6656 &&
-        total_t >= 5 && post_epsilon > 0.0f && std::isfinite(post_epsilon) &&
+        total_t >= 1 && post_epsilon > 0.0f && std::isfinite(post_epsilon) &&
         next_epsilon > 0.0f && std::isfinite(next_epsilon) &&
         arc_b70_linear::q4_g64_supports_esimd_prequantized(weight, first_chunk) &&
         residual.dtype == DType::BF16 && branch.dtype == DType::BF16 &&

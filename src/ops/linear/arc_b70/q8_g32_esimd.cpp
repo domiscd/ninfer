@@ -533,7 +533,27 @@ void launch_q8_g32_w8a8_esimd_small_t(sycl::queue& q, const std::int8_t* w_codes
                           (ws_pitch >= 64u) && ((ws_pitch & 15u) == 0u);
     const bool use_tgn4 = q8_small_t_use_tgn4(n);
 
-    if (t <= 8) {
+    if (t <= 2) {
+        if (ws_2d_ok) {
+            launch_q8_g32_w8a8_esimd_small_t_impl<2, 1, 2, true>(
+                q, w_codes, w_scales, x_i8, x_scale, out, n, k, padded_k, k_stride, t,
+                t_scale_stride);
+        } else {
+            launch_q8_g32_w8a8_esimd_small_t_impl<2, 1, 2, false>(
+                q, w_codes, w_scales, x_i8, x_scale, out, n, k, padded_k, k_stride, t,
+                t_scale_stride);
+        }
+    } else if (t <= 4) {
+        if (ws_2d_ok) {
+            launch_q8_g32_w8a8_esimd_small_t_impl<2, 1, 4, true>(
+                q, w_codes, w_scales, x_i8, x_scale, out, n, k, padded_k, k_stride, t,
+                t_scale_stride);
+        } else {
+            launch_q8_g32_w8a8_esimd_small_t_impl<2, 1, 4, false>(
+                q, w_codes, w_scales, x_i8, x_scale, out, n, k, padded_k, k_stride, t,
+                t_scale_stride);
+        }
+    } else if (t <= 8) {
         if (t >= 7 && use_tgn4) {
             if (ws_2d_ok) {
                 launch_q8_g32_w8a8_esimd_small_t_impl<2, 4, 2, true>(

@@ -11,9 +11,6 @@
 namespace ninfer::ops::arc_b70_linear {
 namespace {
 
-template <int TUnroll>
-struct ArcB70Q4G64AluGemvKernel;
-
 template <int Bm, int Bn, int SgM, int SgN>
 struct ArcB70Q4G64W4A8SyclKernel;
 
@@ -51,185 +48,7 @@ void validate_q4_g64_weight(const Weight& w, const Tensor& x, const Tensor& out)
 }
 
 // ---------------------------------------------------------------------------
-// 1. Decode ALU GEMV (T in [1, 4]): 92-99% of 608 GB/s GDDR6
-// ---------------------------------------------------------------------------
-template <int TUnroll>
-void launch_q4_g64_alu_gemv(sycl::queue& q, const std::uint8_t* w_codes, const sycl::half* w_scales,
-                            const std::uint16_t* x, std::uint16_t* out, int n, int k, int padded_k,
-                            int t) {
-    static constexpr int kSgsPerWg  = 8;
-    static constexpr int kWgThreads = kSgsPerWg * kSubGroupSize; // 128
-    static constexpr int kRowsPerSg = 2;
-    static constexpr int kRowsPerWg = kSgsPerWg * kRowsPerSg;    // 16
-    const std::size_t num_wgs       = static_cast<std::size_t>((n + kRowsPerWg - 1) / kRowsPerWg);
-    const std::size_t code_row_stride  = static_cast<std::size_t>(padded_k / 2);
-    const std::size_t scale_row_stride = static_cast<std::size_t>(padded_k / 64);
-
-    q.submit([&](sycl::handler& cgh) {
-        cgh.parallel_for<ArcB70Q4G64AluGemvKernel<TUnroll>>(
-            sycl::nd_range<1>{num_wgs * static_cast<std::size_t>(kWgThreads),
-                              static_cast<std::size_t>(kWgThreads)},
-            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-                auto sg         = it.get_sub_group();
-                const int tid   = static_cast<int>(it.get_local_linear_id());
-                const int sg_id = tid >> 4;
-                const int lane  = tid & 15;
-                const int row0  = static_cast<int>(it.get_group_linear_id()) * kRowsPerWg +
-                                  sg_id * kRowsPerSg;
-                if (row0 >= n) return;
-                const int row1            = row0 + 1;
-                const int r1              = (row1 < n) ? row1 : row0;
-                const std::size_t row0_c  = static_cast<std::size_t>(row0) * code_row_stride;
-                const std::size_t row1_c  = static_cast<std::size_t>(r1) * code_row_stride;
-                const std::size_t row0_s  = static_cast<std::size_t>(row0) * scale_row_stride;
-                const std::size_t row1_s  = static_cast<std::size_t>(r1) * scale_row_stride;
-
-                float acc0[TUnroll];
-                float acc1[TUnroll];
-#pragma unroll
-                for (int col = 0; col < TUnroll; ++col) {
-                    acc0[col] = 0.0f;
-                    acc1[col] = 0.0f;
-                }
-
-                // Hot loop: step K by 512 (8 G64 groups, 16 lanes * 16B uint4 = 256B = 4 cachelines).
-                const bool k_aligned8 = (k & 7) == 0;
-                int k0                = 0;
-                for (; k_aligned8 && k0 + 512 <= k; k0 += 512) {
-                    const int g_mine       = (k0 >> 6) + (lane >> 1);
-                    const std::size_t koff = static_cast<std::size_t>(k0 >> 1) +
-                                             static_cast<std::size_t>(lane * 16);
-                    const auto c4_0 = *reinterpret_cast<const sycl::uint4*>(w_codes + row0_c + koff);
-                    const auto c4_1 = *reinterpret_cast<const sycl::uint4*>(w_codes + row1_c + koff);
-                    const float sc0 =
-                        static_cast<float>(w_scales[row0_s + static_cast<std::size_t>(g_mine)]);
-                    const float sc1 =
-                        static_cast<float>(w_scales[row1_s + static_cast<std::size_t>(g_mine)]);
-
-                    const std::uint32_t cw0[4] = {c4_0.x(), c4_0.y(), c4_0.z(), c4_0.w()};
-                    const std::uint32_t cw1[4] = {c4_1.x(), c4_1.y(), c4_1.z(), c4_1.w()};
-
-                    float d0[TUnroll];
-                    float d1[TUnroll];
-#pragma unroll
-                    for (int col = 0; col < TUnroll; ++col) {
-                        d0[col] = 0.0f;
-                        d1[col] = 0.0f;
-                    }
-
-#pragma unroll
-                    for (int p = 0; p < 4; ++p) {
-                        const std::uint32_t w0 = cw0[p];
-                        const std::uint32_t w1 = cw1[p];
-                        float q0[8], q1[8];
-#pragma unroll
-                        for (int j = 0; j < 4; ++j) {
-                            const int sh0 = 28 - j * 8;
-                            const int sh1 = 24 - j * 8;
-                            q0[2 * j + 0] =
-                                static_cast<float>(static_cast<std::int32_t>(w0 << sh0) >> 28);
-                            q0[2 * j + 1] =
-                                static_cast<float>(static_cast<std::int32_t>(w0 << sh1) >> 28);
-                            q1[2 * j + 0] =
-                                static_cast<float>(static_cast<std::int32_t>(w1 << sh0) >> 28);
-                            q1[2 * j + 1] =
-                                static_cast<float>(static_cast<std::int32_t>(w1 << sh1) >> 28);
-                        }
-                        const std::size_t x_koff = static_cast<std::size_t>(k0 + lane * 32 + p * 8);
-#pragma unroll
-                        for (int col = 0; col < TUnroll; ++col) {
-                            if (col < t) {
-                                const auto xv = *reinterpret_cast<const sycl::uint4*>(
-                                    x + static_cast<std::size_t>(col) * static_cast<std::size_t>(k) +
-                                    x_koff);
-                                const std::uint32_t xw[4] = {xv.x(), xv.y(), xv.z(), xv.w()};
-#pragma unroll
-                                for (int j = 0; j < 4; ++j) {
-                                    const float xf0 = sycl::bit_cast<float>(xw[j] << 16);
-                                    const float xf1 = sycl::bit_cast<float>(xw[j] & 0xffff0000u);
-                                    d0[col] = sycl::fma(q0[2 * j + 0], xf0, d0[col]);
-                                    d0[col] = sycl::fma(q0[2 * j + 1], xf1, d0[col]);
-                                    d1[col] = sycl::fma(q1[2 * j + 0], xf0, d1[col]);
-                                    d1[col] = sycl::fma(q1[2 * j + 1], xf1, d1[col]);
-                                }
-                            }
-                        }
-                    }
-
-#pragma unroll
-                    for (int col = 0; col < TUnroll; ++col) {
-                        if (col < t) {
-                            acc0[col] = sycl::fma(d0[col], sc0, acc0[col]);
-                            acc1[col] = sycl::fma(d1[col], sc1, acc1[col]);
-                        }
-                    }
-                }
-
-                // Tail loop for K % 512 != 0 (e.g. K = 8960, 128, 192, etc.): 64 elements/step.
-                for (; k0 < k; k0 += 64) {
-                    const int g     = k0 >> 6;
-                    const float sc0 = static_cast<float>(w_scales[row0_s + static_cast<std::size_t>(g)]);
-                    const float sc1 = static_cast<float>(w_scales[row1_s + static_cast<std::size_t>(g)]);
-                    const int kk_base = k0 + lane * 4;
-                    const std::size_t byte_off = static_cast<std::size_t>(kk_base >> 1);
-                    const std::uint8_t b0a = w_codes[row0_c + byte_off + 0];
-                    const std::uint8_t b0b = w_codes[row0_c + byte_off + 1];
-                    const std::uint8_t b1a = w_codes[row1_c + byte_off + 0];
-                    const std::uint8_t b1b = w_codes[row1_c + byte_off + 1];
-                    const std::uint32_t pack0 =
-                        static_cast<std::uint32_t>(b0a) | (static_cast<std::uint32_t>(b0b) << 8);
-                    const std::uint32_t pack1 =
-                        static_cast<std::uint32_t>(b1a) | (static_cast<std::uint32_t>(b1b) << 8);
-                    float q0[4], q1[4];
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int sh = 28 - j * 4;
-                        q0[j] = static_cast<float>(static_cast<std::int32_t>(pack0 << sh) >> 28);
-                        q1[j] = static_cast<float>(static_cast<std::int32_t>(pack1 << sh) >> 28);
-                    }
-#pragma unroll
-                    for (int col = 0; col < TUnroll; ++col) {
-                        if (col < t) {
-                            float d0 = 0.0f;
-                            float d1 = 0.0f;
-                            const std::size_t col_off =
-                                static_cast<std::size_t>(col) * static_cast<std::size_t>(k);
-#pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const int kk = kk_base + j;
-                                if (kk < k) {
-                                    const float xf = bf16_bits_to_f32(x[col_off + kk]);
-                                    d0 = sycl::fma(q0[j], xf, d0);
-                                    d1 = sycl::fma(q1[j], xf, d1);
-                                }
-                            }
-                            acc0[col] = sycl::fma(d0, sc0, acc0[col]);
-                            acc1[col] = sycl::fma(d1, sc1, acc1[col]);
-                        }
-                    }
-                }
-
-#pragma unroll
-                for (int col = 0; col < TUnroll; ++col) {
-                    if (col < t) {
-                        const float s0 = sycl::reduce_over_group(sg, acc0[col], sycl::plus<float>());
-                        const float s1 = sycl::reduce_over_group(sg, acc1[col], sycl::plus<float>());
-                        if (lane == 0) {
-                            const std::size_t col_off =
-                                static_cast<std::size_t>(col) * static_cast<std::size_t>(n);
-                            out[col_off + static_cast<std::size_t>(row0)] = f32_to_bf16_bits(s0);
-                            if (row1 < n) {
-                                out[col_off + static_cast<std::size_t>(row1)] = f32_to_bf16_bits(s1);
-                            }
-                        }
-                    }
-                }
-            });
-    });
-}
-
-// ---------------------------------------------------------------------------
-// 2. SYCL joint_matrix W4A8 fallback (when w_codes is not 64B aligned)
+// 1. SYCL joint_matrix W4A8 fallback (when w_codes is not 64B aligned)
 // ---------------------------------------------------------------------------
 template <int Bm, int Bn, int SgM, int SgN>
 void launch_q4_g64_w4a8_sycl(sycl::queue& q, const std::uint8_t* w_codes,
@@ -529,17 +348,6 @@ void run_q4_a8_chunk(sycl::queue& q, const std::uint8_t* w_codes, const sycl::ha
 void run_q4_chunk(sycl::queue& q, const std::uint8_t* w_codes, const sycl::half* w_scales,
                   const std::uint16_t* x_ptr, std::uint16_t* out_ptr, int n, int k, int padded_k,
                   int t, LinearPolicy policy, MemoryArena* workspace) {
-    if (t <= 4) {
-        if (t == 1) {
-            launch_q4_g64_alu_gemv<1>(q, w_codes, w_scales, x_ptr, out_ptr, n, k, padded_k, t);
-        } else if (t == 2) {
-            launch_q4_g64_alu_gemv<2>(q, w_codes, w_scales, x_ptr, out_ptr, n, k, padded_k, t);
-        } else {
-            launch_q4_g64_alu_gemv<4>(q, w_codes, w_scales, x_ptr, out_ptr, n, k, padded_k, t);
-        }
-        return;
-    }
-
     if (allows_a8(policy)) {
         run_q4_a8_chunk<false>(q, w_codes, w_scales, x_ptr, out_ptr, n, k, padded_k, t, workspace);
         return;
@@ -549,7 +357,7 @@ void run_q4_chunk(sycl::queue& q, const std::uint8_t* w_codes, const sycl::half*
     const int k_pad64        = logical_groups * 64;
     const int ts             = padded_t_stride(t);
 
-    // A16Only (T >= 5)
+    // A16Only (all T >= 1, 0-bit width-invariant across workspace and SLM convenience routes)
     if (workspace != nullptr) {
         auto scope = workspace->scope();
         const std::size_t xrm_bytes = align_up_size(
@@ -573,12 +381,11 @@ std::size_t q4_g64_workspace_bytes(int n, int k, LinearPolicy policy, int min_to
         !valid_linear_policy(policy)) {
         throw std::invalid_argument("Q4_G64_FP16 linear workspace: invalid arguments");
     }
-    if (max_tokens <= 4) return 0;
     const int logical_groups = (k + 63) / 64;
     const int k_pad64        = logical_groups * 64;
     if (allows_a8(policy)) {
         std::size_t peak = 0;
-        if ((min_tokens <= 16 || max_tokens > kMaxScratchTokens) && max_tokens >= 5) {
+        if (min_tokens <= 16 || max_tokens > kMaxScratchTokens) {
             const int t_sk     = std::min(max_tokens, 16);
             const int split_k  = select_esimd_split_k(n, k, 64);
             const int k_stride = small_t_k_stride(k);
@@ -631,7 +438,7 @@ bool q4_g64_supports_esimd_prequantized(const Weight& w, int t) noexcept {
            w.padded_shape[0] == w.n && w.padded_shape[1] >= w.k &&
            (w.padded_shape[1] % 128) == 0 && w.payload != nullptr && w.qdata != nullptr &&
            w.scales != nullptr && ((reinterpret_cast<std::uintptr_t>(w.qdata) & 63u) == 0u) &&
-           ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) == 0u) && t >= 5 &&
+           ((reinterpret_cast<std::uintptr_t>(w.scales) & 3u) == 0u) && t >= 1 &&
            t <= kMaxScratchTokens;
 }
 

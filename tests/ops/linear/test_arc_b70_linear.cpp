@@ -164,9 +164,7 @@ void verify_shape(DeviceContext& ctx, QType qtype, int n, int k, ops::LinearPoli
     DeviceBuffer ws_buf(ctx.device(), std::max<std::size_t>(256, ws_cap));
     MemoryArena scratch(ws_buf.span());
 
-    const bool full_t_invariant = (qtype == QType::NVFP4_MUL || qtype == QType::MXFP8);
-    std::vector<Word> col0_decode_ref;
-    std::vector<Word> col0_xmx_ref;
+    std::vector<Word> col0_ref;
     double worst_rel_l2  = 0.0;
     double worst_qrel_l2 = 0.0;
     std::mt19937 row_rng(static_cast<std::uint32_t>(n * 13 + k));
@@ -193,7 +191,7 @@ void verify_shape(DeviceContext& ctx, QType qtype, int n, int k, ops::LinearPoli
         double err2 = 0.0, ref2 = 0.0;
         double qerr2 = 0.0, qref2 = 0.0;
         const bool is_a8_active =
-            ops::allows_a8(policy) && t >= 5 &&
+            ops::allows_a8(policy) &&
             (qtype == QType::Q4_G64_FP16 || qtype == QType::Q8_G32_FP16);
         const int a8_group = (qtype == QType::Q4_G64_FP16) ? 64 : 32;
         std::vector<int> cols{0};
@@ -209,14 +207,12 @@ void verify_shape(DeviceContext& ctx, QType qtype, int n, int k, ops::LinearPoli
                 }
             }
             if (col == 0) {
-                auto& ref_col =
-                    (!full_t_invariant && t >= 5) ? col0_xmx_ref : col0_decode_ref;
-                if (ref_col.empty()) {
-                    ref_col = observed;
-                } else if (observed != ref_col) {
+                if (col0_ref.empty()) {
+                    col0_ref = observed;
+                } else if (observed != col0_ref) {
                     std::size_t diffs = 0;
                     for (int r = 0; r < n; ++r) {
-                        if (observed[r] != ref_col[r]) ++diffs;
+                        if (observed[r] != col0_ref[r]) ++diffs;
                     }
                     throw std::runtime_error(
                         std::string("col-0 invariance drift on ") + qtype_name(qtype) + " [" +
@@ -297,8 +293,7 @@ void verify_shape(DeviceContext& ctx, QType qtype, int n, int k, ops::LinearPoli
             }
             std::vector<Word> conv_col0(static_cast<std::size_t>(n));
             d_out_conv.copy_to_host(conv_col0.data(), static_cast<std::size_t>(n) * sizeof(Word));
-            const auto& ref_col = (!full_t_invariant && t >= 5) ? col0_xmx_ref : col0_decode_ref;
-            if (conv_col0 != ref_col) {
+            if (conv_col0 != col0_ref) {
                 throw std::runtime_error(std::string("4-arg convenience col-0 mismatch on ") +
                                          qtype_name(qtype) + " T=" + std::to_string(t));
             }
@@ -506,23 +501,21 @@ void verify_fused_packed_swiglu_linear(DeviceContext& ctx) {
                                          qtype_name(tc.qtype) + " [" + std::to_string(tc.n) + "," +
                                          std::to_string(tc.k) + "] T=" + std::to_string(t));
             }
-            if (t >= 5) {
-                // Fused AllowA8 path must not touch activated_scratch.
-                std::vector<Word> sentinel(std::size_t(tc.k));
-                d_act_fus.copy_to_host(sentinel.data(), sentinel.size() * sizeof(Word));
-                for (Word w_s : sentinel) {
-                    if (w_s != 0x5a5au) {
-                        throw std::runtime_error("fused packed_swiglu_linear modified activated_scratch");
-                    }
+            // Fused AllowA8 path must not touch activated_scratch for any T >= 1.
+            std::vector<Word> sentinel(std::size_t(tc.k));
+            d_act_fus.copy_to_host(sentinel.data(), sentinel.size() * sizeof(Word));
+            for (Word w_s : sentinel) {
+                if (w_s != 0x5a5au) {
+                    throw std::runtime_error("fused packed_swiglu_linear modified activated_scratch");
                 }
-                std::vector<Word> col0(h_fus.begin(), h_fus.begin() + tc.n);
-                if (col0_xmx_ref.empty()) {
-                    col0_xmx_ref = std::move(col0);
-                } else if (col0 != col0_xmx_ref) {
-                    throw std::runtime_error(
-                        std::string("fused packed_swiglu_linear col-0 drift on ") +
-                        qtype_name(tc.qtype) + " T=" + std::to_string(t));
-                }
+            }
+            std::vector<Word> col0(h_fus.begin(), h_fus.begin() + tc.n);
+            if (col0_xmx_ref.empty()) {
+                col0_xmx_ref = std::move(col0);
+            } else if (col0 != col0_xmx_ref) {
+                throw std::runtime_error(
+                    std::string("fused packed_swiglu_linear col-0 drift on ") +
+                    qtype_name(tc.qtype) + " T=" + std::to_string(t));
             }
         }
         std::cout << "[PASS] fused packed_swiglu_linear " << qtype_name(tc.qtype) << " [" << tc.n

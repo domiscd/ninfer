@@ -17,10 +17,13 @@ namespace {
 bool calibrated_mlp(int rows, int k, LinearPolicy policy) {
     return allows_a4(policy) && ((rows == 39936 && k == 6656) || (rows == 6656 && k == 19968));
 }
+// Experiment only. The A8 route covers launches wider than 128 columns, so with it a token's
+// activations depend on how its prompt was cut and on what shares the launch, and the policy
+// these projections carry admits A16 alone. Off, every width computes the same A16 result.
 bool w4a8_enabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("NINFER_MUSE_W4A8");
-        return v == nullptr || v[0] != '0';
+        return v != nullptr && v[0] == '1';
     }();
     return enabled;
 }

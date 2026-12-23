@@ -1,4 +1,28 @@
 #include "core/device.h"
+#if NINFER_BACKEND_SYCL
+// Host-only SYCL/Level Zero interop without device kernels; this TU is not compiled with -fsycl.
+#ifndef SYCL_DISABLE_FSYCL_SYCLHPP_WARNING
+#define SYCL_DISABLE_FSYCL_SYCLHPP_WARNING
+#endif
+#include "core/sycl_interop.h"
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+#if __has_include(<level_zero/ze_api.h>)
+#include <level_zero/ze_api.h>
+#define NINFER_HAS_ZE_HEADERS 1
+#else
+#define NINFER_HAS_ZE_HEADERS 0
+#endif
+#endif
 #include "core/state_image.h"
 #include "core/transfer.h"
 #include "models/common/context/checkpoint_store.h"
@@ -623,11 +647,113 @@ void prefix_bytes(DeviceContext& device, bool compressed) {
     f.empty();
 }
 
-#if NINFER_BACKEND_CUDA
+#if NINFER_BACKEND_SYCL
+namespace l0_gate {
+#if NINFER_HAS_ZE_HEADERS
+using ::ze_event_desc_t;
+using ::ze_event_pool_desc_t;
+using ::ze_event_pool_handle_t;
+using ::ze_result_t;
+
+constexpr ze_result_t kResultSuccess                            = ZE_RESULT_SUCCESS;
+constexpr ze_structure_type_t kStructureTypeEventPoolDesc       = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+constexpr ze_structure_type_t kStructureTypeEventDesc           = ZE_STRUCTURE_TYPE_EVENT_DESC;
+constexpr ze_event_pool_flags_t kEventPoolFlagHostVisible       = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+constexpr ze_event_scope_flags_t kEventScopeFlagHost            = ZE_EVENT_SCOPE_FLAG_HOST;
+#else
+// Minimal ABI-stable Level Zero 1.0 event declarations so dynamic loading of
+// ze_loader.dll / libze_loader.so.1 works without standalone level_zero headers.
+using ze_result_t            = std::int32_t;
+using ze_structure_type_t    = std::uint32_t;
+using ze_event_pool_flags_t  = std::uint32_t;
+using ze_event_scope_flags_t = std::uint32_t;
+using ze_event_pool_handle_t = struct _ze_event_pool_handle_t*;
+
+constexpr ze_result_t kResultSuccess                            = 0;
+constexpr ze_structure_type_t kStructureTypeEventPoolDesc       = 0x10;
+constexpr ze_structure_type_t kStructureTypeEventDesc           = 0x11;
+constexpr ze_event_pool_flags_t kEventPoolFlagHostVisible       = 1U << 0;
+constexpr ze_event_scope_flags_t kEventScopeFlagHost            = 1U << 2;
+
+struct ze_event_pool_desc_t {
+    ze_structure_type_t stype;
+    const void* pNext;
+    ze_event_pool_flags_t flags;
+    std::uint32_t count;
+};
+
+struct ze_event_desc_t {
+    ze_structure_type_t stype;
+    const void* pNext;
+    std::uint32_t index;
+    ze_event_scope_flags_t signal;
+    ze_event_scope_flags_t wait;
+};
+#endif
+
+struct Api {
+    using FnEventPoolCreate  = ze_result_t (*)(ze_context_handle_t, const ze_event_pool_desc_t*,
+                                               std::uint32_t, ze_device_handle_t*,
+                                               ze_event_pool_handle_t*);
+    using FnEventPoolDestroy = ze_result_t (*)(ze_event_pool_handle_t);
+    using FnEventCreate      = ze_result_t (*)(ze_event_pool_handle_t, const ze_event_desc_t*,
+                                               ze_event_handle_t*);
+    using FnEventDestroy     = ze_result_t (*)(ze_event_handle_t);
+    using FnEventHostSignal  = ze_result_t (*)(ze_event_handle_t);
+
+    FnEventPoolCreate event_pool_create   = nullptr;
+    FnEventPoolDestroy event_pool_destroy = nullptr;
+    FnEventCreate event_create            = nullptr;
+    FnEventDestroy event_destroy          = nullptr;
+    FnEventHostSignal event_host_signal   = nullptr;
+
+    static const Api& get() {
+        static const Api api = load();
+        return api;
+    }
+
+private:
+    static Api load() {
+        Api api;
+#if defined(_WIN32)
+        HMODULE mod = GetModuleHandleW(L"ze_loader.dll");
+        if (!mod) mod = LoadLibraryExW(L"ze_loader.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!mod) mod = LoadLibraryW(L"ze_loader.dll");
+        if (!mod) throw std::runtime_error("Level Zero loader (ze_loader.dll) unavailable");
+        auto resolve = [&](const char* name) {
+            return reinterpret_cast<void*>(GetProcAddress(mod, name));
+        };
+#else
+        void* mod = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD);
+        if (!mod) mod = dlopen("libze_loader.so.1", RTLD_NOW);
+        if (!mod) mod = dlopen("libze_loader.so", RTLD_NOW);
+        if (!mod) throw std::runtime_error("Level Zero loader (libze_loader.so.1) unavailable");
+        auto resolve = [&](const char* name) { return dlsym(mod, name); };
+#endif
+        api.event_pool_create =
+            reinterpret_cast<FnEventPoolCreate>(resolve("zeEventPoolCreate"));
+        api.event_pool_destroy =
+            reinterpret_cast<FnEventPoolDestroy>(resolve("zeEventPoolDestroy"));
+        api.event_create      = reinterpret_cast<FnEventCreate>(resolve("zeEventCreate"));
+        api.event_destroy     = reinterpret_cast<FnEventDestroy>(resolve("zeEventDestroy"));
+        api.event_host_signal = reinterpret_cast<FnEventHostSignal>(resolve("zeEventHostSignal"));
+        if (!api.event_pool_create || !api.event_pool_destroy || !api.event_create ||
+            !api.event_destroy || !api.event_host_signal) {
+            throw std::runtime_error("Level Zero event API symbols unavailable");
+        }
+        return api;
+    }
+};
+} // namespace l0_gate
+#endif
+
+#if NINFER_BACKEND_CUDA || NINFER_BACKEND_SYCL
 // Keeps a producer in flight independently of DMA size, making lease cancellation observable.
 class ComputeGate {
 public:
-    explicit ComputeGate(DeviceContext& device) {
+    explicit ComputeGate(DeviceContext& device)
+#if NINFER_BACKEND_CUDA
+    {
         CUDA_CHECK(cudaLaunchHostFunc(
             device.stream(),
             [](void* opaque) {
@@ -636,18 +762,87 @@ public:
             },
             this));
     }
+#elif NINFER_BACKEND_SYCL
+        : device_(&device), api_(&l0_gate::Api::get()) {
+        auto& queue = sycl_detail::queue_from(device.stream());
+        if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+            throw std::runtime_error("SYCL ComputeGate requires the Level Zero backend");
+        }
+        auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue.get_context());
+        auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(queue.get_device());
+        l0_gate::ze_event_pool_desc_t pool_desc{l0_gate::kStructureTypeEventPoolDesc, nullptr,
+                                                l0_gate::kEventPoolFlagHostVisible, 1};
+        if (api_->event_pool_create(ze_ctx, &pool_desc, 1, &ze_dev, &pool_) !=
+            l0_gate::kResultSuccess) {
+            throw std::runtime_error("zeEventPoolCreate failed");
+        }
+        try {
+            l0_gate::ze_event_desc_t event_desc{l0_gate::kStructureTypeEventDesc, nullptr, 0,
+                                                l0_gate::kEventScopeFlagHost,
+                                                l0_gate::kEventScopeFlagHost};
+            if (api_->event_create(pool_, &event_desc, &event_) != l0_gate::kResultSuccess) {
+                throw std::runtime_error("zeEventCreate failed");
+            }
+            sycl::backend_input_t<sycl::backend::ext_oneapi_level_zero, sycl::event> input{
+                event_, sycl::ext::oneapi::level_zero::ownership::keep};
+            gate_event_ =
+                sycl::make_event<sycl::backend::ext_oneapi_level_zero>(input, queue.get_context());
+            (void)queue.ext_oneapi_submit_barrier({gate_event_});
+        } catch (...) {
+            if (event_) {
+                (void)api_->event_host_signal(event_);
+                stream_synchronize_noexcept(device_->stream());
+                gate_event_ = sycl::event{};
+                (void)api_->event_destroy(event_);
+                event_ = nullptr;
+            }
+            if (pool_) {
+                (void)api_->event_pool_destroy(pool_);
+                pool_ = nullptr;
+            }
+            throw;
+        }
+    }
+#endif
+
+    ComputeGate(const ComputeGate&)            = delete;
+    ComputeGate& operator=(const ComputeGate&) = delete;
 
     ~ComputeGate() {
         release();
+#if NINFER_BACKEND_CUDA
         (void)cudaDeviceSynchronize();
+#elif NINFER_BACKEND_SYCL
+        stream_synchronize_noexcept(device_->stream());
+        stream_synchronize_noexcept(device_->transfer_stream());
+        gate_event_ = sycl::event{};
+        if (event_) (void)api_->event_destroy(event_);
+        if (pool_) (void)api_->event_pool_destroy(pool_);
+#endif
     }
 
     void release() {
+#if NINFER_BACKEND_CUDA
         released_.store(true, std::memory_order_release);
         released_.notify_all();
+#elif NINFER_BACKEND_SYCL
+        if (event_ && !released_.exchange(true, std::memory_order_acq_rel)) {
+            (void)api_->event_host_signal(event_);
+        }
+#endif
     }
+
 private:
+#if NINFER_BACKEND_CUDA
     std::atomic<bool> released_{false};
+#elif NINFER_BACKEND_SYCL
+    DeviceContext* device_                = nullptr;
+    const l0_gate::Api* api_              = nullptr;
+    l0_gate::ze_event_pool_handle_t pool_ = nullptr;
+    ze_event_handle_t event_              = nullptr;
+    sycl::event gate_event_{};
+    std::atomic<bool> released_{false};
+#endif
 };
 
 void migration_reader_lifetime(DeviceContext& device) {
@@ -730,12 +925,12 @@ void independent_host_records(DeviceContext& device) {
         {runtime::KvPoolId{0}},
         0,
         1}}};
-#if NINFER_BACKEND_CUDA
+#if NINFER_BACKEND_CUDA || NINFER_BACKEND_SYCL
     ComputeGate gate(device);
 #endif
     f.migration->submit(actions);
     prefix.reset();
-#if NINFER_BACKEND_CUDA
+#if NINFER_BACKEND_CUDA || NINFER_BACKEND_SYCL
     expect(!f.migration->ready() && f.host_bytes() == f.page_layout.page_bytes,
            "unrelated Host owners failed to retire around an in-flight record reader");
     gate.release();
@@ -1232,7 +1427,7 @@ int main() {
         shared_directory(device);
         prefix_bytes(device, false);
         prefix_bytes(device, true);
-#if NINFER_BACKEND_CUDA
+#if NINFER_BACKEND_CUDA || NINFER_BACKEND_SYCL
         migration_reader_lifetime(device);
 #endif
         independent_host_records(device);
